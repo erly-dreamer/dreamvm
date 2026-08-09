@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 1841
+budget_secs = 120
 
 [[suite]]
 name = "profile.cprof_test.exs"
@@ -54,27 +54,6 @@ name = "profile.cprof_test.exs"
 "test errors on missing files" = "ok"
 "test filters based on limit" = "ok"
 "test filters based on module" = "ok"
-"test profiles evaluated expression" = "failed"
-"test profiles the script" = "failed"
+"test profiles evaluated expression" = "ok"
+"test profiles the script" = "ok"
 "test warmup" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test profiles evaluated expression"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test profiles the script"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""

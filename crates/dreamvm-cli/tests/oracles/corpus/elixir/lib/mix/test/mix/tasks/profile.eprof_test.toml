@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 529
+budget_secs = 120
 
 [[suite]]
 name = "profile.eprof_test.exs"
@@ -54,47 +54,8 @@ name = "profile.eprof_test.exs"
 "test Module.function/arity matching" = "ok"
 "test errors on missing files" = "ok"
 "test filters based on count" = "ok"
-"test profiles evaluated expression" = "failed"
-"test profiles evaluated expression in multiple processes" = "failed"
-"test profiles the script" = "failed"
-"test sorts based on the calls count" = "failed"
+"test profiles evaluated expression" = "ok"
+"test profiles evaluated expression in multiple processes" = "ok"
+"test profiles the script" = "ok"
+"test sorts based on the calls count" = "ok"
 "test warmup" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test profiles evaluated expression"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test profiles evaluated expression in multiple processes"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test profiles the script"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test sorts based on the calls count"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""

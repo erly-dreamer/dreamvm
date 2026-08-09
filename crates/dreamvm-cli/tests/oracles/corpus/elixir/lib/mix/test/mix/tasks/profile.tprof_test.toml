@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 464
+budget_secs = 256
 
 [[suite]]
 name = "profile.tprof_test.exs"
@@ -59,12 +59,12 @@ name = "profile.tprof_test.exs"
 "test aggregates totals over all processes" = "ok"
 "test errors on incompatible options" = "ok"
 "test errors on missing files" = "ok"
-"test filters based on calls count" = "failed"
+"test filters based on calls count" = "ok"
 "test filters based on memory" = "failed"
-"test profiles evaluated expression" = "failed"
-"test profiles evaluated expression in multiple processes" = "failed"
-"test profiles the script" = "failed"
-"test sorts based on calls count" = "failed"
+"test profiles evaluated expression" = "ok"
+"test profiles evaluated expression in multiple processes" = "ok"
+"test profiles the script" = "ok"
+"test sorts based on calls count" = "ok"
 "test sorts based on memory usage" = "failed"
 "test warmup" = "ok"
 
@@ -72,64 +72,95 @@ name = "profile.tprof_test.exs"
 # `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
-case = "test filters based on calls count"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
 case = "test filters based on memory"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+ADDRESS: DREAM's per-process allocated-word counter is fed only by the
+interpreter's data-construction opcodes, so `call_memory` reports 0 words for
+any function whose allocation happens inside a native BIF.
 
-"""
+`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
+measurement, so a 0-word row is not merely wrong, it disappears -- which is
+why the run prints "Profile done over 0 matching functions" rather than a
+short table.
 
-[[suite.divergence]]
-case = "test profiles evaluated expression"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
+Reduced to a probe that runs on both engines, under
+`trace_pattern({T,'_','_'}, true, [call_memory])`:
 
-"""
+    T:build/2  -- builds a cons + tuple per step in BYTECODE
+      OTP    {call_memory, [{Pid, 6, 25}]}
+      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
 
-[[suite.divergence]]
-case = "test profiles evaluated expression in multiple processes"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
+    T:viabif/1 -- allocation performed entirely inside erlang:integer_to_binary/1
+      OTP    {call_memory, [{Pid, 1, 3}]}
+      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
 
-"""
+The hit COUNT column is exact in both cases; only WORDS is short. The cause
+is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
+`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
+which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
+DREAM has no single BEAM heap pointer to read, so a native BIF that builds
+terms in Rust advances nothing.
 
-[[suite.divergence]]
-case = "test profiles the script"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
+The expression these cases profile,
+`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
+entirely inside `erlang:integer_to_binary/1`, so every row it produces is
+0 words and the table comes back empty.
 
-"""
-
-[[suite.divergence]]
-case = "test sorts based on calls count"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
+Closing it means charging heap words at DREAM's term-allocation seam rather
+than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
+tuple / binary build is accounted the same way a bytecode one is. That is a
+runtime-wide change gated on `any_call_memory_active()` (the gate already
+exists and already costs one relaxed load), not a change local to this
+suite -- which is why it is recorded here rather than done alongside the
+`call_count` / `call_time` fixes that closed the rest of this suite.
 """
 
 [[suite.divergence]]
 case = "test sorts based on memory usage"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+ADDRESS: DREAM's per-process allocated-word counter is fed only by the
+interpreter's data-construction opcodes, so `call_memory` reports 0 words for
+any function whose allocation happens inside a native BIF.
 
+`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
+measurement, so a 0-word row is not merely wrong, it disappears -- which is
+why the run prints "Profile done over 0 matching functions" rather than a
+short table.
+
+Reduced to a probe that runs on both engines, under
+`trace_pattern({T,'_','_'}, true, [call_memory])`:
+
+    T:build/2  -- builds a cons + tuple per step in BYTECODE
+      OTP    {call_memory, [{Pid, 6, 25}]}
+      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
+
+    T:viabif/1 -- allocation performed entirely inside erlang:integer_to_binary/1
+      OTP    {call_memory, [{Pid, 1, 3}]}
+      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
+
+The hit COUNT column is exact in both cases; only WORDS is short. The cause
+is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
+`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
+which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
+DREAM has no single BEAM heap pointer to read, so a native BIF that builds
+terms in Rust advances nothing.
+
+The expression these cases profile,
+`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
+entirely inside `erlang:integer_to_binary/1`, so every row it produces is
+0 words and the table comes back empty.
+
+Closing it means charging heap words at DREAM's term-allocation seam rather
+than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
+tuple / binary build is accounted the same way a bytecode one is. That is a
+runtime-wide change gated on `any_call_memory_active()` (the gate already
+exists and already costs one relaxed load), not a change local to this
+suite -- which is why it is recorded here rather than done alongside the
+`call_count` / `call_time` fixes that closed the rest of this suite.
 """
