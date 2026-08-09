@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_erlang::BifTable;
 #[cfg(any(feature = "unsafe-jit", test))]
-use dreamvm_ir::DreamModule;
+use dreamvm_ir::{BeamSourceIdentity, DreamModule};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::NativeFunctionRole;
 #[cfg(feature = "unsafe-jit")]
@@ -21,11 +21,7 @@ use dreamvm_native_code::{
 };
 #[cfg(any(feature = "unsafe-jit", test))]
 use dreamvm_term::AtomIndex;
-use dreamvm_term::BifRef;
-use sha2::{Digest, Sha256};
 
-#[cfg(feature = "unsafe-jit")]
-use dreamvm_ir::BeamSourceIdentity;
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_native_code::{CodeCtx, NativeTarget};
 #[cfg(feature = "unsafe-jit")]
@@ -114,55 +110,13 @@ pub(crate) fn linked_static_artifacts()
 pub fn static_bif_abi_fingerprint(
     table: &BifTable,
 ) -> Result<Fingerprint, StaticBifInventoryError> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"DREAM_STATIC_BIF_ABI_V1");
-    hasher.update((table.total_len() as u64).to_le_bytes());
-    for index in 0..table.total_len() {
-        let bif = BifRef::new(index as u32);
-        let entry = table
-            .entry_view(bif)
-            .ok_or(StaticBifInventoryError::MissingDenseEntry { index })?;
-        hasher.update((index as u64).to_le_bytes());
-        hash_string(&mut hasher, entry.module);
-        hash_string(&mut hasher, entry.function);
-        hasher.update(entry.arity.to_le_bytes());
-        hash_optional_string(&mut hasher, entry.capability);
-        hash_string(&mut hasher, entry.native_impl);
-        hash_string(&mut hasher, entry.origin);
-        hasher.update([u8::from(
-            table.lookup(entry.module, entry.function, entry.arity) == Some(bif),
-        )]);
-        hasher.update([u8::from(table.bif_may_trap(bif))]);
-        hasher.update([u8::from(table.requires_wrapper(bif))]);
-    }
-    Ok(Fingerprint::new(hasher.finalize().into()))
-}
-
-fn hash_string(hasher: &mut Sha256, value: &str) {
-    hasher.update((value.len() as u64).to_le_bytes());
-    hasher.update(value.as_bytes());
-}
-
-fn hash_optional_string(hasher: &mut Sha256, value: Option<&str>) {
-    match value {
-        Some(value) => {
-            hasher.update([1]);
-            hash_string(hasher, value);
-        }
-        None => hasher.update([0]),
-    }
+    table
+        .abi_fingerprint()
+        .map(|fingerprint| Fingerprint::new(*fingerprint.as_bytes()))
 }
 
 /// Why the current executable's BIF inventory cannot be fingerprinted.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum StaticBifInventoryError {
-    /// A dense BIF index has no corresponding table row.
-    #[error("static BIF table has no entry at dense index {index}")]
-    MissingDenseEntry {
-        /// Missing dense index.
-        index: usize,
-    },
-}
+pub type StaticBifInventoryError = dreamvm_bif_erlang::BifAbiFingerprintError;
 
 /// Why the generated executable's retained catalog cannot be installed.
 #[derive(Debug, thiserror::Error)]
@@ -847,6 +801,8 @@ pub(crate) mod tests {
         RuntimeIdentity, StaticArtifactRegistrationPlan, StaticEntryDescriptor,
         StaticMaterialDescriptor,
     };
+    use dreamvm_term::BifRef;
+    use sha2::{Digest, Sha256};
 
     use super::*;
 
@@ -860,6 +816,46 @@ pub(crate) mod tests {
                 .cloned()
                 .unwrap_or_else(|| dreamvm_term::Term::from(0_i64)),
         )
+    }
+
+    fn legacy_bif_abi_fingerprint(table: &BifTable) -> Fingerprint {
+        let mut hasher = Sha256::new();
+        hasher.update(b"DREAM_STATIC_BIF_ABI_V1");
+        hasher.update((table.total_len() as u64).to_le_bytes());
+        for index in 0..table.total_len() {
+            let bif = BifRef::new(index as u32);
+            let entry = table
+                .entry_view(bif)
+                .unwrap_or_else(|| panic!("legacy table row {index} is dense"));
+            hasher.update((index as u64).to_le_bytes());
+            legacy_hash_string(&mut hasher, entry.module);
+            legacy_hash_string(&mut hasher, entry.function);
+            hasher.update(entry.arity.to_le_bytes());
+            legacy_hash_optional_string(&mut hasher, entry.capability);
+            legacy_hash_string(&mut hasher, entry.native_impl);
+            legacy_hash_string(&mut hasher, entry.origin);
+            hasher.update([u8::from(
+                table.lookup(entry.module, entry.function, entry.arity) == Some(bif),
+            )]);
+            hasher.update([u8::from(table.bif_may_trap(bif))]);
+            hasher.update([u8::from(table.requires_wrapper(bif))]);
+        }
+        Fingerprint::new(hasher.finalize().into())
+    }
+
+    fn legacy_hash_string(hasher: &mut Sha256, value: &str) {
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+
+    fn legacy_hash_optional_string(hasher: &mut Sha256, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                hasher.update([1]);
+                legacy_hash_string(hasher, value);
+            }
+            None => hasher.update([0]),
+        }
     }
 
     struct TableLowerer<'a>(&'a AtomTable);
@@ -1106,6 +1102,35 @@ pub(crate) mod tests {
             .expect("the executable inventories are complete");
         assert_eq!(provider.dimensions().runtime.bif_abi, live_bif);
         assert_eq!(provider.dimensions().runtime.helper_abi, live_helper);
+    }
+
+    #[test]
+    fn delegated_bif_fingerprint_preserves_legacy_bytes_and_diagnostic() {
+        let mut table = BifTable::with_capabilities(&["clock"]);
+        table.extend_entries([dreamvm_error::BifRegistration::manual(
+            "dreamvm_provider_test",
+            "identity",
+            1,
+            1,
+            provider_test_bif,
+            dreamvm_error::BifCostMetadata::legacy(),
+            env!("CARGO_PKG_NAME"),
+            module_path!(),
+        )]);
+
+        let delegated = static_bif_abi_fingerprint(&table).expect("dense assembled table");
+        assert_eq!(delegated, legacy_bif_abi_fingerprint(&table));
+        assert_eq!(
+            delegated.as_bytes(),
+            table
+                .abi_fingerprint()
+                .expect("canonical producer sees the same dense table")
+                .as_bytes()
+        );
+        assert_eq!(
+            StaticBifInventoryError::MissingDenseEntry { index: 7 }.to_string(),
+            "static BIF table has no entry at dense index 7"
+        );
     }
 
     #[test]

@@ -140,8 +140,8 @@ mod zlib_mod;
 #[doc(hidden)]
 pub use counters::counters_add_checked;
 pub use dispatch::{
-    AppendOpDirectResult, BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable,
-    dispatch_append_op_direct,
+    AppendOpDirectResult, BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry,
+    BifEntryView, BifFn, BifTable, dispatch_append_op_direct,
 };
 pub use dreamvm_test::native_module_present;
 pub use export_registry::ExportRegistry;

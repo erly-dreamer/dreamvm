@@ -67,7 +67,9 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 inventory = { workspace = true }
 libm = { workspace = true }
 rustc-hash = { workspace = true }
+sha2 = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
+thiserror = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-gc = { path = "../dreamvm-gc" }

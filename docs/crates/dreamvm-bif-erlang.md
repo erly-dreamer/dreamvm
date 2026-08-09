@@ -33,6 +33,11 @@ identity, rejects duplicate MFAs, and assigns VM-local `BifRef` indices.
 Canonical assignment lets separately linked executables with the same BIF
 inventory share AOT artifacts without depending on linker inventory order.
 Indices remain an internal dispatch detail and are resolved again for each VM.
+`BifTable::abi_fingerprint` is the canonical producer for the final callable
+ABI identity. It covers dense indices, MFA and implementation provenance,
+capability admission, lookup round trips, trap behavior, and wrapper policy.
+Backend adapters may convert its typed digest into their artifact vocabulary,
+but do not reproduce the hashing algorithm.
 
 Executable composition may add complete `BifRegistration` descriptors through
 `BifTable::extend_entries`. Inventory and extension rows expose the same body,

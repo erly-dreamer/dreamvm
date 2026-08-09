@@ -529,6 +529,9 @@ borrowing access or one consuming split for the assembly driver.
 `static_artifact_key` keeps the exact Cranelift version, schema versions,
 baseline target, and code-generation policy owned by this backend while
 accepting assembly-owned runtime provenance.
+The retained-static adapter obtains its BIF ABI digest from
+`BifTable::abi_fingerprint`; it no longer owns a duplicate table hashing
+algorithm.
 
 `dreamvm-ir::CompilerExecutionIr` is now the preliminary backend-neutral
 planning overlay intended for eventual sharing between the AOT and JIT paths.

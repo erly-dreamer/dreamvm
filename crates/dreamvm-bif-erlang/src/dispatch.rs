@@ -21,6 +21,7 @@ use dreamvm_error::{
 use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Pid, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use sha2::{Digest, Sha256};
 
 /// Result value for the narrow direct `erlang:++/2` dispatch helper.
 pub enum AppendOpDirectResult {
@@ -209,6 +210,28 @@ pub type BifEntry = dreamvm_error::BifRegistration;
 /// erlang crate's BIFs are linked; in production all crates appear here.
 pub static BIF_REGISTRY: LazyLock<Vec<BifEntry>> =
     LazyLock::new(|| inventory::iter::<BifRegistration>().copied().collect());
+
+/// SHA-256 fingerprint of one exact dense callable BIF inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BifAbiFingerprint([u8; 32]);
+
+impl BifAbiFingerprint {
+    /// Borrow the canonical fingerprint bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// Why a BIF table cannot produce its canonical dense ABI fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BifAbiFingerprintError {
+    /// A dense BIF index has no corresponding table row.
+    #[error("static BIF table has no entry at dense index {index}")]
+    MissingDenseEntry {
+        /// Missing dense index.
+        index: usize,
+    },
+}
 
 // ---------------------------------------------------------------------------
 // BifTable
@@ -1215,6 +1238,40 @@ impl BifTable {
         self.entries.len() + self.ext.len()
     }
 
+    /// Fingerprint the exact dense BIF inventory represented by this table.
+    ///
+    /// The table is the canonical producer because it owns the final MFA
+    /// lookup, stable indices, capabilities, implementation provenance, trap
+    /// contract, and wrapper requirements consumed by native lowering.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first missing dense table row.
+    pub fn abi_fingerprint(&self) -> Result<BifAbiFingerprint, BifAbiFingerprintError> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"DREAM_STATIC_BIF_ABI_V1");
+        hasher.update((self.total_len() as u64).to_le_bytes());
+        for index in 0..self.total_len() {
+            let bif = BifRef::new(index as u32);
+            let entry = self
+                .entry_view(bif)
+                .ok_or(BifAbiFingerprintError::MissingDenseEntry { index })?;
+            hasher.update((index as u64).to_le_bytes());
+            hash_bif_abi_string(&mut hasher, entry.module);
+            hash_bif_abi_string(&mut hasher, entry.function);
+            hasher.update(entry.arity.to_le_bytes());
+            hash_bif_abi_optional_string(&mut hasher, entry.capability);
+            hash_bif_abi_string(&mut hasher, entry.native_impl);
+            hash_bif_abi_string(&mut hasher, entry.origin);
+            hasher.update([u8::from(
+                self.lookup(entry.module, entry.function, entry.arity) == Some(bif),
+            )]);
+            hasher.update([u8::from(self.bif_may_trap(bif))]);
+            hasher.update([u8::from(self.requires_wrapper(bif))]);
+        }
+        Ok(BifAbiFingerprint(hasher.finalize().into()))
+    }
+
     /// Populate the resolver-only index for process-context BIFs.
     ///
     /// After this call, [`BifTable::resolve_bif`] returns `Some(BifRef)` for
@@ -1273,6 +1330,21 @@ impl BifTable {
             self.process_symbols
                 .push((module.to_string(), function.to_string(), arity));
         }
+    }
+}
+
+fn hash_bif_abi_string(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_bif_abi_optional_string(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update([1]);
+            hash_bif_abi_string(hasher, value);
+        }
+        None => hasher.update([0]),
     }
 }
 
@@ -1441,6 +1513,23 @@ mod tests {
         assert!(
             descriptors.windows(2).all(|pair| pair[0] <= pair[1]),
             "BifRef assignment must not depend on linker inventory order"
+        );
+    }
+
+    #[test]
+    fn abi_fingerprint_is_stable_and_tracks_actual_capability_admission() {
+        let bare = BifTable::new();
+        let same = BifTable::new();
+        let capable = BifTable::with_capabilities(&["clock"]);
+
+        assert_eq!(
+            bare.abi_fingerprint().expect("dense table"),
+            same.abi_fingerprint().expect("dense table")
+        );
+        assert_ne!(
+            bare.abi_fingerprint().expect("dense table"),
+            capable.abi_fingerprint().expect("dense table"),
+            "lookup admission is part of the callable ABI"
         );
     }
 
