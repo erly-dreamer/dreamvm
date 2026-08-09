@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_ssl::{SniFunState, TlsListenerCell, tls_listener_accept_sni};
+use dreamvm_bif_ssl::{SniFunState, TlsListenerCell, TlsListenerShared, tls_listener_accept_sni};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{NativeCallbackHandle, RunResult, Scheduler};
 use erly_etf::Term as EtfTerm;
@@ -325,7 +325,7 @@ async fn sni_fun_selects_cert_per_client_hello_on_the_vm() {
         .await
         .expect("bind listener");
     let port = listener.local_addr().expect("local_addr").port();
-    let cell: TlsListenerCell = Arc::new(std::sync::Mutex::new(Some(Arc::new(listener))));
+    let cell: TlsListenerCell = TlsListenerShared::new(listener);
 
     // Round 1: SNI "sni-a.test" -> the fun runs on the VM, returns cert A opts,
     // and cert A is served.

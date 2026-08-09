@@ -70,8 +70,8 @@ use crate::resource::{
     SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
     bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
     socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
-    socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_close, tls_socket_close,
-    tls_socket_control, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
+    socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_close, tls_listener_closed_error,
+    tls_socket_close, tls_socket_control, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::{trap_io, trap_io_build};
@@ -3223,9 +3223,12 @@ fn sockname_term(addr: SocketAddr) -> Term {
 ///
 /// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 ///
-/// Raises `error:badarg` when the socket argument is not a live TLS resource:
-/// a term that is not a socket resource at all, or one whose socket has
-/// already been closed.
+/// Raises `error:badarg` when the argument is not a TLS listen socket at all.
+///
+/// A listen socket that has already been closed is *not* that case: it answers
+/// `{error, closed}` as a value, whether the close happened before this call or
+/// while a previous accept was parked on it. That is what OTP answers, and it is
+/// what lets an acceptor pool shut down when its listen socket closes.
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
@@ -3247,7 +3250,19 @@ fn staged_transport_accept(
     timeout_ms: Option<u64>,
 ) -> Result<NativeOutcome, Exception> {
     let (cell, io_accounting, listener_binary_mode, listen_active, hs_config) =
-        capture_accept_state(rref)?;
+        match capture_accept_state(rref) {
+            Ok(state) => state,
+            // Closing the listen socket is how a Ranch/Cowboy acceptor pool is
+            // shut down, so an acceptor that loops back into an accept after the
+            // close must see the tuple OTP returns, not a `badarg` exception
+            // that would end it with a different reason.
+            Err(AcceptCapture::Closed) => {
+                return Ok(NativeOutcome::Return(error_tuple(
+                    Term::atom(atom_closed()),
+                )));
+            }
+            Err(AcceptCapture::NotAListener) => return Err(badarg()),
+        };
 
     // Capture the accepting pid on the scheduler slot before the trap task runs
     // on a tokio worker thread; it seeds the new socket's owner for the sweep.
@@ -3301,11 +3316,32 @@ fn staged_transport_accept(
     })
 }
 
+/// Why an accept could not capture its listener.
+///
+/// The split matters because OTP reports the two cases differently: a closed
+/// listen socket is an error VALUE, a non-listener term is an exception.
+enum AcceptCapture {
+    /// A TLS listen socket this VM already closed. OTP: `{error, closed}`.
+    Closed,
+    /// Not a live TLS listener term at all. OTP: `badarg`.
+    NotAListener,
+}
+
+/// Whether `rref` is a TLS listener allocation that has been closed.
+///
+/// The generic resource closed bit is necessary but not sufficient -- every NIF
+/// resource has one -- so recovering the concrete `TlsListenerState` wrapper is
+/// what proves this handle was once one of *our* listen sockets. Mirrors
+/// `dreamvm-bif-inet::tcp::is_closed_handle`, which keeps the same distinction
+/// for `gen_tcp`.
+fn is_closed_tls_listener(rref: &dreamvm_term::ResourceRef) -> bool {
+    rref.is_closed() && Resource::<TlsListenerState>::from_resource_ref(rref).is_ok()
+}
+
 /// Snapshot the listener state a staged accept needs, on the scheduler slot:
 /// the listener cell, io-accounting, inherited `binary`/`{active,_}` modes, and
 /// the [`HandshakeConfig`] to complete an accepted handshake with (static
-/// single-cert / `sni_hosts`, or a dynamic `sni_fun`). `badarg` if the term is
-/// not a live TLS listener.
+/// single-cert / `sni_hosts`, or a dynamic `sni_fun`).
 fn capture_accept_state(
     rref: &dreamvm_term::ResourceRef,
 ) -> Result<
@@ -3316,9 +3352,16 @@ fn capture_accept_state(
         ActiveMode,
         HandshakeConfig,
     ),
-    Exception,
+    AcceptCapture,
 > {
-    let listener_res = lookup_tls_listener(rref).ok_or_else(badarg)?;
+    let miss = || {
+        if is_closed_tls_listener(rref) {
+            AcceptCapture::Closed
+        } else {
+            AcceptCapture::NotAListener
+        }
+    };
+    let listener_res = lookup_tls_listener(rref).ok_or_else(miss)?;
     listener_res
         .with_value(|ls| {
             let (cell, _acceptor, io_accounting) = ls.clone_inner();
@@ -3334,7 +3377,7 @@ fn capture_accept_state(
                 hs_config,
             )
         })
-        .map_err(|_| badarg())
+        .map_err(|_| miss())
 }
 
 /// Accept a TCP connection off `cell` and drive a `LazyConfigAcceptor` up to the
@@ -3344,6 +3387,19 @@ fn capture_accept_state(
 /// byte (handshake + records) feeds the node-wide `statistics(io)` aggregate,
 /// matching C BEAM's `inet_drv` count. The `std::sync::Mutex` on the listener
 /// cell is never held across an `.await`.
+///
+/// Races [`tls_listener_close`] against the TCP accept: the cloned `Arc` holds
+/// the listening descriptor open independently of the cell, so emptying the cell
+/// would otherwise leave this accept parked on a live fd that no BEAM process
+/// can ever reach. OTP wakes every blocked acceptor with `{error, closed}`, and
+/// an acceptor pool that cannot be shut down is what a Ranch/Cowboy graceful
+/// stop runs into. The close signal is armed before the cell is read, so a close
+/// landing between the read and the `select!` is still observed rather than
+/// missed.
+///
+/// Only the accept itself is raced. Once a connection has been accepted, OTP has
+/// already committed to handing it back, so a close arriving mid-ClientHello must
+/// not retract it; the staged read that follows runs unraced.
 async fn accept_to_paused(
     cell: &TlsListenerCell,
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
@@ -3355,13 +3411,18 @@ async fn accept_to_paused(
     ),
     std::io::Error,
 > {
-    let listener_arc: Option<Arc<TcpListener>> =
-        cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let listener = listener_arc.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotConnected, "listener is closed")
-    })?;
+    // Register interest before reading the cell: `notify_waiters` only reaches
+    // waiters already registered when it runs.
+    let closed = cell.closed().notified();
+    tokio::pin!(closed);
+    closed.as_mut().enable();
 
-    let (tcp_stream, peer_addr) = listener.accept().await?;
+    let listener = cell.listener().ok_or_else(tls_listener_closed_error)?;
+
+    let (tcp_stream, peer_addr) = tokio::select! {
+        accepted = listener.accept() => accepted?,
+        () = &mut closed => return Err(tls_listener_closed_error()),
+    };
     let local_addr = tcp_stream.local_addr()?;
     let lazy = LazyConfigAcceptor::new(
         rustls::server::Acceptor::default(),
@@ -3823,7 +3884,19 @@ fn combined_accept(
     timeout_ms: Option<u64>,
 ) -> Result<NativeOutcome, Exception> {
     let (cell, io_accounting, listener_binary_mode, listen_active, hs_config) =
-        capture_accept_state(rref)?;
+        match capture_accept_state(rref) {
+            Ok(state) => state,
+            // Closing the listen socket is how a Ranch/Cowboy acceptor pool is
+            // shut down, so an acceptor that loops back into an accept after the
+            // close must see the tuple OTP returns, not a `badarg` exception
+            // that would end it with a different reason.
+            Err(AcceptCapture::Closed) => {
+                return Ok(NativeOutcome::Return(error_tuple(
+                    Term::atom(atom_closed()),
+                )));
+            }
+            Err(AcceptCapture::NotAListener) => return Err(badarg()),
+        };
 
     let owner = async_bif::owning_pid_attribution();
     let tls_registry = current_or_standalone_tls_registry();
@@ -4197,9 +4270,14 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
             site = "bif_close",
             "listener_close",
         );
-        // Sync: takes the Option<Arc<TcpListener>> out of the cell.
+        // Sync: takes the Option<Arc<TcpListener>> out of the cell and wakes
+        // every accept parked on it.
         tls_listener_close(&cell);
         registry.remove_listener(key);
+        // Leave the surviving term as a tombstone rather than an unrecognised
+        // resource, so a later accept on it answers `{error, closed}` (OTP)
+        // instead of `badarg`. See `is_closed_tls_listener`.
+        rref.close();
     }
 
     // Unknown / already-closed handles return ok (best-effort close).
@@ -4504,7 +4582,12 @@ pub fn close_owned_sockets_for_owner(
             "listener_close",
         );
         tls_listener_close(&cell);
-        registry.remove_listener(key);
+        // Same tombstone as the explicit-close path: a listen socket released
+        // because its owner exited still answers `{error, closed}` to a later
+        // accept on a surviving copy of the term.
+        if let Some(res) = registry.remove_listener(key) {
+            res.close();
+        }
         closed += 1;
     }
 
@@ -17248,5 +17331,60 @@ mod tests {
             rustls::NamedGroup::X25519MLKEM768,
             "DREAM server must negotiate the PQ hybrid group"
         );
+    }
+
+    /// Closing a TLS listen socket must end an accept that is ALREADY parked on
+    /// it, with `closed` (oracle: OTP's `ssl:transport_accept/1` answers
+    /// `{error, closed}`).
+    ///
+    /// The close-then-accept order is the easy half. The half that matters is
+    /// accept-then-close, because `accept_to_paused` clones the listener `Arc`
+    /// out of the cell before awaiting: emptying the cell leaves that clone --
+    /// and the listening descriptor -- alive, so without an explicit wakeup the
+    /// accept parks forever on an fd no BEAM process can reach any more.
+    ///
+    /// This is the acceptor path Ranch and Cowboy use, which is Phoenix's HTTPS
+    /// stack. A graceful stop closes the listen socket and expects every parked
+    /// acceptor to end; an acceptor pool that cannot be shut down is not a
+    /// corner case.
+    #[test]
+    fn closing_a_tls_listener_ends_an_accept_already_parked_on_it() {
+        let rt = rt();
+        let listener = rt
+            .block_on(async { tokio::net::TcpListener::bind(("127.0.0.1", 0)).await })
+            .expect("bind ephemeral listener");
+        let cell = crate::resource::TlsListenerShared::new(listener);
+        let io_accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
+
+        let parked = {
+            let cell = cell.clone();
+            let io_accounting = Arc::clone(&io_accounting);
+            rt.spawn(async move { accept_to_paused(&cell, io_accounting).await.map(|_| ()) })
+        };
+        // Let the accept reach its park before the close lands.
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        tls_listener_close(&cell);
+
+        let outcome = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), parked).await
+            })
+            .expect("a parked accept must not survive its listener's close")
+            .expect("the accept task must not panic");
+        let error = outcome.expect_err("a closed listener cannot yield a connection");
+        assert_eq!(
+            error_reason_atom(&io_error_term(&error)),
+            "closed",
+            "an accept ended by close reports `closed`, as OTP's does"
+        );
+    }
+
+    /// The atom inside a bare `io_error_term` result, for the assertion above.
+    fn error_reason_atom(term: &Term) -> String {
+        match term.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
+            other => panic!("expected an error atom, got {other:?}"),
+        }
     }
 }

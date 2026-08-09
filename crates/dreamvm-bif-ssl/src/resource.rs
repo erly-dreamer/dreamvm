@@ -221,11 +221,61 @@ pub(crate) fn socket_get_sndbuf(fd: &OwnedFd) -> usize {
 
 /// The live-listener cell: an `Arc<TcpListener>` behind a `std::sync::Mutex`
 /// so that `tls_listener_close` can take it synchronously (no `.await`) while
-/// `tls_listener_accept` can clone the inner `Arc` under a brief lock, drop the
-/// lock, and then await `accept()` on the cloned reference.
+/// an accept can clone the inner `Arc` under a brief lock, drop the lock, and
+/// then await `accept()` on the cloned reference.
 ///
-/// Mirrors `dreamvm-bif-inet::resource::ListenerCell`.
-pub type TlsListenerCell = Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>;
+/// That clone is also why the cell carries `closed`. An accept parked on the
+/// cloned `Arc` keeps the listening descriptor open on its own, so emptying the
+/// cell does not end it: without a wakeup, `ssl:close/1` on a listen socket
+/// leaves every `ssl:transport_accept/1,2` blocked in another process parked
+/// forever, where OTP returns `{error, closed}` to each of them.
+///
+/// Mirrors `dreamvm-bif-inet::resource::ListenerShared`.
+pub struct TlsListenerShared {
+    /// The live listening descriptor; `None` once the listener has been closed.
+    listener: std::sync::Mutex<Option<Arc<TcpListener>>>,
+    /// Wakes every accept parked on this listener when it is closed.
+    closed: tokio::sync::Notify,
+}
+
+impl TlsListenerShared {
+    /// Wrap a bound `TcpListener` in a fresh, open cell.
+    pub fn new(listener: TcpListener) -> TlsListenerCell {
+        Arc::new(Self {
+            listener: std::sync::Mutex::new(Some(Arc::new(listener))),
+            closed: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Clone the live descriptor out from under the mutex, or `None` if the
+    /// listener has been closed. Never held across an `.await`.
+    pub(crate) fn listener(&self) -> Option<Arc<TcpListener>> {
+        self.listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The close signal an accept races against. Arm it (`Notified::enable`)
+    /// *before* reading the cell, so a close landing in between is observed
+    /// rather than missed: `notify_waiters` only reaches waiters already
+    /// registered when it runs.
+    pub(crate) fn closed(&self) -> &tokio::sync::Notify {
+        &self.closed
+    }
+}
+
+/// A shared, closable TLS listen socket. See [`TlsListenerShared`].
+pub type TlsListenerCell = Arc<TlsListenerShared>;
+
+/// The error a closed listener reports to an accept, in flight or not.
+///
+/// `NotConnected` is what [`crate::tls`]'s `io_error_term` maps to the atom
+/// `closed`, which is what OTP's `ssl:transport_accept/1,2` answers on a listen
+/// socket that was closed under it.
+pub(crate) fn tls_listener_closed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "listener is closed")
+}
 
 /// Dynamic `{sni_fun, F}` state captured on a listener at `ssl:listen/2` time.
 ///
@@ -333,7 +383,7 @@ impl TlsListenerState {
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
         Self {
-            inner: Arc::new(std::sync::Mutex::new(Some(Arc::new(listener)))),
+            inner: TlsListenerShared::new(listener),
             acceptor,
             config,
             local_addr,
@@ -373,8 +423,7 @@ impl TlsListenerState {
     /// been closed.
     pub(crate) fn dup_listen_fd(&self) -> Option<OwnedFd> {
         use std::os::unix::io::AsFd;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref()?.as_fd().try_clone_to_owned().ok()
+        self.inner.listener()?.as_fd().try_clone_to_owned().ok()
     }
 
     /// Whether the listener was created in `binary` mode (`true`) or `list`
@@ -427,12 +476,23 @@ impl TlsListenerState {
 
 /// Close the listener synchronously via a cloned `TlsListenerCell`.
 ///
-/// Takes the `Arc<TcpListener>` out of the cell; when the last `Arc` clone
-/// releases, the OS listening fd is closed. This is synchronous (no `.await`).
+/// Takes the `Arc<TcpListener>` out of the cell and wakes every accept parked
+/// on it; when the last `Arc` clone releases, the OS listening fd is closed.
+/// This is synchronous (no `.await`). Idempotent: closing twice empties an
+/// already-empty cell and wakes nobody.
+///
+/// The wakeup is not optional. An accept parked on a clone of the inner `Arc`
+/// holds the listening descriptor open by itself, so emptying the cell alone
+/// would leave it blocked on an fd no BEAM process can reach again.
 ///
 /// OTP: `ssl:close/1` listener path -- `lib/ssl/src/ssl.erl:close/1`.
 pub fn tls_listener_close(cell: &TlsListenerCell) {
-    let _ = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _ = cell
+        .listener
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    cell.closed.notify_waiters();
 }
 
 // ---------------------------------------------------------------------------

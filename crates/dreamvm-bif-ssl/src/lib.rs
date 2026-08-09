@@ -96,7 +96,7 @@ mod verify_fun;
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
 // Dynamic `{sni_fun, F}` accept surface. Exposed for the scheduler integration
 // and its end-to-end callback tests.
-pub use resource::{SniFunState, TlsListenerCell};
+pub use resource::{SniFunState, TlsListenerCell, TlsListenerShared};
 pub use tls::tls_listener_accept_sni;
 pub use tls::{TlsRegistry, clear_current_tls_registry, set_current_tls_registry};
 // Test seam for `{verify_fun, {F, InitState}}`: run the callback through the
