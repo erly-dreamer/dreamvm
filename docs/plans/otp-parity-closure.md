@@ -136,15 +136,26 @@ records what still diverges, and crate scopes record current behaviour.
 
 ### Method
 
-- [ ] **Generalise the option-and-key-level sweep.** `cargo xtask bif-gap-sweep`
-  checks exported-name presence, which cannot see a function that exists and
-  silently ignores an option. Enumerate what OTP accepts for a target module,
-  drive both engines, and diff the observable result, treating
-  accepted-and-ignored as the class to hunt: it needs a readback or a
-  behavioural effect, not just the setter's return. Apply it to the modules whose
-  compatibility-matrix rows still hedge, turning each hedge into a proven row or
-  a register entry, and wire it into the
-  [OTP bump procedure](../process/otp-bump-procedure.md).
+- [x] **Generalise the option-and-key-level sweep** — superseded by the
+  conformance corpus tier rather than built. The item wanted a bespoke sweep
+  that enumerates what OTP accepts for a target module, drives both engines,
+  and diffs the observable result, because `cargo xtask bif-gap-sweep` checks
+  exported-name presence and so cannot see a function that exists and silently
+  ignores an option.
+
+  Upstream's own suites *are* that sweep, written by the people who define the
+  behaviour, and they already assert readbacks and behavioural effects rather
+  than setter return values — which was the hard part of the idea. Running them
+  on both engines and diffing per case is what
+  [the corpus program](conformance-corpus-breadth.md) does, and it has produced
+  register rows a name-presence sweep could not reach. Building a second,
+  weaker enumerator alongside it would compete for the same maintenance with
+  less authority behind its expectations.
+
+  What does not come free: the corpus covers a module only to the depth its
+  upstream suite does, so a hedged compatibility-matrix row whose suite is thin
+  stays hedged. Those are closed by pointing the row at its suite and reading
+  the recorded verdicts, per the matrix work in the corpus plan.
 
 ### wx
 
