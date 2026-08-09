@@ -91,11 +91,11 @@ exist, which is the whole reason they lead.
       distribution-capable runner. `string_SUITE` was reachable and is now
       clean. Two suites in this set are timing-marginal rather than wrong (see
       Known blockers), and `binary_module_SUITE` cannot be recorded yet.
-- [ ] Same for the 191 Elixir test files, of which one is baselined.
+- [~] Same for the Elixir test files: **7 of 179 baselined**, 172 without one.
 
 ### Widen the OTP paths
 
-- [ ] **Add `erts/emulator/test` and `erts/test` to
+- [x] **Add `erts/emulator/test` and `erts/test` to
       `[canonical.corpus.otp].paths`.** No new runner, no new parser, no new
       version axis — the tag already derives from the pin. Budget half a day,
       not one line: `locate_suite` hardcodes `lib/{stdlib,kernel}/test`, and
@@ -126,7 +126,7 @@ whole or in part.
 
 ### Generated status documents
 
-- [ ] **`cargo xtask corpus status` emits
+- [x] **`cargo xtask corpus status` emits
       `docs/reference/corpus-status-{otp,elixir,gleam}.md`** from the committed
       baselines, with a staleness check in the integrity tier. Hand-maintained
       status documents rot within two pin bumps — this project's own pitfall
@@ -193,7 +193,7 @@ orphan literal nobody is ever prompted to bump.
       an HTTP stack DREAM has never run — the acceptance app is
       Bandit/thousand_island. The strongest adoption-readiness argument of any
       candidate.
-- [ ] **Ecto: decline the core suite.** Its `test_helper.exs` loads a mock
+- [x] **Ecto: decline the core suite.** Its `test_helper.exs` loads a mock
       adapter; 46 files of query building and changesets, near-zero
       VM-discriminating power. Its real VM surface is `postgrex`, which needs a
       live database — a heavier admission question.
@@ -246,7 +246,7 @@ upstream suite goes unnoticed. On a bump that matters more than it sounds: the
 question a bump asks is "does DREAM support this version", new features arrive
 in new files, and a suite nobody added answers that question with silence.
 
-- [ ] **Fail when a suite in the fetched corpus has no baseline file.** A set
+- [x] **Fail when a suite in the fetched corpus has no baseline file.** A set
       comparison between the corpus and
       `crates/dreamvm-cli/tests/oracles/corpus/`, both of which already exist:
       `baselined_suites()` enumerates one and a glob enumerates the other.
