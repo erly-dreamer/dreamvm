@@ -9,26 +9,70 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-17 suites, 351 cases, 351 agreeing with C BEAM. 17 suites match completely.
+61 suites, 1059 cases, 850 agreeing with C BEAM. 55 suites match completely.
 
-**Coverage: 17 of 62 suites in the fetched corpus have a baseline; 45 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 61 of 62 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
+| `phoenix_test.exs` | `test/mix/phoenix_test.exs` | 12 | 12 | 0 |
+| `phx.digest.clean_test.exs` | `test/mix/tasks/phx.digest.clean_test.exs` | 2 | 2 | 0 |
+| `phx.digest_test.exs` | `test/mix/tasks/phx.digest_test.exs` | 4 | 4 | 0 |
+| `injector_test.exs` | `test/mix/tasks/phx.gen.auth/injector_test.exs` | 31 | 31 | 0 |
+| `phx.gen.cert_test.exs` | `test/mix/tasks/phx.gen.cert_test.exs` | 3 | 2 | 1 |
+| `phx.gen.channel_test.exs` | `test/mix/tasks/phx.gen.channel_test.exs` | 9 | 9 | 0 |
+| `phx.gen.context_test.exs` | `test/mix/tasks/phx.gen.context_test.exs` | 18 | 18 | 0 |
+| `phx.gen.embedded_test.exs` | `test/mix/tasks/phx.gen.embedded_test.exs` | 7 | 7 | 0 |
+| `phx.gen.html_test.exs` | `test/mix/tasks/phx.gen.html_test.exs` | 16 | 16 | 0 |
+| `phx.gen.json_test.exs` | `test/mix/tasks/phx.gen.json_test.exs` | 15 | 15 | 0 |
+| `phx.gen.live_test.exs` | `test/mix/tasks/phx.gen.live_test.exs` | 17 | 17 | 0 |
+| `phx.gen.notifier_test.exs` | `test/mix/tasks/phx.gen.notifier_test.exs` | 5 | 5 | 0 |
+| `phx.gen.presence_test.exs` | `test/mix/tasks/phx.gen.presence_test.exs` | 3 | 3 | 0 |
+| `phx.gen.release_test.exs` | `test/mix/tasks/phx.gen.release_test.exs` | 5 | 5 | 0 |
+| `phx.gen.schema_test.exs` | `test/mix/tasks/phx.gen.schema_test.exs` | 36 | 36 | 0 |
+| `phx.gen.secret_test.exs` | `test/mix/tasks/phx.gen.secret_test.exs` | 4 | 4 | 0 |
+| `phx.gen.socket_test.exs` | `test/mix/tasks/phx.gen.socket_test.exs` | 8 | 8 | 0 |
+| `phx.routes_test.exs` | `test/mix/tasks/phx.routes_test.exs` | 7 | 7 | 0 |
+| `phx_test.exs` | `test/mix/tasks/phx_test.exs` | 2 | 2 | 0 |
+| `channel_test.exs` | `test/phoenix/channel_test.exs` | 6 | 6 | 0 |
+| `code_reloader_test.exs` | `test/phoenix/code_reloader_test.exs` | 3 | 3 | 0 |
+| `config_test.exs` | `test/phoenix/config_test.exs` | 5 | 5 | 0 |
 | `controller_test.exs` | `test/phoenix/controller/controller_test.exs` | 70 | 70 | 0 |
+| `flash_test.exs` | `test/phoenix/controller/flash_test.exs` | 15 | 15 | 0 |
+| `pipeline_test.exs` | `test/phoenix/controller/pipeline_test.exs` | 15 | 15 | 0 |
+| `render_test.exs` | `test/phoenix/controller/render_test.exs` | 22 | 22 | 0 |
+| `debug_test.exs` | `test/phoenix/debug_test.exs` | 9 | 9 | 0 |
+| `gzip_test.exs` | `test/phoenix/digester/gzip_test.exs` | 1 | 1 | 0 |
+| `digester_test.exs` | `test/phoenix/digester_test.exs` | 26 | 26 | 0 |
+| `endpoint_test.exs` | `test/phoenix/endpoint/endpoint_test.exs` | 23 | 23 | 0 |
+| `render_errors_test.exs` | `test/phoenix/endpoint/render_errors_test.exs` | 23 | 23 | 0 |
+| `supervisor_test.exs` | `test/phoenix/endpoint/supervisor_test.exs` | 11 | 11 | 0 |
+| `watcher_test.exs` | `test/phoenix/endpoint/watcher_test.exs` | 2 | 2 | 0 |
+| `endpoint_test.exs` | `test/phoenix/integration/endpoint_test.exs` | 4 | 2 | 2 |
+| `long_poll_channels_test.exs` | `test/phoenix/integration/long_poll_channels_test.exs` | 72 | 0 | 72 |
+| `long_poll_socket_test.exs` | `test/phoenix/integration/long_poll_socket_test.exs` | 8 | 0 | 8 |
+| `websocket_channels_test.exs` | `test/phoenix/integration/websocket_channels_test.exs` | 109 | 1 | 108 |
+| `websocket_socket_test.exs` | `test/phoenix/integration/websocket_socket_test.exs` | 18 | 0 | 18 |
 | `logger_test.exs` | `test/phoenix/logger_test.exs` | 11 | 11 | 0 |
 | `naming_test.exs` | `test/phoenix/naming_test.exs` | 11 | 11 | 0 |
 | `param_test.exs` | `test/phoenix/param_test.exs` | 7 | 7 | 0 |
 | `presence_test.exs` | `test/phoenix/presence_test.exs` | 21 | 21 | 0 |
+| `console_formatter_test.exs` | `test/phoenix/router/console_formatter_test.exs` | 6 | 6 | 0 |
+| `forward_test.exs` | `test/phoenix/router/forward_test.exs` | 9 | 9 | 0 |
 | `group_by_test.exs` | `test/phoenix/router/group_by_test.exs` | 3 | 3 | 0 |
 | `helpers_test.exs` | `test/phoenix/router/helpers_test.exs` | 39 | 39 | 0 |
+| `pipeline_test.exs` | `test/phoenix/router/pipeline_test.exs` | 9 | 9 | 0 |
+| `resource_test.exs` | `test/phoenix/router/resource_test.exs` | 10 | 10 | 0 |
+| `resources_test.exs` | `test/phoenix/router/resources_test.exs` | 22 | 22 | 0 |
 | `route_test.exs` | `test/phoenix/router/route_test.exs` | 5 | 5 | 0 |
+| `routing_test.exs` | `test/phoenix/router/routing_test.exs` | 35 | 35 | 0 |
 | `scope_test.exs` | `test/phoenix/router/scope_test.exs` | 16 | 16 | 0 |
 | `message_test.exs` | `test/phoenix/socket/message_test.exs` | 3 | 3 | 0 |
 | `socket_test.exs` | `test/phoenix/socket/socket_test.exs` | 12 | 12 | 0 |
 | `transport_test.exs` | `test/phoenix/socket/transport_test.exs` | 23 | 23 | 0 |
 | `v1_json_serializer_test.exs` | `test/phoenix/socket/v1_json_serializer_test.exs` | 5 | 5 | 0 |
 | `v2_json_serializer_test.exs` | `test/phoenix/socket/v2_json_serializer_test.exs` | 13 | 13 | 0 |
+| `channel_test.exs` | `test/phoenix/test/channel_test.exs` | 41 | 41 | 0 |
 | `conn_test.exs` | `test/phoenix/test/conn_test.exs` | 47 | 47 | 0 |
 | `token_test.exs` | `test/phoenix/token_test.exs` | 21 | 21 | 0 |
 | `verified_routes_test.exs` | `test/phoenix/verified_routes_test.exs` | 44 | 44 | 0 |
@@ -40,4 +84,242 @@ gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN**
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.
 
-None.
+### `phx.gen.cert_test.exs`
+
+`test/mix/tasks/phx.gen.cert_test.exs`
+
+- **`test TLS connection with generated certificate and key`** — UNCLASSIFIED. 
+
+### `endpoint_test.exs`
+
+`test/phoenix/integration/endpoint_test.exs`
+
+- **`test adapters starts on configured port and serves requests and stops for dev`** — UNCLASSIFIED. 
+- **`test adapters starts on configured port and serves requests and stops for prod`** — UNCLASSIFIED. 
+
+### `long_poll_channels_test.exs`
+
+`test/phoenix/integration/long_poll_channels_test.exs`
+
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer filter params on join`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer filter params on join`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter ignores ndjson batch entries after the first 100`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: joins and poll messages`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: publishing events`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: shuts down after timeout`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter local: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter publish responds with 408 when transport_dispatch times out`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: joins and poll messages`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: publishing events`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: shuts down after timeout`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter pubsub: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer filter params on join`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer filter params on join`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter ignores ndjson batch entries after the first 100`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: joins and poll messages`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: publishing events`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: shuts down after timeout`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter publish responds with 408 when transport_dispatch times out`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: joins and poll messages`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: publishing events`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: shuts down after timeout`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+
+### `long_poll_socket_test.exs`
+
+`test/phoenix/integration/long_poll_socket_test.exs`
+
+- **`test adapter: Bandit.PhoenixAdapter allows a path with variables`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter returns params with sync request`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter returns pong from async request`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a path with variables`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns params with sync request`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request`** — UNCLASSIFIED. 
+
+### `websocket_channels_test.exs`
+
+`test/phoenix/integration/websocket_channels_test.exs`
+
+- **`test adapter: Bandit.PhoenixAdapter - binary messages can be pushed and received`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - custom channels join, ignore, error, and event messages`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - binary messages can be pushed and received`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - custom channels join, ignore, error, and event messages`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
+
+### `websocket_socket_test.exs`
+
+`test/phoenix/integration/websocket_socket_test.exs`
+
+- **`test adapter: Bandit.PhoenixAdapter allows a custom path`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter allows a path with variables`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter allows using control frames with a payload`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter handles invalid upgrade requests`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter ignores control frames when handle_control/2 is not defined`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter refuses unallowed Websocket subprotocols`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter returns params with sync request`** — UNCLASSIFIED. 
+- **`test adapter: Bandit.PhoenixAdapter returns pong from async request`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a custom path`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a path with variables`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows using control frames with a payload`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter handles invalid upgrade requests`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter ignores control frames when handle_control/2 is not defined`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed Websocket subprotocols`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed origins`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns params with sync request`** — UNCLASSIFIED. 
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request`** — UNCLASSIFIED. 
+
