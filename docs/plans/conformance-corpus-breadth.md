@@ -84,14 +84,18 @@ exist, which is the whole reason they lead.
 
 ### Reach what is already on disk
 
-- [~] **Baseline the cached-but-unrun suites**, cheapest first. **18 suites
-      baselined so far**, up from 2, of which 13 are fully clean. `file_SUITE`
-      and `code_SUITE` turned out NOT to be cheap: both live in
-      `lib/kernel/test` and need peer nodes, so they wait on the
-      distribution-capable runner. `string_SUITE` was reachable and is now
-      clean. Two suites in this set are timing-marginal rather than wrong (see
-      Known blockers), and `binary_module_SUITE` cannot be recorded yet.
-- [~] Same for the Elixir test files: **7 of 179 baselined**, 172 without one.
+- [~] **Baseline the cached-but-unrun suites**, cheapest first. **41 of 268 OTP
+      suites baselined**, up from 2. `file_SUITE` and `code_SUITE` turned out
+      NOT to be cheap: both live in `lib/kernel/test` and need peer nodes, so
+      they wait on the distribution-capable runner. `string_SUITE` was
+      reachable and is now clean. Two suites in this set are timing-marginal
+      rather than wrong (see Known blockers).
+- [~] Same for the Elixir test files: **170 of 198 baselined**, 28 without one.
+- [~] Ecosystem: **1 of 62 Phoenix files baselined**, 61 without one.
+
+`cargo xtask corpus-coverage --check` is the live count; it runs last in
+`just integrity` and is expected to fail until every suite has a baseline, so
+read it rather than trusting the numbers written here.
 
 ### Widen the OTP paths
 
@@ -277,19 +281,28 @@ attention. The rule above exists to stop it recurring at the version level.
 
 ## Known blockers found while harvesting
 
-- **`binary_module_SUITE` cannot be baselined.** Once
-  `erts_debug:unaligned_bitstring/2` landed the suite runs 14 cases instead of
-  dying early, and then the whole run aborts with
-  `dreamvm_boot_driver:run/1 exceeded slot budget (1000000)` before the
-  15th starts. Probing the obvious candidates individually did not reproduce
-  it: every `binary_part` / `binary:bin_to_list` huge-index form, the
-  `compile_pattern` bitstring rejections, and `erlang:bump_reductions(10^7)`
-  all answer exactly as OTP does. `binary:longest_common_prefix/1` already
-  yields through `LongestCommonContinuation`, so the obvious suspect is
-  accounted for too. The committed baseline was DELETED rather than left in
-  place: it was recorded before the fixes above and would now assert a stale
-  truth, which is precisely what the classification discipline exists to
-  prevent. Isolate the trigger, then re-record.
+- **RESOLVED: `binary_module_SUITE` and `ref_SUITE` are baselined.** Both were
+  recorded here as aborting on `dreamvm_boot_driver:run/1 exceeded slot budget
+  (1000000)`, and the hunt for a triggering case never found one because there
+  was no such case. The ceiling was the bug: `DEFAULT_APPLY_SLOT_BUDGET` capped
+  how much work a single `apply` directive could do, and `elixir`/`escript`
+  hand a whole program to one such directive, so the budget bounded user
+  programs rather than liveness. It is unbounded now, and liveness stays bounded
+  by the wall-clock budgets that actually measure it.
+
+  Re-recorded against that VM: `binary_module_SUITE` runs 21 cases on both
+  engines with **7 divergent** (`badargs`, `copy`, `doctests`, `error_info`,
+  `interesting`, `longest_common_trap`, `random_ref_comp`), and `ref_SUITE`
+  runs 7 with **1 divergent**. Those eight are ordinary parity work, now
+  visible instead of hidden behind an aborted run.
+
+  Two corrections worth keeping. `ref_SUITE` is in `erts/emulator/test`, not
+  `lib/stdlib/test` as recorded here — a regen by the wrong path reports "no
+  suite matches" rather than finding it. And `ref_SUITE:external_size` diverges
+  the *other* way: OTP fails where DREAM passes. A case the oracle itself fails
+  is not a DREAM success, it is a signal that the case is not running what it
+  intends, and it should be understood before anyone reads the baseline as a
+  win.
 
 - **DREAM cannot halt cleanly once `net_kernel` has started under Common Test.**
   `driver wedged after the run queue drained`, with `socket_registry` and `rpc`
@@ -300,12 +313,6 @@ attention. The rule above exists to stop it recurring at the version level.
   `list_bif_SUITE` and `num_bif_SUITE` — but the underlying defect is DREAM's
   and is not fixed. A minimal `net_kernel:start` + `halt` does NOT reproduce it,
   so something Common Test leaves running is part of it.
-
-- **`binary_module_SUITE` and `ref_SUITE` still cannot be baselined**, on a
-  different symptom: the run aborts on a slot budget rather than a wedge, and
-  no obvious candidate reproduces (every `binary_part` / `bin_to_list`
-  huge-index form, the `compile_pattern` bitstring rejections, and
-  `erlang:bump_reductions(10^7)` all answer exactly as OTP does).
 
 - **Runtime compilation exceeds CT timetraps.** `op_SUITE:complex_relop` and
   `small_SUITE:test_bsr` both time out inside `compile:do_compile` — they build
