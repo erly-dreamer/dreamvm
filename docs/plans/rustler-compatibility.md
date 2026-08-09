@@ -712,6 +712,41 @@ are independent programs whose status is owned by their own plans.
   The certification rows below are checked; no unclassified runtime behavior
   remains.
 
+## Upstream: Rustler 0.38.0 is out and is the OTP 29 release
+
+Released 2026-05-25, found by the ecosystem tier rather than by watching
+upstream: `rustler_tests` fails to build against the pinned OTP on **both**
+engines with `the package 'rustler_test' does not contain this feature:
+nif_version_2_18`. OTP 29 raised the NIF version to 2.18 and 0.37.4 knows up to
+2.17, so the shim's certified version is now behind the toolchain DREAM pins.
+
+Not a version bump. From upstream's changelog, 0.38.0:
+
+- adds `Term::size` gated on `nif_version_2_18` (#731) — a new API the shim
+  would have to provide;
+- takes direct UTF-8 atom support on `nif_version_2_17` and **introduces new
+  atom-creation signatures, deprecating the old ones** (#732);
+- **removes deprecated codegen features** (#701), which is breaking.
+
+So this is a certified-surface decision that belongs to this plan, not an
+incidental edit: `0.37.4` appears in roughly ten places including
+`rustler_compatibility.rs`'s ledger authority, the shim's own crate version,
+`xtask`, and four scope or design documents.
+
+Two consequences worth stating:
+
+- Bumping the shim moves the ecosystem corpus automatically, because
+  `ecosystem-matrix.toml` anchors Rustler's tag to the shim's `package.version`
+  through `rustler-{version}`. That anchor exists precisely so this pin cannot
+  drift from the shim it mirrors.
+- Until then the symmetric failure is correctly attributed and costs nothing:
+  it is recorded once in the manifest's `observed` field, with no DREAM
+  investigation opened.
+
+- [ ] Decide whether to track 0.38.0, and if so sequence the atom-signature
+  change, `Term::size`, and the codegen-feature removal against the existing
+  certified rows.
+
 ## Permanent boundaries
 
 Completion does not mean reproducing Rustler's C/ERTS implementation model.
