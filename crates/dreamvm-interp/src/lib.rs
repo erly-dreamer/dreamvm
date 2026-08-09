@@ -3473,6 +3473,48 @@ fn bif_format_module(module: &str) -> Option<&'static str> {
 /// faults with `erl_erts_errors`, so [`Self::inject_erlang_bif_fault`] stamps
 /// them unconditionally (the handful of `erlang`-module pure-Erlang shims DREAM
 /// registers are not error-raising fault sites).
+/// Stdlib functions OTP implements in ERLANG that still attach `error_info`.
+///
+/// A second discriminator beside [`GENUINE_BIF_TAB`], and a necessary one:
+/// `save_stacktrace` synthesises the BIF frame for `bif.tab` entries, but
+/// OTP's own Erlang stdlib ALSO produces that shape by calling
+/// `erlang:error(Reason, Args, [{error_info, #{module => erl_stdlib_errors}}])`
+/// by hand. `maps:get/3` is Erlang in `maps.erl` and still renders
+/// `*** argument 2: not a map`, because the explanation is computed by
+/// `erl_stdlib_errors:format_error/2` from the MFA and args -- the marker is
+/// all DREAM has to supply.
+///
+/// DREAM implements these natively, so nothing else would attach the marker,
+/// and without it every argument explanation disappeared while the class,
+/// reason and called-as line stayed correct. `maps_SUITE:error_info` reported
+/// 32 such cases.
+///
+/// Derived from the `error_with_info` / `badarg_with_info` call sites in OTP
+/// 29.0.5's own sources rather than written by hand, so it can be re-derived
+/// when the pin moves.
+const ERLANG_IMPL_ERROR_INFO: &[(&str, &str, u32)] = &[
+    ("maps", "filter", 2),
+    ("maps", "filtermap", 2),
+    ("maps", "fold", 3),
+    ("maps", "foreach", 2),
+    ("maps", "get", 3),
+    ("maps", "groups_from_list", 2),
+    ("maps", "groups_from_list", 3),
+    ("maps", "intersect", 2),
+    ("maps", "intersect_with", 3),
+    ("maps", "iterator", 1),
+    ("maps", "iterator", 2),
+    ("maps", "map", 2),
+    ("maps", "merge_with", 3),
+    ("maps", "next", 1),
+    ("maps", "size", 1),
+    ("maps", "to_list", 1),
+    ("maps", "update_with", 3),
+    ("maps", "update_with", 4),
+    ("maps", "with", 2),
+    ("maps", "without", 2),
+];
+
 const GENUINE_BIF_TAB: &[(&str, &str, u32)] = &[
     ("atomics", "add", 3),
     ("atomics", "add_get", 3),
@@ -3639,6 +3681,13 @@ const GENUINE_BIF_TAB: &[(&str, &str, u32)] = &[
 /// Returns `false` for pure-Erlang stdlib functions DREAM registers as `#[bif]`
 /// (e.g. `maps:get/3`, `lists:nth/2`): those fault as ordinary calls in OTP, so
 /// DREAM must NOT synthesise a BIF top frame for them.
+/// Whether the MFA carries an `error_info` marker in OTP, whether because it is
+/// a `bif.tab` entry or because OTP's Erlang implementation attaches one.
+fn carries_error_info(module: &str, function: &str, arity: u32) -> bool {
+    is_genuine_otp_bif(module, function, arity)
+        || ERLANG_IMPL_ERROR_INFO.contains(&(module, function, arity))
+}
+
 fn is_genuine_otp_bif(module: &str, function: &str, arity: u32) -> bool {
     GENUINE_BIF_TAB
         .binary_search(&(module, function, arity))
@@ -22757,7 +22806,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 args_list_from_slice(args),
             );
             let is_genuine_bif_frame = module_name == "erlang"
-                || is_genuine_otp_bif(module_name, func_name, args.len() as u32);
+                || carries_error_info(module_name, func_name, args.len() as u32);
             return if exc.top_frame_error_info.is_some() || !is_genuine_bif_frame {
                 exc
             } else {
@@ -24821,7 +24870,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             args_list_from_slice(args),
         );
         let genuine = module_name == "erlang"
-            || is_genuine_otp_bif(module_name, func_name, args.len() as u32);
+            || carries_error_info(module_name, func_name, args.len() as u32);
         if exc.top_frame_error_info.is_some() || !genuine {
             return exc;
         }

@@ -19,7 +19,7 @@
 
 otp_version = "29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
-budget_secs = 141
+budget_secs = 120
 
 [[suite]]
 name = "maps_SUITE"
@@ -63,7 +63,7 @@ name = "maps_SUITE"
 [suite.dream]
 "doctests" = "ok"
 "end_per_suite" = "ok"
-"error_info" = "failed"
+"error_info" = "ok"
 "init_per_suite" = "ok"
 "t_filter_2" = "ok"
 "t_filtermap_2" = "ok"
@@ -98,15 +98,6 @@ name = "maps_SUITE"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "error_info"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-32 `no_explanation` entries. The frame identity is now correct -- a higher-order maps BIF names itself rather than its caller's fun -- and that uncovered the layer beneath: DREAM's exceptions carry no per-argument `cause`, so `erl_stdlib_errors` renders no `*** argument N: not a map` lines. maps:get(key, {no,map}, default) produces the right class, reason and called-as line and stops there. This is the real error_info work and it is per-BIF: each needs a cause map naming which argument was wrong and why. Note the count rose from 28 to 32 when the frame was fixed -- `renamed` was masking four entries, so the earlier number understated it.
-"""
 
 [[suite.divergence]]
 case = "t_from_keys_check_trapping"
