@@ -9,9 +9,9 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-43 suites, 1033 cases, 979 agreeing with C BEAM. 26 suites match completely.
+59 suites, 1460 cases, 1404 agreeing with C BEAM. 38 suites match completely.
 
-**Coverage: 43 of 268 suites in the fetched corpus have a baseline; 225 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 59 of 268 suites in the fetched corpus have a baseline; 209 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
@@ -53,11 +53,27 @@ not DREAM's and is not listed.
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 0 |
 | `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 0 |
+| `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 103 | 0 |
+| `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 5 | 0 |
+| `slave_SUITE.erl` | `lib/stdlib/test/slave_SUITE.erl` | 6 | 6 | 0 |
 | `sofs_SUITE.erl` | `lib/stdlib/test/sofs_SUITE.erl` | 64 | 62 | 2 |
+| `stdlib_SUITE.erl` | `lib/stdlib/test/stdlib_SUITE.erl` | 5 | 5 | 0 |
+| `stdlib_bench_SUITE.erl` | `lib/stdlib/test/stdlib_bench_SUITE.erl` | 51 | 51 | 0 |
 | `string_SUITE.erl` | `lib/stdlib/test/string_SUITE.erl` | 49 | 49 | 0 |
+| `supervisor_SUITE.erl` | `lib/stdlib/test/supervisor_SUITE.erl` | 100 | 99 | 1 |
+| `supervisor_bridge_SUITE.erl` | `lib/stdlib/test/supervisor_bridge_SUITE.erl` | 9 | 9 | 0 |
+| `sys_SUITE.erl` | `lib/stdlib/test/sys_SUITE.erl` | 9 | 9 | 0 |
+| `tar_SUITE.erl` | `lib/stdlib/test/tar_SUITE.erl` | 30 | 29 | 1 |
+| `timer_SUITE.erl` | `lib/stdlib/test/timer_SUITE.erl` | 3 | 3 | 0 |
+| `timer_simple_SUITE.erl` | `lib/stdlib/test/timer_simple_SUITE.erl` | 52 | 52 | 0 |
 | `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 15 | 8 |
+| `unicode_util_SUITE.erl` | `lib/stdlib/test/unicode_util_SUITE.erl` | 19 | 19 | 0 |
 | `uri_string_SUITE.erl` | `lib/stdlib/test/uri_string_SUITE.erl` | 74 | 74 | 0 |
 | `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 0 |
+| `win32reg_SUITE.erl` | `lib/stdlib/test/win32reg_SUITE.erl` | 8 | 8 | 0 |
+| `y2k_SUITE.erl` | `lib/stdlib/test/y2k_SUITE.erl` | 10 | 10 | 0 |
+| `zstd_SUITE.erl` | `lib/stdlib/test/zstd_SUITE.erl` | 14 | 11 | 3 |
+| `zzz_SUITE.erl` | `lib/stdlib/test/zzz_SUITE.erl` | 3 | 2 | 1 |
 
 ## Divergences
 
@@ -299,6 +315,18 @@ pair to the `running` trace.
 - **`doctests`** — ADDRESS. One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames — before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
 - **`misc`** — ADDRESS. sofs:projection(fun external:foo/1, set([a,b,c])) must raise error:undef with a stacktrace; the suite asserts the {error, undef, [...]} shape at sofs_SUITE.erl:1740. DREAM raises a different exception for a call through an external fun whose module is absent. Related to but distinct from the error_handler hook: this is the external-fun dispatch path, not the module-present-function-missing path.
 
+### `supervisor_SUITE.erl`
+
+`lib/stdlib/test/supervisor_SUITE.erl`
+
+- **`simple_one_for_one_corruption`** — UNCLASSIFIED. 
+
+### `tar_SUITE.erl`
+
+`lib/stdlib/test/tar_SUITE.erl`
+
+- **`unicode`** — UNCLASSIFIED. 
+
 ### `unicode_SUITE.erl`
 
 `lib/stdlib/test/unicode_SUITE.erl`
@@ -311,4 +339,18 @@ pair to the `running` trace.
 - **`roundtrips`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
 - **`utf16_illegal_sequences_bif`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
 - **`utf8_illegal_sequences_bif`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
+
+### `zstd_SUITE.erl`
+
+`lib/stdlib/test/zstd_SUITE.erl`
+
+- **`cstream_with_dict`** — UNCLASSIFIED. 
+- **`doctests`** — UNCLASSIFIED. 
+- **`pledge`** — UNCLASSIFIED. 
+
+### `zzz_SUITE.erl`
+
+`lib/stdlib/test/zzz_SUITE.erl`
+
+- **`lc_graph`** — UNCLASSIFIED. 
 

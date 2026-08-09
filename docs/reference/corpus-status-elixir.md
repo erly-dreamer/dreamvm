@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-190 suites, 8442 cases, 8147 agreeing with C BEAM. 147 suites match completely.
+190 suites, 8442 cases, 8158 agreeing with C BEAM. 149 suites match completely.
 
 **Coverage: 190 of 191 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -191,10 +191,10 @@ not DREAM's and is not listed.
 | `loadconfig_test.exs` | `lib/mix/test/mix/tasks/loadconfig_test.exs` | 5 | 5 | 0 |
 | `local_test.exs` | `lib/mix/test/mix/tasks/local_test.exs` | 1 | 1 | 0 |
 | `new_test.exs` | `lib/mix/test/mix/tasks/new_test.exs` | 10 | 10 | 0 |
-| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 8 | 2 |
-| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 7 | 4 |
+| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 10 | 0 |
+| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 0 |
 | `profile.fprof_test.exs` | `lib/mix/test/mix/tasks/profile.fprof_test.exs` | 9 | 4 | 5 |
-| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 8 | 7 |
+| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 13 | 2 |
 | `release.init_test.exs` | `lib/mix/test/mix/tasks/release.init_test.exs` | 3 | 3 | 0 |
 | `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 14 | 0 | 20 |
 | `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 0 |
@@ -673,43 +673,275 @@ on-disk ERTS tree.
 - **`test generate escript`** — UNCLASSIFIED. 
 - **`test generate escript with priv`** — UNCLASSIFIED. 
 
-### `profile.cprof_test.exs`
-
-`lib/mix/test/mix/tasks/profile.cprof_test.exs`
-
-- **`test profiles evaluated expression`** — UNCLASSIFIED. 
-- **`test profiles the script`** — UNCLASSIFIED. 
-
-### `profile.eprof_test.exs`
-
-`lib/mix/test/mix/tasks/profile.eprof_test.exs`
-
-- **`test profiles evaluated expression`** — UNCLASSIFIED. 
-- **`test profiles evaluated expression in multiple processes`** — UNCLASSIFIED. 
-- **`test profiles the script`** — UNCLASSIFIED. 
-- **`test sorts based on the calls count`** — UNCLASSIFIED. 
-
 ### `profile.fprof_test.exs`
 
 `lib/mix/test/mix/tasks/profile.fprof_test.exs`
 
-- **`test expands callers`** — UNCLASSIFIED. 
-- **`test profiles evaluated expression`** — UNCLASSIFIED. 
-- **`test profiles the script`** — UNCLASSIFIED. 
-- **`test sort options`** — UNCLASSIFIED. 
-- **`test writes traces to file`** — UNCLASSIFIED. 
+- **`test expands callers`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
+graph is reconstructed from `call` events alone and its CNT column is wrong.
+
+`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
+rather than per-MFA counters: `fprof:trace/1` installs
+`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
+`return_to` and `arity` process flags, and `fprof:profile/1` replays the
+resulting stream, pushing on `call` and popping on `return_to`. A missing
+`return_to` therefore does not merely lose a row — it leaves the replayed
+stack unbalanced, and the next `call` is attributed as a re-entry.
+
+Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
+counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
+
+    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
+    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
+
+    all events: OTP call = 63, return_to = 29
+                DREAM call = 49, return_to = 12
+
+The `call` side is now right for the shapes these cases exercise (the
+fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
+0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
+is `return_to`: DREAM arms it only where a call site builds a
+`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
+whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
+reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
+
+Closing it means arming `return_to` from the callee side the way OTP does --
+`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
+`local` breakpoint and the process carries `return_to` — rather than from a
+mark hung at the call site.
+
+Second-order and NOT what these cases assert: DREAM implements parts of
+`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
+locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
+in OTP's output and absent from DREAM's). That changes the row SET of any
+fprof report over stdlib-heavy code and is inherent to a ground-up
+implementation; the assertions here name `MapSet.new/1`, which exists on
+both.
+- **`test profiles evaluated expression`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
+graph is reconstructed from `call` events alone and its CNT column is wrong.
+
+`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
+rather than per-MFA counters: `fprof:trace/1` installs
+`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
+`return_to` and `arity` process flags, and `fprof:profile/1` replays the
+resulting stream, pushing on `call` and popping on `return_to`. A missing
+`return_to` therefore does not merely lose a row — it leaves the replayed
+stack unbalanced, and the next `call` is attributed as a re-entry.
+
+Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
+counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
+
+    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
+    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
+
+    all events: OTP call = 63, return_to = 29
+                DREAM call = 49, return_to = 12
+
+The `call` side is now right for the shapes these cases exercise (the
+fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
+0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
+is `return_to`: DREAM arms it only where a call site builds a
+`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
+whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
+reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
+
+Closing it means arming `return_to` from the callee side the way OTP does --
+`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
+`local` breakpoint and the process carries `return_to` — rather than from a
+mark hung at the call site.
+
+Second-order and NOT what these cases assert: DREAM implements parts of
+`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
+locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
+in OTP's output and absent from DREAM's). That changes the row SET of any
+fprof report over stdlib-heavy code and is inherent to a ground-up
+implementation; the assertions here name `MapSet.new/1`, which exists on
+both.
+- **`test profiles the script`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
+graph is reconstructed from `call` events alone and its CNT column is wrong.
+
+`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
+rather than per-MFA counters: `fprof:trace/1` installs
+`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
+`return_to` and `arity` process flags, and `fprof:profile/1` replays the
+resulting stream, pushing on `call` and popping on `return_to`. A missing
+`return_to` therefore does not merely lose a row — it leaves the replayed
+stack unbalanced, and the next `call` is attributed as a re-entry.
+
+Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
+counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
+
+    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
+    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
+
+    all events: OTP call = 63, return_to = 29
+                DREAM call = 49, return_to = 12
+
+The `call` side is now right for the shapes these cases exercise (the
+fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
+0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
+is `return_to`: DREAM arms it only where a call site builds a
+`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
+whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
+reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
+
+Closing it means arming `return_to` from the callee side the way OTP does --
+`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
+`local` breakpoint and the process carries `return_to` — rather than from a
+mark hung at the call site.
+
+Second-order and NOT what these cases assert: DREAM implements parts of
+`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
+locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
+in OTP's output and absent from DREAM's). That changes the row SET of any
+fprof report over stdlib-heavy code and is inherent to a ground-up
+implementation; the assertions here name `MapSet.new/1`, which exists on
+both.
+- **`test sort options`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
+graph is reconstructed from `call` events alone and its CNT column is wrong.
+
+`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
+rather than per-MFA counters: `fprof:trace/1` installs
+`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
+`return_to` and `arity` process flags, and `fprof:profile/1` replays the
+resulting stream, pushing on `call` and popping on `return_to`. A missing
+`return_to` therefore does not merely lose a row — it leaves the replayed
+stack unbalanced, and the next `call` is attributed as a re-entry.
+
+Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
+counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
+
+    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
+    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
+
+    all events: OTP call = 63, return_to = 29
+                DREAM call = 49, return_to = 12
+
+The `call` side is now right for the shapes these cases exercise (the
+fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
+0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
+is `return_to`: DREAM arms it only where a call site builds a
+`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
+whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
+reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
+
+Closing it means arming `return_to` from the callee side the way OTP does --
+`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
+`local` breakpoint and the process carries `return_to` — rather than from a
+mark hung at the call site.
+
+Second-order and NOT what these cases assert: DREAM implements parts of
+`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
+locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
+in OTP's output and absent from DREAM's). That changes the row SET of any
+fprof report over stdlib-heavy code and is inherent to a ground-up
+implementation; the assertions here name `MapSet.new/1`, which exists on
+both.
+- **`test writes traces to file`** — ADDRESS. ADDRESS: DREAM has no `trace_file_drv` linked-in driver, so a trace written
+to a file is always empty.
+
+`Mix.Tasks.Profile.Fprof` with `--trace-to-file` calls `fprof:trace([start,
+{file, Name}])`, which builds its port with `dbg:trace_port(file, Filename)`.
+That fun (`lib/runtime_tools/src/dbg.erl:1344`) does
+`erl_ddll:load_driver(code:priv_dir(runtime_tools) ++ "/lib",
+"trace_file_drv")` and then `open_port({spawn, "trace_file_drv n " ++ Name},
+[eof])`. DREAM ships no such driver, `load_driver` fails, and the `spawn`
+port falls through to running an OS command — the run prints
+
+    /bin/sh: line 1: trace_file_drv: command not found
+
+and the trace file is never written, so `fprof:profile/1` answers
+`{error, empty_trace}` and Mix raises `TryClauseError` out of
+`profile.fprof.ex:231`.
+
+Closing it means a native `trace_file_drv` equivalent: the driver's own
+protocol is small (a header plus length-prefixed term binaries, optionally
+wrapped across N files), and the port command string is the documented
+interface. It is the file half of the same driver pair as `trace_ip_drv`,
+which DREAM also lacks.
 
 ### `profile.tprof_test.exs`
 
 `lib/mix/test/mix/tasks/profile.tprof_test.exs`
 
-- **`test filters based on calls count`** — UNCLASSIFIED. 
-- **`test filters based on memory`** — UNCLASSIFIED. 
-- **`test profiles evaluated expression`** — UNCLASSIFIED. 
-- **`test profiles evaluated expression in multiple processes`** — UNCLASSIFIED. 
-- **`test profiles the script`** — UNCLASSIFIED. 
-- **`test sorts based on calls count`** — UNCLASSIFIED. 
-- **`test sorts based on memory usage`** — UNCLASSIFIED. 
+- **`test filters based on memory`** — ADDRESS. ADDRESS: DREAM's per-process allocated-word counter is fed only by the
+interpreter's data-construction opcodes, so `call_memory` reports 0 words for
+any function whose allocation happens inside a native BIF.
+
+`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
+measurement, so a 0-word row is not merely wrong, it disappears — which is
+why the run prints "Profile done over 0 matching functions" rather than a
+short table.
+
+Reduced to a probe that runs on both engines, under
+`trace_pattern({T,'_','_'}, true, [call_memory])`:
+
+    T:build/2  — builds a cons + tuple per step in BYTECODE
+      OTP    {call_memory, [{Pid, 6, 25}]}
+      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
+
+    T:viabif/1 — allocation performed entirely inside erlang:integer_to_binary/1
+      OTP    {call_memory, [{Pid, 1, 3}]}
+      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
+
+The hit COUNT column is exact in both cases; only WORDS is short. The cause
+is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
+`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
+which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
+DREAM has no single BEAM heap pointer to read, so a native BIF that builds
+terms in Rust advances nothing.
+
+The expression these cases profile,
+`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
+entirely inside `erlang:integer_to_binary/1`, so every row it produces is
+0 words and the table comes back empty.
+
+Closing it means charging heap words at DREAM's term-allocation seam rather
+than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
+tuple / binary build is accounted the same way a bytecode one is. That is a
+runtime-wide change gated on `any_call_memory_active()` (the gate already
+exists and already costs one relaxed load), not a change local to this
+suite — which is why it is recorded here rather than done alongside the
+`call_count` / `call_time` fixes that closed the rest of this suite.
+- **`test sorts based on memory usage`** — ADDRESS. ADDRESS: DREAM's per-process allocated-word counter is fed only by the
+interpreter's data-construction opcodes, so `call_memory` reports 0 words for
+any function whose allocation happens inside a native BIF.
+
+`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
+measurement, so a 0-word row is not merely wrong, it disappears — which is
+why the run prints "Profile done over 0 matching functions" rather than a
+short table.
+
+Reduced to a probe that runs on both engines, under
+`trace_pattern({T,'_','_'}, true, [call_memory])`:
+
+    T:build/2  — builds a cons + tuple per step in BYTECODE
+      OTP    {call_memory, [{Pid, 6, 25}]}
+      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
+
+    T:viabif/1 — allocation performed entirely inside erlang:integer_to_binary/1
+      OTP    {call_memory, [{Pid, 1, 3}]}
+      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
+
+The hit COUNT column is exact in both cases; only WORDS is short. The cause
+is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
+`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
+which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
+DREAM has no single BEAM heap pointer to read, so a native BIF that builds
+terms in Rust advances nothing.
+
+The expression these cases profile,
+`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
+entirely inside `erlang:integer_to_binary/1`, so every row it produces is
+0 words and the table comes back empty.
+
+Closing it means charging heap words at DREAM's term-allocation seam rather
+than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
+tuple / binary build is accounted the same way a bytecode one is. That is a
+runtime-wide change gated on `any_call_memory_active()` (the gate already
+exists and already costs one relaxed load), not a change local to this
+suite — which is why it is recorded here rather than done alongside the
+`call_count` / `call_time` fixes that closed the rest of this suite.
 
 ### `release_test.exs`
 
