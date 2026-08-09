@@ -228,12 +228,13 @@ in the short development-host run. That negative result keeps dense versus
 packed metadata open for representative point-projection and collection
 measurements.
 
-Physical selection now waits on the coordinated ADR 0041 amendment described
-below, then an audited raw allocation prototype that tests B4 and B5 through
-the same mandatory Miri,
-property, injected-failure, allocator, density, relocation, projection, and
-workload matrix. B5 is the leading hypothesis, not the selected kernel. The
-linked storage-kernel packet owns the exact table and admission gates.
+ADR 0046 now authorizes an audited raw allocation tournament that tests B4 and
+B5 through the same mandatory Miri, property, injected-failure, allocator,
+density, relocation, projection, and workload matrix. The direct-crate feature
+is default off, production unreachable, and deleted if the tournament fails.
+Physical selection still waits on a later ADR. B5 is the leading hypothesis,
+not the selected kernel. The linked storage-kernel packet owns the exact table
+and admission gates.
 
 DREAM-local incubation remains appropriate because DREAM is the only current
 consumer and the representation is tied to `ExecutionWord`, RegionSet clocks,
@@ -250,14 +251,16 @@ allocation, depth, or address-stability property. Calling that fallback the
 same behavior would compare different process layouts and invalidate a common
 production density and projection evidence set.
 
-The retained proposal direction is one canonical foundation representation,
-but no current ADR authorizes it. ADR 0009's narrow canonical-kernel exception
-names ADR 0013's tagged word only. The next coordinated ADR 0041 amendment must
-explicitly extend that exception to RegionSet storage and reconcile ADR 0013's
-canonical word with ADR 0041's separate ownership boundary before either
-retained backing candidate is implemented. ADR 0009 continues to govern
-swappable unsafe algorithms operating over any later accepted representation;
-it does not authorize a structurally different safe RegionSet fallback.
+The retained direction is one canonical foundation representation. ADR 0046
+explicitly extends ADR 0013's policy class to the separate RegionSet owner but
+grants only evidence authority: one audited module may implement both
+candidates behind the default-off direct
+`dreamvm-term/unsafe-region-set-storage-tournament` feature. It grants no
+production constructor, runtime consumer, release composition, or public SDK
+surface. A later ADR must select one exact candidate. ADR 0009 continues to
+govern swappable unsafe algorithms operating over any later accepted
+representation; it does not authorize a structurally different safe RegionSet
+fallback.
 
 Any later unsafe proposal must include:
 
@@ -279,12 +282,14 @@ Any later unsafe proposal must include:
 - proof that direct projection performs constant work and zero `Arc`
   operations at every supported density.
 
-Selection occurs only when one concrete candidate reports both numeric and
-semantic success. At atomic 5b cutover, delete these rejected composition
-models, the semantic prototype placement, and any superseded descriptor
-bridges in the same functional series. If no kernel clears the evidence, keep
-the production design unchanged and reopen the 40-byte bound only with a real
-full-process compensation packet.
+Selection occurs only through a later ADR after one concrete candidate reports
+both numeric and semantic success. Before production authorization, delete the
+losing raw candidate and the temporary tournament feature. At atomic 5b
+cutover, delete these rejected composition models, the semantic prototype
+placement, and any superseded descriptor bridges in the same functional
+series. If no kernel clears the evidence, delete the raw module and feature,
+keep the production design unchanged, and reopen the 40-byte bound only with a
+real full-process compensation packet.
 
 ## Reproduction
 

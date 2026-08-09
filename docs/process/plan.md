@@ -172,14 +172,15 @@ migration feature; no raw allocation or constructor exists.
 
 The policy ruling rejects an ADR 0009 representation fork because every safe
 physical fallback violates mandatory structure and would invalidate common
-production density evidence. No current ADR authorizes a RegionSet allocation
-kernel. The next coordinated ADR 0041 amendment must explicitly extend ADR
-0009's narrow ADR 0013 canonical-kernel exception and reconcile ADR 0013's
-canonical word with ADR 0041's separate ownership boundary. Only after that
-ruling may an audited B4 versus B5 prototype run the mandatory Miri, property,
-fault, allocator, density, relocation, projection, and workload matrix. Only a
-candidate that closes that matrix can enter the atomic holder and heap
-replacement.
+production density evidence. ADR 0046 closes the next boundary narrowly: one
+default-off direct `dreamvm-term` feature may implement B4 and B5 in one
+audited, production-unreachable evidence module. B4 remains the control and B5
+the nonselected leader. The feature has no facade forwarding, runtime
+consumer, production constructor, or public SDK promise and must be deleted if
+the tournament fails. A later ADR alone may select a candidate after the full
+Miri, property, fault, allocator, density, relocation, projection, and workload
+matrix closes. Selection, atomic holder replacement, and the default flip
+remain separate later boundaries.
 
 The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
 owns the dependency waves, evidence and deletion matrix, and exact checkpoint.

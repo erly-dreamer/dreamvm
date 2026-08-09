@@ -1,8 +1,9 @@
 # Compact RegionSet storage-kernel tournament
 
-Status: joined authority and backing tournament complete, A1+B5 retained as
-the leading hypothesis, A1+B4 retained as its falsification control, no
-production representation selected
+Status: joined authority and backing tournament complete, ADR 0046 authorizes
+one evidence-only raw tournament, A1+B5 retained as the leading hypothesis,
+A1+B4 retained as its falsification control, no production representation
+selected
 
 ## Outcome
 
@@ -236,17 +237,18 @@ The two policy paths are not equivalent:
 | Policy | Consequence | Ruling for production RegionSet storage |
 | --- | --- | --- |
 | ADR 0009 algorithm feature split | Requires a default safe implementation with the same behavior and realistic evidence for the unsafe alternative | Rejected as the representation policy. The available safe physical fallbacks violate mandatory owner bytes, allocation count, depth, or address stability. A feature split would therefore compare different process layouts and invalidate one common production density and projection evidence set. |
-| ADR 0013 as amended by ADR 0041 | Currently canonicalizes the execution word, but does not authorize a new RegionSet allocation kernel | Retained proposal direction only. The next coordinated ADR 0041 amendment must explicitly extend ADR 0009's narrow ADR 0013 canonical-kernel exception to the RegionSet representation and reconcile the resulting ADR 0013 and ADR 0041 ownership boundary. |
+| ADR 0013 and ADR 0041 as amended by ADR 0046 | Classifies eventual RegionSet backing as a canonical foundation representation separate from the word, while withholding production authority | Authorizes one default-off, production-unreachable B4 and B5 evidence kernel only. A later ADR must select one exact implementation before production authority exists. |
 
 ADR 0009 still governs a later swappable collector, growth heuristic, or other
 unsafe algorithm operating on the same canonical storage representation. It
 does not justify shipping a structurally noncompliant safe RegionSet beside a
-different unsafe production RegionSet. ADR 0009's existing exception names the
-ADR 0013 tagged-word kernel, not RegionSet storage. No current ADR authorizes
-the new allocation kernel. Implementation remains blocked on one coordinated
-ADR 0041 amendment that explicitly extends that exception and states how ADR
-0013's canonical word representation and ADR 0041's separate storage ownership
-compose.
+different unsafe production RegionSet. ADR 0046 explicitly extends the
+foundation-representation policy class to separate RegionSet ownership in two
+stages. Only its evidence stage is active: one default-off direct-crate feature
+may compile the real B4 and B5 candidates under one audited module and shared
+harness. It has no facade forwarding, runtime consumer, production
+constructor, or public API and is ineligible for release or default
+enablement. The later selection stage remains blocked.
 
 ## Mandatory admission matrix
 
@@ -270,21 +272,22 @@ microbenchmark above.
 
 ## Next implementation boundary
 
-The next change is a coordinated ADR 0041 amendment proposal, not an unsafe
-prototype or Slice 5b production conversion. It must explicitly extend ADR
-0009's narrow ADR 0013 canonical-kernel exception and reconcile the canonical
-word with separate RegionSet ownership. Only after that amendment is accepted
-may the prototype implement B4 first as the falsification control, then B5
-against the identical descriptor, index, fault, and benchmark harness. B5 can
-be selected only if the complete matrix closes and its one-allocation
-organization wins or is neutral while removing a structural limit. A failed
-B5 leaves B4 available for comparison; a failed B4 does not make B5 correct by
-default.
+ADR 0046 authorizes the next change as an evidence-only raw tournament, not a
+Slice 5b conversion. One default-off direct
+`dreamvm-term/unsafe-region-set-storage-tournament` feature implements B4 first
+as the falsification control, then B5 in the same audited module against the
+identical descriptor, index, fault, and benchmark harness. It cannot enter a
+production composition or create a production owner. B5 can be selected only
+by a later ADR after the complete matrix closes. That later decision also owns
+whether neutral structural necessity can satisfy or amend ADR 0009's
+production measurement bar. A failed B5 leaves B4 available for comparison; a
+failed B4 does not make B5 correct by default.
 
-If neither candidate clears the evidence, production stays unchanged and the
-40-byte placement bound reopens only with a measured full-process
-compensation. No temporary sidecar, secondary owner, safe representation fork,
-or production constructor is permitted while the decision is open.
+If neither candidate clears the evidence, the raw feature and module are
+deleted, production stays unchanged, and the 40-byte placement bound reopens
+only with a measured full-process compensation. No temporary sidecar,
+secondary owner, safe representation fork, or production constructor is
+permitted while the decision is open.
 
 ## Reproduction
 

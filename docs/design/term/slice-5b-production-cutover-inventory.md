@@ -41,12 +41,12 @@ tournament is now closed:
   and B5, a 32-byte header coallocated with all sections, as the leading
   hypothesis. Checked layout and semantic observations do not select either
   candidate. A representation feature split under ADR 0009 is rejected
-  because no safe physical fallback satisfies the production structure. No
-  current ADR authorizes the raw kernel. The next coordinated ADR 0041
-  amendment must explicitly extend ADR 0009's narrow ADR 0013 canonical-kernel
-  exception and reconcile the canonical word with separate RegionSet
-  ownership. Only afterward may B4 and B5 enter the mandatory Miri, property,
-  failure, allocator, density, relocation, projection, and workload matrix.
+  because no safe physical fallback satisfies the production structure. ADR
+  0046 authorizes one default-off direct-crate B4 and B5 evidence feature under
+  the mandatory Miri, property, fault, allocator, density, relocation,
+  projection, and workload matrix. It has no production constructor or
+  consumer, and a later ADR must select one candidate before Slice 5b can use
+  a raw kernel.
 - The resident mailbox layout tournament selects the direct nested closed enum
   for `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. Its
   proof-only attached root is the exact resident nonowning locator rather than

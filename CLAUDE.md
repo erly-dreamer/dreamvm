@@ -61,9 +61,13 @@ from v0.2 onward (ADR 0003); real `.beam` fixtures for bytecode
 execution tests (mocks that pass while reality is broken are an
 explicit anti-pattern); differential testing against C BEAM for any
 crate whose behaviour must match (ADR 0008); safe Rust is the default
-and `unsafe` is only allowed behind a per-crate Cargo feature gate
-with benchmark evidence (ADR 0009); no fabrication: verify against
-OTP source.
+and production or swappable algorithmic `unsafe` is allowed only behind a
+per-crate Cargo feature gate with benchmark evidence (ADR 0009). A raw
+evidence kernel may precede comparative measurement only under an accepted
+coordinated ADR, a default-off direct-crate feature with no facade forwarding
+or runtime consumer, one narrow audited module, Miri, property, and fault CI,
+and mandatory deletion after a failed tournament (ADR 0046). No fabrication:
+verify against OTP source.
 
 ### Trust model
 
@@ -163,9 +167,14 @@ No silent OTP-version drift: the supported OTP is named in
 - Treat hostile bytecode as safely contained in-process -> decline. Resilience
   against accidental malformed input remains required; hostile workloads need
   a separately designed process and OS sandbox boundary.
-- "Add `unsafe` for a perf win" -> decline unless behind a per-crate
-  Cargo feature gate (default off) with criterion benchmark evidence
+- "Add `unsafe` for a production perf win" -> decline unless behind a
+  per-crate Cargo feature gate (default off) with criterion benchmark evidence
   showing >=20% on a realistic workload (ADR 0009).
+- "Add `unsafe` merely to measure a candidate" -> decline unless an accepted
+  coordinated ADR closes one evidence tournament under a default-off
+  direct-crate feature, forbids facade forwarding and runtime consumers,
+  confines one audited module, requires Miri, property, and fault CI, and
+  deletes the kernel if the tournament fails (ADR 0046).
 - "Add sync `Handle::block_on` in a BIF body" -> decline; it blocks
   the scheduler thread, freezing every other BEAM process. For sync
   syscalls wrapped in tokio types (close, peer_addr, bind), use

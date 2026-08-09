@@ -1,7 +1,21 @@
 # 0013: Narrow `Term` representation (tagged immediate word)
 
-Status: Accepted (amended by ADR 0040 and ADR 0041)
+Status: Accepted (amended by ADRs 0040, 0041, and 0046)
 Date: 2026-06-12
+
+## ADR 0046 amendment
+
+The canonical audited-kernel exception in section 4 authorizes the tagged-word
+representation only. It does not transitively authorize the separately owned
+RegionSet allocation, projection, growth, relocation, or drop kernel selected
+as a semantic boundary by ADR 0041.
+
+ADR 0046 extends the same foundation-representation policy class to RegionSet
+physical storage in two explicit stages. It currently authorizes only a
+default-off, production-unreachable B4 and B5 evidence kernel. A later ADR must
+select one exact candidate before canonical production authority exists. The
+word and owner remain separate audited boundaries even if the later owner
+becomes canonical.
 
 ## ADR 0041 amendment
 

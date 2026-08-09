@@ -63,8 +63,22 @@ Algorithmic unsafe optimizations follow ADR 0009:
 - a realistic benchmark demonstrates at least a 20% improvement; and
 - tests exercise both configurations, including equivalence where practical.
 
-Necessary FFI and the audited term representation follow their own ADRs. They
-do not create general permission for opportunistic unsafe code.
+These rules remain unchanged for production and swappable algorithmic unsafe
+paths.
+
+An evidence kernel may precede comparative measurement only under the narrower
+[ADR 0046](../decisions/0046-region-set-storage-evidence-kernel.md) rule. Its
+accepted coordinated ADR names one closed tournament. A default-off
+direct-crate feature has no facade forwarding or runtime consumer, one audited
+module, Miri, property, and injected-fault CI, and mandatory deletion if the
+tournament fails. It grants no production constructor or authority and is
+ineligible for release or default enablement. The later selection decision,
+not the evidence feature, must satisfy or explicitly amend the applicable
+production measurement bar.
+
+Necessary FFI and selected canonical foundation representations follow their
+own ADRs. None of these exceptions creates general permission for
+opportunistic unsafe code.
 
 ## Regression discipline
 

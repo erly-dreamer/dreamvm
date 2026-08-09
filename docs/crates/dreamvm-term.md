@@ -318,14 +318,15 @@ implemented. They select no kernel and prove no raw pointer provenance or
 deallocation.
 
 The policy result rejects an ADR 0009 representation fork because no safe
-physical fallback satisfies the production structural bounds. No current ADR
-authorizes a RegionSet allocation kernel. The next coordinated ADR 0041
-amendment must explicitly extend ADR 0009's narrow ADR 0013 canonical-kernel
-exception and reconcile ADR 0013's canonical word with ADR 0041's separate
-ownership boundary. Only afterward may a raw prototype run its Miri, property,
-failure, allocator, density, relocation, projection, and workload matrix. ADR
-0009 remains applicable to swappable algorithms over any accepted canonical
-representation.
+physical fallback satisfies the production structural bounds. ADR 0046 now
+authorizes exactly one evidence-only direct-crate feature for an audited B4
+and B5 raw tournament. It is default off, has no facade forwarding, runtime
+consumer, production constructor, or public SDK promise, and is deleted if the
+tournament fails. B4 remains the control and B5 the nonselected leader. The
+mandatory Miri, property, fault, allocator, density, relocation, projection,
+and workload matrix must close before a later ADR may select either candidate.
+ADR 0009 remains unchanged for production and swappable algorithms over any
+accepted canonical representation.
 
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from

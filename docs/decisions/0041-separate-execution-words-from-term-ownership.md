@@ -1,6 +1,6 @@
 # 0041: Separate execution words from term ownership
 
-Status: Accepted
+Status: Accepted (amended by ADR 0046)
 Date: 2026-08-08
 
 Amends: ADR 0013 (narrow `Term` representation).
@@ -19,6 +19,25 @@ Design homes:
 - [execution-word holder and detachment inventory](../design/term/execution-word-holder-inventory.md)
 - [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md)
 - [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
+
+## ADR 0046 amendment
+
+ADR 0046 classifies eventual RegionSet physical backing as a canonical
+foundation representation separate from the tagged word and authorizes the
+smallest reversible evidence step needed to choose it. One default-off direct
+`dreamvm-term/unsafe-region-set-storage-tournament` feature may implement B4
+and B5 in one audited raw module under the existing safe semantic oracle. The
+feature has no facade forwarding, production constructor, runtime consumer,
+or public SDK promise and is ineligible for release or default enablement.
+
+This is an evidence-only packet between the safe storage tournament and Slice
+5b. B4 remains the control and B5 the nonselected leader. Selection requires a
+later ADR and the full provenance, Miri, property, fault, allocator, density,
+counter, benchmark, and pinned-OTP integration matrix. The existing
+`unsafe-arena`, legacy owning ABI, production holder conversion, attachment,
+retirement, reuse, and default flip remain blocked. A failed or inconclusive
+tournament deletes the raw module and feature while production stays
+unchanged.
 
 ## Context
 

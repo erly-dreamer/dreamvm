@@ -89,10 +89,11 @@ the current full exact-domain marker through its higher-ranked owner callback.
 It narrows backing to B4, a 32-byte core plus separate unified backing control,
 and B5, a 32-byte header coallocated with all sections as the leading
 hypothesis. Both request 40 empty bytes including the handle, but both require
-a custom audited allocation kernel that no current ADR authorizes. B5 is not
-selected. Slice 4 proves
-semantics and accounting; the safe tournament proves checked layouts and a
-failure-conserving relocation oracle, but neither selects owner placement,
+a custom audited allocation kernel. ADR 0046 authorizes only a default-off,
+production-unreachable B4 and B5 evidence tournament in one audited module. It
+does not select B5, create a production owner, or authorize Slice 5b. Slice 4
+proves semantics and accounting; the safe tournament proves checked layouts
+and a failure-conserving relocation oracle, but neither selects owner placement,
 direct-index encoding, page geometry, or a production constructor.
 
 The owner report is a structural ledger of requested live owner backing. An

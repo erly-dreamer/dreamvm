@@ -328,10 +328,10 @@ spills, and side exits can carry any family.
    [storage-kernel evidence](../../perf/experiments/term-region-set-storage-kernel.md)
    retains the full exact-domain higher-ranked authority with B4 as a separate
    unified-backing control and B5 as the coallocated leading hypothesis. It
-   selects no production kernel and leaves raw provenance and lifecycle behind
-   a coordinated ADR 0041 amendment that explicitly extends ADR 0009's narrow
-   ADR 0013 canonical-kernel exception, followed by the mandatory admission
-   matrix.
+   selects no production kernel. ADR 0046 authorizes one default-off,
+   production-unreachable B4 and B5 evidence feature under the mandatory
+   admission matrix. A later ADR must select one exact candidate before raw
+   provenance and lifecycle may enter production.
    Slice 5c supplies the complete major or explicit full trace, typed quiescence,
    receiver-exit cleanup, retirement and reuse, and density evidence. Only
    then does it open public and inbox zero-copy attachment. V1a completes only

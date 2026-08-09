@@ -1,7 +1,24 @@
 # 0009: Feature-gated unsafe performance paths
 
-Status: Accepted
+Status: Accepted (amended by ADRs 0013, 0024, and 0046)
 Date: 2026-05-26
+
+## ADR 0046 amendment
+
+ADR 0046 amends decision item 5 only for a closed, production-unreachable
+evidence kernel whose actual raw mechanism must exist before comparative
+measurement can be collected. Such a kernel requires its own accepted
+coordinated ADR, one default-off direct-crate feature with no facade
+forwarding or runtime consumer, one narrow audited module, Miri, property, and
+fault CI, and deletion if the tournament fails. It grants no production
+constructor or authority and is ineligible for release or default enablement.
+
+The production measurement gate, per-crate algorithm feature rule, safe peer,
+BEAM equivalence, CI matrix, and >=20 percent representative-workload rule
+remain unchanged for every production or swappable algorithmic unsafe path.
+ADR 0046 does not decide whether structural necessity with neutral performance
+can satisfy or amend that bar for a later canonical RegionSet representation;
+only the later candidate-selection ADR may decide that question.
 
 ## Context
 

@@ -55,6 +55,8 @@ Each record uses one or more audit flags:
 - `INERT`: a safe crate stores unsafe ABI vocabulary or raw values but neither
   dereferences nor invokes them.
 - `PLANNED`: no production unsafe operation exists yet.
+- `EVIDENCE-ONLY`: an accepted ADR permits a default-off raw tournament, but
+  no production composition, constructor, or authority can reach it.
 - `FEATURE-OPEN`: the selected design has not named the replacement feature.
 - `OWNER-OPEN`: current design evidence cannot map the seam to one exact final
   owner. C0 or the named later ADR must close that choice.
@@ -290,6 +292,46 @@ Flags: `GATED`, `PLANNED`, `FEATURE-OPEN`.
   `PointerObject`, `with_exposed_provenance`, and `ObjectAccess::load`),
   `crates/dreamvm-term/Cargo.toml`, and the
   [term address tournament](../perf/experiments/term-address-tournament.md).
+
+### U05B: RegionSet storage evidence kernel
+
+Flags: `GATED`, `PLANNED`, `EVIDENCE-ONLY`.
+
+- Current operation and invariant: no raw RegionSet allocation operation is
+  implemented. The safe storage packet plans exact semantic limits and B4 and
+  B5 layouts, observes exact-start encodings, and models stopped relocation
+  without deriving pointer provenance or owning raw storage.
+- Current gate and default: ADR 0046 reserves the default-off direct
+  `dreamvm-term/unsafe-region-set-storage-tournament` evidence feature. It
+  implies `term-heap-kernel-migration`, is not forwarded by a facade or release
+  composition, and rejects legacy `unsafe-arena` and
+  `legacy-owning-term-abi` combinations.
+- Present owner and evidence: `dreamvm-term` owns the safe planner and semantic
+  oracle. B4 remains the separate unified-backing control and B5 the
+  coallocated nonselected leader. Neither raw candidate exists yet.
+- Selected future owner or capability: a later ADR may select one canonical
+  physical RegionSet implementation after the tournament. ADR 0046 grants no
+  production owner, constructor, projection, collector, holder, mailbox, or
+  public SDK authority.
+- Fresh evidence required: both candidates must use one audited module and
+  common safe oracle, Miri, property, injected-fault, allocation-ledger,
+  counter, density, relocation, projection, and representative benchmark
+  matrix. Production integration additionally requires pinned-OTP
+  differentials and the complete Slice 5b and 5c gates.
+- Deletion or recertification condition: a failed or inconclusive tournament
+  deletes the raw module and feature. A later selection deletes the losing
+  candidate and temporary feature before separately authorizing production.
+- Trust, multi-VM, and density risk: a structurally valid address is not live
+  provenance. Partial initialization, stale owner or scope clocks, foreign
+  domains, stopped relocation, allocation rounding, and simultaneous old and
+  new backing are first-class evidence rows.
+- Exact source evidence: ADR 0046, the
+  [compact RegionSet storage-kernel tournament](../perf/experiments/term-region-set-storage-kernel.md),
+  the existing safe
+  `crates/dreamvm-term/src/execution_word/region_set/storage_kernel.rs`, the
+  planned raw
+  `crates/dreamvm-term/src/execution_word/region_set/storage_kernel_raw.rs`, and
+  `crates/dreamvm-term/Cargo.toml` for the future feature declaration.
 
 ## Collection, process residency, and execution handoff
 

@@ -14,11 +14,11 @@ supersede older ones.
 - [0006: The `dreamvm-` prefix](0006-dreamvm-prefix.md)
 - [0007: Versioning and 1.0 stability](0007-versioning-and-stability.md)
 - [0008: Differential testing and committed oracles](0008-differential-testing.md)
-- [0009: Feature-gated unsafe performance paths](0009-feature-gated-unsafe-performance.md)
+- [0009: Feature-gated unsafe performance paths](0009-feature-gated-unsafe-performance.md) (accepted; canonical representation and evidence-kernel exceptions amended by 0013, 0024, and 0046)
 - [0010: Runtime module loading from an on-disk code path](0010-runtime-code-path.md)
 - [0011: Dual application-controller (OTP-faithful default + Rust-native alternative)](0011-dual-application-controller.md) (superseded by 0012)
 - [0012: Sunset the Rust-native application controller; OTP-AC is canonical](0012-rust-ac-sunset.md)
-- [0013: Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted; amended by 0040 and 0041)
+- [0013: Narrow `Term` representation (tagged immediate word)](0013-narrow-term-representation.md) (accepted; amended by 0040, 0041, and 0046)
 - [0014: Multi-scheduler runtime (N dedicated scheduler threads over a shared `Arc<Environment>`)](0014-multi-scheduler-runtime.md) (accepted; process authority amended by 0043)
 - [0015: NodeSubstrate over ProcessTable (the in-process erly-host seam)](0015-node-substrate-over-process-table.md) (accepted)
 - [0016: BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
@@ -46,11 +46,12 @@ supersede older ones.
 - [0038: AOT native ABI and static artifact contract](0038-aot-native-abi-and-artifacts.md) (accepted; amended by 0042 for exact closed-product equality and key-v2/manifest-v1, then by 0044 so linked raw entries cannot be relabeled as independently owned text; also owns the backend-neutral opaque entry/context ABI, RawBeam-only key boundary, static-link posture, and rejection-only compiler observation packet without claiming public AOT)
 - [0039: Canonical pre-lowered boot images](0039-canonical-pre-lowered-boot-image.md) (accepted; fixes the internal envelope, relocatable-IR ownership, exact-source admission, and raw-fallback contract; measured-regressing production activation is removed while deterministic carriage remains dormant)
 - [0040: Internal and external identity provenance](0040-internal-external-identity-provenance.md) (accepted; amends 0004 and 0013's pid/port/reference representation assumptions and establishes the VM-domain contract for local minting, routing, ETF, distribution, Rustler, and cross-VM ingress)
-- [0041: Separate execution words from term ownership](0041-separate-execution-words-from-term-ownership.md) (accepted; amends 0013, narrows 0028, freezes the term/heap/Fragment schema set, and requires Copy/no-drop execution storage from the first production constructor)
+- [0041: Separate execution words from term ownership](0041-separate-execution-words-from-term-ownership.md) (accepted; amends 0013, narrows 0028, is amended by 0046 for the evidence-only RegionSet storage tournament, freezes the term/heap/Fragment schema set, and requires Copy/no-drop execution storage from the first production constructor)
 - [0042: Native execution products and generation bindings](0042-native-execution-products-and-generation-bindings.md) (accepted; amends 0024, 0034, and 0038 and is amended by 0044; names `LegacyOwningAbi12` as the only executable product, selects artifact-key-v2 with manifest-v1, separates source/text/generation/binding identity, and closes the late one-shot publication contract without activating ABI major 2 or `ExecutionWordV1`)
 - [0043: Join PID admission, resident, and transfer authority](0043-join-pid-admission-resident-and-transfer-authority.md) (accepted; amends 0014 and 0022; clarified by 0045 so one resident may park its native-parent attachment while BEAM is the sole active execution mode; closes generation-stamped admission, typed host-child and query authority, stable arrival, boxed resident, queue-consuming run lease, sender-target ordering, pinned final-thread terminalization, wake, close, and consuming owner-granted transfer without claiming production adoption)
 - [0044: Per-artifact native text ownership](0044-per-artifact-native-text-ownership.md) (accepted; amends 0024, 0038, and 0042; selects the inactive safe `ObjectModule` loader, by-value `TextArtifact` maps, exact mapping ledger and unwind disposition, bounded VM-local store, and P1-P4 publication order without activating the replacement)
 - [0045: Rust and BEAM execution share one process](0045-rust-and-beam-execution-share-one-process.md) (accepted; amends 0029's ordinary import endpoint and clarifies 0043's resident kinds; selects same-pid MFA and fun apply under one resident, mailbox, lifecycle, parked native-parent attachment, and execution owner while retaining explicit isolated eval and real process calls without claiming production adoption)
+- [0046: RegionSet storage evidence kernel](0046-region-set-storage-evidence-kernel.md) (accepted; amends 0009, 0013, and 0041; authorizes one default-off, production-unreachable B4 and B5 raw evidence tournament without selecting a representation or changing production)
 
 ## How to add an ADR
 
