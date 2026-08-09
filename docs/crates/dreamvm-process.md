@@ -464,6 +464,23 @@ route epoch, while the resolution also carries the complete state and stable
 delivery handle; the resolution carries no pin, admission, resident, or
 movement authority and may become stale immediately.
 
+The inactive routing foundation can re-resolve one observation and classify
+its relation to the fresh coherent read. An exact match is `Current`. A valid
+same-generation and same-producer advance is `Superseded` and carries only the
+new optimistic resolution needed for a bounded retry. This includes
+`PendingSpawn -> Active` at the same epoch and a later `Active` route epoch.
+Dead, replacement-generation, changed-producer, future-epoch, invalid-phase,
+and unexpected-`Moving` observations remain distinct fail-closed outcomes. An
+older epoch is rejected before retry; a stale generation or producer is
+terminal and cannot be re-targeted.
+
+`RoutedPidSignal` is the matching transport precursor. Its constructor accepts
+only PID-targeted cross-scheduler records whose target equals the route's exact
+PID. It rejects scheduler controls and target mismatches, but grants no arrival,
+resident, wake, or movement authority. No production route consumes either
+precursor yet, so the resident-first local fast path and every scheduler route
+remain unchanged.
+
 `begin_migration` consumes that complete resolution rather than accepting a
 separately supplied PID or producer. It revalidates the exact VM, PID,
 directory generation, epoch, source, state, destination, and producer before
@@ -500,11 +517,13 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-process \
   --test loom_pid_route_epoch
 ```
 
-This model proves coherent complete resolution, one winning begin, exact
-destination activation or source restoration, competing activation,
-restoration, and terminalization, terminal epoch decline, exact outcome
-accounting, and an old movement capability racing a newer PID generation. It
-does not claim that the scheduler handoff consumes the capability.
+This model proves coherent complete resolution, route re-resolution racing an
+active epoch advance, same-epoch pending activation, and replacement generation,
+one winning begin, exact destination activation or source restoration,
+competing activation, restoration, and terminalization, terminal epoch decline,
+exact outcome accounting, and an old movement capability racing a newer PID
+generation. It does not claim that the scheduler handoff consumes the
+capability.
 
 The scheduler has no `begin_migration` call site and has not adopted that
 capability. Its current split-record

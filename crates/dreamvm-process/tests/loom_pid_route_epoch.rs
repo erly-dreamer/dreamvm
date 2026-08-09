@@ -46,6 +46,58 @@ struct ResolvedRoute {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RouteRelation {
+    Current,
+    Superseded,
+    NotLive,
+    StaleGeneration,
+    StaleProducer,
+    FutureEpoch,
+    CorruptTransition,
+    UnexpectedMoving,
+}
+
+fn classify_route(observed: ResolvedRoute, current: Option<ResolvedRoute>) -> RouteRelation {
+    let Some(current) = current else {
+        return RouteRelation::NotLive;
+    };
+    if observed.key.pid != current.key.pid {
+        return RouteRelation::CorruptTransition;
+    }
+    if observed.key.directory_generation != current.key.directory_generation {
+        return RouteRelation::StaleGeneration;
+    }
+    if observed.producer != current.producer {
+        return RouteRelation::StaleProducer;
+    }
+    if matches!(observed.phase, Phase::Moving { .. })
+        || matches!(current.phase, Phase::Moving { .. })
+    {
+        return RouteRelation::UnexpectedMoving;
+    }
+    if observed.key.route_epoch > current.key.route_epoch {
+        return RouteRelation::FutureEpoch;
+    }
+    if observed.key.route_epoch == current.key.route_epoch {
+        if observed.phase == current.phase {
+            return RouteRelation::Current;
+        }
+        return match (observed.phase, current.phase) {
+            (Phase::PendingSpawn { home: old }, Phase::Active { home: new }) if old == new => {
+                RouteRelation::Superseded
+            }
+            _ => RouteRelation::CorruptTransition,
+        };
+    }
+    match (observed.phase, current.phase) {
+        (Phase::PendingSpawn { .. } | Phase::Active { .. }, Phase::Active { .. }) => {
+            RouteRelation::Superseded
+        }
+        _ => RouteRelation::CorruptTransition,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct StartedMovement {
     key: ExactRouteKey,
     source: u16,
@@ -215,6 +267,21 @@ impl Directory {
         };
     }
 
+    fn advance_active_route(&self) {
+        let mut state = self.state.lock().unwrap();
+        assert!(matches!(state.phase, Phase::Active { .. }));
+        state.epoch += 1;
+        state.phase = Phase::Active { home: 7 };
+    }
+
+    fn activate_pending_spawn(&self) {
+        let mut state = self.state.lock().unwrap();
+        let Phase::PendingSpawn { home } = state.phase else {
+            panic!("only a pending route can activate");
+        };
+        state.phase = Phase::Active { home };
+    }
+
     fn terminalize_and_reinsert(&self) {
         let mut state = self.state.lock().unwrap();
         if matches!(state.phase, Phase::Moving { .. }) {
@@ -319,6 +386,61 @@ fn one_cell_read_never_mixes_exact_key_phase_and_producer() {
             producer: PRODUCER + 1,
         };
         assert!(resolved == before || resolved == after);
+    });
+}
+
+#[test]
+fn re_resolution_racing_an_active_route_advance_is_current_or_superseded() {
+    loom::model(|| {
+        let directory = Directory::active(1);
+        let observed = directory.resolve();
+        let writer = Arc::clone(&directory);
+        let advance = thread::spawn(move || writer.advance_active_route());
+        let reader = Arc::clone(&directory);
+        let classify = thread::spawn(move || classify_route(observed, Some(reader.resolve())));
+        advance.join().unwrap();
+        let relation = classify.join().unwrap();
+        assert!(matches!(
+            relation,
+            RouteRelation::Current | RouteRelation::Superseded
+        ));
+    });
+}
+
+#[test]
+fn re_resolution_racing_pending_activation_accepts_the_same_epoch_transition() {
+    loom::model(|| {
+        let directory = Directory::active(1);
+        directory.state.lock().unwrap().phase = Phase::PendingSpawn { home: 0 };
+        let observed = directory.resolve();
+        let writer = Arc::clone(&directory);
+        let activate = thread::spawn(move || writer.activate_pending_spawn());
+        let reader = Arc::clone(&directory);
+        let classify = thread::spawn(move || classify_route(observed, Some(reader.resolve())));
+        activate.join().unwrap();
+        let relation = classify.join().unwrap();
+        assert!(matches!(
+            relation,
+            RouteRelation::Current | RouteRelation::Superseded
+        ));
+    });
+}
+
+#[test]
+fn re_resolution_racing_replacement_never_accepts_the_new_generation() {
+    loom::model(|| {
+        let directory = Directory::active(1);
+        let observed = directory.resolve();
+        let writer = Arc::clone(&directory);
+        let replace = thread::spawn(move || writer.replace_for_resolution());
+        let reader = Arc::clone(&directory);
+        let classify = thread::spawn(move || classify_route(observed, Some(reader.resolve())));
+        replace.join().unwrap();
+        let relation = classify.join().unwrap();
+        assert!(matches!(
+            relation,
+            RouteRelation::Current | RouteRelation::StaleGeneration
+        ));
     });
 }
 

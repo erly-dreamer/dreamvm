@@ -219,6 +219,19 @@ impl PidDirectory {
         result
     }
 
+    /// Re-resolve one observed route and classify its relation to the current one.
+    ///
+    /// The comparison performs one fresh coherent arrival-cell read. Its result
+    /// remains observational: even [`crate::PidRouteRelation::Current`] neither
+    /// pins the cell nor grants delivery, resident, wake, or movement authority.
+    /// A superseded observation must be rejected before a consumer retries with
+    /// the returned current resolution.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn re_resolve_route(&self, observed: &ResolvedPidRoute) -> crate::PidRouteRelation {
+        crate::pid_route::classify_re_resolution(observed, self.resolve_route(observed.key().pid()))
+    }
+
     /// Begin one exact `Active(e) -> Moving(e + 1)` route transition.
     ///
     /// Every field of the complete observational resolution is revalidated
@@ -1196,6 +1209,8 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    use crate::pid_route::classify_re_resolution;
+
     fn directory(limit: u32) -> Arc<PidDirectory> {
         let domain = VmIdentityDomain::new();
         PidDirectory::new(domain, Arc::new(PidGenerator::new()), limit)
@@ -1215,6 +1230,294 @@ mod tests {
             .expect("routed publication");
         reservation.publish();
         (pid, generation, producer)
+    }
+
+    #[test]
+    fn route_re_resolution_tracks_current_superseded_and_dead_states() {
+        let directory = directory(4);
+        let (pid, generation, producer) = publish_routed(&directory, 2, PublicationPhase::Active);
+        let observed = directory.resolve_route(&pid).expect("active route");
+        assert_eq!(
+            directory.re_resolve_route(&observed),
+            crate::PidRouteRelation::Current
+        );
+
+        directory
+            .prepare_route_home_update(&pid, generation, &producer)
+            .expect("compatible route update")
+            .publish(7);
+        let current = directory.resolve_route(&pid).expect("updated route");
+        assert_eq!(
+            directory.re_resolve_route(&observed),
+            crate::PidRouteRelation::Superseded {
+                current: current.clone()
+            }
+        );
+        assert_eq!(current.state(), ResolvedPidRouteState::Active { home: 7 });
+
+        assert!(directory.remove(&pid));
+        assert_eq!(
+            directory.re_resolve_route(&current),
+            crate::PidRouteRelation::NotLive
+        );
+    }
+
+    #[test]
+    fn pending_spawn_activation_is_valid_same_epoch_supersession() {
+        let directory = directory(1);
+        let (pid, generation, _) = publish_routed(&directory, 3, PublicationPhase::PendingSpawn);
+        let pending = directory.resolve_route(&pid).expect("pending route");
+        directory
+            .prepare_pending_spawn_activation(&pid, generation)
+            .expect("exact pending generation")
+            .publish();
+
+        let active = directory.resolve_route(&pid).expect("active route");
+        assert_eq!(
+            active.key().route_epoch(),
+            pending.key().route_epoch(),
+            "pending activation does not advance the route epoch"
+        );
+        assert_eq!(
+            directory.re_resolve_route(&pending),
+            crate::PidRouteRelation::Superseded { current: active }
+        );
+    }
+
+    #[test]
+    fn route_re_resolution_rejects_replacement_generation_and_moving() {
+        let replacement = directory(1);
+        let (pid, _, _) = publish_routed(&replacement, 0, PublicationPhase::Active);
+        let old = replacement.resolve_route(&pid).expect("old generation");
+        assert!(replacement.remove(&pid));
+        let mut reservation = replacement
+            .reserve_existing(pid.clone())
+            .expect("replacement generation");
+        let producer = crate::inbox::Inbox::new().producer();
+        reservation
+            .prepare_publication(Some((1, producer)), PublicationPhase::Active)
+            .expect("replacement route");
+        reservation.publish();
+        assert_eq!(
+            replacement.re_resolve_route(&old),
+            crate::PidRouteRelation::StaleGeneration
+        );
+
+        let moving = directory(1);
+        let (pid, _, _) = publish_routed(&moving, 0, PublicationPhase::Active);
+        let observed = moving.resolve_route(&pid).expect("active route");
+        let mut movement = moving
+            .begin_migration(observed.clone(), 1)
+            .expect("test movement");
+        assert_eq!(
+            moving.re_resolve_route(&observed),
+            crate::PidRouteRelation::UnexpectedMoving
+        );
+        movement
+            .prepare_source_restoration()
+            .expect("restore test movement")
+            .publish();
+    }
+
+    #[test]
+    fn route_relation_exhaustively_fails_closed_on_invalid_observations() {
+        let directory = directory(2);
+        let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let observed = directory.resolve_route(&pid).expect("active route");
+
+        let mut stale_producer = observed.clone();
+        stale_producer.producer = crate::inbox::Inbox::new().producer();
+        assert_eq!(
+            classify_re_resolution(&observed, Ok(stale_producer)),
+            crate::PidRouteRelation::StaleProducer
+        );
+
+        let (other_pid, other_generation, _) =
+            publish_routed(&directory, 1, PublicationPhase::Active);
+        let mut stale_generation = observed.clone();
+        stale_generation.key.directory_generation = other_generation;
+        assert_ne!(other_pid, pid);
+        assert_eq!(
+            classify_re_resolution(&observed, Ok(stale_generation)),
+            crate::PidRouteRelation::StaleGeneration
+        );
+
+        let old = observed.clone();
+        let generation = old.key().directory_generation();
+        let producer = Arc::clone(old.producer());
+        directory
+            .prepare_route_home_update(&pid, generation, &producer)
+            .expect("epoch update")
+            .publish(1);
+        let future = directory.resolve_route(&pid).expect("new epoch");
+        assert_eq!(
+            classify_re_resolution(&future, Ok(old.clone())),
+            crate::PidRouteRelation::FutureEpoch
+        );
+
+        let mut corrupt = old.clone();
+        corrupt.state = ResolvedPidRouteState::Active { home: 9 };
+        assert_eq!(
+            classify_re_resolution(&old, Ok(corrupt)),
+            crate::PidRouteRelation::CorruptTransition
+        );
+
+        let mut moving = old.clone();
+        moving.state = ResolvedPidRouteState::Moving {
+            source: 0,
+            destination: 1,
+        };
+        assert_eq!(
+            classify_re_resolution(&old, Ok(moving)),
+            crate::PidRouteRelation::UnexpectedMoving
+        );
+
+        assert_eq!(
+            classify_re_resolution(&old, Err(PidMigrationError::NotLive)),
+            crate::PidRouteRelation::NotLive
+        );
+        assert_eq!(
+            classify_re_resolution(&old, Err(PidMigrationError::CorruptState)),
+            crate::PidRouteRelation::CorruptTransition
+        );
+    }
+
+    #[test]
+    fn route_re_resolution_rejects_beam_equal_nonlocal_pid_provenance() {
+        let directory = directory(1);
+        let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let observed = directory.resolve_route(&pid).expect("active route");
+
+        let foreign_domain = VmIdentityDomain::new();
+        let foreign = foreign_domain
+            .mint_pid(pid.id(), pid.serial())
+            .expect("visible-equal foreign PID");
+        assert_eq!(foreign, pid, "BEAM values intentionally compare equal");
+        assert!(
+            foreign.exact_local_identity_key() != pid.exact_local_identity_key(),
+            "independent VM domains retain distinct exact identity keys"
+        );
+        let mut foreign_route = observed.clone();
+        foreign_route.key.pid = foreign;
+        assert_eq!(
+            directory.re_resolve_route(&foreign_route),
+            crate::PidRouteRelation::CorruptTransition
+        );
+        assert_eq!(
+            classify_re_resolution(&observed, Ok(foreign_route.clone())),
+            crate::PidRouteRelation::CorruptTransition
+        );
+        assert_eq!(
+            crate::RoutedPidSignal::new(
+                foreign_route,
+                dreamvm_resources::cross_sched::CrossSchedSignal::Wake {
+                    target: pid.clone(),
+                },
+            )
+            .unwrap_err(),
+            crate::RoutedPidSignalError::TargetMismatch
+        );
+
+        let external = Pid::external(pid.to_erly());
+        assert_eq!(external, pid, "the external projection is BEAM-equal");
+        assert!(external.exact_local_identity_key().is_none());
+        let mut external_route = observed.clone();
+        external_route.key.pid = external;
+        assert_eq!(
+            directory.re_resolve_route(&external_route),
+            crate::PidRouteRelation::CorruptTransition
+        );
+        assert_eq!(
+            classify_re_resolution(&observed, Ok(external_route.clone())),
+            crate::PidRouteRelation::CorruptTransition
+        );
+        assert_eq!(
+            classify_re_resolution(&external_route, Ok(observed.clone())),
+            crate::PidRouteRelation::CorruptTransition
+        );
+        assert_eq!(
+            crate::RoutedPidSignal::new(
+                external_route,
+                dreamvm_resources::cross_sched::CrossSchedSignal::Wake { target: pid },
+            )
+            .unwrap_err(),
+            crate::RoutedPidSignalError::TargetMismatch
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+        #[test]
+        fn later_active_epochs_are_superseded_and_reverse_observations_are_future(
+            updates in 1_u8..=12,
+            homes in proptest::collection::vec(proptest::arbitrary::any::<u16>(), 12),
+        ) {
+            let directory = directory(1);
+            let (pid, generation, producer) =
+                publish_routed(&directory, 0, PublicationPhase::Active);
+            let old = directory.resolve_route(&pid).unwrap();
+            for home in homes.into_iter().take(usize::from(updates)) {
+                directory
+                    .prepare_route_home_update(&pid, generation, &producer)
+                    .unwrap()
+                    .publish(usize::from(home));
+            }
+            let current = directory.resolve_route(&pid).unwrap();
+            prop_assert_eq!(
+                classify_re_resolution(&old, Ok(current.clone())),
+                crate::PidRouteRelation::Superseded {
+                    current: current.clone()
+                }
+            );
+            prop_assert_eq!(
+                classify_re_resolution(&current, Ok(old)),
+                crate::PidRouteRelation::FutureEpoch
+            );
+        }
+
+        #[test]
+        fn same_epoch_phase_relation_is_closed(
+            observed_active in proptest::arbitrary::any::<bool>(),
+            current_active in proptest::arbitrary::any::<bool>(),
+            observed_home in proptest::arbitrary::any::<u16>(),
+            current_home in proptest::arbitrary::any::<u16>(),
+        ) {
+            let directory = directory(1);
+            let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
+            let base = directory.resolve_route(&pid).unwrap();
+            let mut observed = base.clone();
+            observed.state = if observed_active {
+                ResolvedPidRouteState::Active {
+                    home: usize::from(observed_home),
+                }
+            } else {
+                ResolvedPidRouteState::PendingSpawn {
+                    home: usize::from(observed_home),
+                }
+            };
+            let mut current = base;
+            current.state = if current_active {
+                ResolvedPidRouteState::Active {
+                    home: usize::from(current_home),
+                }
+            } else {
+                ResolvedPidRouteState::PendingSpawn {
+                    home: usize::from(current_home),
+                }
+            };
+
+            let expected = if observed.state == current.state {
+                crate::PidRouteRelation::Current
+            } else if !observed_active && current_active && observed_home == current_home {
+                crate::PidRouteRelation::Superseded {
+                    current: current.clone()
+                }
+            } else {
+                crate::PidRouteRelation::CorruptTransition
+            };
+            prop_assert_eq!(classify_re_resolution(&observed, Ok(current)), expected);
+        }
     }
 
     #[test]

@@ -152,6 +152,7 @@ mod pending;
 mod pending_work_limits;
 mod pid_directory;
 mod pid_gen;
+mod pid_route;
 mod process;
 pub mod process_bif;
 mod process_limit;
@@ -192,6 +193,8 @@ pub use pid_directory::{
     ResolvedPidRouteState,
 };
 pub use pid_gen::{PidAllocationError, PidGenerator};
+#[doc(hidden)]
+pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MailboxAwaitResolution, MailboxAwaitState,
