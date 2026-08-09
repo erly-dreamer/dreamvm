@@ -64,14 +64,21 @@ not lost sharing across GC, not ETS or `setelement/3` traffic, and not the
 resumable higher-order BIF path -- each measured, so none of them get
 re-investigated.
 
-What is still open is which caller of `deep_copy_word` runs in the loop.
-`perf` cannot unwind out of it (the release profile carries no frame
-pointers) and no BIF traffic shows up at the Erlang level, so pinning it
-needs a rebuild with `dreamvm-term/test-observability` -- whose
-`record_copied_word` counters already exist for exactly this -- or with
-`-C force-frame-pointer=yes`. This is GC and term-storage territory, so it
-belongs with the runtime-architecture work rather than being patched around
-in the copy path.
+The caller is `maps:put/3`, found with `perf --call-graph lbr` (LBR unwinds
+where frame-pointer and DWARF unwinding both failed). DREAM keeps HAMT
+interiors off-heap, so a put into a map past the 32-entry flat-map boundary
+detaches -- deep-copies -- the key and the value on every insert, and
+`copy_tree_word` carries no forwarding or visited map, so each copy unfolds a
+shared graph into a tree. `hamt_put_sharing.erl` beside the reproducer is the
+twelve-line form: 200 puts of a shared DAG, 0 ms on C BEAM, out of memory on
+DREAM. `inline` is the trigger because `cerl_inline` is the one compiler pass
+that keeps Core Erlang subtrees -- heavily shared -- as map values.
+
+The fix is not in the map BIF, which is doing what the representation asks:
+it is in the detach copy. Losing sharing on a message SEND is correct and
+matches OTP's `copy_struct`; it is wrong here only because the copy is an
+internal storage move. That is term storage, so it is held against the
+runtime architecture program.
 
 Unblocked meanwhile, without a DREAM-side deviation: the Gleam stages set
 `ERL_COMPILER_OPTIONS=[no_inline]` on BOTH engines. `no_inline` is OTP's own

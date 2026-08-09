@@ -180,3 +180,57 @@ fn no_inline_lets_dream_compile_the_same_module() {
          export` error that says nothing about why."
     );
 }
+
+/// The same defect without a compiler in sight: `maps:put/3` of a value with
+/// internal sharing, into a map past the 32-entry flat-map boundary.
+///
+/// Two hundred puts of a 20-deep shared DAG. C BEAM does it in 0 ms because it
+/// stores a pointer. DREAM detaches -- deep-copies -- the value on every put,
+/// and the copy unfolds the DAG into a tree, so it runs out of memory. The
+/// flat-map half of the same fixture stays under 32 keys and passes on both
+/// engines, which is what localises this to the HAMT path rather than to
+/// `maps:put` generally.
+///
+/// Ignored for the same reason as the compile gate: it is a known failure and
+/// it deliberately allocates without bound.
+#[test]
+#[ignore = "known parity gap: the off-heap detach copy does not preserve sharing"]
+fn dream_puts_a_shared_value_into_a_large_map() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let source = fixture_dir().join("hamt_put_sharing.erl");
+    assert!(source.is_file(), "missing fixture {}", source.display());
+    let scratch = support::tempdir("hamt-put-sharing");
+
+    let compiled = Command::new(otp_root.join("bin").join("erlc"))
+        .arg("-o")
+        .arg(&scratch)
+        .arg(&source)
+        .status()
+        .expect("run erlc");
+    assert!(compiled.success(), "the fixture must compile on C BEAM");
+
+    let script = "mapput:main().";
+    let shell = format!(
+        "ulimit -v {ADDRESS_SPACE_LIMIT_KB}; exec {} erl +S 1 -noshell -pa {} -eval '{script}'",
+        dream_bin().display(),
+        scratch.display()
+    );
+    let started = Instant::now();
+    let status = Command::new("bash")
+        .args(["-c", &shell])
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run the shared-value map fixture");
+    assert!(
+        status.success(),
+        "DREAM must put a shared value into a large map without exhausting memory \
+         (took {:?}). C BEAM does 200 such puts in 0 ms. See \
+         crates/dreamvm-cli/tests/fixtures/inline-copy-blowup/README.md.",
+        started.elapsed()
+    );
+}

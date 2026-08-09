@@ -45,27 +45,59 @@ Measured, so that none of these get re-investigated:
   globally with `set_on_spawn` records no calls at all before DREAM runs out
   of memory. For scale, C BEAM's *entire* compile of this module makes 368
   `ets:insert/2`, 137 `ets:update_counter/3` and 108 `erlang:setelement/3`
-  calls.
+  calls. (`maps` was not in that trace set, which is why it took a call graph
+  to find.)
 - **Not the resumable higher-order BIF path.** `lists:foldl/3` and
   `lists:map/2` over 2 000 elements carrying a shared-DAG accumulator run in
   ~1 ms on DREAM.
 
 ## Where it is
 
-`perf` puts 53-57% of cycles in `dreamvm_term::tagged::deep_copy_word`, plus
-9% in `boxed_alloc` and 7% in `copy_child_word` -- about three quarters of
-the profile in the term deep-copy family, while RSS climbs without bound.
+`maps:put/3` into a map large enough to be a HAMT, when the value is a term
+with internal sharing.
 
-`copy_tree_word`, which `deep_copy_word` delegates to, carries no forwarding
-or visited map, so a term graph with sharing is unfolded into a tree. That is
-correct for a message send (OTP's `copy_struct` does the same) and wrong for
-anything that is supposed to preserve sharing.
+`hamt_put_sharing.erl` beside this file is the whole thing without a compiler
+in sight:
 
-The caller is still open. `perf` cannot unwind out of the copy loop because
-the release profile has no frame pointers, and the Erlang-level trace shows
-no BIF traffic to attribute it to. Pinning it needs a rebuild with either
-`dreamvm-term/test-observability` (whose `record_copied_word` counters
-already exist for this) or `-C force-frame-pointer=yes`.
+```erlang
+mk(0) -> [];
+mk(N) -> X = mk(N-1), {X, X}.        % 20 cells as a DAG, 2^20 as a tree
+
+lists:foldl(fun(I, M) -> maps:put(I rem 8, Big, M) end, #{}, lists:seq(1,200)).
+lists:foldl(fun(I, M) -> maps:put(I,      Big, M) end, #{}, lists:seq(1,200)).
+```
+
+| | C BEAM | DREAM |
+|---|---|---|
+| 200 puts, `<= 32` keys (flat map) | 0 ms | 0 ms |
+| 200 puts, `> 32` keys (HAMT map)  | 0 ms | out of memory |
+
+`perf --call-graph lbr` on the failing compile resolves the chain exactly,
+and it is not GC:
+
+```
+op_call_ext -> dispatch_bif -> maps_put_shim -> map_put_persistent
+  |-- 38.9%  Term::map_from_preserved_pairs -> imbl HashMap::from_iter
+  |            -> Term::copy_into -> deep_copy_word
+  `-- 18.9%  OffHeapTerm::detach -> deep_copy_word
+```
+
+DREAM keeps HAMT interiors off-heap, so `maps:put` on a HAMT detaches the key
+and the value -- a deep copy -- on every insert, and promotion across the
+32-entry flat-map boundary copies every surviving entry as well. `copy_tree_word`,
+which the detach ends in, carries no forwarding or visited map, so each of
+those copies unfolds a shared graph into a tree. A value that is a compact DAG
+therefore costs its *tree* size, once per put. OTP stores a pointer and copies
+nothing.
+
+That is why `inline` is the trigger: `cerl_inline` is the one compiler pass
+that keeps Core Erlang subtrees -- which are heavily shared -- as map values.
+
+The fix is not in the map BIF. `maps:put` is doing what the representation
+tells it to; the sharing loss is in the detach copy, which is term storage and
+belongs with the runtime architecture program. Note that losing sharing on a
+*message send* is correct and matches OTP's `copy_struct` -- it is only wrong
+where the copy is an internal storage move, as it is here.
 
 ## A second, smaller finding
 
