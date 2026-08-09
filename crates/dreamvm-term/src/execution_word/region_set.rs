@@ -44,6 +44,16 @@ use super::{
     ObjectStorageWord, RegionOwnerGeneration, TermScopeEpoch,
 };
 
+mod storage_kernel;
+
+pub use storage_kernel::{
+    RegionSetAllocationLayout, RegionSetAuthorityCandidate, RegionSetAuthorityCandidateReport,
+    RegionSetKernelDisposition, RegionSetKernelEvidence, RegionSetLayoutSection,
+    RegionSetObservedStartShape, RegionSetStartIndexObservation, RegionSetStorageCandidate,
+    RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
+    RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
+};
+
 /// Non-authoritative identity of one RegionSet root-scan admission.
 ///
 /// The value carries only a weak term-domain stamp plus the exact owner

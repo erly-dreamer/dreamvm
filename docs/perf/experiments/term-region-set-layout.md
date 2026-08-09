@@ -1,7 +1,8 @@
 # Term RegionSet contract and layout proof
 
-Status: selected C1 contract, compact backing, root identity, and private
-term-only Slice 4 attachment proof implemented, no process storage change
+Status: selected C1 contract and private Slice 4 proof implemented, compact
+storage tournament narrowed to B4 and B5 without production selection, no
+process storage change
 
 ## Outcome
 
@@ -82,12 +83,17 @@ totals.
 
 The 32-byte `ProcessHeap` and 744-byte inline process target therefore still
 requires one thin eight-byte handle whose placement requests at most 40 empty
-bytes. No measured composition passes the numeric and semantic bounds
-together. Physical selection now waits on nonescaping owner-bound exact-domain
-qualification and compact fallible backing ownership. The tournament keeps
-scope lifetime and backing allocation organization open. Slice 4 proves
-semantics and accounting; it does not select owner placement, direct-index
-encoding, or page geometry.
+bytes. The follow-on
+[compact storage-kernel tournament](term-region-set-storage-kernel.md) retains
+the current full exact-domain marker through its higher-ranked owner callback.
+It narrows backing to B4, a 32-byte core plus separate unified backing control,
+and B5, a 32-byte header coallocated with all sections as the leading
+hypothesis. Both request 40 empty bytes including the handle, but both require
+a custom audited allocation kernel that no current ADR authorizes. B5 is not
+selected. Slice 4 proves
+semantics and accounting; the safe tournament proves checked layouts and a
+failure-conserving relocation oracle, but neither selects owner placement,
+direct-index encoding, page geometry, or a production constructor.
 
 The owner report is a structural ledger of requested live owner backing. An
 empty owner reports zero direct or cold backing bytes and zero live backing
@@ -161,8 +167,9 @@ zero empty backing bytes for 10,000 owners. At 100,000 owners it records
 totals are evidence about the present prototype, not a placement selection.
 
 The expanded placement tournament rejects every safe composition, including a
-fixed-backing shape that passes the numeric envelope. Physical selection
-remains stopped until one scalable candidate proves all of these:
+fixed-backing shape that passes the numeric envelope. The joined tournament
+retains B4 and B5 but writes no unsafe code. Physical selection remains stopped
+until one scalable candidate proves all of these:
 
 - zero empty direct and cold backing allocations;
 - at most one owner-placement allocation;

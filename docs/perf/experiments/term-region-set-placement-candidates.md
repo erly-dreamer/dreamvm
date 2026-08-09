@@ -1,14 +1,25 @@
 # Term RegionSet owner placement candidates
 
-Status: four inactive safe compositions measured and rejected, physical
-selection blocked on exact-domain qualification and compact fallible backing
-ownership
+Status: safe compositions rejected, joined storage-kernel tournament complete,
+A1+B5 retained as the leading hypothesis and A1+B4 as its control, no physical
+selection
 
 ## Outcome
 
-No physical `RegionSetOwner` placement is selected. The tournament found an
-exact 40-byte core envelope, but no current safe composition meets the layout,
-fallibility, address-stability, growth, and authority laws together.
+No physical `RegionSetOwner` placement is selected. The first tournament found
+an exact 40-byte compact-marker envelope, but no safe composition met the
+layout, fallibility, address-stability, growth, and authority laws together.
+The follow-on
+[compact storage-kernel tournament](term-region-set-storage-kernel.md) now
+closes the joined authority and backing search. It keeps the existing 24-byte
+exact-domain marker and narrows backing to a 32-byte full-marker core plus one
+separate unified backing as the B4 control, or a 32-byte full-marker header
+coallocated with all backing sections as the B5 leading hypothesis.
+
+Both retained organizations need a new audited allocation kernel. The packet
+therefore stops before unsafe code and production selection. It adds checked
+layout, exact-start, relocation-order, failure-conservation, and benchmark
+observations only.
 
 The closest numeric composition is:
 
@@ -193,67 +204,60 @@ Using either dependency would outsource an unsafe allocation kernel without
 meeting typed failure, direct relocation, or backing-shape requirements. The
 candidate is rejected before dependency policy or throughput can decide it.
 
-## Exact next design dependency
+## Joined tournament result and next dependency
 
-Physical selection waits on one focused compact-storage-kernel tournament that
-proves two joined properties without preselecting their mechanisms:
+Authority now retains the full 24-byte marker through the existing
+higher-ranked owner callback. A lifetime-branded RAII scope remains its
+ergonomic control. Compact generation-plus-epoch markers are rejected because
+they cannot durably reject a foreign term domain in safe Rust. Exact domain
+identity does not come from coincident clocks or construction convention.
 
-1. Authority qualification must be nonescaping and owner-bound to the exact
-   resident or run authority and term domain. It retains that proof while the
-   owner is borrowed, rejects a foreign VM or term domain, and mints no
-   authority from merely coincident generation and epoch values. The domain
-   cannot move to a global registry, scheduler side table, raw pointer, or
-   uncounted process field. At minimum, compare an HRTB callback scope with a
-   lifetime-branded RAII scope. Neither mechanism is selected by this packet.
-2. Compact fallible backing ownership must preserve independent logical young
-   and old semantics, lazy cold storage, exact per-slot generations, complete
-   payload and manifest ownership, bounded constant-time projection, checked
-   allocation and density bounds, and typed prepublication failure
-   conservation. Direct addresses remain stable outside an explicit stopped
-   relocation transaction. If relocation occurs, the old range stays valid
-   through exact root and interior rewriting, then the new owner becomes
-   visible and the old range retires. At minimum, compare three independent
-   one-word owners with a unified or coallocated thin owner. Neither dynamic
-   organization has yet been measured or rejected; the four safe compositions
-   do not instantiate them.
+Backing now retains two purpose-built organizations. B4 places the full marker
+and one pointer in a 32-byte boxed core, followed by a separate unified backing
+allocation. B5 starts one coallocation with the same 32-byte marker and header,
+then stores the descriptor and all backing sections. Both request one 32-byte
+empty owner and zero empty backing. For the focused eight-young, four-old,
+two-cold geometry, both request 240 out-of-line bytes. B4 uses two live
+allocations and direct depth two; B5 uses one allocation and direct depth one.
+Their byte equality keeps B4 a real falsification control rather than an
+artificially weaker shape.
 
-The rejected unified standard `Vec` does not reject a purpose-built unified or
-coallocated thin owner. That candidate still must prove that logical young and
-old operations, lazy cold growth, direct relocation, projection depth,
-allocation count, and density remain independent enough for the selected
-contract.
+The safe paired-index observation reports a fourfold byte reduction for the
+two-bit index but about 2.60 times slower sequential lookup across 16,384 words
+in the short development-host run. That negative result keeps dense versus
+packed metadata open for representative point-projection and collection
+measurements.
 
-The direct metadata tournament should compare the current byte per word with a
-dense two-bit state. With a provisional counted 16-byte header, one, eight,
-and 64 direct words plus two-bit metadata request 32, 88, and 544 bytes after
-eight-byte layout rounding. Those are planning arithmetic, not a selected
-header, capacity policy, or implementation.
+Physical selection now waits on the coordinated ADR 0041 amendment described
+below, then an audited raw allocation prototype that tests B4 and B5 through
+the same mandatory Miri,
+property, injected-failure, allocator, density, relocation, projection, and
+workload matrix. B5 is the leading hypothesis, not the selected kernel. The
+linked storage-kernel packet owns the exact table and admission gates.
 
-Repository placement also remains open. DREAM-local incubation has the only
-proven current consumer, while an erly-level primitive is appropriate if the
-selected API is representation-neutral or another erly consumer needs the same
-ownership and failure contract. Erly has no existing compact fallible owner to
-reuse, and this packet does not preselect extraction in either direction.
+DREAM-local incubation remains appropriate because DREAM is the only current
+consumer and the representation is tied to `ExecutionWord`, RegionSet clocks,
+and Fragment slots. Extraction to erly becomes appropriate only if a
+representation-neutral owner API or another real erly consumer emerges.
 
 ## Unsafe ruling required before implementation
 
-A custom compact dynamically sized owner may require allocation-layout and
-pointer-provenance operations that safe Rust does not currently expose. Before
-writing such a kernel, amend the relevant ADRs to answer this exact question:
+A custom compact dynamically sized owner requires allocation-layout and
+pointer-provenance operations that safe Rust does not currently expose. The
+joined tournament rules that an ADR 0009 representation split is not valid for
+this kernel. Every available safe physical fallback fails a mandatory byte,
+allocation, depth, or address-stability property. Calling that fallback the
+same behavior would compare different process layouts and invalidate a common
+production density and projection evidence set.
 
-- Is the compact RegionSet backing a canonical foundation representation, like
-  ADR 0013's narrow term kernel, with one audited unsafe module and no
-  structurally noncompliant safe fallback?
-- Or is it a swappable performance algorithm governed by ADR 0009, requiring a
-  default safe implementation with identical public behavior and a measured
-  improvement of at least 20 percent?
-
-The current ADRs do not automatically bless a new canonical allocation
-kernel. The measured boxed-`Vec` fallback would retain the public API but fail
-the production byte, allocation, and depth bounds. A policy proposal must
-either provide another physically compliant safe reference or justify a
-canonical representation under the applicable ADR rather than pretending that
-fallback is equivalent.
+The retained proposal direction is one canonical foundation representation,
+but no current ADR authorizes it. ADR 0009's narrow canonical-kernel exception
+names ADR 0013's tagged word only. The next coordinated ADR 0041 amendment must
+explicitly extend that exception to RegionSet storage and reconcile ADR 0013's
+canonical word with ADR 0041's separate ownership boundary before either
+retained backing candidate is implemented. ADR 0009 continues to govern
+swappable unsafe algorithms operating over any later accepted representation;
+it does not authorize a structurally different safe RegionSet fallback.
 
 Any later unsafe proposal must include:
 

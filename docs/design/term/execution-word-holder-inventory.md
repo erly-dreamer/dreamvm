@@ -324,6 +324,14 @@ spills, and side exits can carry any family.
    [layout evidence](../../perf/experiments/term-resident-mailbox-layout.md)
    selects a direct 16-byte resident value and a common entry bounded at 32
    bytes, with zero indirections and placement allocations for either arm.
+   Its separate
+   [storage-kernel evidence](../../perf/experiments/term-region-set-storage-kernel.md)
+   retains the full exact-domain higher-ranked authority with B4 as a separate
+   unified-backing control and B5 as the coallocated leading hypothesis. It
+   selects no production kernel and leaves raw provenance and lifecycle behind
+   a coordinated ADR 0041 amendment that explicitly extends ADR 0009's narrow
+   ADR 0013 canonical-kernel exception, followed by the mandatory admission
+   matrix.
    Slice 5c supplies the complete major or explicit full trace, typed quiescence,
    receiver-exit cleanup, retirement and reuse, and density evidence. Only
    then does it open public and inbox zero-copy attachment. V1a completes only

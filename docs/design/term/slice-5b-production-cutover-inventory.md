@@ -32,12 +32,21 @@ tournament is now closed:
   no more than 40 requested empty out-of-line bytes, zero empty direct or cold
   backing, no more than one placement allocation, direct and cold access depths
   no greater than two and three, and zero direct-path `Arc` operations. It also
-  requires nonescaping owner-bound exact-domain qualification, compact fallible
-  backing growth, stable direct addresses outside stopped rewrite transactions,
-  and scalable arbitrary-object storage. Scope lifetime and the number and
-  arrangement of internal backing handles remain tournament choices. Any
-  custom unsafe kernel needs a fresh ADR 0009 and ADR 0013 ruling before
-  implementation.
+  requires compact fallible backing growth, stable direct addresses outside
+  stopped rewrite transactions, and scalable arbitrary-object storage. The
+  follow-on
+  [storage-kernel tournament](../../perf/experiments/term-region-set-storage-kernel.md)
+  retains the current full exact-domain marker and higher-ranked owner scope.
+  It retains B4, a separate 32-byte core and unified backing, as the control,
+  and B5, a 32-byte header coallocated with all sections, as the leading
+  hypothesis. Checked layout and semantic observations do not select either
+  candidate. A representation feature split under ADR 0009 is rejected
+  because no safe physical fallback satisfies the production structure. No
+  current ADR authorizes the raw kernel. The next coordinated ADR 0041
+  amendment must explicitly extend ADR 0009's narrow ADR 0013 canonical-kernel
+  exception and reconcile the canonical word with separate RegionSet
+  ownership. Only afterward may B4 and B5 enter the mandatory Miri, property,
+  failure, allocator, density, relocation, projection, and workload matrix.
 - The resident mailbox layout tournament selects the direct nested closed enum
   for `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. Its
   proof-only attached root is the exact resident nonowning locator rather than

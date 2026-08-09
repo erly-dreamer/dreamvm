@@ -305,16 +305,27 @@ The expanded physical-placement tournament selects nothing. Boxing the
 components exceeds placement allocations and path depth. A safe 40-byte core
 with a 16-byte generation-and-epoch marker layout and three fixed backing boxes
 passes every numeric bound, but its fixed capacity cannot represent arbitrary
-BEAM objects. Boxed chains lose bounded depth and O(1) owner lookup. Selection
-therefore waits on nonescaping owner-bound exact-VM and term-domain
-qualification plus compact fallible backing ownership. That ownership must
-preserve independent logical young and old semantics, lazy cold storage,
-bounded projection, and stable addresses outside a stopped relocation
-transaction. HRTB and lifetime-branded RAII scopes remain authority candidates;
-three independent one-word owners and unified or coallocated thin ownership
-remain storage candidates. No third-party thin container currently meets the
-failure and relocation contract. Any new unsafe kernel requires a fresh ADR
-0009 and ADR 0013 ruling before implementation.
+BEAM objects. Boxed chains lose bounded depth and O(1) owner lookup.
+
+The joined
+[compact storage-kernel tournament](../perf/experiments/term-region-set-storage-kernel.md)
+retains the full 24-byte exact-domain marker through the existing higher-ranked
+owner callback. It retains a separate 32-byte core plus unified backing as B4,
+the falsification control, and a 32-byte header coallocated with all sections
+as B5, the leading hypothesis. Safe checked layout, dense-versus-packed
+exact-start equivalence, and stopped-relocation transaction observations are
+implemented. They select no kernel and prove no raw pointer provenance or
+deallocation.
+
+The policy result rejects an ADR 0009 representation fork because no safe
+physical fallback satisfies the production structural bounds. No current ADR
+authorizes a RegionSet allocation kernel. The next coordinated ADR 0041
+amendment must explicitly extend ADR 0009's narrow ADR 0013 canonical-kernel
+exception and reconcile ADR 0013's canonical word with ADR 0041's separate
+ownership boundary. Only afterward may a raw prototype run its Miri, property,
+failure, allocator, density, relocation, projection, and workload matrix. ADR
+0009 remains applicable to swappable algorithms over any accepted canonical
+representation.
 
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
@@ -436,10 +447,10 @@ mutation and collection policy.
 The owner replaces the safe young and old vectors and old `HeapRegions` in C1
 slice 5b. It is never an additive sidecar, `ProcessRareState` field, scheduler
 table, or PID table. Fixed direct process-space authority is hot; attachment
-and descriptor pages are lazy and cold. A lazy move-stable owner before C3 and
-an inline owner after C3 remain private measured placements. Owner generation,
-scope epoch, and per-slot attachment generation are distinct nonzero,
-nonwrapping clocks.
+and descriptor storage is lazy and cold. Before C3, B4 and B5 remain only
+measured out-of-line organizations. A later inline owner after C3 remains a
+private placement question. Owner generation, scope epoch, and per-slot
+attachment generation are distinct nonzero, nonwrapping clocks.
 
 Direct process projection touches only fixed owner-local process-space state.
 It performs zero attachment-page or VM-domain work and no lookup, lock,

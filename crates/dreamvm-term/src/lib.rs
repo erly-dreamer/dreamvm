@@ -74,6 +74,10 @@
 //!   checks. That callback cannot return the owner. Its weak-only scan identity
 //!   retains no VM, term-domain, RegionSet, or backing ownership and grants
 //!   only shallow exact-locus validation, never field projection or mutation.
+//!   The feature also exposes inactive compact storage-kernel reports, checked
+//!   B4 and B5 layouts, and paired dense and packed exact-start observations.
+//!   Those surfaces allocate no raw backing and select no production
+//!   representation.
 //!   The core is not embedded in `ProcessHeap`; that atomic replacement remains
 //!   slice 5b. The seam changes no production term path and grants no
 //!   attachment or production RegionSet authority.
@@ -226,18 +230,22 @@ pub use execution_word::{
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind,
     ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, RegionRootLocus,
-    RegionRootScanIdentity, RegionRootValidationRejection, RegionSetOwner,
+    RegionRootScanIdentity, RegionRootValidationRejection, RegionSetAllocationLayout,
+    RegionSetAuthorityCandidate, RegionSetAuthorityCandidateReport, RegionSetKernelDisposition,
+    RegionSetKernelEvidence, RegionSetLayoutSection, RegionSetObservedStartShape, RegionSetOwner,
     RegionSetPlacementCandidate, RegionSetPlacementCandidateReport,
-    RegionSetPlacementSemanticStatus, RootGroup, RootId, SchedulerTermLease,
-    SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId, StorageCoordinateError,
-    StructuralFragmentSealError, StructuralFragmentSealRejection, StructuralFragmentSealReport,
-    StructuralFragmentSealSuccess, StructuralFragmentSegment, TermDomainClockRejection,
-    TermDomainLifecycleSnapshot, TermDomainOwner, TermGuardAccountingPrecision,
-    TermPublicationGuard, TermPublicationGuardRejection, TermPublicationPhase, TermScopeEpoch,
-    TupleConsFragmentBuilding, TupleConsFragmentManifest, UniqueAttachmentCandidate,
-    UniqueFragmentAdmissionRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
-    UniqueFragmentTransferTicket, ValidatedFragmentStorageProof, WordCount, WordOffset,
-    execution_word_proof,
+    RegionSetPlacementSemanticStatus, RegionSetStartIndexObservation, RegionSetStorageCandidate,
+    RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
+    RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
+    RootGroup, RootId, SchedulerTermLease, SchedulerTermLeaseRejection, SealedUniqueFragment,
+    SegmentId, StorageCoordinateError, StructuralFragmentSealError,
+    StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSealSuccess,
+    StructuralFragmentSegment, TermDomainClockRejection, TermDomainLifecycleSnapshot,
+    TermDomainOwner, TermGuardAccountingPrecision, TermPublicationGuard,
+    TermPublicationGuardRejection, TermPublicationPhase, TermScopeEpoch, TupleConsFragmentBuilding,
+    TupleConsFragmentManifest, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
+    UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
+    ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{

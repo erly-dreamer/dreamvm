@@ -36,8 +36,13 @@ pub use fragment_storage::{
 };
 pub use region_set::{
     AttachedProjection, AttachedUnique, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetOwner, RegionSetPlacementCandidate,
-    RegionSetPlacementCandidateReport, RegionSetPlacementSemanticStatus,
+    RegionRootValidationRejection, RegionSetAllocationLayout, RegionSetAuthorityCandidate,
+    RegionSetAuthorityCandidateReport, RegionSetKernelDisposition, RegionSetKernelEvidence,
+    RegionSetLayoutSection, RegionSetObservedStartShape, RegionSetOwner,
+    RegionSetPlacementCandidate, RegionSetPlacementCandidateReport,
+    RegionSetPlacementSemanticStatus, RegionSetStartIndexObservation, RegionSetStorageCandidate,
+    RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
+    RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
 };
 pub use structural_fragment::{
     CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,
