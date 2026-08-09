@@ -4,8 +4,8 @@
   prove active, suspended, exit-record, statepoint, and exact-generation
   quiescence with move-only leases.
 - **Status**: Retained safe-Rust shadow protocol plus the private inactive ADR
-  0044 P1 loader and OS reclaim proof. No production text sharing, native
-  publication, P2 artifact seal, store, binding, or purge completion.
+  0044 P1 loader, P2 sealed artifact, and OS reclaim proof. No production text
+  sharing, native publication, store, binding, or purge completion.
 - **Decision**: ADR 0044 selects a safe loader for one closed `ObjectModule`
   product, separate by-value text and material maps, and one bounded
   non-evicting VM-local store. The shadow host store, one-VM mutex, and
@@ -577,7 +577,7 @@ map and mapped-byte terminals after a contained dependency unwind. A caught
 panic never counts as proof that `munmap` succeeded, and no same-process
 stale-address query promotes that terminal to proven absence.
 
-The first P2 precursor deletes P1's process-global test counter mutex, serial
+The P2 accounting portion deletes P1's process-global test counter mutex, serial
 test lock, scalar mapping-provenance identifier, provenance atomic, and
 exhaustion error. Each private loader hook now supplies one caller-owned
 physical-owner accounting scope. Temporary object and plan owners, maps, and
@@ -592,27 +592,37 @@ equality.
 
 The scope records physical draft construction before the injectable
 `DraftConstructed` checkpoint. Attempt terminals remain failure or successful
-load, while constructed-draft terminals remain final-owner drop or live draft.
-An injected construction terminal therefore conserves the physical draft and
-its maps without claiming a successful load.
+load, while constructed-draft terminals remain a final-owner drop or one live
+draft or artifact owner. An injected construction terminal therefore
+conserves the physical draft and its maps without claiming a successful load.
 
 ### P2: sealed graph and exact ledger
 
-P2's accounting precursor is implemented before any runtime reachability. It
-is a private observer policy, not the sealed artifact ledger: tests construct
+P2 is implemented before any runtime reachability. Its accounting scope is a
+private observer policy, not the sealed artifact ledger: tests construct
 isolated scopes, while P3 can root one scope per VM when a concrete store and
 runtime route exist. A later host-shared store may replace that observer policy
-without changing the VM-neutral content schema. The remaining P2 seal must
-still convert the unpublished draft into one closed `TextArtifact` and validate
-the exact ledger described below.
+without changing the VM-neutral content schema. The private seal consumes the
+unpublished draft into one closed `TextArtifact` and moves both maps plus the
+final-owner terminal into its outer `Arc`.
 
 The P2 fixture checks all definition, text, material, target-page, requested
-and verified alignment, protection, logical, page-rounded, padding,
-descriptor, source-map, relocation, build-scratch, cache, pipeline, and
-platform-unwind equations. Mutation removes, duplicates, reorders, overflows,
-crosses, or misattributes each inventory family. Every mutation rejects the
-complete artifact without a leaseable partial value, and dropping the draft
-reclaims both maps.
+and verified alignment, protection, logical, minimally page-rounded, padding,
+canonical descriptor and key, boxed inventory, inline owner, source-map,
+relocation, P1 build-scratch, P2 seal-scratch, cache, pipeline, and
+platform-unwind equations. Material and relocation extents classify mapped
+content and are not charged again. The phase peak is
+`max(object + build scratch, seal scratch)` because the two scratch phases do
+not overlap.
+
+`TextArtifactDescriptor` is a non-authoritative declared value. Before the
+outer `Arc<TextArtifact>` is constructed, the private join compares its map
+extents and every coordinate against immutable draft facts and actual tracked
+map lengths, then revalidates material digests and patched relocation bytes.
+Mutation removes, duplicates, reorders, overflows, crosses, or misattributes
+each inventory family. Coordinated spare-page, interior-gap, shifted
+source/material-section, physical-map, and phase-peak mutations also reject.
+Every failure drops both maps without a leaseable partial value.
 
 Local targets must resolve within the artifact's exact text-definition
 inventory. Another artifact's address, a VM-local address, an external or
@@ -622,10 +632,10 @@ pointer extraction, a `'static` executable view, and cloning either map
 separately from `Arc<TextArtifact>`.
 
 `LegacyOwningAbi12` accepts only typed `NotRegisteredForProduct`. A constructed
-registered disposition without independently owned bytes and an RAII guard
-rejects. When a later product selects registration, fault injection must prove
-partial registration rolls back, final deregistration occurs after the last
-code lease, and unmap occurs after deregistration.
+registered disposition is not representable. When a later product selects
+registration, fault injection must prove partial registration rolls back,
+final deregistration occurs after the last code lease, and unmap occurs after
+deregistration.
 
 ### P3: bounded VM-local store
 
@@ -664,7 +674,7 @@ cannot satisfy P1 or P2.
 ### Load-agnostic accounting and later activation evidence
 
 P1 and P2 use safe APIs and need no new unsafe feature. The owner-local
-accounting precursor reports temporary object retirement, layout-plan
+accounting scope reports temporary object retirement, layout-plan
 retirement, build outcomes, relocation writes, and physical map lifecycle.
 The existing draft facts report temporary object and layout-scratch peak
 bytes; text and material content,
@@ -674,10 +684,14 @@ definition, material, and relocation counts; final protection, cache, pipeline,
 and unwind dispositions. Scoped snapshots report build failures, successful
 loads, physical draft constructions, final-owner drops, proven map and
 mapped-byte drop completions, unconfirmed reclaim terminals, and contained
-dependency unwinds. RSS, page-table cost, allocator metadata, and unavailable
-kernel costs remain explicitly unavailable. The measurements are load-agnostic
-and do not require a quiet host. The closed P2 `TextArtifact` schema and its
-exact retained ledger are still absent.
+dependency unwinds. RSS, page-table cost, allocator metadata, reference-count
+headers, shared observer-scope attribution, opaque parser and manifest-container storage,
+encoder and collection spare capacity, and kernel mapping costs remain explicitly unavailable. The
+measurements are load-agnostic and do not require a quiet host. The closed P2 `TextArtifact` adds dense
+section, definition, material, and relocation ordinals, source-section and
+section-relative coordinates, actual patched bytes, separate canonical
+descriptor and key allocations, typed absent source maps, and checked
+aggregate `u64` ledger equations.
 
 The safe loader still cannot inherit ADR 0024's default-on execution
 measurements. Before P4 production activation, a later ADR reruns a named real
@@ -688,10 +702,9 @@ cross-scheduler duplicate work. It also includes safe-versus-native semantic
 and pinned-OTP differentials, the applicable feature matrix, sanitizer or
 equivalent coverage, lifecycle races, and the OS reclaim proof.
 
-The loader requires no Cargo feature. P1 and the accounting precursor claim
-only inactive private implementation and evidence, with no sealed
-`TextArtifact`, production admission, invocation, publication, or default
-change.
+The loader requires no Cargo feature. P1 and P2 claim only inactive private
+implementation and evidence, with no store, production admission, invocation,
+publication, or default change.
 
 ## Production promotion gates
 

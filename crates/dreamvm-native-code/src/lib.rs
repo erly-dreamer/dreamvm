@@ -60,6 +60,9 @@
 //!   remain at actual call sites in the finished object.
 //! - [`ArtifactFunctionSymbol`] derives a deterministic, portable linker name
 //!   from an exact artifact digest and stable local function identity.
+//! - [`TextArtifactDescriptor`] validates the pointer-free declared value and
+//!   exact ledger that a backend joins to its private executable-map owner.
+//!   The VM-local store and generation binding remain later work.
 //! - [`NativeDiagnosticRecord`] persists definition, rejection, semantic
 //!   decision, source-attribution, and compiler evidence without extending the
 //!   runtime manifest or native ABI.
@@ -111,6 +114,7 @@ mod registration;
 mod runtime_observability;
 mod symbol;
 mod target;
+mod text_artifact;
 
 pub use abi::{
     ABI_MAGIC, AbiCompatibilityError, AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion,
@@ -176,4 +180,13 @@ pub use symbol::{
 };
 pub use target::{
     CpuProfile, Endianness, ObjectFormat, SupportedTarget, TargetSpec, UnsupportedTarget,
+};
+pub use text_artifact::{
+    TEXT_ARTIFACT_UNAVAILABLE_COSTS, TextArtifactCacheDisposition, TextArtifactDefinition,
+    TextArtifactDefinitionOrdinal, TextArtifactDescriptor, TextArtifactDescriptorError,
+    TextArtifactDescriptorInput, TextArtifactLedger, TextArtifactMapKind, TextArtifactMapLedger,
+    TextArtifactMapProtection, TextArtifactMaterial, TextArtifactPipelineDisposition,
+    TextArtifactPlatformUnwindDisposition, TextArtifactRelocation, TextArtifactRelocationOrdinal,
+    TextArtifactSection, TextArtifactSectionOrdinal, TextArtifactSourceMapDisposition,
+    TextArtifactUnavailableCost,
 };

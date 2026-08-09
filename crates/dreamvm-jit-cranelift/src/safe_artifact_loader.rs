@@ -1,13 +1,14 @@
 //! Inactive safe loader for one closed static artifact.
 //!
-//! ADR 0044 P1 owns the loader, and the first P2 precursor owns its private
-//! caller-scoped accounting. The loader validates one complete relocatable
-//! object before allocating anonymous maps, copies and relocates only the
-//! admitted local x86_64 subset, seals text RX and material bytes R, and moves
-//! both maps by value into an unpublished draft. Accounting observes physical
-//! owners, distinguishes physical draft construction from successful return,
-//! and is not artifact content identity. No P2 `TextArtifact` seal exists, and
-//! nothing here can publish, invoke, bind, or store the text.
+//! ADR 0044 P1 owns the loader, and P2 consumes its unpublished draft into one
+//! closed `TextArtifact`. The loader validates one complete relocatable object
+//! before allocating anonymous maps, copies and relocates only the admitted
+//! local x86_64 subset, seals text RX and material bytes R, and moves both maps
+//! by value into the opaque artifact. Its backend-neutral descriptor records
+//! only declared canonical facts; a private join compares them with immutable
+//! draft facts and actual maps before the artifact exists. Private accounting
+//! observes physical owners and is not artifact content identity. Nothing here
+//! can publish, invoke, bind, store, or expose the text.
 
 use std::collections::TryReserveError;
 use std::fmt;
@@ -20,7 +21,15 @@ use dreamvm_native_code::{
     ArtifactDefinitionLinkage, ArtifactFunctionSymbol, ArtifactManifest, ArtifactManifestError,
     ArtifactMaterialKind, ArtifactRelocation,
     ArtifactRelocationEncoding as ManifestRelocationEncoding, ArtifactRelocationKind,
-    NativeExecutionProduct, NativeFunctionIdentity, TargetSpec,
+    NativeExecutionProduct, NativeFunctionIdentity, TEXT_ARTIFACT_UNAVAILABLE_COSTS, TargetSpec,
+    TextArtifactCacheDisposition as TargetCacheDisposition, TextArtifactDefinition,
+    TextArtifactDefinitionOrdinal, TextArtifactDescriptor, TextArtifactDescriptorError,
+    TextArtifactDescriptorInput, TextArtifactLedger, TextArtifactMapKind as ArtifactMapKind,
+    TextArtifactMapLedger, TextArtifactMapProtection as FinalMapProtection, TextArtifactMaterial,
+    TextArtifactPipelineDisposition as PipelineDisposition,
+    TextArtifactPlatformUnwindDisposition as PlatformUnwindDisposition, TextArtifactRelocation,
+    TextArtifactRelocationOrdinal, TextArtifactSection, TextArtifactSectionOrdinal,
+    TextArtifactSourceMapDisposition, TextArtifactUnavailableCost as UnavailableLoadCost,
 };
 use memmap2::{Mmap, MmapMut};
 use object::read::elf::{
@@ -31,62 +40,15 @@ use object::{
     RelocationTarget, SectionFlags, SectionIndex, SectionKind, SymbolIndex, SymbolKind,
     SymbolScope,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::compiler::StaticModuleArtifact;
 
 const RELOCATION_FIELD_BYTES: usize = 4;
 const ELF64_TABLE_ALIGNMENT: u64 = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArtifactMapKind {
-    Text,
-    Material,
-}
-
-impl fmt::Display for ArtifactMapKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Text => formatter.write_str("text"),
-            Self::Material => formatter.write_str("material"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FinalMapProtection {
-    ReadExecute,
-    ReadOnly,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetCacheDisposition {
-    CoherentX86_64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PipelineDisposition {
-    ProcessWideSynchronized,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlatformUnwindDisposition {
-    NotRegisteredForProduct,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnavailableLoadCost {
-    ResidentSet,
-    PageTables,
-    AllocatorMetadata,
-    KernelMetadata,
-}
-
-const UNAVAILABLE_LOAD_COSTS: [UnavailableLoadCost; 4] = [
-    UnavailableLoadCost::ResidentSet,
-    UnavailableLoadCost::PageTables,
-    UnavailableLoadCost::AllocatorMetadata,
-    UnavailableLoadCost::KernelMetadata,
-];
+const UNAVAILABLE_LOAD_COSTS: [UnavailableLoadCost; TEXT_ARTIFACT_UNAVAILABLE_COSTS.len()] =
+    TEXT_ARTIFACT_UNAVAILABLE_COSTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SectionAlignmentProblem {
@@ -286,12 +248,12 @@ enum SafeArtifactLoadError {
     SectionExtentConversion { section: usize, name: String },
     #[error("artifact section {section} ({name}) contents do not match its declared extent")]
     SectionContentsExtent { section: usize, name: String },
-    #[error("artifact {map} layout overflows while placing section {section}")]
+    #[error("artifact {map:?} layout overflows while placing section {section}")]
     LayoutOverflow {
         map: ArtifactMapKind,
         section: usize,
     },
-    #[error("artifact {map} page-rounded extent overflows")]
+    #[error("artifact {map:?} page-rounded extent overflows")]
     PageRoundingOverflow { map: ArtifactMapKind },
     #[error("artifact contains named undefined symbol {symbol}")]
     UndefinedSymbol { symbol: String },
@@ -375,13 +337,13 @@ enum SafeArtifactLoadError {
         #[source]
         source: TryReserveError,
     },
-    #[error("artifact loader cannot allocate the {map} map: {source}")]
+    #[error("artifact loader cannot allocate the {map:?} map: {source}")]
     MapAllocation {
         map: ArtifactMapKind,
         #[source]
         source: std::io::Error,
     },
-    #[error("artifact {map} map base is not aligned to target page size {page_size}")]
+    #[error("artifact {map:?} map base is not aligned to target page size {page_size}")]
     ActualMapAlignment {
         map: ArtifactMapKind,
         page_size: usize,
@@ -396,18 +358,24 @@ enum SafeArtifactLoadError {
     CopyBounds { section: usize },
     #[error("artifact relocation write {relocation} is outside the text map")]
     RelocationWriteBounds { relocation: usize },
-    #[error("artifact loader cannot seal the {map} map: {source}")]
+    #[error("artifact loader cannot seal the {map:?} map: {source}")]
     Protection {
         map: ArtifactMapKind,
         #[source]
         source: std::io::Error,
     },
-    #[error("artifact loader dependency unwound while dropping or protecting the {map} map")]
+    #[error("artifact loader dependency unwound while dropping or protecting the {map:?} map")]
     DependencyUnwind { map: ArtifactMapKind },
     #[error("artifact loader cannot synchronize the process instruction pipeline: {failure:?}")]
     PipelineSynchronization {
         failure: PipelineSynchronizationFailure,
     },
+    #[error("artifact draft has an inconsistent declared descriptor: {0}")]
+    Descriptor(#[from] TextArtifactDescriptorError),
+    #[error("artifact descriptor does not join its immutable physical owner: {fact}")]
+    PhysicalJoin { fact: &'static str },
+    #[error("artifact relocation {relocation} bytes changed before the final seal")]
+    SealRelocationBytes { relocation: usize },
     #[error("artifact loader injected a test failure at {stage}")]
     InjectedFailure { stage: LoadStage },
 }
@@ -466,6 +434,7 @@ struct MaterialPlan {
     section_offset: usize,
     size: usize,
     map_offset: usize,
+    sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,6 +557,8 @@ struct SectionAlignmentFact {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DefinitionPlacementFact {
     identity: NativeFunctionIdentity,
+    source_section: usize,
+    section_relative_offset: usize,
     text_offset: usize,
     code_size: usize,
 }
@@ -597,14 +568,20 @@ struct MaterialPlacementFact {
     definition: NativeFunctionIdentity,
     ordinal: u32,
     kind: ArtifactMaterialKind,
+    source_section: usize,
+    section_relative_offset: usize,
     material_offset: usize,
     byte_len: usize,
+    sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RelocationPlacementFact {
     relocation: ArtifactRelocation,
+    source_section: usize,
+    section_relative_offset: usize,
     text_offset: usize,
+    patched_bytes: [u8; RELOCATION_FIELD_BYTES],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -680,12 +657,12 @@ impl ArtifactAccountingSnapshot {
             .is_some_and(|terminals| self.load_attempts == terminals)
     }
 
-    fn draft_terminals_conserve(self, live_drafts: u64) -> bool {
+    fn final_owner_terminals_conserve(self, live_owners: u64) -> bool {
         if self.saturated {
             return false;
         }
         self.final_owner_drops
-            .checked_add(live_drafts)
+            .checked_add(live_owners)
             .is_some_and(|terminals| self.drafts_constructed == terminals)
     }
 
@@ -1028,6 +1005,7 @@ struct UnpublishedArtifactDraft {
     facts: ArtifactLoadFacts,
     text: TrackedMap<Mmap>,
     material: Option<TrackedMap<Mmap>>,
+    final_owner: FinalOwnerTerminal,
 }
 
 impl fmt::Debug for UnpublishedArtifactDraft {
@@ -1040,10 +1018,56 @@ impl fmt::Debug for UnpublishedArtifactDraft {
     }
 }
 
-impl Drop for UnpublishedArtifactDraft {
+struct FinalOwnerTerminal {
+    accounting: ArtifactAccountingScope,
+}
+
+impl Drop for FinalOwnerTerminal {
     fn drop(&mut self) {
-        self.text.accounting.record_final_owner_drop();
+        self.accounting.record_final_owner_drop();
     }
+}
+
+/// Private physical owner of one pointer-free sealed value and its maps.
+///
+/// The type is deliberately absent from the crate's public API, so external
+/// code cannot construct it or ask it for an address or executable view.
+///
+/// ```compile_fail
+/// use dreamvm_jit_cranelift::TextArtifact;
+/// ```
+///
+/// Its owner is move-only. Only an outer `Arc` used inside this private module
+/// may be cloned.
+///
+/// ```compile_fail
+/// use dreamvm_jit_cranelift::TextArtifact;
+/// fn requires_clone<T: Clone>() {}
+/// requires_clone::<TextArtifact>();
+/// ```
+struct TextArtifact {
+    descriptor: TextArtifactDescriptor,
+    text: TrackedMap<Mmap>,
+    material: Option<TrackedMap<Mmap>>,
+    final_owner: FinalOwnerTerminal,
+}
+
+impl fmt::Debug for TextArtifact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TextArtifact")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
+}
+
+struct TextArtifactDescriptorParts {
+    input: TextArtifactDescriptorInput,
+    ledger: TextArtifactLedger,
+    sections: Vec<TextArtifactSection>,
+    definitions: Vec<TextArtifactDefinition>,
+    materials: Vec<TextArtifactMaterial>,
+    relocations: Vec<TextArtifactRelocation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2801,6 +2825,7 @@ fn build_plan(
                 section_offset,
                 size,
                 map_offset,
+                sha256: *material.sha256().as_bytes(),
             });
             plan.coverage.push(CoverageRange {
                 section: section_index,
@@ -3177,6 +3202,8 @@ fn draft_facts(
             .iter()
             .map(|definition| DefinitionPlacementFact {
                 identity: definition.identity,
+                source_section: definition.section.0,
+                section_relative_offset: definition.section_offset,
                 text_offset: definition.map_offset,
                 code_size: definition.size,
             }),
@@ -3192,8 +3219,11 @@ fn draft_facts(
         definition: material.definition,
         ordinal: material.ordinal,
         kind: material.kind,
+        source_section: material.section.0,
+        section_relative_offset: material.section_offset,
         material_offset: material.map_offset,
         byte_len: material.size,
+        sha256: material.sha256,
     }));
 
     let mut relocations = Vec::new();
@@ -3202,10 +3232,26 @@ fn draft_facts(
         plan.patches.len(),
         "retained relocation facts",
     )?;
-    relocations.extend(plan.patches.iter().map(|patch| RelocationPlacementFact {
-        relocation: patch.record,
-        text_offset: patch.map_offset,
-    }));
+    for patch in &plan.patches {
+        let source = plan
+            .definitions
+            .iter()
+            .find(|definition| definition.identity == patch.record.source())
+            .expect("closed relocation source remains in the build plan");
+        let definition_offset = usize::try_from(patch.record.offset())
+            .map_err(|_| SafeArtifactLoadError::RelocationRange)?;
+        let section_relative_offset = source
+            .section_offset
+            .checked_add(definition_offset)
+            .ok_or(SafeArtifactLoadError::RelocationRange)?;
+        relocations.push(RelocationPlacementFact {
+            relocation: patch.record,
+            source_section: source.section.0,
+            section_relative_offset,
+            text_offset: patch.map_offset,
+            patched_bytes: patch.bytes,
+        });
+    }
 
     let relocation_field_bytes = plan
         .patches
@@ -3237,12 +3283,625 @@ fn draft_facts(
     })
 }
 
+fn seal_u64(value: usize, what: &'static str) -> Result<u64, SafeArtifactLoadError> {
+    u64::try_from(value)
+        .map_err(|_| TextArtifactDescriptorError::Overflow(what))
+        .map_err(Into::into)
+}
+
+fn seal_u32(value: usize, what: &'static str) -> Result<u32, SafeArtifactLoadError> {
+    u32::try_from(value)
+        .map_err(|_| TextArtifactDescriptorError::Overflow(what))
+        .map_err(Into::into)
+}
+
+fn seal_add(left: u64, right: u64, what: &'static str) -> Result<u64, SafeArtifactLoadError> {
+    left.checked_add(right)
+        .ok_or(TextArtifactDescriptorError::Overflow(what))
+        .map_err(Into::into)
+}
+
+fn seal_payload_bytes<T>(len: usize, what: &'static str) -> Result<u64, SafeArtifactLoadError> {
+    let bytes = len
+        .checked_mul(size_of::<T>())
+        .ok_or(TextArtifactDescriptorError::Overflow(what))?;
+    seal_u64(bytes, what)
+}
+
+fn sealed_map_ledger(
+    kind: ArtifactMapKind,
+    layout: MapLayout,
+    protection: FinalMapProtection,
+) -> Result<TextArtifactMapLedger, SafeArtifactLoadError> {
+    Ok(TextArtifactMapLedger::new(
+        kind,
+        seal_u64(layout.content_bytes, "map content bytes")?,
+        seal_u64(layout.logical_bytes, "map logical bytes")?,
+        seal_u64(layout.mapped_bytes, "map mapped bytes")?,
+        seal_u64(layout.internal_padding_bytes, "map internal padding")?,
+        seal_u64(layout.tail_padding_bytes, "map tail padding")?,
+        seal_u32(layout.section_count, "map section count")?,
+        protection,
+    ))
+}
+
+fn exact_seal_scratch_peak_bytes(facts: &ArtifactLoadFacts) -> Result<u64, SafeArtifactLoadError> {
+    let fact_inventory_bytes = [
+        seal_payload_bytes::<SectionAlignmentFact>(
+            facts.sections.len(),
+            "temporary section facts",
+        )?,
+        seal_payload_bytes::<DefinitionPlacementFact>(
+            facts.definitions.len(),
+            "temporary definition facts",
+        )?,
+        seal_payload_bytes::<MaterialPlacementFact>(
+            facts.materials.len(),
+            "temporary material facts",
+        )?,
+        seal_payload_bytes::<RelocationPlacementFact>(
+            facts.relocations.len(),
+            "temporary relocation facts",
+        )?,
+    ]
+    .into_iter()
+    .try_fold(0_u64, |total, bytes| {
+        seal_add(total, bytes, "temporary fact inventories")
+    })?;
+    [
+        seal_u64(size_of::<ArtifactManifest>(), "manifest owner bytes")?,
+        seal_u64(size_of::<ArtifactLoadFacts>(), "draft-facts owner bytes")?,
+        seal_u64(
+            size_of::<Vec<TextArtifactSection>>(),
+            "section inventory owner bytes",
+        )?,
+        seal_u64(
+            size_of::<Vec<TextArtifactDefinition>>(),
+            "definition inventory owner bytes",
+        )?,
+        seal_u64(
+            size_of::<Vec<TextArtifactMaterial>>(),
+            "material inventory owner bytes",
+        )?,
+        seal_u64(
+            size_of::<Vec<TextArtifactRelocation>>(),
+            "relocation inventory owner bytes",
+        )?,
+        fact_inventory_bytes,
+    ]
+    .into_iter()
+    .try_fold(0_u64, |total, bytes| {
+        seal_add(total, bytes, "seal scratch peak bytes")
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn draft_descriptor_parts(
+    input: TextArtifactDescriptorInput,
+    facts: &ArtifactLoadFacts,
+    text_map: &TrackedMap<Mmap>,
+) -> Result<TextArtifactDescriptorParts, SafeArtifactLoadError> {
+    let text = sealed_map_ledger(ArtifactMapKind::Text, facts.text, facts.text_protection)?;
+    let material = match facts.material_protection {
+        Some(protection) => Some(sealed_map_ledger(
+            ArtifactMapKind::Material,
+            facts.material,
+            protection,
+        )?),
+        None => None,
+    };
+    let material_logical = material.map_or(0, TextArtifactMapLedger::logical_bytes);
+    let material_mapped = material.map_or(0, TextArtifactMapLedger::mapped_bytes);
+    let material_padding = match material {
+        Some(map) => seal_add(
+            map.internal_padding_bytes(),
+            map.tail_padding_bytes(),
+            "material padding bytes",
+        )?,
+        None => 0,
+    };
+    let logical_bytes = seal_add(
+        text.logical_bytes(),
+        material_logical,
+        "total logical bytes",
+    )?;
+    let mapped_bytes = seal_add(text.mapped_bytes(), material_mapped, "total mapped bytes")?;
+    let text_padding = seal_add(
+        text.internal_padding_bytes(),
+        text.tail_padding_bytes(),
+        "text padding bytes",
+    )?;
+    let padding_bytes = seal_add(text_padding, material_padding, "total padding bytes")?;
+    let temporary_object_bytes = seal_u64(facts.temporary_object_bytes, "temporary object bytes")?;
+    let build_scratch_peak_bytes =
+        seal_u64(facts.layout_scratch_peak_bytes, "build scratch peak bytes")?;
+
+    let mut sections = Vec::new();
+    reserve_exact(
+        &mut sections,
+        facts.sections.len(),
+        "sealed section inventory",
+    )?;
+    for (ordinal, section) in facts.sections.iter().enumerate() {
+        sections.push(TextArtifactSection::new(
+            TextArtifactSectionOrdinal::new(seal_u32(ordinal, "section ordinal")?),
+            seal_u32(section.section, "source section index")?,
+            section.map,
+            seal_u64(section.map_offset, "section map offset")?,
+            seal_u64(section.content_bytes, "section content bytes")?,
+            seal_u64(section.requested, "requested section alignment")?,
+            seal_u64(section.verified, "verified section alignment")?,
+        ));
+    }
+
+    let mut definitions = Vec::new();
+    reserve_exact(
+        &mut definitions,
+        facts.definitions.len(),
+        "sealed definition inventory",
+    )?;
+    for (ordinal, (placement, manifest_definition)) in facts
+        .definitions
+        .iter()
+        .zip(input.manifest().definitions())
+        .enumerate()
+    {
+        definitions.push(TextArtifactDefinition::new(
+            TextArtifactDefinitionOrdinal::new(seal_u32(ordinal, "definition ordinal")?),
+            placement.identity,
+            manifest_definition.entry_ordinal(),
+            seal_u32(placement.source_section, "definition source section")?,
+            seal_u64(
+                placement.section_relative_offset,
+                "definition section-relative offset",
+            )?,
+            seal_u64(placement.text_offset, "definition text offset")?,
+            seal_u64(placement.code_size, "definition code size")?,
+        ));
+    }
+
+    let mut materials = Vec::new();
+    reserve_exact(
+        &mut materials,
+        facts.materials.len(),
+        "sealed material inventory",
+    )?;
+    for placement in &facts.materials {
+        let definition = facts
+            .definitions
+            .iter()
+            .position(|definition| definition.identity == placement.definition)
+            .ok_or(TextArtifactDescriptorError::MaterialInventory)?;
+        materials.push(TextArtifactMaterial::new(
+            TextArtifactDefinitionOrdinal::new(seal_u32(
+                definition,
+                "material definition ordinal",
+            )?),
+            placement.ordinal,
+            placement.kind,
+            seal_u32(placement.source_section, "material source section")?,
+            seal_u64(
+                placement.section_relative_offset,
+                "material section-relative offset",
+            )?,
+            seal_u64(placement.material_offset, "material map offset")?,
+            seal_u64(placement.byte_len, "material byte length")?,
+        ));
+    }
+
+    let mut relocations = Vec::new();
+    reserve_exact(
+        &mut relocations,
+        facts.relocations.len(),
+        "sealed relocation inventory",
+    )?;
+    for (ordinal, placement) in facts.relocations.iter().enumerate() {
+        let source = facts
+            .definitions
+            .iter()
+            .position(|definition| definition.identity == placement.relocation.source())
+            .ok_or(TextArtifactDescriptorError::RelocationInventory)?;
+        let target = facts
+            .definitions
+            .iter()
+            .position(|definition| definition.identity == placement.relocation.target())
+            .ok_or(TextArtifactDescriptorError::RelocationInventory)?;
+        let end = placement
+            .text_offset
+            .checked_add(RELOCATION_FIELD_BYTES)
+            .ok_or(SafeArtifactLoadError::SealRelocationBytes {
+                relocation: ordinal,
+            })?;
+        let actual: [u8; RELOCATION_FIELD_BYTES] = text_map
+            .bytes()
+            .get(placement.text_offset..end)
+            .ok_or(SafeArtifactLoadError::SealRelocationBytes {
+                relocation: ordinal,
+            })?
+            .try_into()
+            .expect("the checked relocation slice has the exact field width");
+        if actual != placement.patched_bytes {
+            return Err(SafeArtifactLoadError::SealRelocationBytes {
+                relocation: ordinal,
+            });
+        }
+        relocations.push(TextArtifactRelocation::new(
+            TextArtifactRelocationOrdinal::new(seal_u32(ordinal, "relocation ordinal")?),
+            placement.relocation,
+            TextArtifactDefinitionOrdinal::new(seal_u32(source, "relocation source ordinal")?),
+            TextArtifactDefinitionOrdinal::new(seal_u32(target, "relocation target ordinal")?),
+            seal_u32(placement.source_section, "relocation source section")?,
+            seal_u64(
+                placement.section_relative_offset,
+                "relocation section-relative offset",
+            )?,
+            seal_u64(placement.text_offset, "relocation text offset")?,
+            actual,
+        ));
+    }
+
+    let canonical_descriptor_bytes =
+        seal_u64(input.canonical_manifest_len(), "canonical descriptor bytes")?;
+    let canonical_key_bytes = seal_u64(input.canonical_key_len(), "canonical key bytes")?;
+    let section_inventory_bytes =
+        seal_payload_bytes::<TextArtifactSection>(sections.len(), "section inventory bytes")?;
+    let definition_inventory_bytes = seal_payload_bytes::<TextArtifactDefinition>(
+        definitions.len(),
+        "definition inventory bytes",
+    )?;
+    let material_inventory_bytes =
+        seal_payload_bytes::<TextArtifactMaterial>(materials.len(), "material inventory bytes")?;
+    let relocation_inventory_bytes = seal_payload_bytes::<TextArtifactRelocation>(
+        relocations.len(),
+        "relocation inventory bytes",
+    )?;
+    let inventory_bytes = [
+        section_inventory_bytes,
+        definition_inventory_bytes,
+        material_inventory_bytes,
+        relocation_inventory_bytes,
+    ]
+    .into_iter()
+    .try_fold(0_u64, |total, bytes| {
+        seal_add(total, bytes, "retained inventory bytes")
+    })?;
+    let schema_owner_bytes = seal_u64(
+        size_of::<TextArtifactDescriptor>(),
+        "descriptor owner bytes",
+    )?;
+    let concrete_owner_bytes = size_of::<TextArtifact>()
+        .checked_sub(size_of::<TextArtifactDescriptor>())
+        .ok_or(TextArtifactDescriptorError::Overflow(
+            "concrete owner bytes",
+        ))?;
+    let concrete_owner_bytes = seal_u64(concrete_owner_bytes, "concrete owner bytes")?;
+    let retained_schema_bytes =
+        seal_add(schema_owner_bytes, inventory_bytes, "retained schema bytes")?;
+    let retained_heap_bytes = [
+        canonical_descriptor_bytes,
+        canonical_key_bytes,
+        retained_schema_bytes,
+        concrete_owner_bytes,
+    ]
+    .into_iter()
+    .try_fold(0_u64, |total, bytes| {
+        seal_add(total, bytes, "retained heap bytes")
+    })?;
+    let retained_requested_bytes = seal_add(
+        mapped_bytes,
+        retained_heap_bytes,
+        "retained requested bytes",
+    )?;
+
+    let seal_scratch_peak_bytes = exact_seal_scratch_peak_bytes(facts)?;
+    let build_phase_peak = seal_add(
+        temporary_object_bytes,
+        build_scratch_peak_bytes,
+        "build phase peak bytes",
+    )?;
+    let transient_peak_bytes = build_phase_peak.max(seal_scratch_peak_bytes);
+    let ledger = TextArtifactLedger::new(
+        seal_u64(facts.target_page_size, "target page size")?,
+        text,
+        material,
+        logical_bytes,
+        mapped_bytes,
+        padding_bytes,
+        canonical_descriptor_bytes,
+        canonical_key_bytes,
+        section_inventory_bytes,
+        definition_inventory_bytes,
+        material_inventory_bytes,
+        relocation_inventory_bytes,
+        schema_owner_bytes,
+        concrete_owner_bytes,
+        retained_schema_bytes,
+        retained_heap_bytes,
+        retained_requested_bytes,
+        TextArtifactSourceMapDisposition::AbsentForProduct,
+        0,
+        seal_u64(facts.material.content_bytes, "material bytes")?,
+        seal_u64(facts.relocation_field_bytes, "relocation field bytes")?,
+        temporary_object_bytes,
+        build_scratch_peak_bytes,
+        seal_scratch_peak_bytes,
+        transient_peak_bytes,
+        facts.cache,
+        facts.pipeline,
+        facts.platform_unwind,
+        0,
+        facts.unavailable_costs,
+    );
+
+    Ok(TextArtifactDescriptorParts {
+        input,
+        ledger,
+        sections,
+        definitions,
+        materials,
+        relocations,
+    })
+}
+
+fn revalidate_sealed_relocation_bytes(
+    text: &TrackedMap<Mmap>,
+    relocations: &[TextArtifactRelocation],
+) -> Result<(), SafeArtifactLoadError> {
+    for (index, relocation) in relocations.iter().copied().enumerate() {
+        let offset = usize::try_from(relocation.text_offset())
+            .map_err(|_| SafeArtifactLoadError::SealRelocationBytes { relocation: index })?;
+        let end = offset
+            .checked_add(RELOCATION_FIELD_BYTES)
+            .ok_or(SafeArtifactLoadError::SealRelocationBytes { relocation: index })?;
+        let actual = text
+            .bytes()
+            .get(offset..end)
+            .ok_or(SafeArtifactLoadError::SealRelocationBytes { relocation: index })?;
+        if actual != relocation.patched_bytes() {
+            return Err(SafeArtifactLoadError::SealRelocationBytes { relocation: index });
+        }
+    }
+    Ok(())
+}
+
+fn physical_join_error(fact: &'static str) -> SafeArtifactLoadError {
+    SafeArtifactLoadError::PhysicalJoin { fact }
+}
+
+fn map_ledger_joins(
+    ledger: TextArtifactMapLedger,
+    facts: MapLayout,
+    map: &TrackedMap<Mmap>,
+    expected_kind: ArtifactMapKind,
+) -> bool {
+    ledger.kind() == expected_kind
+        && usize::try_from(ledger.content_bytes()) == Ok(facts.content_bytes)
+        && usize::try_from(ledger.logical_bytes()) == Ok(facts.logical_bytes)
+        && usize::try_from(ledger.mapped_bytes()) == Ok(facts.mapped_bytes)
+        && usize::try_from(ledger.internal_padding_bytes()) == Ok(facts.internal_padding_bytes)
+        && usize::try_from(ledger.tail_padding_bytes()) == Ok(facts.tail_padding_bytes)
+        && usize::try_from(ledger.section_count()) == Ok(facts.section_count)
+        && map.kind == expected_kind
+        && map.bytes().len() == facts.logical_bytes
+        && map.mapped_bytes == facts.mapped_bytes
+}
+
+fn revalidate_material_bytes(
+    descriptor: &TextArtifactDescriptor,
+    facts: &ArtifactLoadFacts,
+    material_map: Option<&TrackedMap<Mmap>>,
+) -> Result<(), SafeArtifactLoadError> {
+    if descriptor.materials().is_empty() {
+        return if material_map.is_none() {
+            Ok(())
+        } else {
+            Err(physical_join_error("unexpected material map"))
+        };
+    }
+    let map = material_map.ok_or_else(|| physical_join_error("missing material map"))?;
+    for (material, expected) in descriptor.materials().iter().copied().zip(&facts.materials) {
+        let offset = usize::try_from(material.material_offset())
+            .map_err(|_| physical_join_error("material offset"))?;
+        let len = usize::try_from(material.byte_len())
+            .map_err(|_| physical_join_error("material extent"))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| physical_join_error("material extent"))?;
+        let bytes = map
+            .bytes()
+            .get(offset..end)
+            .ok_or_else(|| physical_join_error("material map bytes"))?;
+        let actual: [u8; 32] = Sha256::digest(bytes).into();
+        if actual != expected.sha256 {
+            return Err(physical_join_error("material digest"));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_physical_join(
+    descriptor: &TextArtifactDescriptor,
+    facts: &ArtifactLoadFacts,
+    text: &TrackedMap<Mmap>,
+    material: Option<&TrackedMap<Mmap>>,
+) -> Result<(), SafeArtifactLoadError> {
+    let ledger = descriptor.ledger();
+    if usize::try_from(ledger.target_page_size()) != Ok(facts.target_page_size)
+        || !map_ledger_joins(ledger.text(), facts.text, text, ArtifactMapKind::Text)
+    {
+        return Err(physical_join_error("text layout or physical map"));
+    }
+    let expected_seal_scratch_peak = exact_seal_scratch_peak_bytes(facts)?;
+    if usize::try_from(ledger.temporary_object_bytes()) != Ok(facts.temporary_object_bytes)
+        || usize::try_from(ledger.build_scratch_peak_bytes()) != Ok(facts.layout_scratch_peak_bytes)
+        || ledger.seal_scratch_peak_bytes() != expected_seal_scratch_peak
+        || usize::try_from(ledger.material_bytes()) != Ok(facts.material.content_bytes)
+        || usize::try_from(ledger.relocation_bytes()) != Ok(facts.relocation_field_bytes)
+        || ledger.cache() != facts.cache
+        || ledger.pipeline() != facts.pipeline
+        || ledger.platform_unwind() != facts.platform_unwind
+        || ledger.unavailable_costs() != &facts.unavailable_costs
+        || facts.map_count != 1 + usize::from(material.is_some())
+        || facts.definition_count != descriptor.definitions().len()
+        || facts.material_count != descriptor.materials().len()
+        || facts.relocation_count != descriptor.relocations().len()
+    {
+        return Err(physical_join_error("immutable ledger facts"));
+    }
+    match (ledger.material(), facts.material_protection, material) {
+        (Some(declared), Some(_), Some(actual))
+            if map_ledger_joins(declared, facts.material, actual, ArtifactMapKind::Material) => {}
+        (None, None, None) if facts.material == MapLayout::absent() => {}
+        _ => return Err(physical_join_error("material layout or physical map")),
+    }
+    if descriptor.sections().len() != facts.sections.len()
+        || descriptor
+            .sections()
+            .iter()
+            .zip(&facts.sections)
+            .any(|(declared, actual)| {
+                usize::try_from(declared.source_section()) != Ok(actual.section)
+                    || declared.map() != actual.map
+                    || usize::try_from(declared.map_offset()) != Ok(actual.map_offset)
+                    || usize::try_from(declared.content_bytes()) != Ok(actual.content_bytes)
+                    || usize::try_from(declared.requested_alignment()) != Ok(actual.requested)
+                    || usize::try_from(declared.verified_alignment()) != Ok(actual.verified)
+            })
+    {
+        return Err(physical_join_error("section coordinates"));
+    }
+    if descriptor.definitions().len() != facts.definitions.len()
+        || descriptor
+            .definitions()
+            .iter()
+            .zip(&facts.definitions)
+            .any(|(declared, actual)| {
+                declared.identity() != actual.identity
+                    || usize::try_from(declared.source_section()) != Ok(actual.source_section)
+                    || usize::try_from(declared.section_relative_offset())
+                        != Ok(actual.section_relative_offset)
+                    || usize::try_from(declared.text_offset()) != Ok(actual.text_offset)
+                    || usize::try_from(declared.code_size()) != Ok(actual.code_size)
+            })
+    {
+        return Err(physical_join_error("definition coordinates"));
+    }
+    if descriptor.materials().len() != facts.materials.len()
+        || descriptor
+            .materials()
+            .iter()
+            .zip(&facts.materials)
+            .any(|(declared, actual)| {
+                facts
+                    .definitions
+                    .get(declared.definition().get() as usize)
+                    .is_none_or(|definition| definition.identity != actual.definition)
+                    || declared.ordinal() != actual.ordinal
+                    || declared.kind() != actual.kind
+                    || usize::try_from(declared.source_section()) != Ok(actual.source_section)
+                    || usize::try_from(declared.section_relative_offset())
+                        != Ok(actual.section_relative_offset)
+                    || usize::try_from(declared.material_offset()) != Ok(actual.material_offset)
+                    || usize::try_from(declared.byte_len()) != Ok(actual.byte_len)
+            })
+    {
+        return Err(physical_join_error("material coordinates"));
+    }
+    if descriptor.relocations().len() != facts.relocations.len()
+        || descriptor
+            .relocations()
+            .iter()
+            .zip(&facts.relocations)
+            .any(|(declared, actual)| {
+                declared.relocation() != actual.relocation
+                    || usize::try_from(declared.source_section()) != Ok(actual.source_section)
+                    || usize::try_from(declared.section_relative_offset())
+                        != Ok(actual.section_relative_offset)
+                    || usize::try_from(declared.text_offset()) != Ok(actual.text_offset)
+                    || declared.patched_bytes() != actual.patched_bytes
+            })
+    {
+        return Err(physical_join_error("relocation coordinates or bytes"));
+    }
+    let expected_concrete_owner = size_of::<TextArtifact>()
+        .checked_sub(size_of::<TextArtifactDescriptor>())
+        .ok_or_else(|| physical_join_error("concrete owner extent"))?;
+    if usize::try_from(ledger.concrete_owner_bytes()) != Ok(expected_concrete_owner) {
+        return Err(physical_join_error("concrete owner extent"));
+    }
+    revalidate_sealed_relocation_bytes(text, descriptor.relocations())?;
+    revalidate_material_bytes(descriptor, facts, material)
+}
+
+fn seal_artifact_draft_with_join_mutation(
+    draft: UnpublishedArtifactDraft,
+    mutate: impl FnOnce(&mut TextArtifactDescriptorParts),
+    mutate_join: impl FnOnce(&mut TrackedMap<Mmap>, Option<&mut TrackedMap<Mmap>>),
+) -> Result<Arc<TextArtifact>, SafeArtifactLoadError> {
+    let UnpublishedArtifactDraft {
+        manifest,
+        facts,
+        mut text,
+        mut material,
+        final_owner,
+    } = draft;
+    let input = TextArtifactDescriptorInput::from_manifest(manifest);
+    let mut parts = draft_descriptor_parts(input, &facts, &text)?;
+    mutate(&mut parts);
+    let TextArtifactDescriptorParts {
+        input,
+        ledger,
+        sections,
+        definitions,
+        materials,
+        relocations,
+    } = parts;
+    let descriptor = TextArtifactDescriptor::try_new(
+        input,
+        ledger,
+        sections.into_boxed_slice(),
+        definitions.into_boxed_slice(),
+        materials.into_boxed_slice(),
+        relocations.into_boxed_slice(),
+    )?;
+    let original_text_mapped_bytes = text.mapped_bytes;
+    let original_material_mapped_bytes = material.as_ref().map(|map| map.mapped_bytes);
+    mutate_join(&mut text, material.as_mut());
+    let join = validate_physical_join(&descriptor, &facts, &text, material.as_ref());
+    text.mapped_bytes = original_text_mapped_bytes;
+    if let (Some(map), Some(mapped_bytes)) = (material.as_mut(), original_material_mapped_bytes) {
+        map.mapped_bytes = mapped_bytes;
+    }
+    join?;
+    Ok(Arc::new(TextArtifact {
+        descriptor,
+        text,
+        material,
+        final_owner,
+    }))
+}
+
+fn seal_artifact_draft_with(
+    draft: UnpublishedArtifactDraft,
+    mutate: impl FnOnce(&mut TextArtifactDescriptorParts),
+) -> Result<Arc<TextArtifact>, SafeArtifactLoadError> {
+    seal_artifact_draft_with_join_mutation(draft, mutate, |_, _| {})
+}
+
+fn seal_artifact_draft(
+    draft: UnpublishedArtifactDraft,
+) -> Result<Arc<TextArtifact>, SafeArtifactLoadError> {
+    seal_artifact_draft_with(draft, |_| {})
+}
+
 fn load_static_module_artifact(
     artifact: StaticModuleArtifact,
     accounting: &ArtifactAccountingScope,
-) -> Result<UnpublishedArtifactDraft, SafeArtifactLoadError> {
+) -> Result<Arc<TextArtifact>, SafeArtifactLoadError> {
     let (object, manifest) = artifact.into_parts();
-    load_parts_with_hooks(object, manifest, &ProductionHooks { accounting })
+    let draft = load_parts_with_hooks(object, manifest, &ProductionHooks { accounting })?;
+    seal_artifact_draft(draft)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3357,6 +4016,9 @@ fn load_parts_with_hooks(
         facts,
         text,
         material,
+        final_owner: FinalOwnerTerminal {
+            accounting: accounting.clone(),
+        },
     };
     // Physical draft construction is distinct from successful load return.
     // Record it before the fallible checkpoint so an injected terminal still
@@ -3376,13 +4038,13 @@ pub(super) fn load_test_artifact_roles(
     fixture: &str,
 ) -> Vec<dreamvm_native_code::NativeFunctionRole> {
     let accounting = ArtifactAccountingScope::new();
-    let draft = load_static_module_artifact(artifact, &accounting).unwrap_or_else(|error| {
+    let artifact = load_static_module_artifact(artifact, &accounting).unwrap_or_else(|error| {
         panic!(
             "canonical ObjectModule role fixture {fixture} must pass the private loader: {error:?}"
         )
     });
-    draft
-        .manifest
+    artifact
+        .descriptor
         .definitions()
         .iter()
         .map(|definition| definition.identity().role())
@@ -3666,10 +4328,13 @@ mod tests {
         );
     }
 
-    fn assert_draft_terminal_conservation(delta: ArtifactAccountingSnapshot, live_drafts: u64) {
+    fn assert_final_owner_terminal_conservation(
+        delta: ArtifactAccountingSnapshot,
+        live_owners: u64,
+    ) {
         assert!(
-            delta.draft_terminals_conserve(live_drafts),
-            "every constructed draft has one final-owner drop or one live owner: {delta:?}"
+            delta.final_owner_terminals_conserve(live_owners),
+            "every constructed draft transfers to one final-owner drop or one live owner: {delta:?}"
         );
     }
 
@@ -3696,7 +4361,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_fixture_loads_into_exact_separate_sealed_maps() {
+    fn mixed_fixture_seals_one_exact_closed_artifact() {
         let artifact = mixed_fixture();
         assert_eq!(artifact.object().len(), 6_856);
         let hooks = TestHooks::recording();
@@ -3907,7 +4572,7 @@ mod tests {
         let loaded = hooks.accounting_snapshot();
         let loaded_delta = counter_delta(before, loaded);
         assert_load_terminal_conservation(loaded_delta);
-        assert_draft_terminal_conservation(loaded_delta, 1);
+        assert_final_owner_terminal_conservation(loaded_delta, 1);
         assert_map_terminal_conservation(loaded_delta, 2, 8_192);
         assert_eq!(
             loaded_delta,
@@ -3931,11 +4596,178 @@ mod tests {
                 saturated: false,
             }
         );
-        drop(draft);
+        let expected_manifest = draft.manifest.canonical_bytes();
+        let expected_key = draft.manifest.key().canonical_bytes();
+        let expected_object = draft.manifest.object();
+        let expected_abi = draft.manifest.abi();
+        let artifact = seal_artifact_draft(draft).expect("closed fixture seal");
+        assert_eq!(artifact.descriptor.canonical_manifest(), expected_manifest);
+        assert_eq!(artifact.descriptor.canonical_key(), expected_key);
+        assert_eq!(artifact.descriptor.object(), expected_object);
+        assert_eq!(artifact.descriptor.abi(), expected_abi);
+        assert_eq!(
+            artifact.descriptor.product(),
+            NativeExecutionProduct::LegacyOwningAbi12
+        );
+        let ledger = artifact.descriptor.ledger();
+        assert_eq!(ledger.target_page_size(), 4_096);
+        assert_eq!(ledger.text().content_bytes(), 3_686);
+        assert_eq!(ledger.text().logical_bytes(), 3_688);
+        assert_eq!(ledger.text().mapped_bytes(), 4_096);
+        assert_eq!(ledger.text().internal_padding_bytes(), 2);
+        assert_eq!(ledger.text().tail_padding_bytes(), 408);
+        assert_eq!(ledger.text().section_count(), 5);
+        let material_ledger = ledger.material().expect("mixed material ledger");
+        assert_eq!(material_ledger.content_bytes(), 278);
+        assert_eq!(material_ledger.logical_bytes(), 278);
+        assert_eq!(material_ledger.mapped_bytes(), 4_096);
+        assert_eq!(material_ledger.internal_padding_bytes(), 0);
+        assert_eq!(material_ledger.tail_padding_bytes(), 3_818);
+        assert_eq!(material_ledger.section_count(), 1);
+        assert_eq!(ledger.logical_bytes(), 3_966);
+        assert_eq!(ledger.mapped_bytes(), 8_192);
+        assert_eq!(ledger.padding_bytes(), 4_228);
+        assert_eq!(
+            ledger.canonical_descriptor_bytes(),
+            u64::try_from(expected_manifest.len()).expect("manifest length fits")
+        );
+        assert_eq!(
+            ledger.canonical_key_bytes(),
+            u64::try_from(expected_key.len()).expect("key length fits")
+        );
+        assert_eq!(
+            ledger.section_inventory_bytes(),
+            u64::try_from(std::mem::size_of_val(artifact.descriptor.sections()))
+                .expect("section inventory fits")
+        );
+        assert_eq!(
+            ledger.definition_inventory_bytes(),
+            u64::try_from(std::mem::size_of_val(artifact.descriptor.definitions()))
+                .expect("definition inventory fits")
+        );
+        assert_eq!(
+            ledger.material_inventory_bytes(),
+            u64::try_from(std::mem::size_of_val(artifact.descriptor.materials()))
+                .expect("material inventory fits")
+        );
+        assert_eq!(
+            ledger.relocation_inventory_bytes(),
+            u64::try_from(std::mem::size_of_val(artifact.descriptor.relocations()))
+                .expect("relocation inventory fits")
+        );
+        assert_eq!(
+            ledger.schema_owner_bytes(),
+            u64::try_from(size_of::<TextArtifactDescriptor>()).expect("descriptor size fits")
+        );
+        assert_eq!(
+            ledger.concrete_owner_bytes(),
+            u64::try_from(size_of::<TextArtifact>() - size_of::<TextArtifactDescriptor>())
+                .expect("concrete owner size fits")
+        );
+        let inventory_bytes = ledger.section_inventory_bytes()
+            + ledger.definition_inventory_bytes()
+            + ledger.material_inventory_bytes()
+            + ledger.relocation_inventory_bytes();
+        assert_eq!(
+            ledger.retained_schema_bytes(),
+            ledger.schema_owner_bytes() + inventory_bytes
+        );
+        assert_eq!(
+            ledger.retained_heap_bytes(),
+            ledger.canonical_descriptor_bytes()
+                + ledger.canonical_key_bytes()
+                + ledger.retained_schema_bytes()
+                + ledger.concrete_owner_bytes()
+        );
+        assert_eq!(
+            ledger.retained_requested_bytes(),
+            ledger.mapped_bytes() + ledger.retained_heap_bytes()
+        );
+        assert_eq!(
+            ledger.source_map(),
+            TextArtifactSourceMapDisposition::AbsentForProduct
+        );
+        assert_eq!(ledger.source_map_bytes(), 0);
+        assert_eq!(ledger.material_bytes(), 278);
+        assert_eq!(ledger.relocation_bytes(), 12);
+        assert_eq!(ledger.temporary_object_bytes(), 6_856);
+        assert_eq!(ledger.build_scratch_peak_bytes(), 3_064);
+        assert!(ledger.seal_scratch_peak_bytes() > 0);
+        assert_eq!(
+            ledger.transient_peak_bytes(),
+            (ledger.temporary_object_bytes() + ledger.build_scratch_peak_bytes())
+                .max(ledger.seal_scratch_peak_bytes())
+        );
+        assert_eq!(ledger.cache(), TargetCacheDisposition::CoherentX86_64);
+        assert_eq!(
+            ledger.pipeline(),
+            PipelineDisposition::ProcessWideSynchronized
+        );
+        assert_eq!(
+            ledger.platform_unwind(),
+            PlatformUnwindDisposition::NotRegisteredForProduct
+        );
+        assert_eq!(ledger.platform_unwind_bytes(), 0);
+        assert_eq!(ledger.unavailable_costs(), &UNAVAILABLE_LOAD_COSTS);
+        assert_eq!(artifact.descriptor.sections().len(), 6);
+        assert!(
+            artifact
+                .descriptor
+                .sections()
+                .iter()
+                .enumerate()
+                .all(|(ordinal, section)| {
+                    section.ordinal().get()
+                        == u32::try_from(ordinal).expect("fixture section ordinal fits")
+                        && section.source_section() != 0
+                        && section.requested_alignment() == section.verified_alignment()
+                })
+        );
+        assert_eq!(artifact.descriptor.definitions().len(), 5);
+        assert!(artifact.descriptor.definitions().iter().enumerate().all(
+            |(ordinal, definition)| {
+                definition.ordinal().get()
+                    == u32::try_from(ordinal).expect("fixture definition ordinal fits")
+                    && definition.code_size() != 0
+                    && definition.source_section() != 0
+                    && definition.text_offset() >= definition.section_relative_offset()
+            }
+        ));
+        assert_eq!(artifact.descriptor.materials().len(), 8);
+        assert!(artifact.descriptor.materials().iter().all(|material| {
+            material.source_section() != 0
+                && material.byte_len() != 0
+                && material.material_offset() >= material.section_relative_offset()
+        }));
+        assert_eq!(artifact.descriptor.relocations().len(), 3);
+        for relocation in artifact.descriptor.relocations() {
+            let source = artifact.descriptor.definitions()[usize::try_from(
+                relocation.source_definition().get(),
+            )
+            .expect("source ordinal fits")];
+            let target = artifact.descriptor.definitions()[usize::try_from(
+                relocation.target_definition().get(),
+            )
+            .expect("target ordinal fits")];
+            assert_eq!(source.identity(), relocation.relocation().source());
+            assert_eq!(target.identity(), relocation.relocation().target());
+            assert_eq!(source.source_section(), relocation.source_section());
+            assert_eq!(
+                source.section_relative_offset() + relocation.relocation().offset(),
+                relocation.section_relative_offset()
+            );
+            let offset = usize::try_from(relocation.text_offset()).expect("text offset fits");
+            assert_eq!(
+                &artifact.text.bytes()[offset..offset + RELOCATION_FIELD_BYTES],
+                &relocation.patched_bytes()
+            );
+        }
+        assert_eq!(Arc::strong_count(&artifact), 1);
+        drop(artifact);
         let retired = hooks.accounting_snapshot();
         let retired_delta = counter_delta(before, retired);
         assert_load_terminal_conservation(retired_delta);
-        assert_draft_terminal_conservation(retired_delta, 0);
+        assert_final_owner_terminal_conservation(retired_delta, 0);
         assert_map_terminal_conservation(retired_delta, 0, 0);
         assert_eq!(
             counter_delta(loaded, retired),
@@ -3951,31 +4783,29 @@ mod tests {
     #[test]
     fn material_free_fixture_owns_only_one_rx_map() {
         let accounting = ArtifactAccountingScope::new();
-        let draft = load_static_module_artifact(material_free_fixture(), &accounting)
+        let artifact = load_static_module_artifact(material_free_fixture(), &accounting)
             .expect("material-free fixture loads");
-        assert_eq!(draft.facts.map_count, 1);
-        assert_eq!(draft.facts.material, MapLayout::absent());
-        assert_eq!(draft.facts.material_protection, None);
-        assert!(draft.material.is_none());
-        assert_eq!(draft.facts.text_protection, FinalMapProtection::ReadExecute);
+        assert_eq!(artifact.descriptor.ledger().material(), None);
+        assert_eq!(artifact.descriptor.ledger().material_bytes(), 0);
+        assert!(artifact.descriptor.materials().is_empty());
+        assert!(artifact.material.is_none());
+        assert_eq!(
+            artifact.descriptor.ledger().text().protection(),
+            FinalMapProtection::ReadExecute
+        );
     }
 
     #[test]
-    fn equal_drafts_keep_owner_local_accounting_out_of_vm_neutral_content() {
+    fn equal_artifacts_keep_owner_local_accounting_out_of_vm_neutral_content() {
         assert_send_sync::<ArtifactAccountingScope>();
         assert_send_sync::<TrackedMap<Mmap>>();
         assert_send_sync::<UnpublishedArtifactDraft>();
+        assert_send_sync::<TextArtifact>();
         assert!(std::mem::needs_drop::<UnpublishedArtifactDraft>());
+        assert!(std::mem::needs_drop::<TextArtifact>());
         assert_eq!(
             size_of::<Option<TrackedMap<Mmap>>>(),
             size_of::<TrackedMap<Mmap>>()
-        );
-        assert_eq!(
-            size_of::<UnpublishedArtifactDraft>(),
-            size_of::<ArtifactManifest>()
-                + size_of::<ArtifactLoadFacts>()
-                + size_of::<TrackedMap<Mmap>>()
-                + size_of::<Option<TrackedMap<Mmap>>>()
         );
 
         let first_accounting = ArtifactAccountingScope::new();
@@ -3984,8 +4814,7 @@ mod tests {
             .expect("first exact load");
         let second = load_static_module_artifact(mixed_fixture(), &second_accounting)
             .expect("second exact load");
-        assert_eq!(first.manifest, second.manifest);
-        assert_eq!(first.facts, second.facts);
+        assert_eq!(first.descriptor, second.descriptor);
         assert_ne!(first.text.base(), second.text.base());
         assert_eq!(first_accounting.snapshot(), second_accounting.snapshot());
         let debug = format!("{first:?}");
@@ -3994,15 +4823,14 @@ mod tests {
         assert!(!debug.contains(&format!("0x{:x}", first.text.base())));
 
         let second_loaded = second_accounting.snapshot();
-        let outer = Arc::new(first);
-        let retained = Arc::clone(&outer);
-        assert_eq!(Arc::strong_count(&outer), 2);
-        drop(outer);
+        let retained = Arc::clone(&first);
+        assert_eq!(Arc::strong_count(&first), 2);
+        drop(first);
         assert_eq!(Arc::strong_count(&retained), 1);
         drop(retained);
         let first_retired = first_accounting.snapshot();
         assert_load_terminal_conservation(first_retired);
-        assert_draft_terminal_conservation(first_retired, 0);
+        assert_final_owner_terminal_conservation(first_retired, 0);
         assert_map_terminal_conservation(first_retired, 0, 0);
         assert_eq!(first_retired.final_owner_drops, 1);
         assert_eq!(first_retired.proven_map_drop_completions, 2);
@@ -4010,10 +4838,585 @@ mod tests {
         drop(second);
         let second_retired = second_accounting.snapshot();
         assert_load_terminal_conservation(second_retired);
-        assert_draft_terminal_conservation(second_retired, 0);
+        assert_final_owner_terminal_conservation(second_retired, 0);
         assert_map_terminal_conservation(second_retired, 0, 0);
         assert_eq!(second_retired.final_owner_drops, 1);
         assert_eq!(second_retired.proven_map_drop_completions, 2);
+    }
+
+    #[derive(Default)]
+    struct LedgerOverrides {
+        target_page_size: Option<u64>,
+        text: Option<TextArtifactMapLedger>,
+        logical_bytes: Option<u64>,
+        mapped_bytes: Option<u64>,
+        padding_bytes: Option<u64>,
+        canonical_descriptor_bytes: Option<u64>,
+        canonical_key_bytes: Option<u64>,
+        retained_schema_bytes: Option<u64>,
+        retained_heap_bytes: Option<u64>,
+        retained_requested_bytes: Option<u64>,
+        source_map_bytes: Option<u64>,
+        material_bytes: Option<u64>,
+        relocation_bytes: Option<u64>,
+        temporary_object_bytes: Option<u64>,
+        build_scratch_peak_bytes: Option<u64>,
+        seal_scratch_peak_bytes: Option<u64>,
+        transient_peak_bytes: Option<u64>,
+        platform_unwind_bytes: Option<u64>,
+        unavailable_costs: Option<[UnavailableLoadCost; UNAVAILABLE_LOAD_COSTS.len()]>,
+    }
+
+    fn replace_ledger(parts: &mut TextArtifactDescriptorParts, overrides: LedgerOverrides) {
+        let ledger = &parts.ledger;
+        parts.ledger = TextArtifactLedger::new(
+            overrides
+                .target_page_size
+                .unwrap_or(ledger.target_page_size()),
+            overrides.text.unwrap_or(ledger.text()),
+            ledger.material(),
+            overrides.logical_bytes.unwrap_or(ledger.logical_bytes()),
+            overrides.mapped_bytes.unwrap_or(ledger.mapped_bytes()),
+            overrides.padding_bytes.unwrap_or(ledger.padding_bytes()),
+            overrides
+                .canonical_descriptor_bytes
+                .unwrap_or(ledger.canonical_descriptor_bytes()),
+            overrides
+                .canonical_key_bytes
+                .unwrap_or(ledger.canonical_key_bytes()),
+            ledger.section_inventory_bytes(),
+            ledger.definition_inventory_bytes(),
+            ledger.material_inventory_bytes(),
+            ledger.relocation_inventory_bytes(),
+            ledger.schema_owner_bytes(),
+            ledger.concrete_owner_bytes(),
+            overrides
+                .retained_schema_bytes
+                .unwrap_or(ledger.retained_schema_bytes()),
+            overrides
+                .retained_heap_bytes
+                .unwrap_or(ledger.retained_heap_bytes()),
+            overrides
+                .retained_requested_bytes
+                .unwrap_or(ledger.retained_requested_bytes()),
+            ledger.source_map(),
+            overrides
+                .source_map_bytes
+                .unwrap_or(ledger.source_map_bytes()),
+            overrides.material_bytes.unwrap_or(ledger.material_bytes()),
+            overrides
+                .relocation_bytes
+                .unwrap_or(ledger.relocation_bytes()),
+            overrides
+                .temporary_object_bytes
+                .unwrap_or(ledger.temporary_object_bytes()),
+            overrides
+                .build_scratch_peak_bytes
+                .unwrap_or(ledger.build_scratch_peak_bytes()),
+            overrides
+                .seal_scratch_peak_bytes
+                .unwrap_or(ledger.seal_scratch_peak_bytes()),
+            overrides
+                .transient_peak_bytes
+                .unwrap_or(ledger.transient_peak_bytes()),
+            ledger.cache(),
+            ledger.pipeline(),
+            ledger.platform_unwind(),
+            overrides
+                .platform_unwind_bytes
+                .unwrap_or(ledger.platform_unwind_bytes()),
+            overrides
+                .unavailable_costs
+                .unwrap_or(*ledger.unavailable_costs()),
+        );
+    }
+
+    fn map_with_extents(
+        map: TextArtifactMapLedger,
+        content_bytes: u64,
+        logical_bytes: u64,
+        mapped_bytes: u64,
+        internal_padding_bytes: u64,
+        tail_padding_bytes: u64,
+    ) -> TextArtifactMapLedger {
+        TextArtifactMapLedger::new(
+            map.kind(),
+            content_bytes,
+            logical_bytes,
+            mapped_bytes,
+            internal_padding_bytes,
+            tail_padding_bytes,
+            map.section_count(),
+            map.protection(),
+        )
+    }
+
+    fn seal_mutation_error(
+        mutate: impl FnOnce(&mut TextArtifactDescriptorParts),
+    ) -> SafeArtifactLoadError {
+        seal_join_mutation_error(mutate, |_, _| {})
+    }
+
+    fn seal_join_mutation_error(
+        mutate: impl FnOnce(&mut TextArtifactDescriptorParts),
+        mutate_join: impl FnOnce(&mut TrackedMap<Mmap>, Option<&mut TrackedMap<Mmap>>),
+    ) -> SafeArtifactLoadError {
+        let hooks = TestHooks::recording();
+        let before = hooks.accounting_snapshot();
+        let (object, manifest) = mixed_fixture().into_parts();
+        let draft = load_parts_with_hooks(object, manifest, &hooks)
+            .expect("mutation fixture reaches one complete draft");
+        let error = seal_artifact_draft_with_join_mutation(draft, mutate, mutate_join)
+            .expect_err("mutated seal must reject without a partial artifact");
+        let delta = counter_delta(before, hooks.accounting_snapshot());
+        assert_load_terminal_conservation(delta);
+        assert_final_owner_terminal_conservation(delta, 0);
+        assert_map_terminal_conservation(delta, 0, 0);
+        assert_eq!(delta.drafts_constructed, 1);
+        assert_eq!(delta.final_owner_drops, 1);
+        assert_eq!(delta.proven_map_drop_completions, 2);
+        assert_eq!(delta.proven_mapped_bytes_retired, 8_192);
+        error
+    }
+
+    fn assert_seal_schema_error(error: SafeArtifactLoadError) {
+        assert!(
+            matches!(error, SafeArtifactLoadError::Descriptor(_)),
+            "inventory mutation must fail in the closed value schema: {error:?}"
+        );
+    }
+
+    #[test]
+    fn seal_rejects_removed_duplicated_and_reordered_inventories() {
+        let mutations: [fn(&mut TextArtifactDescriptorParts); 12] = [
+            |parts| {
+                parts.sections.pop();
+            },
+            |parts| parts.sections[1] = parts.sections[0],
+            |parts| parts.sections.swap(0, 1),
+            |parts| {
+                parts.definitions.pop();
+            },
+            |parts| parts.definitions[1] = parts.definitions[0],
+            |parts| parts.definitions.swap(0, 1),
+            |parts| {
+                parts.materials.pop();
+            },
+            |parts| parts.materials[1] = parts.materials[0],
+            |parts| parts.materials.swap(0, 1),
+            |parts| {
+                parts.relocations.pop();
+            },
+            |parts| parts.relocations[1] = parts.relocations[0],
+            |parts| parts.relocations.swap(0, 1),
+        ];
+        for mutate in mutations {
+            assert_seal_schema_error(seal_mutation_error(mutate));
+        }
+    }
+
+    #[test]
+    fn descriptor_and_physical_join_reject_coordinated_layout_mutations() {
+        let extra_page = seal_mutation_error(|parts| {
+            let page = parts.ledger.target_page_size();
+            let text = parts.ledger.text();
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    text: Some(map_with_extents(
+                        text,
+                        text.content_bytes(),
+                        text.logical_bytes(),
+                        text.mapped_bytes() + page,
+                        text.internal_padding_bytes(),
+                        text.tail_padding_bytes() + page,
+                    )),
+                    mapped_bytes: Some(parts.ledger.mapped_bytes() + page),
+                    padding_bytes: Some(parts.ledger.padding_bytes() + page),
+                    retained_requested_bytes: Some(parts.ledger.retained_requested_bytes() + page),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            extra_page,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::MapEquation(
+                ArtifactMapKind::Text
+            ))
+        ));
+
+        let extra_interior_gap = seal_mutation_error(|parts| {
+            let page = parts.ledger.target_page_size();
+            let first_shifted_offset = parts
+                .sections
+                .iter()
+                .find(|section| section.map() == ArtifactMapKind::Text && section.map_offset() != 0)
+                .expect("fixture has a later text section")
+                .map_offset();
+            for section in &mut parts.sections {
+                if section.map() == ArtifactMapKind::Text
+                    && section.map_offset() >= first_shifted_offset
+                {
+                    *section = TextArtifactSection::new(
+                        section.ordinal(),
+                        section.source_section(),
+                        section.map(),
+                        section.map_offset() + page,
+                        section.content_bytes(),
+                        section.requested_alignment(),
+                        section.verified_alignment(),
+                    );
+                }
+            }
+            let text = parts.ledger.text();
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    text: Some(map_with_extents(
+                        text,
+                        text.content_bytes(),
+                        text.logical_bytes() + page,
+                        text.mapped_bytes() + page,
+                        text.internal_padding_bytes() + page,
+                        text.tail_padding_bytes(),
+                    )),
+                    logical_bytes: Some(parts.ledger.logical_bytes() + page),
+                    mapped_bytes: Some(parts.ledger.mapped_bytes() + page),
+                    padding_bytes: Some(parts.ledger.padding_bytes() + page),
+                    retained_requested_bytes: Some(parts.ledger.retained_requested_bytes() + page),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            extra_interior_gap,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::SectionPlacement { .. })
+        ));
+
+        let shifted_source_coordinates = seal_mutation_error(|parts| {
+            const SHIFT: u32 = 100;
+            for section in &mut parts.sections {
+                *section = TextArtifactSection::new(
+                    section.ordinal(),
+                    section.source_section() + SHIFT,
+                    section.map(),
+                    section.map_offset(),
+                    section.content_bytes(),
+                    section.requested_alignment(),
+                    section.verified_alignment(),
+                );
+            }
+            for definition in &mut parts.definitions {
+                *definition = TextArtifactDefinition::new(
+                    definition.ordinal(),
+                    definition.identity(),
+                    definition.entry_ordinal(),
+                    definition.source_section() + SHIFT,
+                    definition.section_relative_offset(),
+                    definition.text_offset(),
+                    definition.code_size(),
+                );
+            }
+            for material in &mut parts.materials {
+                *material = TextArtifactMaterial::new(
+                    material.definition(),
+                    material.ordinal(),
+                    material.kind(),
+                    material.source_section() + SHIFT,
+                    material.section_relative_offset(),
+                    material.material_offset(),
+                    material.byte_len(),
+                );
+            }
+            for relocation in &mut parts.relocations {
+                *relocation = TextArtifactRelocation::new(
+                    relocation.ordinal(),
+                    relocation.relocation(),
+                    relocation.source_definition(),
+                    relocation.target_definition(),
+                    relocation.source_section() + SHIFT,
+                    relocation.section_relative_offset(),
+                    relocation.text_offset(),
+                    relocation.patched_bytes(),
+                );
+            }
+        });
+        assert!(matches!(
+            shifted_source_coordinates,
+            SafeArtifactLoadError::PhysicalJoin {
+                fact: "section coordinates"
+            }
+        ));
+
+        let physical_map_mismatch =
+            seal_join_mutation_error(|_| {}, |text, _| text.mapped_bytes += 4_096);
+        assert!(matches!(
+            physical_map_mismatch,
+            SafeArtifactLoadError::PhysicalJoin {
+                fact: "text layout or physical map"
+            }
+        ));
+
+        let coordinated_build_peak = seal_mutation_error(|parts| {
+            let build_scratch = parts.ledger.build_scratch_peak_bytes() + 1;
+            let transient = (parts.ledger.temporary_object_bytes() + build_scratch)
+                .max(parts.ledger.seal_scratch_peak_bytes());
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    build_scratch_peak_bytes: Some(build_scratch),
+                    transient_peak_bytes: Some(transient),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            coordinated_build_peak,
+            SafeArtifactLoadError::PhysicalJoin {
+                fact: "immutable ledger facts"
+            }
+        ));
+
+        let coordinated_seal_peak = seal_mutation_error(|parts| {
+            let seal_scratch = parts.ledger.seal_scratch_peak_bytes() + 1;
+            let build_peak =
+                parts.ledger.temporary_object_bytes() + parts.ledger.build_scratch_peak_bytes();
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    seal_scratch_peak_bytes: Some(seal_scratch),
+                    transient_peak_bytes: Some(build_peak.max(seal_scratch)),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            coordinated_seal_peak,
+            SafeArtifactLoadError::PhysicalJoin {
+                fact: "immutable ledger facts"
+            }
+        ));
+    }
+
+    #[test]
+    fn seal_rejects_ledger_overflow_misattribution_and_open_relocations() {
+        let descriptor_error = seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    canonical_descriptor_bytes: Some(parts.ledger.canonical_descriptor_bytes() + 1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            descriptor_error,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::DescriptorBytes)
+        ));
+        let source_map_error = seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    source_map_bytes: Some(1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            source_map_error,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::SourceMapDisposition)
+        ));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    platform_unwind_bytes: Some(1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        }));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    temporary_object_bytes: Some(parts.ledger.temporary_object_bytes() + 1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        }));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    material_bytes: Some(parts.ledger.material_bytes() + 1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        }));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    relocation_bytes: Some(parts.ledger.relocation_bytes() + 1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        }));
+        let aggregate_error = seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    logical_bytes: Some(parts.ledger.logical_bytes() + 1),
+                    mapped_bytes: Some(parts.ledger.mapped_bytes() + 1),
+                    padding_bytes: Some(parts.ledger.padding_bytes() + 1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            aggregate_error,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::AggregateMapBytes)
+        ));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    transient_peak_bytes: Some(parts.ledger.transient_peak_bytes() + 1),
+                    ..LedgerOverrides::default()
+                },
+            );
+        }));
+        let overflow_error = seal_mutation_error(|parts| {
+            let text = parts.ledger.text();
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    text: Some(map_with_extents(
+                        text,
+                        u64::MAX,
+                        text.logical_bytes(),
+                        text.mapped_bytes(),
+                        1,
+                        text.tail_padding_bytes(),
+                    )),
+                    ..LedgerOverrides::default()
+                },
+            );
+        });
+        assert!(matches!(
+            overflow_error,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::Overflow(
+                "map logical bytes"
+            ))
+        ));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            let section = parts.sections[0];
+            parts.sections[0] = TextArtifactSection::new(
+                section.ordinal(),
+                section.source_section(),
+                section.map(),
+                section.map_offset(),
+                section.content_bytes(),
+                section.requested_alignment(),
+                section.verified_alignment() * 2,
+            );
+        }));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            let definition = parts.definitions[0];
+            parts.definitions[0] = TextArtifactDefinition::new(
+                definition.ordinal(),
+                definition.identity(),
+                definition.entry_ordinal(),
+                u32::MAX,
+                definition.section_relative_offset(),
+                definition.text_offset(),
+                definition.code_size(),
+            );
+        }));
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            let material = parts.materials[0];
+            parts.materials[0] = TextArtifactMaterial::new(
+                material.definition(),
+                material.ordinal(),
+                material.kind(),
+                material.source_section(),
+                u64::MAX,
+                material.material_offset(),
+                material.byte_len(),
+            );
+        }));
+        let closure_error = seal_mutation_error(|parts| {
+            let relocation = parts.relocations[0];
+            parts.relocations[0] = TextArtifactRelocation::new(
+                relocation.ordinal(),
+                relocation.relocation(),
+                relocation.source_definition(),
+                TextArtifactDefinitionOrdinal::new(u32::MAX),
+                relocation.source_section(),
+                relocation.section_relative_offset(),
+                relocation.text_offset(),
+                relocation.patched_bytes(),
+            );
+        });
+        assert!(matches!(
+            closure_error,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::RelocationClosure {
+                relocation
+            }) if relocation.get() == 0
+        ));
+        let crossing_error = seal_mutation_error(|parts| {
+            let relocation = parts.relocations[0];
+            parts.relocations[0] = TextArtifactRelocation::new(
+                relocation.ordinal(),
+                relocation.relocation(),
+                relocation.source_definition(),
+                relocation.target_definition(),
+                relocation.source_section(),
+                u64::MAX,
+                relocation.text_offset(),
+                relocation.patched_bytes(),
+            );
+        });
+        assert!(matches!(
+            crossing_error,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::Overflow(
+                "relocation section extent"
+            ))
+        ));
+
+        let error = seal_mutation_error(|parts| {
+            let relocation = parts.relocations[0];
+            let mut patched = relocation.patched_bytes();
+            patched[0] ^= 0xff;
+            parts.relocations[0] = TextArtifactRelocation::new(
+                relocation.ordinal(),
+                relocation.relocation(),
+                relocation.source_definition(),
+                relocation.target_definition(),
+                relocation.source_section(),
+                relocation.section_relative_offset(),
+                relocation.text_offset(),
+                patched,
+            );
+        });
+        assert!(matches!(
+            error,
+            SafeArtifactLoadError::Descriptor(TextArtifactDescriptorError::RelocationBytes {
+                relocation
+            }) if relocation.get() == 0
+        ));
+
+        assert_seal_schema_error(seal_mutation_error(|parts| {
+            let mut unavailable = *parts.ledger.unavailable_costs();
+            unavailable[1] = unavailable[0];
+            replace_ledger(
+                parts,
+                LedgerOverrides {
+                    unavailable_costs: Some(unavailable),
+                    ..LedgerOverrides::default()
+                },
+            );
+        }));
     }
 
     #[test]
@@ -4381,7 +5784,7 @@ mod tests {
 
         let delta = counter_delta(before, hooks.accounting_snapshot());
         assert_load_terminal_conservation(delta);
-        assert_draft_terminal_conservation(delta, 0);
+        assert_final_owner_terminal_conservation(delta, 0);
         assert_map_terminal_conservation(delta, 0, 0);
         assert_eq!(delta.load_attempts, 1);
         assert_eq!(delta.build_failures, 1);
@@ -4468,7 +5871,7 @@ mod tests {
         assert_eq!(saturated.mapped_bytes_created, u64::MAX);
         assert!(saturated.saturated);
         assert!(!saturated.load_terminals_conserve());
-        assert!(!saturated.draft_terminals_conserve(0));
+        assert!(!saturated.final_owner_terminals_conserve(0));
         assert!(!saturated.map_terminals_conserve(0, 0));
 
         accounting.record_map_creation(1);
@@ -5925,7 +7328,7 @@ mod tests {
         assert_os_mapping(text);
         assert_os_mapping(material);
 
-        let first_lease = Arc::new(draft);
+        let first_lease = seal_artifact_draft(draft).expect("OS evidence artifact seals");
         let final_lease = Arc::clone(&first_lease);
         drop(first_lease);
         assert_os_mapping(text);

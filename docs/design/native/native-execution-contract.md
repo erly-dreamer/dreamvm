@@ -2,9 +2,9 @@
 
 ## Status and outcome
 
-Status: Selected contract for C0. The inactive P1 loader and its private
-caller-scoped accounting precursor are implemented. The P2 `TextArtifact`
-seal, store, binding, and production adoption remain absent. The owning work is the
+Status: Selected contract for C0. The inactive P1 loader, private caller-scoped
+accounting, and P2 `TextArtifact` seal are implemented. The store, binding, and
+production adoption remain absent. The owning work is the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
 Production adoption belongs to C4 and C5.
 
@@ -40,6 +40,7 @@ conditions explicit.
 | `RawBeamSha256` | VM-neutral | Equality of complete source bytes | A VM load, current or old status, or code lifetime |
 | `NativeExecutionProduct` | VM-neutral and closed | Exact generated/runtime semantic product | A concrete loader layout or VM binding |
 | `PersistentArtifactKey` | VM-neutral | Exact source, product, compiler, target, and immutable code inputs | A callable generation or successful registration |
+| `TextArtifactDescriptor` | VM-neutral declaration | Canonical descriptor and key bytes plus arithmetically closed placements and memory ledger | Physical map existence, bytes, protection, ownership, or lifetime |
 | `TextArtifact` | VM-neutral | By-value ownership of immutable text and optional material maps, its closed direct-relocation graph, exact ledger, and typed platform-unwind disposition | Literals, imports, dispatch, epochs, purge state, or a platform registration it does not own |
 | `CommittedGenerationSeal` | One VM and load transaction | The complete scheduler publication transaction succeeded | Native text compatibility or permission to publish twice |
 | `BindingOpen` | One binding table, VM generation, and route | One late attempt may construct and publish a binding | Reuse after publication, generation replacement, or purge |
@@ -54,28 +55,31 @@ and old separate bindings that lease the same artifact.
 
 The private accounting precursor is physical-owner observation metadata. It
 has no scalar provenance or VM identity and never participates in manifest,
-load-fact, or future `TextArtifact` content equality. P3 may root one observer
+load-fact, or `TextArtifact` content equality. P3 may root one observer
 scope per VM. A future host-shared store may change that observer policy
 without changing the VM-neutral P2 content schema. It records physical draft
 construction before the fallible construction checkpoint, separately from a
 successful load. Exact snapshots conserve attempts into failure or success and
-constructed drafts into final-owner drops or live drafts.
+constructed drafts into final-owner drops or a live draft or artifact owner.
 
 ## Frozen C4 text-ownership packets
 
-The remaining C4 text work crosses four boundaries in order:
+C4 text ownership crosses four boundaries in order:
 
 | Packet | Output authority | Required proof | Still forbidden |
 | --- | --- | --- | --- |
 | P1 | Private safe loader plus by-value text and optional material maps | Inspect one complete `ObjectModule` product, admit only the exact current section and relocation subset, and bound every four-byte field against its source definition's `code_size`, source-section extent, and mapping-relative text-map extent. Before the first copy or write of any kind, validate each actual map base against target-page alignment and every checked `base + section_offset` address against its section alignment. Copy and relocate while read-write, seal text read-execute and material read-only, retire object scratch, and observe OS reclaim after the final owner | Artifact publication, store insertion, generation authority, raw-pointer escape, or invocation |
-| P2 | Unpublished VM-neutral sealed `TextArtifact` | Exact product, definition, text, material, target-page, requested and verified alignment, logical, mapped-page, padding, protection, relocation, descriptor, source-map, scratch-peak, cache, pipeline, and platform-unwind ledger with every admitted local text edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
+| P2 | Unpublished VM-neutral sealed `TextArtifact` | Join the non-authoritative descriptor to immutable draft facts and actual maps. Prove minimal section and page layout, exact canonical descriptor and key allocations, every inventory and owner payload, non-overlapping P1 and P2 scratch peaks, actual material and relocation bytes, cache, pipeline, and typed unwind state with every local text edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
 | P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, close, lease, one-VM, two-VM, and memory conservation pass | Host-wide sharing, eviction, or native publication |
 | P4 | Exact-generation `CodeBinding` published through one consumed `BindingOpen` | Complete committed-generation seal, late revalidation, atomic publication, stale-result rejection, and active and suspended lease conservation | Publication by compile request, source or artifact digest, address, or current-code lookup |
 
-The completed accounting precursor changes no row in this table. It removes
-process-global test evidence before runtime reachability, but the P2 output
-authority does not exist until the unpublished draft is validated into the
-closed `TextArtifact` and exact ledger.
+P1 and P2 now complete the first two rows without adding runtime reachability.
+The private consumer validates the unpublished draft into a declared
+`TextArtifactDescriptor`, then joins every field to the closed `TextArtifact`
+and actual maps. It moves both maps and the final-owner terminal into one outer
+`Arc` only after that join and rejects every schema, map, material-digest, or
+patched-byte mismatch without returning a partial value. P3 remains the first
+VM-local authority.
 
 P1 owns each map exactly once by value. The loader inventories every allocated
 section, requires the exact 64-bit little-endian x86_64 ELF target, accepts
@@ -95,21 +99,38 @@ each actual map base and checked `base + section_offset` must satisfy its page
 or section alignment. P1 copies and relocates through checked slices while both
 maps are read-write and seals text read-execute and material read-only. Object
 bytes, parser state, symbol tables, and layout scratch drop before the draft
-becomes leaseable. Only the sealed
-`TextArtifact` enters a production `Arc`, and no lease clones either map
-separately.
+can be sealed. Only the sealed `TextArtifact` enters the private outer `Arc`,
+and no clone operation reaches either map separately.
 
-P2 exposes identities and checked offsets only. The unsafe invocation adapter
-derives an address while borrowing the exact artifact and binding leases and
-does not return it. `LegacyOwningAbi12` initially records the typed platform
-unwind disposition `NotRegisteredForProduct`. Future registered unwind tables
-must be artifact-owned, registered before leaseability, deregistered after the
-last code lease, and destroyed before unmap. Platform unwind state is distinct
-from BEAM unwind and statepoint reconstruction.
+P2 requires `mapped = align_up(logical, page)` and
+`tail = mapped - logical` for each map, plus the minimal aligned offset for
+every section. Its retained heap equation charges canonical manifest and key
+allocations, each boxed inventory, the inline descriptor, the private owner,
+and any source-map or platform-unwind payload exactly once. Mapped pages are a
+separate term. Material and relocation byte counts are classifications within
+those maps, not extra allocations.
 
-The current C4 A+B artifact-key-v2, manifest-v1, and static catalog-selection
-work proves none of P1 through P4. A linked process-image pointer is not an
-independently owned artifact and remains in the legacy bridge.
+P1's object plus build-scratch peak and P2's exact known seal-scratch peak are
+non-overlapping phases, so the transient peak is their maximum. Opaque parser
+and manifest containers, encoder and collection spare capacity, allocator metadata,
+reference-count headers, shared observer-scope allocation attribution, RSS,
+page tables, and kernel mapping metadata are typed unavailable. They are never
+silently excluded from an exact category.
+
+P2's public descriptor exposes identities and checked offsets only and cannot
+claim observed physical authority. The private join compares it with immutable
+draft facts and actual `TrackedMap` logical and mapped lengths, then
+revalidates material digests and patched relocation bytes. No invocation
+adapter consumes this artifact. `LegacyOwningAbi12` records the typed platform-unwind
+disposition `NotRegisteredForProduct`. Future registered unwind tables must be
+artifact-owned, registered before leaseability, deregistered after the last
+code lease, and destroyed before unmap. Platform unwind state is distinct from
+BEAM unwind and statepoint reconstruction.
+
+The C4 A+B artifact-key-v2, manifest-v1, and static catalog-selection work does
+not itself prove P1 through P4. P1 and P2 now supply separate inactive evidence.
+A linked process-image pointer is not an independently owned artifact and
+remains in the legacy bridge.
 
 ## Closed execution-product selection
 
@@ -315,8 +336,7 @@ and typed catalog classification. It does not:
 - implement `BindingOpen`;
 - activate ABI major 2 or an `ExecutionWordV1` native product;
 - claim that a VM-local shared text owner or generation binding exists;
-- prove P1 safe-loader reclaim, P2 artifact sealing, P3 store ownership, or P4
-  seal/open publication;
+- prove P3 store ownership or P4 seal/open publication;
 - change a public guide, SDK, or application workflow; or
 - alter term or runtime boundary schemas owned by ADR 0041.
 

@@ -655,12 +655,20 @@ impl ArtifactManifest {
 
     /// Encode the manifest in its only accepted canonical binary form.
     pub fn canonical_bytes(&self) -> Vec<u8> {
+        let key = self.key.canonical_bytes();
+        self.canonical_bytes_with_key(&key)
+    }
+
+    /// Encode the manifest while reusing the already canonical key payload.
+    ///
+    /// The text-artifact descriptor retains the key as a distinct allocation,
+    /// so its sealing path uses this helper to avoid encoding that key twice.
+    pub(crate) fn canonical_bytes_with_key(&self, key: &[u8]) -> Vec<u8> {
         let mut encoder = ManifestEncoder::default();
         encoder.fixed(ARTIFACT_MANIFEST_MAGIC);
         encoder.u32(ARTIFACT_MANIFEST_ENCODING_VERSION);
         encoder.u32(0);
-        let key = self.key.canonical_bytes();
-        encoder.bytes(&key);
+        encoder.bytes(key);
         encoder.u64(self.object.byte_len);
         encoder.fixed(self.object.sha256.as_bytes());
         encoder.abi_requirement(self.abi.runtime_ctx);

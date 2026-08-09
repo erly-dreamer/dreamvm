@@ -11,14 +11,14 @@ applies that contract and
 [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
 to every current route that C4 must bind or make incapable of publication.
 Artifact-key-v2 and typed candidate fallback are active. This work preserves
-the current `LegacyOwningAbi12` executable path. It does not activate the later
-text owner or implement the P2 artifact seal, generation seal, or binding open.
+the current `LegacyOwningAbi12` executable path. It does not activate the
+sealed text owner, generation seal, or binding open.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
 the safe closed-object loader, by-value `TextArtifact` maps, bounded VM-local
 store, and P1 through P4 ordering for that continuation. The private P1
-loader, reclaim evidence, and first P2 owner-local accounting precursor are
-implemented but unreachable from every runtime route. The P2 artifact seal and
-P3 through P4 remain unimplemented.
+loader, reclaim evidence, owner-local accounting, and P2 closed artifact seal
+are implemented but unreachable from every runtime route. P3 through P4 remain
+unimplemented.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -383,21 +383,46 @@ x86_64 Linux outside Miri. Other hosts and Miri compile to a typed
 `UnsupportedHost` result without compiling the platform call. It then drops
 object bytes, parser state, symbol tables, layout scratch, and other
 build-only state before moving both maps by value into one unpublished draft.
-There is no inner mapping `Arc`; only a P2-sealed artifact may enter an
-`Arc<TextArtifact>`, and leases clone that outer artifact.
+There is no inner mapping `Arc`. P2 consumes the draft into one private opaque
+`TextArtifact`, and only the resulting outer `Arc<TextArtifact>` is cloneable.
 
 P2 combines exact text, material, target-page, requested and verified section
 alignment, aligned logical, page-rounded mapped, padding, protection,
-definition, descriptor, source-map, relocation, build-scratch, and
-platform-unwind facts into one closed ledger. Construction is read-write,
-never read-write-execute, and no entry is invoked. Direct edges to another
-artifact, a VM-local address, or material storage are forbidden.
+definition, descriptor, source-map, relocation, two scratch phases, and
+platform-unwind facts into one closed ledger. Canonical manifest bytes and a
+separately boxed exact canonical key are distinct retained payloads. The
+ledger charges every boxed section, definition, material, and relocation
+inventory plus the backend-neutral and private inline owner payloads. Material
+and relocation extents classify bytes already inside the maps and are not
+added again.
 
-The new artifact and store APIs expose only identities, ordinals, checked
-offsets, ledgers, and leases. They return no raw pointer, integer address,
-function pointer, or `'static` executable view. The invocation kernel derives
-an address only while borrowing both the exact artifact lease and the
-generation binding lease.
+For each map, `mapped = align_up(logical, page)` and
+`tail = mapped - logical`. Every section starts at the checked minimal
+`align_up(previous_end, alignment)`. The retained total is mapped pages plus
+canonical payloads, inventories, owner payloads, source maps, and platform
+unwind bytes exactly once. P1's temporary object plus build-scratch peak and
+P2's seal-scratch peak do not overlap; the transient peak is their maximum.
+Opaque parser and manifest-container storage, encoder and collection spare capacity, allocator
+metadata, reference-count headers, shared observer-scope allocation
+attribution, RSS, page tables, and kernel mapping metadata are typed
+unavailable.
+
+The public `TextArtifactDescriptor` contains arithmetically validated
+declarations, not observed map authority. Before constructing the outer
+`Arc<TextArtifact>`, the private consumer compares every map extent and every
+section, definition, material, and relocation coordinate with immutable draft
+facts and the actual `TrackedMap` lengths. It also revalidates material digests
+and patched relocation bytes. Coordinated extra-page, interior-gap, shifted
+source/material-section, phase-peak, and physical-map mutations all reject.
+Construction is read-write, never read-write-execute, and no entry is invoked.
+Direct edges to another artifact, a VM-local address, or material storage are
+forbidden.
+
+The backend-neutral value schema exposes only identities, ordinals, checked
+offsets, and ledgers. The concrete artifact remains private and exposes no
+constructor, clone, dereference, `AsRef`, raw pointer, integer address,
+function pointer, or `'static` executable view. No invocation kernel exists for
+this owner yet.
 
 The platform-unwind value is separate from DREAM's BEAM unwind and typed-exit
 records. `LegacyOwningAbi12` initially seals only
@@ -419,7 +444,7 @@ only stale numeric coordinates after final drop and never dereferences them.
 No same-process stale-address query upgrades an unconfirmed reclaim terminal
 to proven absence. Counters alone are insufficient.
 
-The first P2 precursor replaces P1's aggregate evidence with one private
+P2 accounting replaces P1's aggregate evidence with one private
 caller-owned accounting scope. Temporary object and plan owners, each map, and
 the unpublished draft retain the scope as physical-owner observation metadata.
 Related lifecycle fields update under one lock, a snapshot observes them
@@ -433,15 +458,16 @@ provenance type, and exhaustion error are deleted.
 Load and draft ownership use separate equations. Each attempt terminates as a
 build failure or successful load. Physical draft construction records before
 the fallible `DraftConstructed` checkpoint, and each constructed draft has
-either one final-owner drop or one live owner. A checkpoint failure therefore
-drops a counted draft without being mislabeled as a successful load.
+either one final-owner drop or one live draft or sealed artifact owner. A
+checkpoint failure therefore drops a counted draft without being mislabeled as
+a successful load.
 
-The observer scope is absent from manifest and load-fact equality and carries
-no VM identity. Equal artifacts may have independent scopes and physical
-mappings. P3 may root one scope per VM, while a future host-shared store may
-replace that observer policy without changing the VM-neutral P2 content
-schema. This precursor is not the P2 seal: no closed `TextArtifact`, exact
-retained ledger, store insertion, publication handle, or invocation capability
+The observer scope is absent from manifest and sealed-content equality and
+carries no VM identity. Equal artifacts may have independent scopes and
+physical mappings. P3 may root one scope per VM, while a future host-shared
+store may replace that observer policy without changing the VM-neutral P2
+content schema. The private artifact moves the scope only as physical-owner
+metadata. No store insertion, publication handle, or invocation capability
 exists.
 
 P3 roots one bounded non-evicting concrete store and one accounting scope
@@ -473,12 +499,12 @@ plan cannot bypass that closed-schema check, and the backend does not fabricate
 an empty object or manifest.
 
 The active adapter remains the long-lived per-hook bridge. ADR 0044's inactive
-P1 adapter emits one complete graph through `ObjectModule`, safely loads the
+adapter emits one complete graph through `ObjectModule`, safely loads the
 checked object into separate text and material maps, and moves those maps by
-value into an unpublished draft. The current `JITModule`, its built-in arena
-drop behavior, finalized pointers, and linked-static registrations cannot be
-used as that owner. P2 must consume and seal the draft before any store,
-binding, publication, address derivation, or invocation can exist.
+value through an unpublished draft into one P2-sealed artifact. The current
+`JITModule`, its built-in arena drop behavior, finalized pointers, and
+linked-static registrations cannot be used as that owner. No store, binding,
+publication, address derivation, or invocation consumes the sealed artifact.
 
 A returned value keeps object bytes and manifest together and provides
 borrowing access or one consuming split for the assembly driver.
@@ -1353,11 +1379,11 @@ Fallback is expected rather than exceptional. Important limits include:
 - machine-code lifetime tied to the hook and its Cranelift module rather than
   immediate reclamation at each logical invalidation;
 - a private safe closed-object loader, by-value text and material draft maps,
-  caller-owned physical-owner accounting scopes, and test-only OS reclaim
-  proof now exist. The scopes use one consistent saturating snapshot, carry no
-  VM or scalar provenance identity, and do not participate in artifact content
-  equality. There is still no P2-sealed `TextArtifact` ledger, VM-local shared
-  text store, or production reachability from ADR 0044;
+  a closed map-owning `TextArtifact`, caller-owned physical-owner accounting
+  scopes, and test-only OS reclaim proof now exist. The scopes use one
+  consistent saturating snapshot, carry no VM or scalar provenance identity,
+  and do not participate in artifact content equality. There is still no
+  VM-local shared text store or production reachability from ADR 0044;
 - no production producer or consumer for the shared static statepoint
   schema, and therefore no statepoint-based generated admission; and
 - all allocating and folded UTF commands in `bs_match` remain typed unresolved,

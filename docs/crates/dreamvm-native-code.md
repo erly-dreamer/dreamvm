@@ -9,10 +9,11 @@ defines the executable-product and generation-binding join. This crate now
 implements its closed product, persistent key, and catalog-classification
 vocabulary; later VM-local binding authorities remain outside this slice.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) selects the
-safe value-only half of the later `TextArtifact` seal while leaving executable
-mapping ownership in the Cranelift adapter. The adapter's private P1 mapping
-draft is implemented; this crate still implements none of the P2 through P4
-value seal, store, or binding packets.
+safe value-only descriptor joined to the private `TextArtifact` seal while
+leaving executable mapping ownership in the Cranelift adapter. This crate now
+implements the P2 pointer-free declared schema and closed-graph validator. The
+descriptor is not physical authority; the private adapter owns the concrete
+map-bearing artifact. P3 store and P4 binding packets remain absent.
 Public AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
@@ -46,6 +47,14 @@ native code.
   definition graph, dense catalog ordinals, rejected BEAM entries, typed
   serialized-material identities and deterministic data symbols, and
   normalized artifact-local relocations.
+- `TextArtifactDescriptor` and its private-field value records: canonical
+  manifest and separately boxed canonical key bytes, artifact, object, and ABI
+  values, dense source-section, definition, material, and relocation ordinals,
+  checked source-section and mapping-relative offsets, exact declared map,
+  retained, and transient byte ledgers, typed absent source maps, typed
+  platform-unwind disposition, and the complete unavailable physical-cost
+  inventory. The schema contains no executable address or mapping owner and
+  cannot prove that a declared map exists.
 - Explicit version-1 rejection of undefined external imports. Runtime helpers
   remain indirect table calls, and no libcall allowlist exists yet.
 - `NativeFunctionIdentity`, `NativeFunctionRole`, and
@@ -106,9 +115,10 @@ native code.
 ## Active execution-product and artifact classification
 
 ADR 0042 assigns this crate the backend-neutral vocabulary for the closed
-`NativeExecutionProduct` and artifact-key-v2. That vocabulary and its typed
-catalog classification are implemented here. The VM-local seal, binding-open,
-and text-ownership work remains continuation work.
+`NativeExecutionProduct` and artifact-key-v2. That vocabulary, its typed
+catalog classification, and the VM-neutral P2 descriptor schema are
+implemented here. VM-local storage, binding-open, and production text
+ownership remain continuation work.
 
 - `LegacyOwningAbi12` is the only executable product. Native ABI major 2 and
   `ExecutionWordV1` are reservations without an exact minor, provider-layout,
@@ -135,37 +145,58 @@ key, manifest, and descriptor inputs to their runtime owners.
 
 ## Selected text-artifact value contract
 
-ADR 0044 reserves a later safe contract in this crate for canonical
+ADR 0044 assigns this crate the safe contract for canonical
 `TextArtifact` identity, checked definition and text or material offsets, the
 exact mapping and relocation ledger, and typed platform-unwind disposition.
 These are value and validation types only. They contain no mapping base,
 integer address, raw pointer, function pointer, executable slice, object
 parser, mapping handle, registration guard, or invocation operation.
 
-The safe closed-object loader, concrete by-value text and material map owner,
-unpublished artifact draft, and VM-local store remain private to
-`dreamvm-jit-cranelift`. The scheduler's shared `Environment` will retain that
-store only through a lower-layer opaque owner, so this crate does not acquire
-a scheduler, Cranelift, object-parser, or mapping dependency.
+The safe closed-object loader, unpublished artifact draft, and concrete
+by-value text and material map owner remain private to
+`dreamvm-jit-cranelift`. The VM-local store does not exist yet. The scheduler's
+shared `Environment` will retain that later store only through a lower-layer
+opaque owner, so this crate does not acquire a scheduler, Cranelift,
+object-parser, or mapping dependency.
 
-The selected ledger authenticates local definitions by checked offsets. The
+The declared ledger validates local definitions by checked offsets. The
 initial `LegacyOwningAbi12` loader accepts only exact same-artifact text
 targets and rejects external, cross-kind, data, section-target, and unknown
 relocations. Each admitted field records its source-relative offset and width;
 its checked field end must fit the source definition's `code_size`, the
 source-section extent, and the mapping-relative text-map extent. The ledger
 records target page size, requested and verified section alignments, content
-and aligned logical bytes, page-rounded mapped extents, padding, final
-protections, descriptors, source maps, materials, relocations, the temporary
-object and build-scratch peak, and typed cache, pipeline, and platform-unwind
-dispositions. Physical RSS and allocator,
-kernel, and page-table overhead remain explicitly unavailable. The only
-initial unwind value is typed `NotRegisteredForProduct`; it cannot be inferred
-from compiler flags or represented by an empty optional.
+and aligned logical bytes, minimal page-rounded mapped extents, padding, final
+protections, canonical descriptor and key payloads, boxed inventories, source
+maps, materials, relocations, both inline owners, P1 and P2 scratch peaks, and
+typed cache, pipeline, and platform-unwind dispositions.
 
-This section selects future ownership and validation. The current C4 A+B
-artifact-key-v2, manifest-v1, and static-selection implementation proves none
-of the mapping, seal, store, generation, or publication packets.
+Each map requires `mapped = align_up(logical, page)` and
+`tail = mapped - logical`. Each section starts at the checked minimal
+`align_up(previous_end, alignment)`, so neither a spare page nor an interior
+gap can be declared as required storage. Retained heap accounting charges the
+canonical manifest and duplicated canonical key allocations, every boxed
+section, definition, material, and relocation inventory, the inline
+descriptor, and the private owner payload. The retained total adds those heap
+bytes to mapped pages exactly once. Material payload and relocation-field
+bytes classify content already inside the maps and are never added again.
+
+The transient equation is phase-aware. P1 is temporary object plus peak build
+scratch. P2 separately charges the exact known manifest and fact owners,
+boxed draft-fact payloads, and temporary inventory owners. The reported peak
+is the larger phase, not their sum. Opaque parser and manifest-container allocations,
+encoder or collection spare capacity, allocator metadata, reference-count
+headers, shared observer-scope allocation attribution, RSS, page tables, and
+kernel mapping metadata are typed unavailable rather than silently omitted.
+Source maps are typed absent and the only
+initial platform-unwind state is `NotRegisteredForProduct`, both with zero
+payload.
+
+`TextArtifactDescriptor` validates these declarations but owns no physical
+evidence. The concrete JIT consumer must compare every declared map and
+coordinate with immutable draft facts and actual tracked-map lengths, then
+revalidate material digests and patched relocation bytes before constructing
+the private outer `Arc<TextArtifact>`.
 
 ## Out of scope
 
@@ -201,10 +232,10 @@ of the mapping, seal, store, generation, or publication packets.
   adapter now reconciles their BIF inventory and binds the ordinary
   independent subset only for an exact committed current generation. This
   crate still owns no registry, publisher, or execution path.
-- The ADR 0044 text-artifact ledger waits for P2's closed-graph seal over P1's
-  private real mapping owner. Adding stand-alone fields now would create values
-  that can be forged without the by-value map seal. A linked raw entry cannot
-  construct the future value.
+- The ADR 0044 declared ledger becomes lifetime authority only when the
+  private JIT consumer joins it to the P1 by-value map owner. A stand-alone
+  `TextArtifactDescriptor` grants no executable or lifetime authority. A
+  linked raw entry cannot construct the concrete artifact.
 - Targets beyond baseline x86_64 Linux ELF wait for the corresponding
   Cranelift architecture feature plus link, relocation, and execution coverage.
 - Material serialization bytes remain producer-owned. The manifest records

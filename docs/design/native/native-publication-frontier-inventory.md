@@ -85,6 +85,10 @@ roles, not claims that production Rust types exist.
   product. `artifact-manifest-v1` embeds that complete key and separately owns
   one `ArtifactAbiRequirements` provider-prefix record. Exact product equality
   precedes every runtime, code, or frame provider-prefix check.
+- `TextArtifactDescriptor` is a VM-neutral declared ledger with canonical
+  manifest and key bytes, closed placements, and exact requested-byte
+  equations. It owns no map and proves no physical extent, content,
+  protection, or lifetime.
 - `TextArtifact` owns by value one immutable text map and an optional immutable
   material map, its closed local direct-relocation graph, exact page and
   metadata ledger, and typed platform-unwind disposition. It remains
@@ -116,11 +120,13 @@ An explicitly eligible old local generation cannot be mistaken for current
 dispatch. Pending, incompletely committed, aborted, replaced, purging, and
 retired generations never receive the capability.
 
-The current exact product, key-v2, manifest-v1, and static catalog-selection
-work proves none of ADR 0044 P1 safe loading and map ownership, P2 artifact
-sealing, P3 VM-local store ownership, or P4 generation publication. Linked
-process-image text stays in `LegacyPerHookBindingV1` until it gains an
-independently owned backing or becomes incapable of native publication.
+The exact product, key-v2, manifest-v1, and static catalog-selection work does
+not itself prove any ADR 0044 packet. Separate inactive P1 and P2
+implementations now prove safe loading, map ownership, artifact sealing, and
+final-owner reclaim. P3 VM-local store ownership and P4 generation publication
+remain absent. Linked process-image text stays in `LegacyPerHookBindingV1`
+until it gains an independently owned backing or becomes incapable of native
+publication.
 
 ## Source, commit, and entry routes
 
@@ -702,9 +708,12 @@ independently owned backing or becomes incapable of native publication.
   kind, it validates each actual map base against the target page alignment and
   every checked `base + section_offset` address against its section alignment.
   It relocates while read-write, seals text read-execute and material read-only,
-  and drops object scratch. P2 closes the exact ledger and typed unwind
-  disposition. A real OS query, not a compiler counter, proves reclaim after
-  the final artifact lease.
+  and drops object scratch. P2 validates the non-authoritative descriptor,
+  then joins minimal page and section layout, every retained allocation and
+  phase peak, all immutable draft coordinates, actual map lengths, material
+  digests, patched bytes, and typed unwind disposition before constructing the
+  private artifact. A real OS query, not a compiler counter, proves reclaim
+  after the final artifact lease.
 - Fail closed: no raw pointer enters a registry, cache, or dispatch table before
   exact product validation, independent text ownership, and binding-open
   consumption. A late result for a replaced or retired generation may enter a
@@ -1324,10 +1333,12 @@ The implementation order forced by this inventory is:
    separate text and material maps while read-write, seals them read-execute
    and read-only, retires object scratch, and proves failure cleanup and real OS
    reclaim.
-2. P2 seals exact `NativeExecutionProduct` text as an unpublished closed
-   `TextArtifact` with checked offsets, relocation closure, exact map and
-   metadata ledger, typed platform-unwind disposition, and no public raw
-   pointer. Compiler completion remains incapable of publication.
+2. P2 validates a declared `TextArtifactDescriptor`, then joins it to immutable
+   draft facts and actual maps as an unpublished closed `TextArtifact`. The
+   join covers checked minimal offsets, relocation closure, exact retained and
+   phase-specific memory ledgers, material and patched bytes, typed
+   platform-unwind disposition, and no public raw pointer. Compiler completion
+   remains incapable of publication.
 3. P3 introduces one bounded non-evicting VM-local text owner shared by
    schedulers, then moves dynamic lookup to product handles rather than
    per-hook text. Retained static lookup stays legacy until it has an
