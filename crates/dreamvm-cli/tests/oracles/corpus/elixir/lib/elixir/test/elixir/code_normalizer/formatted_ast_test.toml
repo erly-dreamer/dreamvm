@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 1239
+budget_secs = 120
 
 [[suite]]
 name = "formatted_ast_test.exs"

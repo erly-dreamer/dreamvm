@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 1918
+budget_secs = 120
 
 [[suite]]
 name = "base_test.exs"
@@ -328,57 +328,92 @@ name = "base_test.exs"
 "test valid64?/2 with two pads and ignoring padding" = "ok"
 
 [suite.dream]
+"doctest Base.decode16!/2 (6)" = "ok"
 "doctest Base.decode16!/2 (7)" = "ok"
 "doctest Base.decode16!/2 (8)" = "ok"
+"doctest Base.decode16/2 (3)" = "ok"
+"doctest Base.decode16/2 (4)" = "ok"
 "doctest Base.decode16/2 (5)" = "ok"
+"doctest Base.decode32!/2 (48)" = "ok"
+"doctest Base.decode32!/2 (49)" = "ok"
 "doctest Base.decode32!/2 (50)" = "ok"
+"doctest Base.decode32!/2 (51)" = "ok"
+"doctest Base.decode32/2 (44)" = "ok"
+"doctest Base.decode32/2 (45)" = "ok"
+"doctest Base.decode32/2 (46)" = "ok"
 "doctest Base.decode32/2 (47)" = "ok"
 "doctest Base.decode64!/2 (22)" = "ok"
 "doctest Base.decode64!/2 (23)" = "ok"
 "doctest Base.decode64!/2 (24)" = "ok"
+"doctest Base.decode64!/2 (25)" = "ok"
 "doctest Base.decode64/2 (18)" = "ok"
+"doctest Base.decode64/2 (19)" = "ok"
 "doctest Base.decode64/2 (20)" = "ok"
 "doctest Base.decode64/2 (21)" = "ok"
+"doctest Base.encode16/2 (1)" = "ok"
 "doctest Base.encode16/2 (2)" = "ok"
 "doctest Base.encode32/2 (38)" = "ok"
 "doctest Base.encode32/2 (39)" = "ok"
+"doctest Base.encode32/2 (40)" = "ok"
+"doctest Base.encode64/2 (13)" = "ok"
 "doctest Base.encode64/2 (14)" = "ok"
 "doctest Base.encode64/2 (15)" = "ok"
 "doctest Base.hex_decode32!/2 (59)" = "ok"
 "doctest Base.hex_decode32!/2 (60)" = "ok"
+"doctest Base.hex_decode32!/2 (61)" = "ok"
 "doctest Base.hex_decode32!/2 (62)" = "ok"
 "doctest Base.hex_decode32/2 (55)" = "ok"
 "doctest Base.hex_decode32/2 (56)" = "ok"
 "doctest Base.hex_decode32/2 (57)" = "ok"
+"doctest Base.hex_decode32/2 (58)" = "ok"
 "doctest Base.hex_encode32/2 (41)" = "ok"
+"doctest Base.hex_encode32/2 (42)" = "ok"
+"doctest Base.hex_encode32/2 (43)" = "ok"
+"doctest Base.hex_valid32?/2 (63)" = "ok"
 "doctest Base.hex_valid32?/2 (64)" = "ok"
 "doctest Base.hex_valid32?/2 (65)" = "ok"
+"doctest Base.url_decode64!/2 (32)" = "ok"
 "doctest Base.url_decode64!/2 (33)" = "ok"
 "doctest Base.url_decode64!/2 (34)" = "ok"
+"doctest Base.url_decode64/2 (29)" = "ok"
 "doctest Base.url_decode64/2 (30)" = "ok"
 "doctest Base.url_decode64/2 (31)" = "ok"
 "doctest Base.url_encode64/2 (16)" = "ok"
 "doctest Base.url_encode64/2 (17)" = "ok"
 "doctest Base.url_valid64?/2 (35)" = "ok"
 "doctest Base.url_valid64?/2 (36)" = "ok"
+"doctest Base.url_valid64?/2 (37)" = "ok"
+"doctest Base.valid16?/2 (10)" = "ok"
 "doctest Base.valid16?/2 (11)" = "ok"
+"doctest Base.valid16?/2 (12)" = "ok"
 "doctest Base.valid16?/2 (9)" = "ok"
+"doctest Base.valid32?/2 (52)" = "ok"
+"doctest Base.valid32?/2 (53)" = "ok"
+"doctest Base.valid32?/2 (54)" = "ok"
+"doctest Base.valid64?/2 (26)" = "ok"
 "doctest Base.valid64?/2 (27)" = "ok"
 "doctest Base.valid64?/2 (28)" = "ok"
 "test decode16!/1" = "ok"
 "test decode16!/1 errors odd-length string" = "ok"
 "test decode16!/1 errors on non-UTF-8 char" = "ok"
 "test decode16!/1 errors on non-alphabet character" = "ok"
+"test decode16/1" = "ok"
 "test decode16/1 errors on non-alphabet character" = "ok"
 "test decode16/1 errors on odd-length string" = "ok"
 "test decode32!/1 errors on incorrect padding" = "ok"
 "test decode32!/1 with four pads" = "ok"
+"test decode32!/1 with no pads" = "ok"
 "test decode32!/1 with one pad" = "ok"
 "test decode32!/1 with six pads" = "ok"
+"test decode32!/1 with three pads" = "ok"
+"test decode32!/1,2 argument error on non-alphabet character" = "ok"
+"test decode32!/2 can deal with empty strings" = "ok"
+"test decode32!/2 ignores incorrect padding when :padding is false" = "ok"
 "test decode32!/2 with :lower case and ignoring padding" = "ok"
 "test decode32!/2 with :mixed case and ignoring padding" = "ok"
 "test decode32!/2 with four pads and ignoring padding" = "ok"
 "test decode32!/2 with lowercase" = "ok"
+"test decode32!/2 with mixed case" = "ok"
 "test decode32!/2 with no pads and ignoring padding" = "ok"
 "test decode32!/2 with one pad and :padding to false" = "ok"
 "test decode32!/2 with six pads and ignoring padding" = "ok"
@@ -390,19 +425,26 @@ name = "base_test.exs"
 "test decode32/1 with one pad" = "ok"
 "test decode32/1 with six pads" = "ok"
 "test decode32/1 with three pads" = "ok"
+"test decode32/1,2 error on non-alphabet character" = "ok"
+"test decode32/2 ignores incorrect padding when :padding is false" = "ok"
 "test decode32/2 with :lower case and ignoring padding" = "ok"
 "test decode32/2 with :mixed case and ignoring padding" = "ok"
 "test decode32/2 with four pads and ignoring padding" = "ok"
+"test decode32/2 with lowercase" = "ok"
 "test decode32/2 with mixed case" = "ok"
 "test decode32/2 with no pads and ignoring padding" = "ok"
+"test decode32/2 with one pad and :padding to false" = "ok"
 "test decode32/2 with six pads and ignoring padding" = "ok"
 "test decode32/2 with three pads and ignoring padding" = "ok"
 "test decode64!/1 can deal with empty strings" = "ok"
 "test decode64!/1 errors on incorrect padding" = "ok"
 "test decode64!/1 errors on non-alphabet character" = "ok"
 "test decode64!/1 errors on whitespace unless there's ignore: :whitespace" = "ok"
+"test decode64!/1 with no pad" = "ok"
 "test decode64!/1 with one pad" = "ok"
 "test decode64!/1 with two pads" = "ok"
+"test decode64!/2 with incorrect padding and ignoring padding" = "ok"
+"test decode64!/2 with no pad and ignoring padding" = "ok"
 "test decode64!/2 with one pad and ignoring padding" = "ok"
 "test decode64!/2 with two pads and ignoring padding" = "ok"
 "test decode64/1 can deal with empty strings" = "ok"
@@ -412,30 +454,48 @@ name = "base_test.exs"
 "test decode64/1 with no pad" = "ok"
 "test decode64/1 with one pad" = "ok"
 "test decode64/1 with two pads" = "ok"
+"test decode64/2 with incorrect padding and ignoring padding" = "ok"
 "test decode64/2 with no pad and ignoring padding" = "ok"
+"test decode64/2 with one pad and ignoring padding" = "ok"
+"test decode64/2 with two pads and ignoring padding" = "ok"
+"test encode then decode is identity" = "ok"
 "test encode16/1" = "ok"
+"test encode32/1 can deal with empty strings" = "ok"
 "test encode32/1 with four pads" = "ok"
 "test encode32/1 with no pads" = "ok"
 "test encode32/1 with one pad" = "ok"
+"test encode32/1 with six pads" = "ok"
 "test encode32/1 with three pads" = "ok"
 "test encode32/2 with four pads and ignoring padding" = "ok"
+"test encode32/2 with lowercase" = "ok"
 "test encode32/2 with no pads and ignoring padding" = "ok"
 "test encode32/2 with one pad and ignoring padding" = "ok"
 "test encode32/2 with six pads and ignoring padding" = "ok"
+"test encode32/2 with three pads and ignoring padding" = "ok"
 "test encode64/1 can deal with empty strings" = "ok"
 "test encode64/1 with no pad" = "ok"
+"test encode64/1 with no pads and ignoring padding" = "ok"
+"test encode64/1 with one pad" = "ok"
 "test encode64/1 with one pad and ignoring padding" = "ok"
 "test encode64/1 with two pads" = "ok"
 "test encode64/1 with two pads and ignoring padding" = "ok"
+"test hex_decode32!/1 can deal with empty strings" = "ok"
 "test hex_decode32!/1 errors on incorrect padding" = "ok"
 "test hex_decode32!/1 with four pads" = "ok"
+"test hex_decode32!/1 with no pads" = "ok"
 "test hex_decode32!/1 with one pad" = "ok"
 "test hex_decode32!/1 with six pads" = "ok"
 "test hex_decode32!/1 with three pads" = "ok"
 "test hex_decode32!/1,2 error non-alphabet character" = "ok"
+"test hex_decode32!/2 ignores incorrect padding when :padding is false" = "ok"
 "test hex_decode32!/2 with :lower case and ignoring padding" = "ok"
+"test hex_decode32!/2 with :mixed case and ignoring padding" = "ok"
+"test hex_decode32!/2 with four pads and ignoring padding" = "ok"
+"test hex_decode32!/2 with lowercase" = "ok"
 "test hex_decode32!/2 with mixed case" = "ok"
+"test hex_decode32!/2 with no pads and ignoring padding" = "ok"
 "test hex_decode32!/2 with one pad and ignoring padding" = "ok"
+"test hex_decode32!/2 with six pads and ignoring padding" = "ok"
 "test hex_decode32!/2 with three pads and ignoring padding" = "ok"
 "test hex_decode32/1 can deal with empty strings" = "ok"
 "test hex_decode32/1 errors on incorrect padding" = "ok"
@@ -443,34 +503,51 @@ name = "base_test.exs"
 "test hex_decode32/1 with no pads" = "ok"
 "test hex_decode32/1 with one pad" = "ok"
 "test hex_decode32/1 with six pads" = "ok"
+"test hex_decode32/1 with three pads" = "ok"
 "test hex_decode32/1,2 error on non-alphabet character" = "ok"
+"test hex_decode32/2 ignores incorrect padding when :padding is false" = "ok"
 "test hex_decode32/2 with :lower case and ignoring padding" = "ok"
+"test hex_decode32/2 with :mixed case and ignoring padding" = "ok"
 "test hex_decode32/2 with four pads and ignoring padding" = "ok"
+"test hex_decode32/2 with lowercase" = "ok"
 "test hex_decode32/2 with mixed case" = "ok"
 "test hex_decode32/2 with no pads and ignoring padding" = "ok"
 "test hex_decode32/2 with one pad and ignoring padding" = "ok"
 "test hex_decode32/2 with six pads and ignoring padding" = "ok"
+"test hex_decode32/2 with three pads and ignoring padding" = "ok"
 "test hex_encode32/1 can deal with empty strings" = "ok"
+"test hex_encode32/1 with four pads" = "ok"
 "test hex_encode32/1 with no pads" = "ok"
+"test hex_encode32/1 with one pad" = "ok"
 "test hex_encode32/1 with six pads" = "ok"
 "test hex_encode32/1 with three pads" = "ok"
 "test hex_encode32/2 with four pads and ignoring padding" = "ok"
 "test hex_encode32/2 with lowercase" = "ok"
+"test hex_encode32/2 with no pads and ignoring padding" = "ok"
 "test hex_encode32/2 with one pad and ignoring padding" = "ok"
+"test hex_encode32/2 with six pads and ignoring padding" = "ok"
 "test hex_encode32/2 with three pads and ignoring padding" = "ok"
+"test hex_valid32?/1 can deal with empty strings" = "ok"
+"test hex_valid32?/1 returns false on incorrect padding" = "ok"
 "test hex_valid32?/1 with four pads" = "ok"
 "test hex_valid32?/1 with no pads" = "ok"
 "test hex_valid32?/1 with one pad" = "ok"
+"test hex_valid32?/1 with six pads" = "ok"
 "test hex_valid32?/1 with three pads" = "ok"
 "test hex_valid32?/1,2 returns false on non-alphabet character" = "ok"
 "test hex_valid32?/2 ignores incorrect padding when :padding is false" = "ok"
+"test hex_valid32?/2 with :lower case and ignoring padding" = "ok"
 "test hex_valid32?/2 with :mixed case and ignoring padding" = "ok"
 "test hex_valid32?/2 with four pads and ignoring padding" = "ok"
+"test hex_valid32?/2 with lowercase" = "ok"
 "test hex_valid32?/2 with mixed case" = "ok"
 "test hex_valid32?/2 with no pads and ignoring padding" = "ok"
 "test hex_valid32?/2 with one pad and ignoring padding" = "ok"
+"test hex_valid32?/2 with six pads and ignoring padding" = "ok"
 "test hex_valid32?/2 with three pads and ignoring padding" = "ok"
+"test url_decode64!/1 can deal with empty strings" = "ok"
 "test url_decode64!/1 errors on incorrect padding" = "ok"
+"test url_decode64!/1 errors on non-alphabet character" = "ok"
 "test url_decode64!/1 with no pad" = "ok"
 "test url_decode64!/1 with one pad" = "ok"
 "test url_decode64!/1 with two pads" = "ok"
@@ -479,14 +556,24 @@ name = "base_test.exs"
 "test url_decode64!/2 with no pad and ignoring padding" = "ok"
 "test url_decode64!/2 with one pad and ignoring padding" = "ok"
 "test url_decode64!/2 with two pads and ignoring padding" = "ok"
+"test url_decode64/1 can deal with empty strings" = "ok"
 "test url_decode64/1 errors on incorrect padding" = "ok"
+"test url_decode64/1 errors on non-alphabet character" = "ok"
+"test url_decode64/1 with no pad" = "ok"
 "test url_decode64/1 with one pad" = "ok"
+"test url_decode64/1 with two pads" = "ok"
 "test url_decode64/1,2 error on whitespace unless there's ignore: :whitespace" = "ok"
 "test url_decode64/2 ignores incorrect padding when :padding is false" = "ok"
+"test url_decode64/2 with no pad and ignoring padding" = "ok"
 "test url_decode64/2 with one pad and ignoring padding" = "ok"
+"test url_decode64/2 with two pads and ignoring padding" = "ok"
 "test url_encode64/1 can deal with empty strings" = "ok"
 "test url_encode64/1 doesn't produce URL-unsafe characters" = "ok"
+"test url_encode64/1 with no pad" = "ok"
 "test url_encode64/1 with one pad" = "ok"
+"test url_encode64/1 with two pads" = "ok"
+"test url_encode64/2 with no pad and ignoring padding" = "ok"
+"test url_encode64/2 with one pad and ignoring padding" = "ok"
 "test url_encode64/2 with two pads and ignoring padding" = "ok"
 "test url_valid64?/1 can deal with empty strings" = "ok"
 "test url_valid64?/1 returns false on incorrect padding" = "ok"
@@ -494,971 +581,41 @@ name = "base_test.exs"
 "test url_valid64?/1 returns false on whitespace unless there's ignore: :whitespace" = "ok"
 "test url_valid64?/1 with no pad" = "ok"
 "test url_valid64?/1 with one pad" = "ok"
+"test url_valid64?/1 with two pads" = "ok"
 "test url_valid64?/2 errors on incorrect padding" = "ok"
 "test url_valid64?/2 ignores incorrect padding when :padding is false" = "ok"
+"test url_valid64?/2 with no pad and ignoring padding" = "ok"
 "test url_valid64?/2 with one pad and ignoring padding" = "ok"
+"test url_valid64?/2 with two pads and ignoring padding" = "ok"
+"test valid16?/1" = "ok"
 "test valid16?/1 errors on odd-length string" = "ok"
 "test valid16?/1 returns false on non-alphabet character" = "ok"
+"test valid32?/1 can deal with empty strings" = "ok"
+"test valid32?/1 returns false on incorrect padding" = "ok"
 "test valid32?/1 with four pads" = "ok"
 "test valid32?/1 with lowercase" = "ok"
 "test valid32?/1 with mixed case" = "ok"
 "test valid32?/1 with no pads" = "ok"
+"test valid32?/1 with one pad" = "ok"
 "test valid32?/1 with six pads" = "ok"
 "test valid32?/1 with three pads" = "ok"
 "test valid32?/1,2 returns false on non-alphabet character" = "ok"
 "test valid32?/2 ignores incorrect padding when :padding is false" = "ok"
 "test valid32?/2 with :lower case and ignoring padding" = "ok"
 "test valid32?/2 with :mixed case and ignoring padding" = "ok"
+"test valid32?/2 with four pads and ignoring padding" = "ok"
+"test valid32?/2 with no pads and ignoring padding" = "ok"
+"test valid32?/2 with one pad and :padding to false" = "ok"
+"test valid32?/2 with six pads and ignoring padding" = "ok"
 "test valid32?/2 with three pads and ignoring padding" = "ok"
+"test valid64?/1 can deal with empty strings" = "ok"
+"test valid64?/1 returns false on incorrect padding" = "ok"
 "test valid64?/1 returns false on non-alphabet character" = "ok"
+"test valid64?/1 returns false on whitespace unless there's ignore: :whitespace" = "ok"
 "test valid64?/1 with no pad" = "ok"
 "test valid64?/1 with one pad" = "ok"
+"test valid64?/1 with two pads" = "ok"
 "test valid64?/2 with incorrect padding and ignoring padding" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "doctest Base.decode16!/2 (6)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode16/2 (3)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode16/2 (4)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode32!/2 (48)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode32!/2 (49)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode32!/2 (51)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode32/2 (44)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode32/2 (45)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode32/2 (46)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode64!/2 (25)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.decode64/2 (19)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.encode16/2 (1)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.encode32/2 (40)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.encode64/2 (13)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.hex_decode32!/2 (61)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.hex_decode32/2 (58)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.hex_encode32/2 (42)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.hex_encode32/2 (43)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.hex_valid32?/2 (63)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.url_decode64!/2 (32)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.url_decode64/2 (29)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.url_valid64?/2 (37)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.valid16?/2 (10)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.valid16?/2 (12)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.valid32?/2 (52)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.valid32?/2 (53)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.valid32?/2 (54)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "doctest Base.valid64?/2 (26)"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode16/1"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32!/1 with no pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32!/1 with three pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32!/1,2 argument error on non-alphabet character"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32!/2 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32!/2 ignores incorrect padding when :padding is false"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32!/2 with mixed case"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32/1,2 error on non-alphabet character"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32/2 ignores incorrect padding when :padding is false"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32/2 with lowercase"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode32/2 with one pad and :padding to false"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode64!/1 with no pad"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode64!/2 with incorrect padding and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode64!/2 with no pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode64/2 with incorrect padding and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode64/2 with one pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test decode64/2 with two pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test encode then decode is identity"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test encode32/1 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test encode32/1 with six pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test encode32/2 with lowercase"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test encode32/2 with three pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test encode64/1 with no pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test encode64/1 with one pad"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/1 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/1 with no pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/2 ignores incorrect padding when :padding is false"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/2 with :mixed case and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/2 with four pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/2 with lowercase"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/2 with no pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32!/2 with six pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32/1 with three pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32/2 ignores incorrect padding when :padding is false"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32/2 with :mixed case and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32/2 with lowercase"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_decode32/2 with three pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_encode32/1 with four pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_encode32/1 with one pad"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_encode32/2 with no pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_encode32/2 with six pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_valid32?/1 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_valid32?/1 returns false on incorrect padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_valid32?/1 with six pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_valid32?/2 with :lower case and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_valid32?/2 with lowercase"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test hex_valid32?/2 with six pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64!/1 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64!/1 errors on non-alphabet character"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64/1 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64/1 errors on non-alphabet character"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64/1 with no pad"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64/1 with two pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64/2 with no pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_decode64/2 with two pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_encode64/1 with no pad"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_encode64/1 with two pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_encode64/2 with no pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_encode64/2 with one pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_valid64?/1 with two pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_valid64?/2 with no pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test url_valid64?/2 with two pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid16?/1"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid32?/1 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid32?/1 returns false on incorrect padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid32?/1 with one pad"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid32?/2 with four pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid32?/2 with no pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid32?/2 with one pad and :padding to false"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid32?/2 with six pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid64?/1 can deal with empty strings"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid64?/1 returns false on incorrect padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid64?/1 returns false on whitespace unless there's ignore: :whitespace"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid64?/1 with two pads"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid64?/2 with no pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid64?/2 with one pad and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
-
-[[suite.divergence]]
-case = "test valid64?/2 with two pads and ignoring padding"
-otp = "ok"
-dream = "absent"
-classification = "ADDRESS"
-note = """
-DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-"""
+"test valid64?/2 with no pad and ignoring padding" = "ok"
+"test valid64?/2 with one pad and ignoring padding" = "ok"
+"test valid64?/2 with two pads and ignoring padding" = "ok"

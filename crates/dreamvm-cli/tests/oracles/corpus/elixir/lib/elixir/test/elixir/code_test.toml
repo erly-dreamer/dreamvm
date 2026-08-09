@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 713
+budget_secs = 120
 
 [[suite]]
 name = "code_test.exs"
@@ -210,7 +210,7 @@ name = "code_test.exs"
 "test string_to_quoted with comments" = "ok"
 "test string_to_quoted!/2 errors take lines/columns/indentation into account" = "ok"
 "test with_diagnostics/2 can be nested" = "ok"
-"test with_diagnostics/2 captures and logs warnings" = "failed"
+"test with_diagnostics/2 captures and logs warnings" = "ok"
 "test with_diagnostics/2 captures unknown local calls" = "ok"
 "test with_diagnostics/2 captures warnings" = "ok"
 "test with_diagnostics/2 includes column information on unknown remote function calls" = "ok"
@@ -255,13 +255,4 @@ dream = "failed"
 classification = "ADDRESS"
 note = """
 Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-"""
-
-[[suite.divergence]]
-case = "test with_diagnostics/2 captures and logs warnings"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
 """
