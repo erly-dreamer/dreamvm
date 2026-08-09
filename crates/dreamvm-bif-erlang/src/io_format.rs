@@ -181,7 +181,10 @@ fn gl_io_server_target(caller: &Pid, table: &ProcessTable) -> Option<Term> {
     if !table.is_local_node(&gl_key.node_atom()) {
         return None;
     }
-    if !table.is_alive(&gl) {
+    // Node-global liveness: a group leader owned by a sibling scheduler is
+    // live and reachable, and treating it as dead silently demoted a real
+    // io_server to the per-process option shim.
+    if !table.is_alive_observed(&gl) {
         return None;
     }
     Some(Term::pid(gl))
@@ -209,13 +212,19 @@ fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Devic
 ///
 /// This is the atom-device leg of `io:format/3` / `io:fwrite/3` for a REGISTERED
 /// io_server name (e.g. common_test's `ct_default_gl`, which relays the
-/// io_request to its parent group leader). The three fast-path atoms handled
-/// directly by [`classify_device_3`] / [`classify_device`] are excluded so their
-/// existing host-write behaviour is unchanged:
+/// io_request to its parent group leader). Only the atoms that are not really
+/// registered-name references are excluded:
 ///   - `standard_io` -> the group-leader alias (`resolve_gl_device`),
-///   - `standard_error` -> the direct host-stderr write,
 ///   - `dreamvm_host_stdout` / `dreamvm_host_stderr` -> the io_server's own
 ///     already-encoded host sink (must NOT re-enter the io_protocol).
+///
+/// `standard_error` is NOT excluded. It is an ordinary registered name in OTP,
+/// and `io:put_chars/2` already resolves it that way here; keeping `io:format/3`
+/// on a direct fd-2 write meant the two disagreed, and any process that had
+/// registered a different device under the name -- ExUnit's `capture_io(:stderr,
+/// ...)` installing a `StringIO`, most visibly -- never saw the bytes. When the
+/// name is unregistered, or the caller IS the `standard_error` server, the
+/// fall-through below restores exactly the old host-stderr write.
 ///
 /// Returns `None` (so the caller keeps the raw classification) when the name is
 /// unregistered, dead, remote, or the caller itself -- OTP's
@@ -228,10 +237,15 @@ fn registered_format_io_server(device: &Term, caller: &Pid, table: &ProcessTable
         return None;
     };
     match a.atom().as_str() {
-        "standard_io" | "standard_error" | "dreamvm_host_stdout" | "dreamvm_host_stderr" => None,
+        "standard_io" | "dreamvm_host_stdout" | "dreamvm_host_stderr" => None,
+        // Node-global liveness, and no residency requirement: see
+        // `resolve_put_chars_device` for why binding this to the caller's own
+        // scheduler silently re-routed writes away from a registered device.
         _ => match table.whereis_name(a) {
-            Some(dreamvm_process::RegName::Pid(p)) if table.is_alive(&p) && p != *caller => {
-                table.resident_pid(&p)
+            Some(dreamvm_process::RegName::Pid(p))
+                if table.is_alive_observed(&p) && p != *caller =>
+            {
+                Some(table.resident_pid(&p).unwrap_or(p))
             }
             _ => None,
         },
@@ -263,8 +277,22 @@ fn resolve_put_chars_device(device: &Term, caller: &Pid, table: &ProcessTable) -
         // `user`, a custom io_server). Resolve via whereis and forward to a
         // live local process so it applies its device encoding. A remote /
         // dead / unregistered name falls through to the raw classification.
+        //
+        // Liveness is the node-global answer and the target need not be
+        // RESIDENT in the caller's own table. Requiring residency made the
+        // routing depend on which scheduler happened to own the io_server:
+        // when it lost that race the call fell through to `classify_device`,
+        // which maps `standard_error` to a direct host-fd-2 write -- so a
+        // capture that had registered a `StringIO` under that name saw
+        // nothing and the bytes appeared on the real terminal instead. That
+        // is ExUnit's `capture_io(:stderr, ...)` returning `""` under
+        // concurrent tests, and it is why Phoenix's deprecation-warning
+        // assertions failed while the warnings themselves scrolled past.
+        // Forwarding needs only a pid to send to, which the registry already
+        // gives us -- the `ReprView::Pid(_)` device arm below takes any pid
+        // without a residency check for the same reason.
         if let Some(dreamvm_process::RegName::Pid(p)) = table.whereis_name(a)
-            && table.is_alive(&p)
+            && table.is_alive_observed(&p)
             // OTP's `execute_request(Pid, ...) when Pid =:= self()` refuses to
             // send an io_request to self (`{ErrorTag, calling_self}`). An
             // io_server resolving its OWN registered name must not message
@@ -273,9 +301,10 @@ fn resolve_put_chars_device(device: &Term, caller: &Pid, table: &ProcessTable) -
             && caller_key
                 .as_ref()
                 .is_some_and(|caller| p != *caller)
-            && let Some(p) = table.resident_pid(&p)
         {
-            return Device::IoServer(p);
+            // Prefer the resident wrapper when this table owns the target, so
+            // a same-scheduler call keeps the exact identity it had before.
+            return Device::IoServer(table.resident_pid(&p).unwrap_or(p));
         }
     }
     classify_device(device)
@@ -2035,11 +2064,12 @@ fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
             // Any other atom is a registered-name reference: resolve via
             // whereis. A live process forwards; an unregistered name is an
             // error, matching OTP's request/3 -> whereis/1 -> {error, arguments}.
+            // Residency in the caller's own table is not a precondition --
+            // see `resolve_put_chars_device`.
             _ => match table.whereis_name(a) {
-                Some(dreamvm_process::RegName::Pid(p)) => table
-                    .resident_pid(&p)
-                    .map(Term::pid)
-                    .map_or(IoDeviceTarget::Unknown, IoDeviceTarget::Pid),
+                Some(dreamvm_process::RegName::Pid(p)) => {
+                    IoDeviceTarget::Pid(Term::pid(table.resident_pid(&p).unwrap_or(p)))
+                }
                 _ => IoDeviceTarget::Unknown,
             },
         },
@@ -5100,6 +5130,81 @@ mod pid_device_routing_tests {
             .resident_pid(&device_key)
             .expect("spawned device belongs to this process table");
         (table, caller, device)
+    }
+
+    /// A live registered device owned by ANOTHER scheduler, standing in for the
+    /// common case above one scheduler: the pid is in the node-global live set
+    /// and in the name registry, but has no `Process` record in this table.
+    fn register_sibling_device(table: &mut ProcessTable, name: &str) -> Pid {
+        let sibling = table
+            .identity_domain()
+            .mint_pid(7777, 0)
+            .expect("valid sibling pid");
+        table.live_set_handle().insert(sibling.clone());
+        assert!(
+            table.resident_pid(&sibling).is_none(),
+            "the device must be non-resident for this test to mean anything"
+        );
+        let name = table
+            .atom_table()
+            .intern(name)
+            .expect("device name interns");
+        table
+            .register_name(name, sibling.clone())
+            .expect("a live sibling-owned pid is registrable");
+        sibling
+    }
+
+    /// `io:put_chars(standard_error, _)` must reach whatever process holds the
+    /// name, even when that process is homed on a sibling scheduler.
+    ///
+    /// Resolving only RESIDENT targets meant the write fell through to
+    /// `Device::Stderr` -- a direct host fd-2 write -- whenever the device
+    /// happened to be owned elsewhere. That silently defeats every device
+    /// swap built on `register/2`, most visibly ExUnit's
+    /// `capture_io(:stderr, ...)`, which then returns `""` while the bytes
+    /// scroll past on the real terminal.
+    #[test]
+    fn put_chars_routes_to_a_sibling_owned_standard_error() {
+        let (mut table, caller, _resident) = make_table_caller_and_device();
+        let sibling = register_sibling_device(&mut table, "standard_error");
+
+        match resolve_put_chars_device(&atom("standard_error"), &caller, &table) {
+            Device::IoServer(pid) => assert_eq!(pid, sibling),
+            other => panic!("expected the registered io_server, got {other:?}"),
+        }
+    }
+
+    /// ...and `io:format/3` must agree with it on the same device.
+    ///
+    /// `standard_error` used to be excluded from the registered-name lookup
+    /// entirely, so the two entry points disagreed: `put_chars` honoured a
+    /// re-registered device and `format` did not.
+    #[test]
+    fn format_3_routes_to_a_sibling_owned_standard_error() {
+        let (mut table, caller, _resident) = make_table_caller_and_device();
+        let sibling = register_sibling_device(&mut table, "standard_error");
+
+        assert_eq!(
+            registered_format_io_server(&atom("standard_error"), &caller, &table),
+            Some(sibling)
+        );
+    }
+
+    /// With nothing registered under the name, both keep the direct
+    /// host-stderr write they have always had.
+    #[test]
+    fn unregistered_standard_error_still_writes_to_the_host() {
+        let (table, caller, _device) = make_table_caller_and_device();
+
+        assert!(matches!(
+            resolve_put_chars_device(&atom("standard_error"), &caller, &table),
+            Device::Stderr
+        ));
+        assert_eq!(
+            registered_format_io_server(&atom("standard_error"), &caller, &table),
+            None
+        );
     }
 
     /// Drain the device's single mailbox message.
