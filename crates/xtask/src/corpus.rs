@@ -30,16 +30,130 @@ use std::time::{Duration, Instant};
 use crate::oracle::workspace_root;
 use crate::otp_matrix::OtpMatrix;
 
-/// Where the committed per-case baselines live, one file per suite.
+/// Where the committed per-case baselines live, one file per suite, under a
+/// directory tree that mirrors the upstream corpus.
 ///
 /// Per suite rather than one shared file: regenerating a single suite must not
 /// be able to drop the others, and a per-suite file makes a re-record show up
 /// in review as exactly the suite it touched.
+///
+/// MIRRORED rather than flat, because a basename is not an identity. Elixir
+/// ships thirteen repeated `_test.exs` names across its apps
+/// (`supervisor_test.exs` exists under both `lib/elixir/test` and
+/// `lib/ex_unit/test`) and OTP five repeated `_SUITE.erl` names; a flat
+/// `<basename>.toml` silently recorded whichever one the lookup happened to
+/// reach first and let a second suite of the same name overwrite it. Phoenix
+/// shares three more names with Elixir, so the collision crosses corpora too.
+/// The path also answers the question a reader has when they open one of these
+/// files: which project, and which suite.
 const BASELINE_DIR: &str = "crates/dreamvm-cli/tests/oracles/corpus";
 
-fn baseline_path(root: &Path, suite: &str) -> PathBuf {
-    let stem = suite.strip_suffix(".exs").unwrap_or(suite);
-    root.join(BASELINE_DIR).join(format!("{stem}.toml"))
+/// A suite's identity: which corpus it came from, and where in that corpus.
+///
+/// The pair is the identity. Nothing downstream searches for a suite by name
+/// again once one of these exists, which is what removes the ambiguity rather
+/// than merely reporting it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct SuiteId {
+    /// The corpus this suite belongs to: `otp`, `elixir`, or a package name.
+    corpus: String,
+    /// The suite file's path relative to that corpus's checkout root, with its
+    /// extension (`lib/mix/test/mix/tasks/compile.elixir_test.exs`).
+    path: String,
+}
+
+impl SuiteId {
+    fn new(corpus: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            corpus: corpus.into(),
+            path: path.into(),
+        }
+    }
+
+    /// The suite file's basename -- what upstream, CT and ExUnit call it, and
+    /// what a person types.
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    /// The basename with its extension removed: the CT module name for an OTP
+    /// suite, and the readable stem for an Elixir one.
+    fn stem(&self) -> &str {
+        let name = self.name();
+        name.strip_suffix(".erl")
+            .or_else(|| name.strip_suffix(".exs"))
+            .unwrap_or(name)
+    }
+
+    /// A filesystem- and node-name-safe rendering of the whole identity, for
+    /// work directories that must not collide between two same-named suites.
+    fn slug(&self) -> String {
+        format!("{}-{}", self.corpus, self.path)
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect()
+    }
+
+    /// `<corpus>/<path>` -- how a suite is named in output and accepted on the
+    /// command line.
+    pub(crate) fn qualified(&self) -> String {
+        format!("{}/{}", self.corpus, self.path)
+    }
+
+    fn baseline_path(&self, root: &Path) -> PathBuf {
+        let stem = self
+            .path
+            .strip_suffix(".erl")
+            .or_else(|| self.path.strip_suffix(".exs"))
+            .unwrap_or(&self.path);
+        root.join(BASELINE_DIR)
+            .join(&self.corpus)
+            .join(format!("{stem}.toml"))
+    }
+}
+
+impl std::fmt::Display for SuiteId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.qualified())
+    }
+}
+
+/// Turn what a person typed into exactly one suite.
+///
+/// Accepts the qualified form (`elixir/lib/mix/test/mix/tasks/foo_test.exs`),
+/// a corpus-relative path, a basename, or a basename without its extension. A
+/// name that matches more than one suite is an ERROR listing every match --
+/// the old behaviour of sorting and taking the first is what let two different
+/// `supervisor_test.exs` files share one baseline.
+fn resolve_suite(root: &Path, arg: &str) -> Result<SuiteId, String> {
+    let arg = arg.trim_end_matches('/');
+    let candidates = candidate_suites(root)?;
+    let mut matched: Vec<SuiteId> = Vec::new();
+    for ids in candidates.values() {
+        for id in ids {
+            if arg == id.qualified() || arg == id.path || arg == id.name() || arg == id.stem() {
+                matched.push(id.clone());
+            }
+        }
+    }
+    matched.sort();
+    matched.dedup();
+    match matched.len() {
+        1 => Ok(matched.remove(0)),
+        0 => Err(format!(
+            "no suite matches {arg:?}; name it by basename or by \
+             <corpus>/<path-in-corpus>"
+        )),
+        _ => Err(format!(
+            "{arg:?} is ambiguous -- it names {} suites. Pass one of:\n  {}",
+            matched.len(),
+            matched
+                .iter()
+                .map(SuiteId::qualified)
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        )),
+    }
 }
 
 /// Every suite that has a committed baseline, read from the files themselves.
@@ -49,36 +163,53 @@ fn baseline_path(root: &Path, suite: &str) -> PathBuf {
 /// suite, and the failure is silent -- a stale baseline that no bump refreshes.
 /// The suite name comes from inside the file because the filename is lossy
 /// (`atom_test.toml` is the baseline for `atom_test.exs`).
-pub(crate) fn baselined_suites(root: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn baselined_suites(root: &Path) -> Result<Vec<SuiteId>, String> {
     let dir = root.join(BASELINE_DIR);
+    let mut files = Vec::new();
+    collect_baseline_files(&dir, &mut files)?;
     let mut suites = Vec::new();
-    let entries = match std::fs::read_dir(&dir) {
+    for path in files {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let parsed: toml::Value =
+            toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+        // Provenance comes from INSIDE the file, not from where it sits. The
+        // directory carries the same information, but a file that has been
+        // moved by hand should say so rather than quietly re-attribute itself
+        // to its new neighbours.
+        let field = |key: &str| parsed.get(key).and_then(toml::Value::as_str);
+        let (Some(corpus), Some(suite_path)) = (field("corpus"), field("suite_path")) else {
+            return Err(format!(
+                "{} has no `corpus` / `suite_path` provenance; re-record it with \
+                 `cargo xtask corpus regen <suite>`",
+                path.display()
+            ));
+        };
+        suites.push(SuiteId::new(corpus, suite_path));
+    }
+    suites.sort();
+    Ok(suites)
+}
+
+/// Every `.toml` under the baseline tree, at any depth.
+fn collect_baseline_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         // No baselines committed yet is not an error; there is nothing to regen.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(suites),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("reading {}: {error}", dir.display())),
     };
     for entry in entries {
         let path = entry
             .map_err(|e| format!("reading {}: {e}", dir.display()))?
             .path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
-            continue;
+        if path.is_dir() {
+            collect_baseline_files(&path, out)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+            out.push(path);
         }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        let parsed: toml::Value =
-            toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
-        let names = parsed
-            .get("suite")
-            .and_then(toml::Value::as_array)
-            .ok_or_else(|| format!("{} has no [[suite]] entries", path.display()))?
-            .iter()
-            .filter_map(|entry| entry.get("name").and_then(toml::Value::as_str));
-        suites.extend(names.map(str::to_owned));
     }
-    suites.sort();
-    Ok(suites)
+    Ok(())
 }
 
 /// One case's outcome, normalised across engines.
@@ -124,30 +255,32 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
     match action {
         Some("run") => {
             let suite = suite.ok_or("usage: cargo xtask corpus run <suite>")?;
+            let suite = resolve_suite(&root, suite)?;
             // A suite that hangs must fail as a suite, not as a hung xtask.
             // `lists_SUITE` once took minutes on DREAM for one BIF at 115x, and
             // `gen_tcp_misc_SUITE` carries a 20-minute timetrap on a single
             // case, so "it is still going" is not a distinguishable state.
-            let budget = recorded_budget(&root, suite)?.unwrap_or(UNBUDGETED_CEILING);
-            let (observed, _) = dispatch(&root, suite, Engine::Dream, budget)?;
-            compare_to_baseline(&root, suite, &observed)
+            let budget = recorded_budget(&root, &suite)?.unwrap_or(UNBUDGETED_CEILING);
+            let (observed, _) = dispatch(&root, &suite, Engine::Dream, budget)?;
+            compare_to_baseline(&root, &suite, &observed)
         }
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
-            let (otp, otp_took) = dispatch(&root, suite, Engine::CBeam, UNBUDGETED_CEILING)?;
-            let (dream, dream_took) = dispatch(&root, suite, Engine::Dream, UNBUDGETED_CEILING)?;
+            let suite = resolve_suite(&root, suite)?;
+            let (otp, otp_took) = dispatch(&root, &suite, Engine::CBeam, UNBUDGETED_CEILING)?;
+            let (dream, dream_took) = dispatch(&root, &suite, Engine::Dream, UNBUDGETED_CEILING)?;
             // Budget from the slower engine with generous headroom: the point
             // is to catch a hang, not to police a slow host.
             let budget = (otp_took.max(dream_took) * 3).max(MIN_BUDGET);
-            write_baseline(&root, suite, &otp, &dream, budget)
+            write_baseline(&root, &suite, &otp, &dream, budget)
         }
         _ => Err("usage: cargo xtask corpus <run|regen> <suite>".to_owned()),
     }
 }
 
 /// The wall budget a committed baseline recorded for this suite, if any.
-fn recorded_budget(root: &Path, suite: &str) -> Result<Option<Duration>, String> {
-    let path = baseline_path(root, suite);
+fn recorded_budget(root: &Path, suite: &SuiteId) -> Result<Option<Duration>, String> {
+    let path = suite.baseline_path(root);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(None);
     };
@@ -159,21 +292,6 @@ fn recorded_budget(root: &Path, suite: &str) -> Result<Option<Duration>, String>
         .map(|secs| Duration::from_secs(secs.max(1).unsigned_abs())))
 }
 
-/// Which upstream project a suite comes from.
-///
-/// One decision used twice: it picks the runner, and it picks the corpus
-/// commit stamped into the baseline. Deriving those two independently is
-/// exactly how every Elixir baseline came to record the *OTP* corpus commit,
-/// which would have made an Elixir-corpus bump undetectable from the file it
-/// invalidates.
-fn corpus_name(suite: &str) -> &'static str {
-    if suite.ends_with("_test.exs") || suite.ends_with("_test") {
-        "elixir"
-    } else {
-        "otp"
-    }
-}
-
 /// Route a suite to the runner its project uses.
 ///
 /// An OTP suite is a Common Test `_SUITE` module; an Elixir suite is an ExUnit
@@ -181,15 +299,17 @@ fn corpus_name(suite: &str) -> &'static str {
 /// not the harness.
 fn dispatch(
     root: &Path,
-    suite: &str,
+    suite: &SuiteId,
     engine: Engine,
     budget: Duration,
 ) -> Result<(BTreeMap<String, Verdict>, Duration), String> {
     let started = Instant::now();
-    let verdicts = if corpus_name(suite) == "elixir" {
-        run_elixir_suite(root, suite, engine, budget)
-    } else {
-        run_suite(root, suite, engine, budget)
+    let verdicts = match suite.corpus.as_str() {
+        "elixir" => run_elixir_suite(root, suite, engine, budget),
+        "otp" => run_suite(root, suite, engine, budget),
+        other => Err(format!(
+            "corpus {other:?} has no baselined runner; ecosystem packages run              through `cargo xtask ecosystem`"
+        )),
     }?;
     Ok((verdicts, started.elapsed()))
 }
@@ -206,10 +326,12 @@ enum Engine {
 /// runs cannot share `.beam` output or a CT log tree.
 fn run_suite(
     root: &Path,
-    suite: &str,
+    suite: &SuiteId,
     engine: Engine,
     budget: Duration,
 ) -> Result<BTreeMap<String, Verdict>, String> {
+    // The CT module name, which is the suite file's stem.
+    let module = suite.stem();
     let matrix = OtpMatrix::load(root)?;
     let corpus_entry = matrix
         .corpora
@@ -223,9 +345,13 @@ fn run_suite(
     // the same name and would otherwise be compared against itself.
     otp.require_canonical_beam().map_err(|e| e.to_string())?;
 
-    let work = crate::target_dir(root)
-        .join("corpus-run")
-        .join(format!("{suite}-{}", engine_label(engine)));
+    // Keyed by the WHOLE identity, so two same-named suites from different
+    // directories cannot share a work tree.
+    let work = crate::target_dir(root).join("corpus-run").join(format!(
+        "{}-{}",
+        suite.slug(),
+        engine_label(engine)
+    ));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(work.join("logs"))
         .map_err(|e| format!("creating {}: {e}", work.display()))?;
@@ -233,8 +359,18 @@ fn run_suite(
     // Copy the suite plus its sibling helpers and data directory: OTP suites
     // reference `_data` through `data_dir`, and several call helper modules
     // that live beside them.
-    let suite_dir = locate_suite(&corpus, &corpus_entry.paths, suite)?;
-    copy_suite_inputs(&suite_dir, suite, &work)?;
+    let suite_file = corpus.join(&suite.path);
+    let suite_dir = suite_file
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", suite.path))?
+        .to_path_buf();
+    if !suite_file.is_file() {
+        return Err(format!(
+            "{} is not in the materialized OTP corpus",
+            suite.path
+        ));
+    }
+    copy_suite_inputs(&suite_dir, module, &work)?;
     // `ts_install_cth` is OTP's own test-framework hook, declared by most
     // suites in `suite/0`. Without it CT refuses to start the suite at all.
     let ts_hook = corpus.join("lib/common_test/test_server/ts_install_cth.erl");
@@ -274,8 +410,7 @@ fn run_suite(
     // that need one. Sharing the host's epmd would let two corpus runs -- or a
     // corpus run and an unrelated node -- collide on a registered name. The
     // recipe is the one `dream_ct_peer_diff` already proves works.
-    let needs_distribution =
-        suite_needs_distribution(&read_source(&suite_dir.join(format!("{suite}.erl")))?);
+    let needs_distribution = suite_needs_distribution(&read_source(&suite_file)?);
     let epmd = if needs_distribution {
         // Retries its port: several suites harvesting at once can be handed the
         // same "free" port between choosing it and binding it.
@@ -291,7 +426,7 @@ fn run_suite(
     let node_name = if needs_distribution {
         format!(
             "corpus_{}_{}",
-            sanitise_node_part(suite),
+            sanitise_node_part(&suite.slug()),
             engine_label(engine)
         )
     } else {
@@ -300,7 +435,7 @@ fn run_suite(
     };
     command
         .arg(&work)
-        .arg(suite)
+        .arg(module)
         .arg(work.join("logs"))
         .arg(&node_name)
         .arg(CORPUS_COOKIE)
@@ -359,42 +494,6 @@ fn sanitise_node_part(suite: &str) -> String {
 fn toml_key(name: &str) -> String {
     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
-}
-
-/// Find an Elixir suite anywhere under the materialized corpus.
-fn find_suite_file(corpus: &Path, suite: &str) -> Result<PathBuf, String> {
-    let wanted = if suite.ends_with(".exs") {
-        suite.to_owned()
-    } else {
-        format!("{suite}.exs")
-    };
-    let mut found = Vec::new();
-    collect_named(corpus, &wanted, &mut found);
-    match found.len() {
-        0 => Err(format!("{wanted} is not in the materialized Elixir corpus")),
-        _ => {
-            // Deterministic when a name repeats across apps.
-            found.sort();
-            Ok(found.remove(0))
-        }
-    }
-}
-
-fn collect_named(dir: &Path, wanted: &str, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_dir() {
-            if entry.file_name() == ".git" {
-                continue;
-            }
-            collect_named(&path, wanted, out);
-        } else if entry.file_name() == wanted {
-            out.push(path);
-        }
-    }
 }
 
 /// Split an absolute suite path into the app directory to run from and the
@@ -489,17 +588,17 @@ fn find_suite_log(dir: &Path) -> Option<PathBuf> {
 
 fn compare_to_baseline(
     root: &Path,
-    suite: &str,
+    suite: &SuiteId,
     observed: &BTreeMap<String, Verdict>,
 ) -> Result<(), String> {
-    let path = baseline_path(root, suite);
+    let path = suite.baseline_path(root);
     let text = std::fs::read_to_string(&path).map_err(|_| {
         format!(
             "{} is absent; run `cargo xtask corpus regen {suite}` to record it",
             path.display()
         )
     })?;
-    let recorded = parse_baseline(&text, suite)?;
+    let recorded = parse_baseline(&text, suite.name())?;
 
     let mut regressed = Vec::new();
     let mut improved = Vec::new();
@@ -577,7 +676,7 @@ fn parse_baseline(text: &str, suite: &str) -> Result<BTreeMap<String, String>, S
 
 fn write_baseline(
     root: &Path,
-    suite: &str,
+    suite: &SuiteId,
     otp: &BTreeMap<String, Verdict>,
     dream: &BTreeMap<String, Verdict>,
     budget: Duration,
@@ -585,12 +684,13 @@ fn write_baseline(
     let matrix = OtpMatrix::load(root)?;
     // The suite's OWN project, not always OTP: an Elixir baseline stamped with
     // the OTP commit would survive an Elixir-corpus bump unchanged.
-    let project = corpus_name(suite);
-    let corpus_commit = matrix
+    let entry = matrix
         .corpora
         .iter()
-        .find(|corpus| corpus.name == project)
-        .map_or("", |corpus| corpus.commit.as_str());
+        .find(|corpus| corpus.name == suite.corpus);
+    let corpus_commit = entry.map_or("", |corpus| corpus.commit.as_str());
+    let corpus_repo = entry.map_or("", |corpus| corpus.repo.as_str());
+    let corpus_tag = entry.map_or("", |corpus| corpus.tag.as_str());
 
     let mut body = String::new();
     body.push_str(&format!(
@@ -611,12 +711,20 @@ fn write_baseline(
          # `budget_secs` is a hang detector derived from what this suite\n\
          # actually took, not a performance assertion. A run that exceeds it\n\
          # fails as a suite rather than hanging the task.\n\n\
-         otp_version = \"{}\"\ncorpus_commit = \"{corpus_commit}\"\n\
-         budget_secs = {}\n\n",
+         # PROVENANCE. `corpus` and `suite_path` are the suite's identity and\n\
+         # the reason this file sits where it does: a basename is not unique\n\
+         # (Elixir repeats thirteen `_test.exs` names across its apps, OTP five\n\
+         # `_SUITE.erl` names), so a reader -- and the harness -- needs the\n\
+         # project and the in-project path to know which suite this is.\n\n\
+         corpus = \"{}\"\nsuite_path = \"{}\"\ncorpus_repo = \"{corpus_repo}\"\n\
+         corpus_tag = \"{corpus_tag}\"\ncorpus_commit = \"{corpus_commit}\"\n\
+         otp_version = \"{}\"\nbudget_secs = {}\n\n",
+        suite.corpus,
+        suite.path,
         matrix.erlang,
         budget.as_secs()
     ));
-    body.push_str(&format!("[[suite]]\nname = \"{suite}\"\n\n"));
+    body.push_str(&format!("[[suite]]\nname = \"{}\"\n\n", suite.name()));
 
     body.push_str("[suite.otp]\n");
     for (case, verdict) in otp {
@@ -643,7 +751,7 @@ fn write_baseline(
         .into_iter()
         .filter(|case| otp.get(*case) != dream.get(*case))
         .collect();
-    let path = baseline_path(root, suite);
+    let path = suite.baseline_path(root);
     // Carry forward the classification and note for any case that is still
     // divergent. Verdicts are regenerated from the engines, but the taxonomy
     // and the reasoning are the human contribution to this file -- discarding
@@ -740,25 +848,6 @@ pub(crate) fn dream_binary(root: &Path) -> Result<PathBuf, String> {
     Err(format!(
         "no dreamvm binary under {}/{{release,debug}}; build it first",
         target.display()
-    ))
-}
-
-/// Find the directory holding a suite, searching the manifest's own paths.
-///
-/// The search roots come from `[canonical.corpus.otp].paths` rather than a
-/// hardcoded list, so widening the sparse checkout is a manifest edit. A
-/// hardcoded `lib/{stdlib,kernel}/test` is what made `erts/emulator/test`
-/// unreachable no matter what the manifest said.
-fn locate_suite(corpus: &Path, paths: &[String], suite: &str) -> Result<PathBuf, String> {
-    for root in paths {
-        let dir = corpus.join(root);
-        if dir.join(format!("{suite}.erl")).is_file() {
-            return Ok(dir);
-        }
-    }
-    Err(format!(
-        "{suite}.erl is not under any corpus path ({})",
-        paths.join(", ")
     ))
 }
 
@@ -941,7 +1030,7 @@ start_distribution(NodeName, _Cookie) ->
 /// requiring the test file.
 fn run_elixir_suite(
     root: &Path,
-    suite: &str,
+    suite: &SuiteId,
     engine: Engine,
     budget: Duration,
 ) -> Result<BTreeMap<String, Verdict>, String> {
@@ -953,16 +1042,17 @@ fn run_elixir_suite(
         .ok_or("otp-matrix.toml has no [canonical.corpus.elixir]")?;
     let corpus = crate::upstream_corpus::materialize(root, corpus_entry)?;
 
-    // Locate the file rather than assuming a directory.
-    //
-    // `test/elixir/<name>` is only ONE of the roots: Elixir's tests are spread
-    // across ten of them -- `lib/elixir/test/elixir/kernel`,
-    // `lib/mix/test/mix/tasks`, `lib/ex_unit/test/ex_unit`,
-    // `lib/elixir/test/elixir/calendar` and more. Hardcoding the first made 51
-    // of 182 suites unrecordable with "not in the materialized Elixir corpus"
-    // while the file sat two directories away. Same defect as `locate_suite`'s
-    // hardcoded `lib/{stdlib,kernel}/test`, in the sibling runner.
-    let absolute = find_suite_file(&corpus, suite)?;
+    // The suite's path is part of its identity, so there is nothing to search
+    // for. Searching by basename is what let two different `supervisor_test.exs`
+    // files -- one under `lib/elixir/test`, one under `lib/ex_unit/test` --
+    // resolve to whichever sorted first and share a single baseline.
+    let absolute = corpus.join(&suite.path);
+    if !absolute.is_file() {
+        return Err(format!(
+            "{} is not in the materialized Elixir corpus",
+            suite.path
+        ));
+    }
     // Each test root has its own `test_helper.exs`, and ExUnit resolves fixture
     // and scratch paths relative to the project the helper belongs to, so the
     // working directory is the app that owns the file rather than `lib/elixir`.
@@ -1087,6 +1177,9 @@ const STATUS_DIR: &str = "docs/reference";
 /// One suite's contribution to a status page.
 struct SuiteStatus {
     name: String,
+    /// The suite's path inside its corpus -- printed alongside the name so a
+    /// repeated basename is still identifiable on the page.
+    path: String,
     cases: usize,
     agreeing: usize,
     divergences: Vec<(String, String, String)>,
@@ -1110,20 +1203,20 @@ pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
     // suites WITHOUT a baseline is the number most easily lost track of, and a
     // page that reports only what has been run overstates what is known.
     let candidates = candidate_suites(&root).unwrap_or_default();
-    let mut by_project: BTreeMap<&'static str, Vec<SuiteStatus>> = BTreeMap::new();
+    let mut by_project: BTreeMap<String, Vec<SuiteStatus>> = BTreeMap::new();
     for suite in baselined_suites(&root)? {
         let status = read_suite_status(&root, &suite)?;
         by_project
-            .entry(corpus_name(&suite))
+            .entry(suite.corpus.clone())
             .or_default()
             .push(status);
     }
 
     let mut stale = Vec::new();
     for (project, mut suites) in by_project {
-        suites.sort_by(|a, b| a.name.cmp(&b.name));
-        let available = candidates.get(project).map_or(0, Vec::len);
-        let rendered = render_status(project, &suites, available);
+        suites.sort_by(|a, b| a.path.cmp(&b.path));
+        let available = candidates.get(&project).map_or(0, Vec::len);
+        let rendered = render_status(&project, &suites, available);
         let path = root
             .join(STATUS_DIR)
             .join(format!("corpus-status-{project}.md"));
@@ -1152,8 +1245,8 @@ pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
     ))
 }
 
-fn read_suite_status(root: &Path, suite: &str) -> Result<SuiteStatus, String> {
-    let path = baseline_path(root, suite);
+fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String> {
+    let path = suite.baseline_path(root);
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let parsed: toml::Value =
@@ -1164,7 +1257,7 @@ fn read_suite_status(root: &Path, suite: &str) -> Result<SuiteStatus, String> {
         .and_then(|entries| {
             entries
                 .iter()
-                .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(suite))
+                .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(suite.name()))
         })
         .ok_or_else(|| format!("{} has no entry for {suite}", path.display()))?;
     let cases = entry
@@ -1190,7 +1283,8 @@ fn read_suite_status(root: &Path, suite: &str) -> Result<SuiteStatus, String> {
         })
         .unwrap_or_default();
     Ok(SuiteStatus {
-        name: suite.to_owned(),
+        name: suite.name().to_owned(),
+        path: suite.path.clone(),
         cases,
         agreeing: cases.saturating_sub(divergences.len()),
         divergences,
@@ -1236,11 +1330,18 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
         ));
     }
 
-    out.push_str("| Suite | Cases | Agreeing | Divergent |\n|---|---:|---:|---:|\n");
+    // The in-corpus path, not just the basename: thirteen Elixir `_test.exs`
+    // names and five OTP `_SUITE.erl` names repeat across directories, so a
+    // table keyed by basename alone would show the same row label twice with
+    // no way to tell which suite each one is.
+    out.push_str(
+        "| Suite | In corpus | Cases | Agreeing | Divergent |\n|---|---|---:|---:|---:|\n",
+    );
     for suite in suites {
         out.push_str(&format!(
-            "| `{}` | {} | {} | {} |\n",
+            "| `{}` | `{}` | {} | {} | {} |\n",
             suite.name,
+            suite.path,
             suite.cases,
             suite.agreeing,
             suite.divergences.len()
@@ -1262,7 +1363,7 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
         if suite.divergences.is_empty() {
             continue;
         }
-        out.push_str(&format!("### `{}`\n\n", suite.name));
+        out.push_str(&format!("### `{}`\n\n`{}`\n\n", suite.name, suite.path));
         for (case, classification, note) in &suite.divergences {
             out.push_str(&format!("- **`{case}`** — {classification}. "));
             // Baseline notes are written in the Rust/TOML house style, which
@@ -1277,45 +1378,45 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     out
 }
 
-/// Every suite the fetched corpus offers, by project.
+/// Every suite the fetched corpora offer, keyed by corpus and identified by
+/// its path within that corpus.
 ///
-/// The candidate set is discovered from the corpus rather than listed: the
-/// manifest's `paths` are sparse-checkout roots, so a file upstream adds to an
-/// existing directory arrives with no edit here. What has to be checked is that
-/// each one is accounted for.
-fn candidate_suites(root: &Path) -> Result<BTreeMap<&'static str, Vec<String>>, String> {
+/// The path rather than the basename: a basename repeats across apps, and a
+/// candidate list keyed by one cannot tell `lib/elixir/test/.../supervisor_test.exs`
+/// from `lib/ex_unit/test/.../supervisor_test.exs`.
+fn candidate_suites(root: &Path) -> Result<BTreeMap<String, Vec<SuiteId>>, String> {
     let matrix = OtpMatrix::load(root)?;
-    let mut found: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    let mut found: BTreeMap<String, Vec<SuiteId>> = BTreeMap::new();
     for corpus in &matrix.corpora {
         let Ok(checkout) = crate::upstream_corpus::materialize(root, corpus) else {
             continue;
         };
-        let project: &'static str = if corpus.name == "elixir" {
-            "elixir"
+        let suffix = if corpus.name == "elixir" {
+            "_test.exs"
         } else {
-            "otp"
+            "_SUITE.erl"
         };
-        let (suffix, strip): (&str, &str) = match project {
-            "elixir" => ("_test.exs", ""),
-            _ => ("_SUITE.erl", ".erl"),
-        };
-        let mut names = Vec::new();
-        collect_matching(&checkout, suffix, strip, &mut names)?;
-        names.sort();
-        names.dedup();
-        found.entry(project).or_default().extend(names);
+        let mut paths = Vec::new();
+        collect_matching(&checkout, &checkout, suffix, &mut paths)?;
+        paths.sort();
+        paths.dedup();
+        found.entry(corpus.name.clone()).or_default().extend(
+            paths
+                .into_iter()
+                .map(|path| SuiteId::new(&corpus.name, path)),
+        );
     }
-    for names in found.values_mut() {
-        names.sort();
-        names.dedup();
+    for ids in found.values_mut() {
+        ids.sort();
+        ids.dedup();
     }
     Ok(found)
 }
 
 fn collect_matching(
+    checkout: &Path,
     dir: &Path,
     suffix: &str,
-    strip: &str,
     out: &mut Vec<String>,
 ) -> Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
@@ -1333,14 +1434,16 @@ fn collect_matching(
             if name.ends_with("_data") || name == ".git" {
                 continue;
             }
-            collect_matching(&path, suffix, strip, out)?;
+            collect_matching(checkout, &path, suffix, out)?;
             continue;
         }
         let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
             continue;
         };
-        if file.ends_with(suffix) {
-            out.push(file.strip_suffix(strip).unwrap_or(file).to_owned());
+        if file.ends_with(suffix)
+            && let Ok(relative) = path.strip_prefix(checkout)
+        {
+            out.push(relative.to_string_lossy().replace('\\', "/"));
         }
     }
     Ok(())
@@ -1360,27 +1463,26 @@ fn collect_matching(
 /// classification, exactly like any other recorded divergence.
 pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
     let root = workspace_root()?;
-    let baselined: BTreeSet<String> = baselined_suites(&root)?.into_iter().collect();
+    let baselined: BTreeSet<SuiteId> = baselined_suites(&root)?.into_iter().collect();
     let candidates = candidate_suites(&root)?;
 
     let mut missing_total = 0usize;
     let mut report = String::new();
-    for (project, names) in &candidates {
-        let missing: Vec<&String> = names.iter().filter(|n| !baselined.contains(*n)).collect();
-        missing_total += missing.len();
+    for (project, ids) in &candidates {
+        let missing = ids.iter().filter(|id| !baselined.contains(*id)).count();
+        missing_total += missing;
         report.push_str(&format!(
-            "  {project}: {} of {} suites baselined, {} without one\n",
-            names.len() - missing.len(),
-            names.len(),
-            missing.len()
+            "  {project}: {} of {} suites baselined, {missing} without one\n",
+            ids.len() - missing,
+            ids.len(),
         ));
     }
     // A baseline whose suite is no longer in the corpus is the other direction:
     // the version moved under us.
-    let all_candidates: BTreeSet<&String> = candidates.values().flatten().collect();
-    let orphaned: Vec<&String> = baselined
+    let all_candidates: BTreeSet<&SuiteId> = candidates.values().flatten().collect();
+    let orphaned: Vec<&SuiteId> = baselined
         .iter()
-        .filter(|name| !all_candidates.contains(name))
+        .filter(|id| !all_candidates.contains(id))
         .collect();
 
     eprint!("corpus coverage:\n{report}");
@@ -1389,7 +1491,7 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
             "  orphaned baselines (suite gone from the corpus): {}",
             orphaned
                 .iter()
-                .map(|s| s.as_str())
+                .map(|id| id.qualified())
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -1428,14 +1530,14 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
 /// coin flip. The default leaves headroom rather than filling the machine.
 pub(crate) fn cmd_corpus_regen_all(jobs: Option<usize>, only: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;
-    let baselined: BTreeSet<String> = baselined_suites(&root)?.into_iter().collect();
+    let baselined: BTreeSet<SuiteId> = baselined_suites(&root)?.into_iter().collect();
     let candidates = candidate_suites(&root)?;
 
-    let mut queue: Vec<String> = candidates
+    let mut queue: Vec<SuiteId> = candidates
         .values()
         .flatten()
-        .filter(|name| !baselined.contains(*name))
-        .filter(|name| only.is_none_or(|pattern| name.contains(pattern)))
+        .filter(|id| !baselined.contains(*id))
+        .filter(|id| only.is_none_or(|pattern| id.qualified().contains(pattern)))
         .cloned()
         .collect();
     queue.sort();
@@ -1459,9 +1561,9 @@ pub(crate) fn cmd_corpus_regen_all(jobs: Option<usize>, only: Option<&str>) -> R
 /// reproduces is exactly what this tier exists to report.
 pub(crate) fn cmd_corpus_run_all(jobs: Option<usize>, only: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;
-    let mut queue: Vec<String> = baselined_suites(&root)?
+    let mut queue: Vec<SuiteId> = baselined_suites(&root)?
         .into_iter()
-        .filter(|name| only.is_none_or(|pattern| name.contains(pattern)))
+        .filter(|id| only.is_none_or(|pattern| id.qualified().contains(pattern)))
         .collect();
     queue.sort();
     if queue.is_empty() {
@@ -1475,7 +1577,7 @@ pub(crate) fn cmd_corpus_run_all(jobs: Option<usize>, only: Option<&str>) -> Res
 fn drive_parallel(
     root: &Path,
     action: &str,
-    queue: Vec<String>,
+    queue: Vec<SuiteId>,
     jobs: Option<usize>,
 ) -> Result<(), String> {
     // Materialise every corpus once, before any thread starts.
@@ -1492,7 +1594,7 @@ fn drive_parallel(
 
     let total = queue.len();
     let pending = std::sync::Mutex::new(queue);
-    let failures = std::sync::Mutex::new(Vec::<String>::new());
+    let failures = std::sync::Mutex::new(Vec::<SuiteId>::new());
     let done = std::sync::atomic::AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
@@ -1504,8 +1606,12 @@ fn drive_parallel(
                     };
                     // Each suite is recorded through a child `xtask`, so a
                     // panic or an abort in one cannot take the harvest down.
+                    // The QUALIFIED name, so the child resolves the same
+                    // suite this thread picked rather than re-searching by a
+                    // basename that may name several.
+                    let qualified = suite.qualified();
                     let outcome = Command::new("cargo")
-                        .args(["xtask", "corpus", action, &suite])
+                        .args(["xtask", "corpus", action, &qualified])
                         .current_dir(root)
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -1554,7 +1660,7 @@ fn drive_parallel(
         let mut confirmed = Vec::new();
         for suite in failures {
             let retried = Command::new("cargo")
-                .args(["xtask", "corpus", action, &suite])
+                .args(["xtask", "corpus", action, &suite.qualified()])
                 .current_dir(root)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1577,7 +1683,11 @@ fn drive_parallel(
     if failures.is_empty() {
         return Ok(());
     }
-    let listed = failures.join("\n  ");
+    let listed = failures
+        .iter()
+        .map(SuiteId::qualified)
+        .collect::<Vec<_>>()
+        .join("\n  ");
     if action == "run" {
         // A baseline that no longer reproduces is the whole point of the tier.
         return Err(format!(
@@ -1603,15 +1713,61 @@ fn default_jobs() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::corpus_name;
+    use super::SuiteId;
+
+    /// A basename is not an identity, so the baseline path must not be built
+    /// from one. Elixir ships two `supervisor_test.exs` files and OTP two
+    /// `code_SUITE.erl` files; under the old flat `<basename>.toml` scheme the
+    /// second one recorded silently overwrote the first.
+    #[test]
+    fn same_named_suites_get_distinct_baseline_paths() {
+        let root = std::path::Path::new("/w");
+        let elixir = SuiteId::new("elixir", "lib/elixir/test/elixir/supervisor_test.exs");
+        let ex_unit = SuiteId::new("elixir", "lib/ex_unit/test/ex_unit/supervisor_test.exs");
+
+        assert_eq!(elixir.name(), ex_unit.name());
+        assert_ne!(elixir.baseline_path(root), ex_unit.baseline_path(root));
+        assert!(
+            elixir
+                .baseline_path(root)
+                .ends_with("corpus/elixir/lib/elixir/test/elixir/supervisor_test.toml")
+        );
+    }
+
+    /// The corpus is the first path component, so a package suite can never
+    /// land on an OTP or Elixir baseline even with an identical in-project
+    /// path. Phoenix shares three `_test.exs` names with Elixir.
+    #[test]
+    fn corpora_cannot_collide_with_each_other() {
+        let root = std::path::Path::new("/w");
+        let elixir = SuiteId::new("elixir", "lib/mix/test/mix/tasks/helpers_test.exs");
+        let phoenix = SuiteId::new("phoenix", "test/mix/helpers_test.exs");
+        assert_ne!(elixir.baseline_path(root), phoenix.baseline_path(root));
+    }
+
+    /// Work directories and node names are keyed by the whole identity too --
+    /// two same-named suites running concurrently must not share either.
+    #[test]
+    fn slug_separates_same_named_suites() {
+        let a = SuiteId::new("elixir", "lib/elixir/test/elixir/supervisor_test.exs");
+        let b = SuiteId::new("elixir", "lib/ex_unit/test/ex_unit/supervisor_test.exs");
+        assert_ne!(a.slug(), b.slug());
+        assert!(
+            a.slug()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        );
+    }
 
     #[test]
-    fn a_suite_is_attributed_to_its_own_upstream_project() {
-        // The routing decision and the baseline's corpus stamp must agree,
-        // because they are the same question asked twice.
-        assert_eq!(corpus_name("lists_SUITE"), "otp");
-        assert_eq!(corpus_name("gen_tcp_misc_SUITE"), "otp");
-        assert_eq!(corpus_name("atom_test.exs"), "elixir");
-        assert_eq!(corpus_name("atom_test"), "elixir");
+    fn stem_drops_the_suite_extension() {
+        assert_eq!(
+            SuiteId::new("otp", "lib/stdlib/test/lists_SUITE.erl").stem(),
+            "lists_SUITE"
+        );
+        assert_eq!(
+            SuiteId::new("elixir", "lib/elixir/test/elixir/atom_test.exs").stem(),
+            "atom_test"
+        );
     }
 }

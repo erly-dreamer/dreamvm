@@ -9,51 +9,53 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-39 suites, 979 cases, 929 agreeing with C BEAM. 24 suites match completely.
+41 suites, 1005 cases, 955 agreeing with C BEAM. 26 suites match completely.
 
-**Coverage: 39 of 263 suites in the fetched corpus have a baseline; 224 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 41 of 268 suites in the fetched corpus have a baseline; 227 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
-| Suite | Cases | Agreeing | Divergent |
-|---|---:|---:|---:|
-| `argparse_SUITE` | 35 | 35 | 0 |
-| `base64_SUITE` | 23 | 23 | 0 |
-| `base64_property_test_SUITE` | 26 | 26 | 0 |
-| `bif_SUITE` | 18 | 10 | 8 |
-| `binary_property_test_SUITE` | 57 | 57 | 0 |
-| `bs_construct_SUITE` | 33 | 30 | 3 |
-| `calendar_SUITE` | 19 | 19 | 0 |
-| `dict_SUITE` | 11 | 11 | 0 |
-| `erl_anno_SUITE` | 16 | 16 | 0 |
-| `erl_internal_SUITE` | 3 | 3 | 0 |
-| `error_handler_SUITE` | 3 | 3 | 0 |
-| `erts_debug_SUITE` | 10 | 5 | 5 |
-| `filename_SUITE` | 29 | 29 | 0 |
-| `fun_SUITE` | 20 | 16 | 4 |
-| `guard_SUITE` | 8 | 7 | 1 |
-| `hash_property_test_SUITE` | 5 | 5 | 0 |
-| `io_ansi_SUITE` | 8 | 8 | 0 |
-| `list_bif_SUITE` | 11 | 10 | 1 |
-| `lists_SUITE` | 82 | 80 | 2 |
-| `lists_property_test_SUITE` | 109 | 109 | 0 |
-| `maps_SUITE` | 34 | 26 | 8 |
-| `math_SUITE` | 6 | 6 | 0 |
-| `nofrag_SUITE` | 7 | 3 | 4 |
-| `num_bif_SUITE` | 14 | 14 | 0 |
-| `op_SUITE` | 13 | 12 | 1 |
-| `pool_SUITE` | 4 | 4 | 0 |
-| `proplists_SUITE` | 6 | 6 | 0 |
-| `queue_SUITE` | 9 | 9 | 0 |
-| `queue_property_test_SUITE` | 74 | 74 | 0 |
-| `sets_SUITE` | 23 | 23 | 0 |
-| `sets_property_test_SUITE` | 23 | 23 | 0 |
-| `small_SUITE` | 17 | 16 | 1 |
-| `smoke_test_SUITE` | 5 | 4 | 1 |
-| `sofs_SUITE` | 64 | 62 | 2 |
-| `string_SUITE` | 49 | 49 | 0 |
-| `unicode_SUITE` | 23 | 15 | 8 |
-| `unique_SUITE` | 4 | 3 | 1 |
-| `uri_string_SUITE` | 74 | 74 | 0 |
-| `uri_string_property_test_SUITE` | 4 | 4 | 0 |
+| Suite | In corpus | Cases | Agreeing | Divergent |
+|---|---|---:|---:|---:|
+| `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 30 | 3 |
+| `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 5 | 5 |
+| `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 16 | 4 |
+| `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 7 | 1 |
+| `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 5 | 5 | 0 |
+| `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 10 | 1 |
+| `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 3 | 4 |
+| `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 0 |
+| `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 12 | 1 |
+| `small_SUITE.erl` | `erts/emulator/test/small_SUITE.erl` | 17 | 16 | 1 |
+| `smoke_test_SUITE.erl` | `erts/emulator/test/smoke_test_SUITE.erl` | 5 | 4 | 1 |
+| `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 3 | 1 |
+| `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 10 | 8 |
+| `error_handler_SUITE.erl` | `lib/kernel/test/error_handler_SUITE.erl` | 3 | 3 | 0 |
+| `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 0 |
+| `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 0 |
+| `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 0 |
+| `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 57 | 57 | 0 |
+| `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 0 |
+| `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 0 |
+| `erl_anno_SUITE.erl` | `lib/stdlib/test/erl_anno_SUITE.erl` | 16 | 16 | 0 |
+| `erl_internal_SUITE.erl` | `lib/stdlib/test/erl_internal_SUITE.erl` | 3 | 3 | 0 |
+| `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 0 |
+| `filename_SUITE.erl` | `lib/stdlib/test/filename_SUITE.erl` | 29 | 29 | 0 |
+| `gb_sets_property_test_SUITE.erl` | `lib/stdlib/test/gb_sets_property_test_SUITE.erl` | 20 | 20 | 0 |
+| `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 0 |
+| `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 80 | 2 |
+| `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 0 |
+| `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 26 | 8 |
+| `math_SUITE.erl` | `lib/stdlib/test/math_SUITE.erl` | 6 | 6 | 0 |
+| `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 0 |
+| `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 0 |
+| `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 0 |
+| `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 0 |
+| `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 0 |
+| `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 0 |
+| `sofs_SUITE.erl` | `lib/stdlib/test/sofs_SUITE.erl` | 64 | 62 | 2 |
+| `string_SUITE.erl` | `lib/stdlib/test/string_SUITE.erl` | 49 | 49 | 0 |
+| `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 15 | 8 |
+| `uri_string_SUITE.erl` | `lib/stdlib/test/uri_string_SUITE.erl` | 74 | 74 | 0 |
+| `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 0 |
 
 ## Divergences
 
@@ -62,7 +64,81 @@ gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN**
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.
 
-### `bif_SUITE`
+### `bs_construct_SUITE.erl`
+
+`erts/emulator/test/bs_construct_SUITE.erl`
+
+- **`bs_append_offheap`** — ADDRESS. Raises the internal message "missing binary in erts_bs_private_append" as a BEAM error, so an off-heap append path is reached in a state it does not expect.
+- **`error_info`** — ADDRESS. Part of the 33 BIF error_info mismatches already in the register; this suite covers the bit-syntax BIFs' share.
+- **`reductions`** — ADDRESS. if_clause: the case asserts bit-syntax construction charges reductions in proportion to size, and DREAM's accounting lands in no expected branch.
+
+### `erts_debug_SUITE.erl`
+
+`erts/emulator/test/erts_debug_SUITE.erl`
+
+- **`df`** — OUT-OF-DOMAIN. erts_debug:df/1 disassembles a loaded module to a file in C BEAM's own BEAM assembly listing format. DREAM lowers to its own IR and has no C BEAM instruction stream to print; reproducing the listing is C-BEAM internal observability under ADR 0016.
+- **`stack_check`** — OUT-OF-DOMAIN. Probes C BEAM's stack layout through erts_debug internal state (ADR 0016).
+- **`t_copy_shared`** — ADDRESS. erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing and copies flat, so the shared-structure assertions differ. Recorded in the register alongside the lists:merge term-sharing row — both are the same absent-sharing question seen from different sides.
+- **`term_type`** — ADDRESS. erts_debug:term_type/1 reports DREAM's own term classification where the suite expects C BEAM's. Some answers are reproducible from DREAM's representation and some name C BEAM layouts that do not exist here; needs a per-answer comparison before it is split between ADDRESS and OUT-OF-DOMAIN.
+- **`test_size`** — DEFERRED. erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.
+
+### `fun_SUITE.erl`
+
+`erts/emulator/test/fun_SUITE.erl`
+
+- **`fun_to_port`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
+- **`ordering`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
+- **`spurious_badfun`** — ADDRESS. A fun that OTP calls raises {badfun, _} on DREAM. Not yet isolated.
+- **`t_arity`** — ADDRESS. Not yet isolated.
+
+### `guard_SUITE.erl`
+
+`erts/emulator/test/guard_SUITE.erl`
+
+- **`type_tests`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
+
+### `list_bif_SUITE.erl`
+
+`erts/emulator/test/list_bif_SUITE.erl`
+
+- **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
+
+### `nofrag_SUITE.erl`
+
+`erts/emulator/test/nofrag_SUITE.erl`
+
+- **`debug_breakpoint`** — ADDRESS. Not yet isolated.
+- **`end_per_suite`** — ADDRESS. Fails as a consequence of the cases before it in this suite, not on its own; re-check once they are closed.
+- **`error_handler_apply`** — ADDRESS. A custom process_flag(error_handler, Mod) handler reached through apply/3. DREAM consults a custom handler only on the non-tail CallExt path, so a tail call or a dynamic apply never reaches it — the same gap noted when '$handle_undefined_function'/2 landed. Installing a handler frame on a tail call has to reconcile with the discarded CP.
+- **`error_handler_fun`** — ADDRESS. As error_handler_apply, reached through a fun call rather than apply/3.
+
+### `op_SUITE.erl`
+
+`erts/emulator/test/op_SUITE.erl`
+
+- **`complex_relop`** — DEFERRED. Timed out inside compile:do_compile, not on an operator result: the case compiles and runs a generated module per operator pair, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. A throughput matter owned by the performance and runtime-architecture programs, not an operator-semantics divergence.
+
+### `small_SUITE.erl`
+
+`erts/emulator/test/small_SUITE.erl`
+
+- **`test_bsr`** — DEFERRED. Timed out inside compile:do_compile, not on a small-integer result: the case builds and loads a module per shift amount through merl, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. Same shape as op_SUITE:complex_relop. A throughput matter owned by the performance and runtime-architecture programs.
+
+### `smoke_test_SUITE.erl`
+
+`erts/emulator/test/smoke_test_SUITE.erl`
+
+- **`native_atomics`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
+
+### `unique_SUITE.erl`
+
+`erts/emulator/test/unique_SUITE.erl`
+
+- **`unique_integer_white_box`** — OUT-OF-DOMAIN. Asserts the INTERNAL structure of erlang:unique_integer/1 values — how the counter is composed from scheduler id and a per-scheduler sequence. OTP documents the value as opaque and only guarantees uniqueness and, with the monotonic modifier, ordering. DREAM satisfies the documented contract; reproducing C BEAM's internal composition is C-BEAM internal observability under ADR 0016.
+
+### `bif_SUITE.erl`
+
+`lib/kernel/test/bif_SUITE.erl`
 
 - **`spawn2`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`spawn4`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
@@ -73,41 +149,16 @@ still needs proof either way.
 - **`spawn_opt5`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`wilderness`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 
-### `bs_construct_SUITE`
+### `lists_SUITE.erl`
 
-- **`bs_append_offheap`** — ADDRESS. Raises the internal message "missing binary in erts_bs_private_append" as a BEAM error, so an off-heap append path is reached in a state it does not expect.
-- **`error_info`** — ADDRESS. Part of the 33 BIF error_info mismatches already in the register; this suite covers the bit-syntax BIFs' share.
-- **`reductions`** — ADDRESS. if_clause: the case asserts bit-syntax construction charges reductions in proportion to size, and DREAM's accounting lands in no expected branch.
-
-### `erts_debug_SUITE`
-
-- **`df`** — OUT-OF-DOMAIN. erts_debug:df/1 disassembles a loaded module to a file in C BEAM's own BEAM assembly listing format. DREAM lowers to its own IR and has no C BEAM instruction stream to print; reproducing the listing is C-BEAM internal observability under ADR 0016.
-- **`stack_check`** — OUT-OF-DOMAIN. Probes C BEAM's stack layout through erts_debug internal state (ADR 0016).
-- **`t_copy_shared`** — ADDRESS. erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing and copies flat, so the shared-structure assertions differ. Recorded in the register alongside the lists:merge term-sharing row — both are the same absent-sharing question seen from different sides.
-- **`term_type`** — ADDRESS. erts_debug:term_type/1 reports DREAM's own term classification where the suite expects C BEAM's. Some answers are reproducible from DREAM's representation and some name C BEAM layouts that do not exist here; needs a per-answer comparison before it is split between ADDRESS and OUT-OF-DOMAIN.
-- **`test_size`** — DEFERRED. erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.
-
-### `fun_SUITE`
-
-- **`fun_to_port`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
-- **`ordering`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
-- **`spurious_badfun`** — ADDRESS. A fun that OTP calls raises {badfun, _} on DREAM. Not yet isolated.
-- **`t_arity`** — ADDRESS. Not yet isolated.
-
-### `guard_SUITE`
-
-- **`type_tests`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
-
-### `list_bif_SUITE`
-
-- **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
-
-### `lists_SUITE`
+`lib/stdlib/test/lists_SUITE.erl`
 
 - **`merge`** — ADDRESS. lists:merge/2 copies where OTP returns the argument itself. erts_debug:same/2 is correct here (pointer identity, matching erts_debug_same_2); DREAM simply does not share. Two causes, both open: the merge fast path copies even for a runtime-built list, and module literals are not pooled, so two occurrences of [a,b,c] are physically distinct.
 - **`umerge`** — ADDRESS. Same defect as merge; the suite asserts erts_debug:same(S, lists:umerge([], S)) at lists_SUITE.erl:825.
 
-### `maps_SUITE`
+### `maps_SUITE.erl`
+
+`lib/stdlib/test/maps_SUITE.erl`
 
 - **`t_from_keys_check_trapping`** — ADDRESS. `other_sched_mismatch`: the case asserts the BIF traps and resumes on the same scheduler. DREAM's yielding design differs; needs a decision on whether the assertion is observable contract or C-BEAM scheduler internals.
 - **`t_from_list_check_trapping`** — ADDRESS. As t_from_keys_check_trapping.
@@ -118,31 +169,16 @@ still needs proof either way.
 - **`t_put_opt`** — ADDRESS. Not yet isolated.
 - **`t_values_trapping`** — ADDRESS. As t_from_keys_check_trapping.
 
-### `nofrag_SUITE`
+### `sofs_SUITE.erl`
 
-- **`debug_breakpoint`** — ADDRESS. Not yet isolated.
-- **`end_per_suite`** — ADDRESS. Fails as a consequence of the cases before it in this suite, not on its own; re-check once they are closed.
-- **`error_handler_apply`** — ADDRESS. A custom process_flag(error_handler, Mod) handler reached through apply/3. DREAM consults a custom handler only on the non-tail CallExt path, so a tail call or a dynamic apply never reaches it — the same gap noted when '$handle_undefined_function'/2 landed. Installing a handler frame on a tail call has to reconcile with the discarded CP.
-- **`error_handler_fun`** — ADDRESS. As error_handler_apply, reached through a fun call rather than apply/3.
-
-### `op_SUITE`
-
-- **`complex_relop`** — DEFERRED. Timed out inside compile:do_compile, not on an operator result: the case compiles and runs a generated module per operator pair, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. A throughput matter owned by the performance and runtime-architecture programs, not an operator-semantics divergence.
-
-### `small_SUITE`
-
-- **`test_bsr`** — DEFERRED. Timed out inside compile:do_compile, not on a small-integer result: the case builds and loads a module per shift amount through merl, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. Same shape as op_SUITE:complex_relop. A throughput matter owned by the performance and runtime-architecture programs.
-
-### `smoke_test_SUITE`
-
-- **`native_atomics`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-
-### `sofs_SUITE`
+`lib/stdlib/test/sofs_SUITE.erl`
 
 - **`doctests`** — ADDRESS. One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames — before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
 - **`misc`** — ADDRESS. sofs:projection(fun external:foo/1, set([a,b,c])) must raise error:undef with a stacktrace; the suite asserts the {error, undef, [...]} shape at sofs_SUITE.erl:1740. DREAM raises a different exception for a call through an external fun whose module is absent. Related to but distinct from the error_handler hook: this is the external-fun dispatch path, not the module-present-function-missing path.
 
-### `unicode_SUITE`
+### `unicode_SUITE.erl`
+
+`lib/stdlib/test/unicode_SUITE.erl`
 
 - **`binaries_errors_limit`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit: erts_debug:set_internal_state(unicode_loop_limit, _). See that entry.
 - **`error_info`** — ADDRESS. One of the BIF error_info map mismatches already carried as an ADDRESS row in the parity register. error_info_lib compares each BIF's error_info map against OTP's; this suite covers the unicode module's share.
@@ -152,8 +188,4 @@ still needs proof either way.
 - **`roundtrips`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
 - **`utf16_illegal_sequences_bif`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
 - **`utf8_illegal_sequences_bif`** — OUT-OF-DOMAIN. Same setlimit/1 helper as bin_is_7bit.
-
-### `unique_SUITE`
-
-- **`unique_integer_white_box`** — OUT-OF-DOMAIN. Asserts the INTERNAL structure of erlang:unique_integer/1 values — how the counter is composed from scheduler id and a per-scheduler sequence. OTP documents the value as opaque and only guarantees uniqueness and, with the monotonic modifier, ordering. DREAM satisfies the documented contract; reproducing C BEAM's internal composition is C-BEAM internal observability under ADR 0016.
 

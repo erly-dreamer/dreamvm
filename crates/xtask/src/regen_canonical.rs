@@ -78,9 +78,10 @@ pub fn regen() -> Result<(), String> {
     //    forward by the writer; a divergence that disappeared shows up in the
     //    diff as a case to close a register row for.
     for suite in crate::corpus::baselined_suites(&root)? {
+        let qualified = suite.qualified();
         run_preflight_stage(
-            &format!("corpus regen {suite}"),
-            &["xtask", "corpus", "regen", &suite],
+            &format!("corpus regen {qualified}"),
+            &["xtask", "corpus", "regen", &qualified],
             None,
         )?;
     }
