@@ -3661,49 +3661,17 @@ pub(crate) fn monitor_setup(
                 if !crate::lifecycle::is_node_connected_bif(target_erl.node_atom().as_str()) {
                     crate::lifecycle::enqueue_auto_connect(target_erl.node_atom().as_str());
                 }
-            } else if !table.home_is_local(&target)
-                && table.try_route_cross_sched(CrossSchedSignal::Monitor {
-                    target: target.clone(),
-                    from: caller.clone(),
-                    mref: mref.clone(),
-                })
-            {
-                // Cross-scheduler monitor (multi-scheduler K-A 5b): the target is
-                // a LIVE same-node pid owned by a *sibling* scheduler, so it is
-                // absent from this table -- `is_alive(target)` below would report
-                // it dead and fire a SPURIOUS `noproc` DOWN (pg's remote-peer
-                // monitor, a supervisor monitoring a child on another scheduler).
-                // The routed `CrossSchedSignal::Monitor` records the reverse
-                // `monitors_in` on the target's home scheduler; record the
-                // watcher's own `monitors_out[ref] = target` here so
-                // `demonitor/{1,2}` and the exit-time DOWN fan-out resolve.
-                if let Some(caller_proc) = table.get_mut(&caller_erl) {
-                    caller_proc
-                        .rare_mut()
-                        .monitors_out
-                        .insert(mref.clone(), OutgoingMonitorTarget::Pid(target.clone()));
-                }
-            } else if table.route_delivery_via_directory(&CrossSchedSignal::Monitor {
+            } else if table.try_route_cross_sched(CrossSchedSignal::Monitor {
                 target: target.clone(),
                 from: caller.clone(),
                 mref: mref.clone(),
             }) {
-                // Cross-scheduler monitor of a MIGRATED target whose pure `home_of`
-                // resolver still names THIS scheduler (so `home_is_local` above
-                // reports it local and the sibling-routing branch was skipped), but
-                // which has physically migrated to a sibling -- the inbox directory
-                // (authoritative post-migration) has a live entry for it. Without
-                // this branch the `is_alive`/`monitor` fall-through below fires a
-                // SPURIOUS `noproc` DOWN for a live process: under serving steal-on
-                // this caused the `gen:do_call/4` alias-leak orphan described in
-                // `serving-multisched-stall.md` -- the do_call's freshly
-                // minted `{alias,demonitor}` alias is abandoned to the bogus DOWN,
-                // never demonitored, and the target's real reply orphans to
-                // `handle_info`. The routed `Monitor` records `monitors_in` on the
-                // target's home; record the watcher's `monitors_out` here so
-                // `demonitor/{1,2}` + exit-time DOWN fan-out resolve. Mirrors the
-                // sibling-owned branch above, differing only in the routing oracle
-                // (directory vs pure resolver).
+                // The target is a live same-node PID absent from this table.
+                // One exact route observation selects its stable producer and
+                // accompanies the wake, independent of a stale pure-home answer.
+                // Record the watcher's outgoing half here; owner drain records
+                // the target's incoming half or emits one immediate noproc DOWN
+                // when close won producer admission.
                 if let Some(caller_proc) = table.get_mut(&caller_erl) {
                     caller_proc
                         .rare_mut()
@@ -9155,7 +9123,7 @@ fn queue_system_task(
         request_id: dreamvm_term::OffHeapTerm::detach(&request_id),
         task: transport_kind,
     };
-    if table.route_delivery_via_directory(&routed) || table.try_route_cross_sched(routed) {
+    if table.try_route_cross_sched(routed) {
         return true;
     }
     let Some(proc) = table.get_mut(&target_erl) else {
@@ -13229,6 +13197,91 @@ mod tests {
             caller_proc.rare_opt().map_or(0, |r| r.monitors_out.len()),
             1,
             "caller must have one monitors_out entry"
+        );
+    }
+
+    #[test]
+    fn monitor_2_uses_exact_route_when_pure_home_is_stale() {
+        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut watcher_table = make_table_with_atoms(Arc::clone(&atoms));
+        let mut target_table = ProcessTable::with_pid_directory_in_domain(
+            watcher_table.pid_directory_handle(),
+            Arc::clone(&atoms),
+            watcher_table.identity_domain().clone(),
+        );
+        let watcher = watcher_table.spawn(SpawnOpts::default());
+        let target = target_table.spawn(SpawnOpts::default());
+        let producer = target_table
+            .get(&target)
+            .expect("target is resident on its owner")
+            .inbox
+            .producer();
+        let pid_directory = watcher_table.pid_directory_handle();
+        let inbox_directory = pid_directory.enable_inbox_routes();
+        let generation = pid_directory
+            .directory_generation(&target)
+            .expect("target has one live directory generation");
+        pid_directory
+            .seed_initial_route(&target, generation, 1, producer)
+            .expect("target receives one exact route");
+
+        let (raw_zero_tx, raw_zero_rx) = Channel::<CrossSchedSignal>::new();
+        let (raw_one_tx, raw_one_rx) = Channel::<CrossSchedSignal>::new();
+        watcher_table.install_cross_sched_outbox(0, vec![raw_zero_tx, raw_one_tx], Box::new(|_| 0));
+        let (exact_zero_tx, exact_zero_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        let (exact_one_tx, exact_one_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        watcher_table.install_routed_cross_sched_outbox(
+            vec![exact_zero_tx, exact_one_tx],
+            Box::new(|_| None),
+        );
+        watcher_table.install_inbox_directory(inbox_directory);
+
+        let result = bif_monitor_2_inner(
+            &watcher,
+            Term::atom_indexed(atoms.intern("process").unwrap()),
+            Term::pid(target.clone()),
+            &mut watcher_table,
+        )
+        .expect("monitoring a live sibling target returns a reference");
+        let ReprView::Ref(monitor_ref) = result.view() else {
+            panic!("monitor/2 must return a reference, got {result:?}");
+        };
+
+        assert!(raw_zero_rx.drain().is_empty());
+        assert!(raw_one_rx.drain().is_empty());
+        assert!(exact_zero_rx.drain().is_empty());
+        assert!(matches!(
+            exact_one_rx.drain().as_slice(),
+            [routed]
+                if matches!(routed.signal(), CrossSchedSignal::Wake { target: wake } if wake == &target)
+        ));
+        assert!(
+            watcher_table
+                .get(&watcher)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.monitors_out.contains_key(monitor_ref)),
+            "the watcher records the outgoing monitor before owner drain"
+        );
+        assert_eq!(
+            target_table
+                .get(&target)
+                .expect("target remains resident")
+                .inbox
+                .signal_len(),
+            0,
+            "the monitor remains staged until the exact owner ingests"
+        );
+        target_table.ingest(&target);
+        assert_eq!(
+            target_table
+                .get(&target)
+                .expect("target remains resident after ingest")
+                .inbox
+                .signal_len(),
+            1,
+            "the exact producer receives one monitor signal"
         );
     }
 
@@ -17843,6 +17896,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_system_task_3_uses_exact_route_when_pure_home_is_stale() {
+        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut requester_table = make_table_with_atoms(Arc::clone(&atoms));
+        let mut target_table = ProcessTable::with_pid_directory_in_domain(
+            requester_table.pid_directory_handle(),
+            Arc::clone(&atoms),
+            requester_table.identity_domain().clone(),
+        );
+        let requester = requester_table.spawn(SpawnOpts::default());
+        let target = target_table.spawn(SpawnOpts::default());
+        let producer = target_table
+            .get(&target)
+            .expect("target is resident on its owner")
+            .inbox
+            .producer();
+        let pid_directory = requester_table.pid_directory_handle();
+        let inbox_directory = pid_directory.enable_inbox_routes();
+        let generation = pid_directory
+            .directory_generation(&target)
+            .expect("target has one live directory generation");
+        pid_directory
+            .seed_initial_route(&target, generation, 1, producer)
+            .expect("target receives one exact route");
+
+        let (raw_zero_tx, raw_zero_rx) = Channel::<CrossSchedSignal>::new();
+        let (raw_one_tx, raw_one_rx) = Channel::<CrossSchedSignal>::new();
+        requester_table.install_cross_sched_outbox(
+            0,
+            vec![raw_zero_tx, raw_one_tx],
+            Box::new(|_| 0),
+        );
+        let (exact_zero_tx, exact_zero_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        let (exact_one_tx, exact_one_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        requester_table.install_routed_cross_sched_outbox(
+            vec![exact_zero_tx, exact_one_tx],
+            Box::new(|_| None),
+        );
+        requester_table.install_inbox_directory(inbox_directory);
+
+        let result = bif_erts_internal_request_system_task_3_inner(
+            &requester,
+            Term::pid(target.clone()),
+            normal_prio(),
+            make_gc_request(43),
+            &mut requester_table,
+        )
+        .expect("a live sibling system task returns ok");
+        assert!(matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"));
+        assert!(raw_zero_rx.drain().is_empty());
+        assert!(raw_one_rx.drain().is_empty());
+        assert!(exact_zero_rx.drain().is_empty());
+        assert!(matches!(
+            exact_one_rx.drain().as_slice(),
+            [routed]
+                if matches!(routed.signal(), CrossSchedSignal::Wake { target: wake } if wake == &target)
+        ));
+        assert_eq!(
+            target_table
+                .get(&target)
+                .expect("target remains resident")
+                .inbox
+                .signal_len(),
+            0,
+            "the system task remains staged until the exact owner ingests"
+        );
+        target_table.ingest(&target);
+        assert_eq!(
+            target_table
+                .get(&target)
+                .expect("target remains resident after ingest")
+                .inbox
+                .signal_len(),
+            1,
+            "the exact producer receives one system task"
+        );
+    }
+
     /// A dead target returns `ok` and notifies the requester with `false`.
     #[test]
     fn request_system_task_3_dead_target_returns_ok_and_false_reply() {
@@ -17929,6 +18062,8 @@ mod tests {
             .expect("target remains live during the modeled close window");
         let (self_tx, self_rx) = Channel::new();
         requester_table.install_cross_sched_outbox(0, vec![self_tx], Box::new(|_| 0));
+        let (exact_tx, exact_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        requester_table.install_routed_cross_sched_outbox(vec![exact_tx], Box::new(|_| None));
         requester_table.install_inbox_directory(directory);
 
         let check_request = Term::tuple(vec![
@@ -17951,6 +18086,10 @@ mod tests {
         assert!(
             self_rx.drain().is_empty(),
             "a rejected stale-directory stage must not post a wake or routed request"
+        );
+        assert!(
+            exact_rx.drain().is_empty(),
+            "a rejected exact-route stage must not post a wake"
         );
         assert!(
             target_table

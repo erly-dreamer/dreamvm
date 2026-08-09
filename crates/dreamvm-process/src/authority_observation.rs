@@ -14,7 +14,12 @@ pub struct ProcessAuthoritySnapshot {
     resident_read_hits: u64,
     resident_write_lookups: u64,
     resident_write_hits: u64,
+    exact_delivery_saturated: bool,
+    exact_delivery_inconclusive: bool,
     wake_posts: u64,
+    staged_delivery_commits: u64,
+    exact_wake_posts: u64,
+    exact_wake_reposts: u64,
 }
 
 impl ProcessAuthoritySnapshot {
@@ -34,9 +39,37 @@ impl ProcessAuthoritySnapshot {
     pub const fn resident_write_hits(self) -> u64 {
         self.resident_write_hits
     }
-    /// Payload-free `CrossSchedSignal::Wake` values posted to scheduler inboxes.
+    /// Exact-route wakes posted or reposted to scheduler inboxes.
     pub const fn wake_posts(self) -> u64 {
         self.wake_posts
+    }
+    /// Accepted staged-delivery transactions.
+    pub const fn staged_delivery_commits(self) -> u64 {
+        self.staged_delivery_commits
+    }
+    /// Initial exact wakes paired with accepted staged delivery.
+    pub const fn exact_wake_posts(self) -> u64 {
+        self.exact_wake_posts
+    }
+    /// Exact wakes reposted only after receiver classification.
+    pub const fn exact_wake_reposts(self) -> u64 {
+        self.exact_wake_reposts
+    }
+    /// Whether any exact-delivery counter exceeded its representable range.
+    pub const fn exact_delivery_is_saturated(self) -> bool {
+        self.exact_delivery_saturated
+    }
+    /// Whether exact-delivery conservation has lost conclusive evidence.
+    pub const fn exact_delivery_is_inconclusive(self) -> bool {
+        self.exact_delivery_inconclusive || self.exact_delivery_saturated
+    }
+    /// Whether stopped initial-stage and exact-wake accounting conserves.
+    pub const fn exact_delivery_wakes_conserve(self) -> Option<bool> {
+        if self.exact_delivery_is_inconclusive() {
+            None
+        } else {
+            Some(self.staged_delivery_commits == self.exact_wake_posts)
+        }
     }
 
     /// Read probes that missed the resident map.
@@ -65,7 +98,26 @@ impl ProcessAuthoritySnapshot {
         self.resident_write_hits = self
             .resident_write_hits
             .saturating_add(other.resident_write_hits);
-        self.wake_posts = self.wake_posts.saturating_add(other.wake_posts);
+        self.exact_delivery_saturated |= other.exact_delivery_saturated;
+        self.exact_delivery_inconclusive |= other.exact_delivery_inconclusive;
+        macro_rules! merge_exact_delivery_fields {
+            ($($field:ident),+ $(,)?) => {
+                $(match self.$field.checked_add(other.$field) {
+                    Some(merged) => self.$field = merged,
+                    None => {
+                        self.$field = u64::MAX;
+                        self.exact_delivery_saturated = true;
+                        self.exact_delivery_inconclusive = true;
+                    }
+                })+
+            };
+        }
+        merge_exact_delivery_fields! {
+            wake_posts,
+            staged_delivery_commits,
+            exact_wake_posts,
+            exact_wake_reposts,
+        }
     }
 }
 
@@ -117,24 +169,58 @@ impl ResidentLookupCounters {
 
 #[derive(Debug, Default)]
 pub(crate) struct RouteWakeCounters {
+    saturated: Cell<bool>,
+    inconclusive: Cell<bool>,
     wake_posts: Cell<u64>,
+    staged_delivery_commits: Cell<u64>,
+    exact_wake_posts: Cell<u64>,
+    exact_wake_reposts: Cell<u64>,
 }
 
 impl RouteWakeCounters {
-    pub(crate) fn record_wake_post(&self) {
-        self.wake_posts.set(self.wake_posts.get().saturating_add(1));
+    fn increment(&self, counter: &Cell<u64>) {
+        let Some(next) = counter.get().checked_add(1) else {
+            self.saturated.set(true);
+            self.inconclusive.set(true);
+            return;
+        };
+        counter.set(next);
+    }
+
+    pub(crate) fn record_delivery_stage(&self) {
+        self.increment(&self.staged_delivery_commits);
+    }
+
+    pub(crate) fn record_exact_wake_post(&self) {
+        self.increment(&self.wake_posts);
+        self.increment(&self.exact_wake_posts);
+    }
+
+    pub(crate) fn record_exact_wake_repost(&self) {
+        self.increment(&self.wake_posts);
+        self.increment(&self.exact_wake_reposts);
     }
 
     pub(crate) fn snapshot(&self) -> ProcessAuthoritySnapshot {
         ProcessAuthoritySnapshot {
+            exact_delivery_saturated: self.saturated.get(),
+            exact_delivery_inconclusive: self.inconclusive.get(),
             wake_posts: self.wake_posts.get(),
+            staged_delivery_commits: self.staged_delivery_commits.get(),
+            exact_wake_posts: self.exact_wake_posts.get(),
+            exact_wake_reposts: self.exact_wake_reposts.get(),
             ..ProcessAuthoritySnapshot::default()
         }
     }
 
     pub(crate) fn take(&self) -> ProcessAuthoritySnapshot {
         let snapshot = self.snapshot();
+        self.saturated.set(false);
+        self.inconclusive.set(false);
         self.wake_posts.set(0);
+        self.staged_delivery_commits.set(0);
+        self.exact_wake_posts.set(0);
+        self.exact_wake_reposts.set(0);
         snapshot
     }
 }
@@ -150,7 +236,9 @@ mod tests {
         lookups.record_read(false);
         lookups.record_writes(1, 2);
         let routes = RouteWakeCounters::default();
-        routes.record_wake_post();
+        routes.record_delivery_stage();
+        routes.record_exact_wake_post();
+        routes.record_exact_wake_repost();
 
         let mut snapshot = lookups.take();
         snapshot.merge_from(routes.take());
@@ -160,8 +248,53 @@ mod tests {
         assert_eq!(snapshot.resident_write_lookups(), 2);
         assert_eq!(snapshot.resident_write_hits(), 1);
         assert_eq!(snapshot.resident_write_misses(), 1);
-        assert_eq!(snapshot.wake_posts(), 1);
+        assert_eq!(snapshot.wake_posts(), 2);
+        assert_eq!(snapshot.staged_delivery_commits(), 1);
+        assert_eq!(snapshot.exact_wake_posts(), 1);
+        assert_eq!(snapshot.exact_wake_reposts(), 1);
+        assert_eq!(snapshot.exact_delivery_wakes_conserve(), Some(true));
         assert_eq!(lookups.snapshot(), ProcessAuthoritySnapshot::default());
         assert_eq!(routes.snapshot(), ProcessAuthoritySnapshot::default());
+    }
+
+    #[test]
+    fn exact_delivery_saturation_is_sticky_through_snapshot_and_take() {
+        let routes = RouteWakeCounters::default();
+        routes.staged_delivery_commits.set(u64::MAX - 1);
+        routes.record_delivery_stage();
+        assert!(!routes.snapshot().exact_delivery_is_saturated());
+
+        routes.record_delivery_stage();
+        routes.staged_delivery_commits.set(0);
+        let saturated = routes.snapshot();
+        assert!(saturated.exact_delivery_is_saturated());
+        assert!(saturated.exact_delivery_is_inconclusive());
+        assert_eq!(saturated.exact_delivery_wakes_conserve(), None);
+
+        let taken = routes.take();
+        assert!(taken.exact_delivery_is_saturated());
+        assert!(taken.exact_delivery_is_inconclusive());
+        assert_eq!(taken.exact_delivery_wakes_conserve(), None);
+        assert_eq!(routes.snapshot(), ProcessAuthoritySnapshot::default());
+    }
+
+    #[test]
+    fn exact_delivery_merge_overflow_is_inconclusive() {
+        let mut merged = ProcessAuthoritySnapshot {
+            staged_delivery_commits: u64::MAX,
+            exact_wake_posts: u64::MAX,
+            ..ProcessAuthoritySnapshot::default()
+        };
+        merged.merge_from(ProcessAuthoritySnapshot {
+            staged_delivery_commits: 1,
+            exact_wake_posts: 1,
+            ..ProcessAuthoritySnapshot::default()
+        });
+
+        assert_eq!(merged.staged_delivery_commits(), u64::MAX);
+        assert_eq!(merged.exact_wake_posts(), u64::MAX);
+        assert!(merged.exact_delivery_is_saturated());
+        assert!(merged.exact_delivery_is_inconclusive());
+        assert_eq!(merged.exact_delivery_wakes_conserve(), None);
     }
 }

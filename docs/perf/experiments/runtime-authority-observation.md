@@ -17,9 +17,11 @@
   - Observe immutable and mutable resident-map probes at `LocalPidMap`.
   - Observe override lookup, publication, replacement, and removal at
     `MigrationOverride`.
-  - Observe activity-generation advances and wake posts at `CrossSchedOutbox`.
-  - Observe wake drains, forwards, retries, and queue-membership coalescing at
-    the scheduler inbox and `Pool`.
+  - Observe activity-generation advances, accepted delivery stages, initial
+    exact wakes, and classified reposts at `CrossSchedOutbox`.
+  - Observe exact route classifications and their applied, reposted, buffered,
+    or fail-closed actions at the scheduler inbox, plus queue-membership
+    coalescing at `Pool`.
   - Observe schedule-boundary register extents and migration moves of the whole
     `Task` register bank.
 - **Attribution target**: A later matched packet will sum stopped process and
@@ -37,12 +39,15 @@
   the VM-shared override once per scheduler.
 - **Safe/unsafe**: Safe Rust only. No production feature or unsafe alternative
   is introduced.
-- **Result**: The observer reveals an important absence as well as positive
-  operations. Current routing has no per-pid route epoch. Wake transport has no
-  published and observed sequence frontier. Interpreter registers stay in the
+- **Result**: Current staged delivery carries a per-PID route epoch and exact
+  producer observation. Stopped counters conserve accepted stages with initial
+  wakes, classify every receiver re-resolution, and classify every nonterminal
+  observation action. Exact-delivery saturation remains sticky through stopped
+  snapshots and merges, and checked conservation returns no result after
+  precision loss. Wake transport still has no final monotonic
+  arrival-to-drain sequence frontier. Interpreter registers stay in the
   process-owned `Task::interp`; there is no scheduler-local dirty bank or
-  register publication copy. The available evidence therefore names override
-  operations, source activity generations, wake transport and membership work,
-  resident boundary extents, and whole-Task handoffs literally. A future
-  tournament may use this gap to justify a new protocol, but the observer does
-  not fabricate that protocol in advance.
+  register publication copy. The evidence names override operations, source
+  activity generations, exact wake work, membership work, resident boundary
+  extents, and whole-Task handoffs literally without fabricating the remaining
+  protocol.

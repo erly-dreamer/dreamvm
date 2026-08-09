@@ -40,15 +40,16 @@ published.
 
 ## Fix
 
-`ProcessTable::route_delivery_via_directory` routes a delivery signal through
-the inbox directory. The directory is updated synchronously at spawn and
-migration boundaries, so it is the residence and liveness authority after a
-process moves.
+`ProcessTable::try_route_cross_sched` checks physical residency first, then
+resolves one exact PID route from the generation-stamped directory. The same
+observation selects the stable producer and accompanies the wake. Receiver
+schedulers re-resolve it before acting, so a stale pure-home answer cannot
+produce a false local liveness decision.
 
-The monitor BIF now tries that route before producing `noproc` when the target
-is absent from the current scheduler's table. A live migrated process receives
-the monitor on its owning scheduler; a genuinely absent directory entry still
-produces the BEAM-compatible immediate `DOWN`.
+The monitor BIF now consumes that route before producing `noproc` when the
+target is absent from the current scheduler's table. A live migrated process
+receives the monitor through its exact producer; a genuinely absent directory
+entry still produces the BEAM-compatible immediate `DOWN`.
 
 This rule is narrower than “always trust a hash of the pid” and broader than a
 special case for `gen_server:call`:

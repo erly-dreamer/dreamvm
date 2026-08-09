@@ -683,6 +683,7 @@ impl SchedulerId {
 // ---------------------------------------------------------------------------
 
 type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<DreamModule>>>;
+type MigrationHomeResolver = Box<dyn Fn(&DreamPid) -> Option<usize> + Send + Sync>;
 
 struct SlotContextCache {
     module_generation: u64,
@@ -964,31 +965,27 @@ pub struct Scheduler {
     /// re-enable starts a fresh cycle.
     msacc_cycle_start: Option<std::time::Instant>,
 
-    /// Cross-scheduler signals that arrived before an inbound migration
+    /// Exact staged-delivery wakes that arrived before an inbound migration
     /// installed the target's records.
     ///
     /// The victim publishes the override before it routes the `Migrate`
-    /// handoff, so a replier can resolve the pid's home to this scheduler and
-    /// route its reply
-    /// (`CrossSchedSignal::Send`, or any deliverable signal) straight onto this
-    /// inbox. That reply and the `Migrate` are then both in flight from two
-    /// different senders; when the reply wins the inbox merge it is drained while
-    /// `pid` is not yet resident here. The override already names this home, so
-    /// forward-on-miss cannot reroute it, and sending to the absent pid would drop it (the
-    /// caller then waits out the `gen_server:call` timeout).
+    /// handoff. A delivery may therefore stage through the stable producer and
+    /// post its exact wake to this scheduler before the resident arrives. The
+    /// override already names this home, so the receiver retains that wake
+    /// rather than applying it against an absent PID.
     ///
-    /// The drain therefore buffers the signal here, keyed by the in-flight pid,
-    /// and [`Self::install_migration`] flushes the buffer in arrival order the
-    /// instant the `Migrate` seats the records -- so the reply lands in the freshly
-    /// installed mailbox / signal queue instead of being stranded. The buffer is
-    /// drained on every install, and an override is only published when a `Migrate`
-    /// is actually routed (and scrubbed at exit), so a buffered signal always has a
-    /// matching install to flush it -- it cannot leak.
+    /// The drain buffers the record by `ExactRouteKey`.
+    /// [`Self::install_migration`] seats the records, advances the compatibility
+    /// route, and reclassifies every retained observation. The buffer is drained
+    /// on every matching install, and the override is published only with a
+    /// routed handoff and scrubbed at exit.
     ///
-    /// Empty at N=1 (no outbox, nothing migrates) and on any scheduler with no
-    /// in-flight inbound migration, so the no-migration path pays one
-    /// `HashMap::is_empty` check per drained forwardable signal and never allocates.
-    pending_migration_arrivals: HashMap<(u32, u32), Vec<CrossSchedSignal>>,
+    /// Empty at N=1 and on a scheduler with no in-flight inbound migration.
+    pending_migration_arrivals:
+        HashMap<dreamvm_process::ExactRouteKey, Vec<dreamvm_process::RoutedPidSignal>>,
+
+    /// Deferred PID-targeted controls which have not yet joined exact ingress.
+    pending_migration_controls: HashMap<(u32, u32), Vec<CrossSchedSignal>>,
 
     /// Process-scoped host queries that reached their announced destination
     /// before an in-flight migration installed the process records.
@@ -1496,6 +1493,7 @@ impl Scheduler {
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
             pending_migration_arrivals: HashMap::new(),
+            pending_migration_controls: HashMap::new(),
             pending_migration_queries: HashMap::new(),
             // Current-process attribution is scheduler-local, so each
             // scheduler receives a fresh slot.
@@ -1687,6 +1685,7 @@ impl Scheduler {
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
             pending_migration_arrivals: HashMap::new(),
+            pending_migration_controls: HashMap::new(),
             pending_migration_queries: HashMap::new(),
             // Each sibling owns a distinct current-process attribution slot.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
@@ -3204,12 +3203,10 @@ impl Scheduler {
 
     /// Clone this scheduler's cross-scheduler inbox sender.
     ///
-    /// A *sibling* scheduler holds the clone and pushes a
-    /// [`dreamvm_resources::cross_sched::CrossSchedSignal`] onto it whenever one
-    /// of its processes sends/signals a pid *this* scheduler owns. This scheduler
-    /// drains them at slot entry via `drain_scheduler_inbox`, applying each under
-    /// its `&mut ProcessTable`, mirroring
-    /// [`Self::dist_inbox_sender`] for cross-*node* events.
+    /// A sibling holds the clone and pushes raw scheduler controls or
+    /// compatibility records onto it. Staged process delivery uses
+    /// [`Self::routed_pid_inbox_sender`] instead. This scheduler drains both
+    /// lanes at slot entry.
     ///
     /// `SchedulerSet` collects these senders and wires every process-table
     /// outbox to the full sibling vector. A one-scheduler runtime installs no
@@ -3219,6 +3216,14 @@ impl Scheduler {
     ) -> dreamvm_resources::cross_sched::Sender<dreamvm_resources::cross_sched::CrossSchedSignal>
     {
         self.io.sched_inbox_tx.clone()
+    }
+
+    /// Clone this scheduler's exact-route staged-delivery wake sender.
+    #[doc(hidden)]
+    pub fn routed_pid_inbox_sender(
+        &self,
+    ) -> dreamvm_resources::cross_sched::Sender<dreamvm_process::RoutedPidSignal> {
+        self.io.routed_pid_inbox_tx.clone()
     }
 
     /// Return the scheduler-inbox wake signal.
@@ -3368,6 +3373,20 @@ impl Scheduler {
             .install_cross_sched_outbox(home, senders, home_of);
     }
 
+    /// Install the exact-route sibling lane after the raw coordination outbox.
+    #[doc(hidden)]
+    pub fn install_routed_cross_sched_outbox(
+        &mut self,
+        senders: Vec<
+            dreamvm_resources::cross_sched::Sender<dreamvm_process::RoutedPidSignal>,
+        >,
+        migration_home: MigrationHomeResolver,
+    ) {
+        self.kernel
+            .table
+            .install_routed_cross_sched_outbox(senders, migration_home);
+    }
+
     /// Install the steal-on-idle state. `home` is this
     /// scheduler's `0`-based index; `stealers` / `notifies` are the full
     /// per-scheduler vectors (index = home) so the idle-arm probe can reach any
@@ -3460,7 +3479,7 @@ impl Scheduler {
 
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
     pub fn cross_sched_inbox_is_empty(&self) -> bool {
-        self.io.sched_inbox_rx.is_empty()
+        self.io.sched_inbox_rx.is_empty() && self.io.routed_pid_inbox_rx.is_empty()
     }
 
     /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early on
@@ -7401,6 +7420,190 @@ mod tests {
         assert!(
             primary.take_pending_dist_replies().is_empty(),
             "a live sibling target must not produce noproc"
+        );
+    }
+
+    #[test]
+    fn direct_dist_monitor_dead_sibling_target_queues_remote_noproc() {
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let _sibling = schedulers.remove(0);
+        let dead = absent_local_pid(&primary, &make_erl_pid_remote("nonode@nohost"));
+        let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
+        let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
+        let ref_ = make_local_ref(&primary, 93);
+
+        primary.io.dist_inbox_routes = None;
+        primary.apply_dist_events(vec![DistEvent::MonitorP {
+            peer_node: peer_node.clone(),
+            to: dead.clone(),
+            ref_: ref_.clone(),
+            by: watcher.clone(),
+        }]);
+
+        let replies = primary.take_pending_dist_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].peer_node, peer_node);
+        assert_eq!(replies[0].watcher, watcher);
+        assert_eq!(replies[0].watched, DistMonitorTarget::Pid(dead));
+        assert_eq!(replies[0].ref_, ref_);
+    }
+
+    #[test]
+    fn direct_dist_monitor_closed_sibling_target_queues_remote_noproc() {
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let target = spawn_waiting_pid(&mut sibling);
+        let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
+        let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
+        let ref_ = make_local_ref(&primary, 94);
+
+        sibling
+            .process_table_mut()
+            .get_mut(&target)
+            .expect("sibling target remains resident")
+            .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+        primary.io.dist_inbox_routes = None;
+        primary.apply_dist_events(vec![DistEvent::MonitorP {
+            peer_node: peer_node.clone(),
+            to: target.clone(),
+            ref_: ref_.clone(),
+            by: watcher.clone(),
+        }]);
+
+        let replies = primary.take_pending_dist_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].peer_node, peer_node);
+        assert_eq!(replies[0].watcher, watcher);
+        assert_eq!(
+            replies[0].watched,
+            DistMonitorTarget::Pid(target.clone())
+        );
+        assert_eq!(replies[0].ref_, ref_);
+        assert_eq!(
+            sibling
+                .process_table()
+                .get(&target)
+                .expect("closed target remains resident for the race")
+                .inbox
+                .signal_len(),
+            0,
+            "failed producer admission must not install a monitor"
+        );
+    }
+
+    #[test]
+    fn direct_dist_monitor_unregistered_name_at_n2_queues_remote_noproc() {
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let _sibling = schedulers.remove(0);
+        let name = primary.atom_table().intern("absent_server").unwrap();
+        let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
+        let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
+        let ref_ = make_local_ref(&primary, 95);
+        let local_node = primary.process_table().local_node();
+
+        assert_eq!(primary.process_table().whereis_name(&name), None);
+        primary.io.dist_inbox_routes = None;
+        primary.apply_dist_events(vec![DistEvent::MonitorPName {
+            peer_node: peer_node.clone(),
+            name: "absent_server".to_string(),
+            ref_: ref_.clone(),
+            by: watcher.clone(),
+        }]);
+
+        let replies = primary.take_pending_dist_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].peer_node, peer_node.clone());
+        assert_eq!(replies[0].watcher, watcher);
+        assert!(matches!(
+            &replies[0].watched,
+            DistMonitorTarget::Name { node, name }
+                if node == &local_node && name.as_str() == "absent_server"
+        ));
+        assert_eq!(replies[0].ref_, ref_.clone());
+        assert!(
+            primary
+                .process_table_mut()
+                .take_pending_dist_name_monitor_binds()
+                .is_empty()
+        );
+        assert_eq!(
+            primary
+                .process_table_mut()
+                .cancel_inbound_dist_name_monitor(&peer_node, &ref_),
+            None,
+            "an absent name cannot create a monitor binding"
+        );
+    }
+
+    #[test]
+    fn direct_dist_monitor_closed_sibling_name_queues_remote_noproc_without_binding() {
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut primary = schedulers.remove(0);
+        let mut sibling = schedulers.remove(0);
+        let name = primary.atom_table().intern("closing_server").unwrap();
+        let target = spawn_waiting_pid(&mut sibling);
+        sibling
+            .process_table_mut()
+            .register_name(name, target.clone())
+            .expect("the sibling target owns the shared name");
+        sibling
+            .process_table_mut()
+            .get_mut(&target)
+            .expect("sibling target remains resident")
+            .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
+        let watcher = DreamPid::external(make_erl_pid_remote("watcher@host"));
+        let peer_node = erly_symbols::NodeName::parse("watcher@host").unwrap();
+        let ref_ = make_local_ref(&primary, 96);
+        let local_node = primary.process_table().local_node();
+
+        primary.io.dist_inbox_routes = None;
+        primary.apply_dist_events(vec![DistEvent::MonitorPName {
+            peer_node: peer_node.clone(),
+            name: "closing_server".to_string(),
+            ref_: ref_.clone(),
+            by: watcher.clone(),
+        }]);
+
+        let replies = primary.take_pending_dist_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].peer_node, peer_node.clone());
+        assert_eq!(replies[0].watcher, watcher);
+        assert!(matches!(
+            &replies[0].watched,
+            DistMonitorTarget::Name { node, name }
+                if node == &local_node && name.as_str() == "closing_server"
+        ));
+        assert_eq!(replies[0].ref_, ref_.clone());
+        assert!(
+            primary
+                .process_table_mut()
+                .take_pending_dist_name_monitor_binds()
+                .is_empty(),
+            "failed producer admission cannot queue a connection binding"
+        );
+        assert_eq!(
+            primary
+                .process_table_mut()
+                .cancel_inbound_dist_name_monitor(&peer_node, &ref_),
+            None,
+            "failed producer admission cannot retain a name-monitor binding"
+        );
+        assert_eq!(
+            sibling
+                .process_table()
+                .get(&target)
+                .expect("closed target remains resident for the race")
+                .inbox
+                .signal_len(),
+            0,
+            "failed producer admission must not install a monitor"
         );
     }
 

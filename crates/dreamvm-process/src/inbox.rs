@@ -998,7 +998,16 @@ impl InboxProducer {
     /// kill preempting) is applied by [`Inbox::ingest`] via [`Inbox::push_signal`]
     /// at fold time, so it is identical to a directly-pushed signal.
     pub fn stage_signal(&self, signal: Signal) {
-        let _ = self.stage_detached_signal(StagedSignal::detach(signal));
+        let _ = self.try_stage_signal(signal);
+    }
+
+    /// Stage a signal only while owner admission remains open.
+    ///
+    /// Delivery routes use the result to preserve one accepted stage to one
+    /// exact wake. Callers that intentionally treat closure as a silent drop may
+    /// continue to use [`Self::stage_signal`].
+    pub(crate) fn try_stage_signal(&self, signal: Signal) -> bool {
+        self.stage_detached_signal(StagedSignal::detach(signal))
     }
 
     /// Stage a relationship operation only while the owner can account for it.

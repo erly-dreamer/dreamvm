@@ -323,12 +323,7 @@ impl Scheduler {
             // The directory is authoritative after migration. Keep the static
             // home route as a fallback for multi-scheduler test configurations
             // that deliberately omit the directory.
-            if self
-                .kernel
-                .table
-                .route_delivery_via_directory(&routed_exit)
-                || self.kernel.table.try_route_cross_sched(routed_exit)
-            {
+            if self.kernel.table.try_route_cross_sched(routed_exit) {
                 continue;
             }
             if let Some(master_proc) = self.kernel.table.get_mut(&master) {

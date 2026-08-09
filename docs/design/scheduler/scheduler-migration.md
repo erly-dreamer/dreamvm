@@ -2,14 +2,15 @@
 
 Status: the first sections describe the implemented split-record migration.
 ADR 0043 selects its C3 replacement contract. C3-D1 has adopted the fresh-PID,
-`+P`, private directory generation, stable-cell publication, and migration-
-generation retention prefix. The inactive C3-D2 route foundation adds a
-coherent exact route resolution, route epoch, and
+`+P`, private directory generation, stable-cell publication, and migration
+generation retention prefix. The C3-D2 route foundation adds coherent exact
+route resolution, route epochs, and
 `Active -> Moving -> Active(destination)` or `Active(source)` capability
-precursor, but
-this scheduler has no `begin_migration` call site and has not adopted it. No
-production boxed-resident, ordering-frontier, wake,
-reclamation, or owner-granted transfer adoption is claimed here.
+precursors. Staged cross-owner delivery and its receiver wake now consume exact
+route observations. This scheduler still has no `begin_migration` call site
+and has not adopted the movement capability. No production boxed-resident,
+ordering-frontier, final wake frontier, reclamation, or owner-granted transfer
+adoption is claimed here.
 
 ## Selected C3 boundary
 
@@ -100,31 +101,35 @@ VM-shared `PidDirectory` publishes its generation-stamped live cell and optional
 for a pre-wiring resident only once, with its exact PID and directory generation.
 Once a process moves, that cell's validated stable-producer route changes home,
 but the separate `MigrationOverride` also records the actual scheduler for the
-current resolver. Both are scrubbed when the process exits. A later migration
-still updates both split scheduler authorities. The process-layer cell now
-also owns a nonwrapping route epoch and an exact
+current compatibility resolver. Both are scrubbed when the process exits. A
+later migration still updates both split scheduler authorities. The
+process-layer cell also owns a nonwrapping route epoch and an exact
 `Active -> Moving -> Active(destination)` or `Active(source)` capability. One
-cell read
-resolves its exact PID, directory generation, epoch, exhaustive routed state,
-and stable producer together. Movement begin consumes and revalidates that
-complete observation, but this scheduler handoff does not call it. Its
-`prepare_route_home_update` compatibility adapter pins the exact cell while the
-destination seats, then advances the route epoch with the home update.
-`MigrationOverride` remains a separate scheduler routing authority.
+cell read resolves its exact PID, directory generation, epoch, exhaustive
+routed state, and stable producer together. Cross-owner delivery consumes that
+observation, but movement begin does not. The handoff's
+`prepare_route_home_update` compatibility adapter pins the exact cell while
+the destination seats, then advances the route epoch with the home update.
+`MigrationOverride` remains a separate movement placement bridge.
 
 The override is published before the handoff is sent. That creates a short
 period in which routing names the destination but the records have not arrived.
 DREAM closes the resulting races in three ways:
 
-- Cross-scheduler messages and signals are staged through the process's
+- Cross-scheduler delivery variants are staged through the exact route's
   migration-stable inbox producer. The producer moves with the process, and the
   destination ingests it immediately after installing the records.
-- A payload-free `Wake` that reaches the old scheduler is forwarded to the new
-  home. Installation also queues a wake so a stale hint cannot strand staged
-  delivery.
-- Deliverable control signals that arrive at the destination before the
-  handoff are kept in `pending_migration_arrivals` and replayed in arrival order
-  after installation.
+- The paired wake carries that same exact route observation. Every receiving
+  scheduler re-resolves it. `Current` applies only to a physical resident;
+  `Superseded` is restamped and reposted before action; terminal relations fail
+  closed.
+- An exact wake which reaches the announced destination before the handoff is
+  retained in `pending_migration_arrivals` by `ExactRouteKey`. Installation
+  seats the records, advances the compatibility route, and reclassifies each
+  retained record. Raw PID controls remain separately buffered in
+  `pending_migration_controls`.
+- Installation also ingests the stable producer and queues an idempotent wake,
+  preserving the existing safety backstop during the split migration.
 
 Migration control messages and scheduler-owned timer access are routed by an
 explicit scheduler index and are not forwarded as process delivery.
@@ -164,8 +169,8 @@ numeric-home `SubstrateQuery::process_target` and
 
 `loom_current_routing_wake.rs` is retained as a historical model of the
 pre-C3-D1 routing and wake records. It does not model the production
-generation-stamped cell precursor, the later process-layer route-epoch
-capability, or the complete target `ArrivalCell` protocol:
+generation-stamped cell, exact route epoch and wake transport, or the complete
+target `ArrivalCell` protocol:
 
 - the stable producer's mutex-protected staged buffer, acquire/release empty
   fast path, and close bit;
@@ -192,13 +197,15 @@ bound of three. Within that bound it establishes these conservation points:
   replacement.
 
 The same harness recorded one exact counterexample against the former wrapping
-PID allocator. Repeating the complete `(id, serial)` key let a queued payload-
-free wake from the previous occupant schedule the replacement spuriously. The
+PID allocator. Repeating the complete `(id, serial)` key let a queued
+payload-free wake from the previous occupant schedule the replacement
+spuriously. The
 production process-bound allocator now refuses wrap and every fresh reservation
 receives a nonreusable directory generation, closing the identity-allocation
-half of that counterexample. Wake records still carry no directory generation,
-and PID reuse is not implemented, so generation-aware wake validation remains a
-required later packet rather than a claimed proof.
+half of that counterexample. Production staged-delivery wakes now carry and
+revalidate the exact directory generation, route epoch, producer, and state.
+PID reuse, lookup pins, and the final reclamation protocol remain unimplemented,
+so the historical model is not a proof of those later phases.
 
 The harness does not invent a route epoch, wake sequence, publication frontier,
 or resident generation. It also does not model NIF-send reservation waiting,
@@ -216,18 +223,20 @@ shadow-only RA-4 tournament selects the segmented stable-ingress plus local
 boxed-resident endpoint for the bounded owner/run-transfer proof below.
 Production C3-D1 now supplies a smaller hash-map precursor with a nonwrapping
 fresh PID, directory generation, stable cell, and migration-generation lease.
-The inactive C3-D2 process-layer route foundation adds a nonwrapping route
-epoch, coherent exact route resolution, and an exact
+The production C3-D2 process-layer route foundation adds a nonwrapping route
+epoch, coherent exact route resolution, an exact delivery-wake transport, and
+an exact
 `Active -> Moving -> Active(destination)` or `Active(source)` capability to
-that same cell. Its
-pending-spawn tail pins the exact generation, seats Task plus `Runnable` state
+that same cell. Its pending-spawn tail pins the exact generation, seats Task
+plus `Runnable` state
 privately, changes the cell to `Active`, and only then publishes membership
 plus the Chase-Lev token. A deterministic cloned-stealer test finds no child at
 either pre-queue boundary. Scheduler-wired file devices additionally hold
 their synchronous PID result behind a scheduler publication acknowledgement,
 including when the eventual reply routes to another scheduler. The scheduler
-does not adopt the new movement capability, selected segmentation, complete
-lifecycle, boxed resident, run lease, reclamation, or transfer protocol.
+consumes exact delivery wakes but does not adopt the movement capability,
+selected segmentation, complete lifecycle, boxed resident, run lease,
+reclamation, or transfer protocol.
 
 The selected candidate allocates 1,024-slot directory segments lazily across
 64 VM-local shards. Each live stable slot carries PID id and serial, directory

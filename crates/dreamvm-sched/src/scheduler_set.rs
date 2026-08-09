@@ -440,6 +440,10 @@ fn wire_scheduler_refs(
         .iter()
         .map(|s| s.cross_sched_inbox_sender())
         .collect();
+    let routed_senders: Vec<CrossSchedSender<dreamvm_process::RoutedPidSignal>> = scheds
+        .iter()
+        .map(|s| s.routed_pid_inbox_sender())
+        .collect();
     let dist_routes: Vec<_> = scheds
         .iter()
         .map(|scheduler| (scheduler.dist_inbox_sender(), scheduler.dist_inbox_notify()))
@@ -464,10 +468,10 @@ fn wire_scheduler_refs(
     scheds[0].install_crashdump_targets(crashdump_targets);
     let cross_sched_activity = Arc::new(dreamvm_resources::CrossSchedulerActivity::new(n));
 
-    // Every scheduler shares one producer directory. Process messages and
-    // signals resolve through it without mutably borrowing the owning process
-    // table, and the producer remains stable when the process migrates.
-    // Scheduler-control traffic continues to use the per-scheduler inboxes.
+    // Every scheduler shares one PID directory. Process delivery resolves one
+    // exact cell observation without mutably borrowing the owner, stages through
+    // its stable producer, and posts the paired wake on the typed lane.
+    // Scheduler-control traffic continues to use the raw per-scheduler inboxes.
     let dist_spawn_cleanup = scheds[0].process_table().dist_spawn_cleanup_registry();
     scheds[0]
         .process_table()
@@ -499,6 +503,11 @@ fn wire_scheduler_refs(
                 i,
                 senders_for_i,
                 Box::new(move |pid: &DreamPid| resolver(pid)),
+            );
+            let migration_override = sched.migration_override();
+            sched.install_routed_cross_sched_outbox(
+                routed_senders.clone(),
+                Box::new(move |pid| migration_override.get(pid)),
             );
             sched
                 .process_table_mut()

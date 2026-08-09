@@ -22,7 +22,8 @@ use dreamvm_process::{
     OffVmRemoteChannelTarget, OutgoingMonitorTarget, PendingDistDemonitor, PendingDistExit,
     PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSend,
     PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus,
-    RegName, SeqTraceToken, SpawnOpts,
+    PidRouteRelation, RegName, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal,
+    SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
@@ -604,12 +605,11 @@ impl Scheduler {
         }
     }
 
-    /// Drain the cross-scheduler signal inbox and apply every queued
-    /// [`CrossSchedSignal`] under the scheduler's `&mut ProcessTable`.
+    /// Drain exact staged-delivery wakes, then raw cross-scheduler controls.
     ///
-    /// A sibling scheduler sends work for a process owned here through the
-    /// target scheduler's inbox. This method applies that work on the owning
-    /// scheduler, where mutable process-table access is available.
+    /// Exact wakes are coherently re-resolved before any resident action. Raw
+    /// records retain the compatibility routing needed by controls and
+    /// external-completion wakes which have not joined exact PID ingress.
     ///
     /// Called at slot entry from [`Self::run_one`], ordered alongside
     /// [`Self::drain_dist_inbox`] / [`Self::drain_host_ops`] and before
@@ -618,6 +618,14 @@ impl Scheduler {
     /// batch under a short lock and applies it after releasing the lock. A
     /// single-scheduler VM has no sibling producer, so the inbox stays empty.
     pub(super) fn drain_scheduler_inbox(&mut self) {
+        let routed = self.io.routed_pid_inbox_rx.drain();
+        for signal in routed {
+            #[cfg(feature = "test-observability")]
+            self.authority_observation.record_wake_drain();
+            #[cfg(feature = "test-observability")]
+            self.work_observation.record_cross_home_process_signal();
+            self.apply_routed_pid_signal(signal);
+        }
         let signals = self.io.sched_inbox_rx.drain();
         for signal in signals {
             #[cfg(feature = "test-observability")]
@@ -1163,25 +1171,189 @@ impl Scheduler {
         }
     }
 
-    /// Apply a single [`CrossSchedSignal`] under `&mut ProcessTable`.
+    fn apply_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
+        match self.kernel.table.re_resolve_pid_route(routed.route()) {
+            PidRouteRelation::Current => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation.record_routed_wake_current();
+                self.route_classified_pid_signal(routed, false);
+            }
+            PidRouteRelation::Superseded { current } => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation
+                    .record_routed_wake_superseded();
+                let (_, signal) = routed.into_parts();
+                let restamped = RoutedPidSignal::new(current, signal)
+                    .expect("a classified route advance retains the exact target");
+                // A superseded observation is never acted on directly. Repost the
+                // newly stamped record so the next receiver performs its own
+                // coherent classification before touching the resident.
+                self.route_classified_pid_signal(restamped, true);
+            }
+            PidRouteRelation::NotLive => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation.record_routed_wake_not_live();
+            }
+            PidRouteRelation::StaleGeneration => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation
+                    .record_routed_wake_stale_generation();
+            }
+            PidRouteRelation::StaleProducer => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation
+                    .record_routed_wake_stale_producer();
+            }
+            PidRouteRelation::FutureEpoch => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation
+                    .record_routed_wake_future_epoch();
+            }
+            PidRouteRelation::CorruptTransition => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation
+                    .record_routed_wake_corrupt_transition();
+            }
+            PidRouteRelation::UnexpectedMoving => {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation
+                    .record_routed_wake_unexpected_moving();
+            }
+        }
+    }
+
+    /// Route or apply a record whose observation was just classified.
+    fn route_classified_pid_signal(&mut self, routed: RoutedPidSignal, force_repost: bool) {
+        let target = routed.target().clone();
+        if self.kernel.table.owns(&target) {
+            if force_repost {
+                let Some(home) = Self::resolved_route_home(routed.route()) else {
+                    #[cfg(feature = "test-observability")]
+                    self.authority_observation
+                        .record_routed_wake_unroutable();
+                    return;
+                };
+                let posted = self
+                    .kernel
+                    .table
+                    .repost_routed_pid_signal(home, routed);
+                self.record_routed_wake_repost_result(posted);
+            } else {
+                #[cfg(feature = "test-observability")]
+                self.authority_observation.record_routed_wake_applied();
+                self.apply_local_routed_pid_signal(routed);
+            }
+            return;
+        }
+
+        // The current migration split publishes `MigrationOverride` before its
+        // resident handoff and updates the exact route only after seating. It is
+        // consulted solely after physical residency is absent. The exact route
+        // remains attached while the hint is forwarded or buffered.
+        let Some(local_home) = self.kernel.table.cross_sched_home() else {
+            #[cfg(feature = "test-observability")]
+            self.authority_observation
+                .record_routed_wake_unroutable();
+            return;
+        };
+        if let Some(override_home) = self.env.migration_override.get(&target) {
+            if override_home != local_home {
+                let posted = self
+                    .kernel
+                    .table
+                    .repost_routed_pid_signal(override_home, routed);
+                self.record_routed_wake_repost_result(posted);
+                return;
+            }
+            let key = routed.route().key().clone();
+            self.pending_migration_arrivals
+                .entry(key)
+                .or_default()
+                .push(routed);
+            #[cfg(feature = "test-observability")]
+            self.authority_observation.record_routed_wake_buffer();
+            return;
+        }
+
+        let Some(observed_home) = Self::resolved_route_home(routed.route()) else {
+            #[cfg(feature = "test-observability")]
+            self.authority_observation
+                .record_routed_wake_unroutable();
+            return;
+        };
+        if observed_home != local_home {
+            let posted = self
+                .kernel
+                .table
+                .repost_routed_pid_signal(observed_home, routed);
+            self.record_routed_wake_repost_result(posted);
+        } else {
+            #[cfg(feature = "test-observability")]
+            self.authority_observation
+                .record_routed_wake_unroutable();
+        }
+    }
+
+    fn record_routed_wake_repost_result(&mut self, posted: bool) {
+        #[cfg(feature = "test-observability")]
+        if posted {
+            self.authority_observation.record_routed_wake_repost();
+        } else {
+            self.authority_observation
+                .record_routed_wake_unroutable();
+        }
+        #[cfg(not(feature = "test-observability"))]
+        let _ = posted;
+    }
+
+    fn resolved_route_home(route: &ResolvedPidRoute) -> Option<usize> {
+        match route.state() {
+            ResolvedPidRouteState::PendingSpawn { home }
+            | ResolvedPidRouteState::Active { home } => Some(home),
+            ResolvedPidRouteState::Moving { .. } => None,
+        }
+    }
+
+    fn apply_local_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
+        let (_, signal) = routed.into_parts();
+        let CrossSchedSignal::Wake { target } = signal else {
+            debug_assert!(false, "the exact delivery lane carried a non-wake record");
+            return;
+        };
+        self.apply_staged_delivery_wake(target);
+    }
+
+    fn apply_staged_delivery_wake(&mut self, target: DreamPid) {
+        let Some(key) = self.local_pid_key(&target) else {
+            return;
+        };
+        #[cfg(feature = "fault-inject")]
+        dreamvm_resources::fault_inject::point(
+            dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
+        );
+        self.kernel.table.ingest(&key);
+        #[cfg(not(feature = "fault-inject"))]
+        self.kernel.table.pending_wakeups.push(target.clone());
+        #[cfg(feature = "fault-inject")]
+        if !dreamvm_resources::fault_inject::swallow_migration_wakes() {
+            self.kernel.table.pending_wakeups.push(target);
+        }
+    }
+
+    /// Apply one raw scheduler-control or compatibility record.
     ///
-    /// Split out of [`Self::drain_scheduler_inbox`] so the per-variant mapping
-    /// reads as a flat `match`. Every arm is a thin adapter onto an existing
-    /// primitive -- the same primitives [`Self::apply_dist_events`] uses for the
-    /// analogous cross-*node* event. A signal whose target has already exited is
-    /// a silent no-op (OTP drops a signal to a dead process).
+    /// Production staged delivery reaches the typed exact lane instead. The raw
+    /// delivery arms remain compatibility consumers for explicitly injected
+    /// records and external-completion wakes until the later control cutover.
+    /// A record whose target has already exited is a silent no-op.
     pub(crate) fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
-        // A deliverable signal can arrive after its target migrated to a sibling.
+        // A raw PID-targeted record can arrive after its target migrated to a sibling.
         // Forward it one hop to the pid's new home rather than dropping it. The
         // override directory
         // (published by the victim when it packed the process) makes
         // `home_is_local` report `false` for a just-migrated pid; that is the
-        // signal to forward. This is the migration analogue of OTP's proxy-process
-        // forward (`erl_process.c:6460`) without a standing proxy object, and it
-        // preserves FIFO (the forward enqueues onto the new home's inbox in
-        // arrival order). The `Migrate` / `MigrateRequest` arms are not
-        // forwardable -- they are migration control, not process-targeted
-        // delivery -- so they are excluded.
+        // signal to forward. `Migrate` and `MigrateRequest` are scheduler
+        // controls rather than process-targeted records, so they are excluded.
         //
         // A single-scheduler VM has no migration override, so this guard never
         // forwards there.
@@ -1233,7 +1405,7 @@ impl Scheduler {
                 let key = self
                     .local_pid_registry_key(&target)
                     .expect("an inbound migration target belongs to this VM");
-                self.pending_migration_arrivals
+                self.pending_migration_controls
                     .entry(key)
                     .or_default()
                     .push(signal);
@@ -1645,28 +1817,7 @@ impl Scheduler {
             // pid, for which `ingest` is a no-op and the wakeup harmlessly finds
             // no process).
             CrossSchedSignal::Wake { target } => {
-                let Some(key) = self.local_pid_key(&target) else {
-                    return;
-                };
-                // Fault-injection seam (test-only, compiled OUT in the default build
-                // via the `fault-inject` feature): stall between draining the wake
-                // hint and folding the producer, so a stage / migration can land in
-                // the gap.
-                #[cfg(feature = "fault-inject")]
-                dreamvm_resources::fault_inject::point(
-                    dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
-                );
-                self.kernel.table.ingest(&key);
-                // Default build: the wakeup enqueue is unconditional (hook-free hot
-                // path). Under `fault-inject` the negative-control swallow can drop it
-                // (keeping the ingest) to re-create the lost-wakeup orphan and prove
-                // the real-thread rig's teeth.
-                #[cfg(not(feature = "fault-inject"))]
-                self.kernel.table.pending_wakeups.push(target.clone());
-                #[cfg(feature = "fault-inject")]
-                if !dreamvm_resources::fault_inject::swallow_migration_wakes() {
-                    self.kernel.table.pending_wakeups.push(target);
-                }
+                self.apply_staged_delivery_wake(target);
             }
 
             // A cross-process introspection request cannot be answered here:
@@ -2589,20 +2740,27 @@ impl Scheduler {
         // STEAL_COOLDOWN_SLOTS), breaking the steal-back ping-pong.
         self.pool
             .install_migrated(pid.clone(), *task, runnable, self.slot_clock);
-        // Flush deliverable signals that raced ahead of this migration handoff.
-        // that raced ahead of this handoff (a reply the replier routed to us the
-        // instant the override named us, before the records arrived) was buffered
-        // in `pending_migration_arrivals` rather than dropped against the absent
-        // pid. The records are now seated, so re-apply the buffered signals in
-        // arrival order -- they deliver into the freshly installed mailbox / signal
-        // queue, closing the strand that otherwise stalled a cross-scheduler
-        // gen_server:call to its timeout. A `Send` reply that unparks the now-local
-        // process goes through the same `apply_local_cross_sched_signal` it would
-        // have taken had it not lost the race, so the wakeup + FIFO are preserved.
+        // Reclassify exact wakes which reached the announced destination before
+        // its resident. They are keyed by the observation which selected the
+        // stable producer. Seating advances the compatibility route, so an old
+        // observation is restamped and reposted before it can act locally.
+        let exact_keys: Vec<_> = self
+            .pending_migration_arrivals
+            .keys()
+            .filter(|key| key.pid() == &pid)
+            .cloned()
+            .collect();
+        for exact_key in exact_keys {
+            if let Some(buffered) = self.pending_migration_arrivals.remove(&exact_key) {
+                for signal in buffered {
+                    self.apply_routed_pid_signal(signal);
+                }
+            }
+        }
         let migration_key = self
             .local_pid_registry_key(&pid)
             .expect("an installed migration belongs to this VM");
-        if let Some(buffered) = self.pending_migration_arrivals.remove(&migration_key) {
+        if let Some(buffered) = self.pending_migration_controls.remove(&migration_key) {
             for signal in buffered {
                 self.apply_local_cross_sched_signal(signal);
             }
@@ -4540,15 +4698,7 @@ impl Scheduler {
                 from: watcher.clone(),
                 mref: ref_.clone(),
             };
-            let routed = self
-                .kernel
-                .table
-                .route_delivery_via_directory(&routed_monitor)
-                || (!self.kernel.table.home_is_local(target)
-                    && self
-                        .kernel
-                        .table
-                        .try_route_cross_sched(routed_monitor));
+            let routed = self.kernel.table.try_route_cross_sched(routed_monitor);
             if routed {
                 if let Some(process) = self.kernel.table.get_mut(&watcher_key) {
                     process
@@ -4760,12 +4910,7 @@ impl Scheduler {
                 target: to.clone(),
                 from: from.clone(),
             };
-            if self
-                .kernel
-                .table
-                .route_delivery_via_directory(&routed_link)
-                || self.kernel.table.try_route_cross_sched(routed_link)
-            {
+            if self.kernel.table.try_route_cross_sched(routed_link) {
                 if let Some(process) = self.kernel.table.get_mut(&from_key) {
                     let rare = process.rare_mut();
                     rare.links.insert(to.clone());
@@ -5231,11 +5376,7 @@ impl Scheduler {
                     let routed = to
                         .local_parts(self.kernel.table.identity_domain())
                         .is_some()
-                        && self.kernel.table.inbox_owner(&to).is_some()
-                        && self
-                            .kernel
-                            .table
-                            .route_delivery_via_directory(&routed_link);
+                        && self.kernel.table.try_route_cross_sched(routed_link);
                     if routed {
                         continue;
                     }
@@ -5274,11 +5415,10 @@ impl Scheduler {
                     let routed = to
                         .local_parts(self.kernel.table.identity_domain())
                         .is_some()
-                        && self.kernel.table.inbox_owner(&to).is_some()
                         && self
                             .kernel
                             .table
-                            .route_delivery_via_directory(&routed_monitor);
+                            .try_route_cross_sched(routed_monitor);
                     if routed {
                         continue;
                     }
@@ -5317,11 +5457,10 @@ impl Scheduler {
                     let routed = to
                         .local_parts(self.kernel.table.identity_domain())
                         .is_some()
-                        && self.kernel.table.inbox_owner(&to).is_some()
                         && self
                             .kernel
                             .table
-                            .route_delivery_via_directory(&routed_demonitor);
+                            .try_route_cross_sched(routed_demonitor);
                     if routed {
                         continue;
                     }
@@ -5505,12 +5644,7 @@ impl Scheduler {
                             let routed = self
                                 .kernel
                                 .table
-                                .route_delivery_via_directory(&routed_monitor)
-                                || (!self.kernel.table.home_is_local(&target)
-                                    && self
-                                        .kernel
-                                        .table
-                                        .try_route_cross_sched(routed_monitor));
+                                .try_route_cross_sched(routed_monitor);
                             if routed {
                                 // Registered names are node-global, so the name
                                 // can resolve to a process owned by a sibling
@@ -6129,12 +6263,7 @@ impl Scheduler {
         let routed = self
             .kernel
             .table
-            .route_delivery_via_directory(&routed_demonitor)
-            || (!self.kernel.table.home_is_local(&target)
-                && self
-                    .kernel
-                    .table
-                    .try_route_cross_sched(routed_demonitor));
+            .try_route_cross_sched(routed_demonitor);
         if routed {
             return;
         }

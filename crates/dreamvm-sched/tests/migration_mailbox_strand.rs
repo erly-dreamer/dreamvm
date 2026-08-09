@@ -46,7 +46,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{
-    DistMonitorTarget, DistSpawnReplyState, ExitReason, MsgToken, ProcessStatus,
+    DistMonitorTarget, DistSpawnReplyState, ExitReason, MsgToken, ProcessStatus, RoutedPidSignal,
 };
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
@@ -536,12 +536,11 @@ fn assert_consumed_and_exited(sched: &Scheduler, p: &DreamPid, ctx: &str) {
 /// strand tests above do not exercise.
 ///
 /// Production N>1 delivery does not route a `CrossSchedSignal::Send` onto the
-/// owner's inbox; it STAGES the message into the owner's migration-stable
-/// `InboxProducer` and posts a payload-free `Wake` to the owner's home AS RESOLVED
-/// AT SEND (`ProcessTable::deliver_cross_sched_via_producer` reads `dir.get(target)`
-/// for the wake home, then `post_wake`). If the owner MIGRATES between the send
-/// resolving that home and the `Wake` landing, the `Wake` is posted to the STALE
-/// pre-migration home.
+/// owner's control inbox. It stages the message into the owner's
+/// migration-stable `InboxProducer`, then posts an exact-route `Wake` carrying
+/// the route observation that selected that producer. If the owner migrates
+/// between resolution and wake drain, the receiver classifies the observation
+/// as superseded and reposts it with the current route before acting.
 ///
 /// This reproduces exactly that pair, deterministically, in the LOSING order the
 /// strand harness never steps through: the reply is staged into the producer AFTER
@@ -558,9 +557,13 @@ fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
         VICTIM,
     );
 
-    // A sender resolves the owner's home NOW: capture the migration-stable producer
-    // + the resolved (soon-stale) home, exactly as `deliver_cross_sched_via_producer`
-    // reads `dir.get(target)` before it stages + posts the wake.
+    // A sender resolves the route now. Preserve that exact producer plus the
+    // soon-stale observation, exactly as staged delivery does.
+    let stale_route = scheds[VICTIM]
+        .process_table()
+        .pid_directory_handle()
+        .resolve_route(&p)
+        .expect("the live receiver has an exact route");
     let producer = scheds[VICTIM]
         .process_table()
         .get(&p)
@@ -592,20 +595,38 @@ fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
         "the migrated receiver must be re-parked Waiting with an empty mailbox",
     );
 
-    // NOW the (slow) sender stages the reply into the producer and posts the Wake
-    // to the STALE home -- the exact `deliver_cross_sched_via_producer` pair, but
-    // with the home resolved one migration ago. The stage is AFTER the thief's
-    // install-ingest, so only this stale-home Wake can rescue it.
+    // Now the slow sender stages the reply into the retained producer and posts
+    // the exact wake to the stale home. The stage is after the thief's install
+    // ingest, so only classification and repost of this stale observation can
+    // rescue it.
     producer.stage_message_token(Term::from(42i64), MsgToken::Nil, false);
-    scheds[stale_home]
-        .cross_sched_inbox_sender()
-        .send(CrossSchedSignal::Wake { target: p.clone() });
+    scheds[stale_home].routed_pid_inbox_sender().send(
+        RoutedPidSignal::new(stale_route, CrossSchedSignal::Wake { target: p.clone() })
+            .expect("wake target matches the exact route"),
+    );
 
     // Drive the STALE home first (forward-on-miss must re-route the Wake to the
     // thief), then the thief (which ingests the producer + wakes + consumes).
     let _ = scheds[stale_home].run_one();
     for _ in 0..8 {
         let _ = scheds[THIEF].run_one();
+    }
+
+    #[cfg(feature = "test-observability")]
+    {
+        let stale = scheds[stale_home].scheduler_authority_observation();
+        assert_eq!(stale.routed_wake_observations(), 1);
+        assert_eq!(stale.routed_wake_superseded(), 1);
+        assert_eq!(stale.routed_wake_reposts(), 1);
+        assert_eq!(stale.routed_wake_classifications_conserve(), Some(true));
+        assert_eq!(stale.routed_wake_actions_conserve(), Some(true));
+
+        let current = scheds[THIEF].scheduler_authority_observation();
+        assert_eq!(current.routed_wake_observations(), 1);
+        assert_eq!(current.routed_wake_current(), 1);
+        assert_eq!(current.routed_wake_applied(), 1);
+        assert_eq!(current.routed_wake_classifications_conserve(), Some(true));
+        assert_eq!(current.routed_wake_actions_conserve(), Some(true));
     }
 
     assert_consumed_and_exited(
@@ -1070,15 +1091,12 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
 /// mid-point of a two-step migration), the strongest mis-target the
 /// two-scheduler harness can drive.
 ///
-/// The owner lives on THIEF, then migrates THIEF -> VICTIM (back toward the origin).
-/// A sender resolves the owner's home while it was on THIEF (capturing the producer
-/// and the soon-stale `wake_home = THIEF`), but stages plus posts the wake only
-/// AFTER the owner has fully migrated to VICTIM. The `Wake` lands on THIEF -- a home
-/// the owner no longer occupies. Forward-on-miss must follow the override (now
-/// VICTIM) and re-route the wake there, so the receiver still wakes and consumes. A
-/// stale-home wake that is dropped (applied locally against the absent pid) or
-/// mis-buffered as an inbound migration arrival would strand the reply -- RED, the
-/// orphaned-reply shape.
+/// The owner lives on THIEF, then migrates THIEF -> VICTIM (back toward the
+/// origin). A sender preserves an exact route while the owner is on THIEF, but
+/// stages and posts only after the owner has fully migrated to VICTIM. The wake
+/// lands on a home the owner no longer occupies. Exact re-resolution must repost
+/// it to VICTIM so the receiver still wakes and consumes. Dropping or applying
+/// the stale observation locally would reproduce the orphaned-reply shape.
 #[test]
 fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
     let (mut scheds, placement) = two_schedulers();
@@ -1090,7 +1108,12 @@ fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
         .expect("placement poisoned")
         .insert(local_pid_key(&p, scheds[THIEF].vm_identity_domain()), THIEF);
 
-    // Sender resolves the owner's home NOW (THIEF): capture producer + stale home.
+    // Sender resolves the exact route now: retain producer plus stale observation.
+    let stale_route = scheds[THIEF]
+        .process_table()
+        .pid_directory_handle()
+        .resolve_route(&p)
+        .expect("the live receiver has an exact route");
     let producer = scheds[THIEF]
         .process_table()
         .get(&p)
@@ -1125,11 +1148,12 @@ fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
         "the owner must have LEFT the stale home entirely",
     );
 
-    // Stage the reply + post the wake to the LEFT home (THIEF).
+    // Stage the reply and post the stale exact wake to the left home (THIEF).
     producer.stage_message_token(Term::from(7i64), MsgToken::Nil, false);
-    scheds[stale_home]
-        .cross_sched_inbox_sender()
-        .send(CrossSchedSignal::Wake { target: p.clone() });
+    scheds[stale_home].routed_pid_inbox_sender().send(
+        RoutedPidSignal::new(stale_route, CrossSchedSignal::Wake { target: p.clone() })
+            .expect("wake target matches the exact route"),
+    );
 
     // Drive the left home (forward-on-miss -> VICTIM), then the current home.
     let _ = scheds[stale_home].run_one();
@@ -1137,9 +1161,58 @@ fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
         let _ = scheds[VICTIM].run_one();
     }
 
+    #[cfg(feature = "test-observability")]
+    {
+        let stale = scheds[stale_home].scheduler_authority_observation();
+        assert_eq!(stale.routed_wake_observations(), 1);
+        assert_eq!(stale.routed_wake_superseded(), 1);
+        assert_eq!(stale.routed_wake_reposts(), 1);
+        assert_eq!(stale.routed_wake_classifications_conserve(), Some(true));
+        assert_eq!(stale.routed_wake_actions_conserve(), Some(true));
+
+        let current = scheds[VICTIM].scheduler_authority_observation();
+        assert_eq!(current.routed_wake_observations(), 1);
+        assert_eq!(current.routed_wake_current(), 1);
+        assert_eq!(current.routed_wake_applied(), 1);
+        assert_eq!(current.routed_wake_classifications_conserve(), Some(true));
+        assert_eq!(current.routed_wake_actions_conserve(), Some(true));
+    }
+
     assert_consumed_and_exited(
         &scheds[VICTIM],
         &p,
         "producer-staged reply with a wake to a LEFT (mid-hop) home",
     );
+}
+
+#[test]
+fn exact_wake_for_closed_generation_terminalizes_without_action() {
+    let (mut scheds, _) = two_schedulers();
+    let p = spawn_parked_receiver(&mut scheds[VICTIM], "closed_exact_wake");
+    let stale_route = scheds[VICTIM]
+        .process_table()
+        .pid_directory_handle()
+        .resolve_route(&p)
+        .expect("the live receiver has an exact route");
+
+    scheds[VICTIM].process_table_mut().remove_process_halted(&p);
+    assert!(scheds[VICTIM].process_table().get(&p).is_none());
+    scheds[VICTIM].routed_pid_inbox_sender().send(
+        RoutedPidSignal::new(stale_route, CrossSchedSignal::Wake { target: p.clone() })
+            .expect("wake target matches the closed route observation"),
+    );
+    let _ = scheds[VICTIM].run_one();
+
+    assert!(scheds[VICTIM].process_table().get(&p).is_none());
+    #[cfg(feature = "test-observability")]
+    {
+        let terminal = scheds[VICTIM].scheduler_authority_observation();
+        assert_eq!(terminal.routed_wake_observations(), 1);
+        assert_eq!(terminal.routed_wake_not_live(), 1);
+        assert_eq!(terminal.routed_wake_applied(), 0);
+        assert_eq!(terminal.routed_wake_reposts(), 0);
+        assert_eq!(terminal.routed_wake_buffers(), 0);
+        assert_eq!(terminal.routed_wake_classifications_conserve(), Some(true));
+        assert_eq!(terminal.routed_wake_actions_conserve(), Some(true));
+    }
 }

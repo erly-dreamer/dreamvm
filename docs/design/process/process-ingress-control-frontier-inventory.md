@@ -249,16 +249,19 @@ non-PID owner remains separate.
   `PidMigrationObservation`,
   `PidDirectory::{enable_inbox_routes, directory_generation,
   prepare_pending_spawn_activation, seed_initial_route,
-  prepare_route_home_update, route_snapshot, begin_migration, remove}`;
+  prepare_route_home_update, route_snapshot, resolve_route,
+  re_resolve_route, begin_migration, remove}`;
   `crates/dreamvm-process/src/inbox_directory.rs`: the read-only
   `InboxDirectory::{get, len, is_empty}` facade;
   `crates/dreamvm-resources/src/cross_sched.rs`:
   `MigrationOverride`, `PreparedMigrationOverride`,
   `MigrationOverride::{get, prepare_fresh_set, set, remove}`, and
   `CrossSchedSignal::target`; `crates/dreamvm-process/src/table.rs`:
-  `CrossSchedOutbox` fields `home`, `senders`, `home_of`, `wake_home`, and
-  `activity`, plus `ProcessTable::{install_cross_sched_outbox,
-  install_cross_sched_activity, install_inbox_directory,
+  `CrossSchedOutbox` fields `home`, `senders`, `routed_senders`,
+  `migration_home`, `home_of`, `wake_home`, and `activity`, plus
+  `ProcessTable::{install_cross_sched_outbox,
+  install_routed_cross_sched_outbox, install_cross_sched_activity,
+  install_inbox_directory,
   inbox_directory_installed, inbox_owner, scheduler_home,
   cross_sched_installed, set_cross_sched_waker, has_cross_sched_outbox,
   cross_sched_home, resolve_home, route_migration_to}`;
@@ -285,12 +288,15 @@ non-PID owner remains separate.
   PID-and-generation transition for pre-wiring residents. That transition
   requires a live route-less cell and rejects foreign, stale, or duplicate
   writes; `InboxDirectory` exposes no mutation. The separate
-  sixteen-shard `MigrationOverride` still publishes migrated home. The boxed
-  resolver supplies initial home, and per-table installation methods separately
-  inject sibling senders, source activity, the read facade, and a type-erased
-  wake callback. There is no scheduler adoption of the `Moving` capability,
-  `Closing` phase, lookup pin, generation-aware wake frontier, persistent dead
-  state, reuse fence, or reclamation protocol.
+  sixteen-shard `MigrationOverride` still publishes migrated home. Production
+  delivery checks physical residency first, then uses one coherent exact route
+  to select the producer and stamp its typed wake. The receiver re-resolves
+  before acting and consults the movement override only after resident absence.
+  Per-table installation methods separately inject raw control senders, exact
+  wake senders, source activity, the read facade, and a type-erased notify
+  callback. There is no scheduler adoption of the `Moving` capability,
+  `Closing` phase, lookup pin, final generation-aware wake frontier, persistent
+  dead state, reuse fence, or reclamation protocol.
 - **C3 authority:** one generation-stamped directory slot and stable
   `ArrivalCell` own admission, lifecycle, exact owner, route epoch, wake
   frontier, and reclamation pinning. The scheduler-local resident index is only
@@ -320,6 +326,8 @@ non-PID owner remains separate.
   duplicate-seed, stale-producer, migration, close, one-scheduler,
   multi-scheduler, and real-thread no-half-state tests; `cross_sched.rs`;
   `crates/dreamvm-process/tests/loom_pid_route_epoch.rs`;
+  exact delivery-wake stage, repost, route-classification, and action
+  conservation counters;
   `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `loom_pid_directory_reclamation.rs`; the selected layout packet in
   [PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md).
@@ -333,7 +341,8 @@ non-PID owner remains separate.
   `NifSendReservation`,
   `InboxProducer::{stage_message, stage_priority_message, stage_message_token,
   try_stage_message_token, reserve_nif_send, stage_detached_message_token,
-  stage_signal, stage_relationship_signal, stage_detached_signal,
+  stage_signal, try_stage_signal, stage_relationship_signal,
+  stage_detached_signal,
   close_admission, close_and_take_staged}`,
   `NifSendReservation::{stage_trace, commit}`, and
   `StagedSignal::{exit_detached, down_detached}`;
@@ -395,8 +404,9 @@ non-PID owner remains separate.
   stage_prepared_nif_send_trace, commit_nif_send, deliver_send,
   deliver_send_prio, try_deliver_local_pid_user_fast,
   deliver_to_local_pid_routed, deliver_alias_msg_routed,
-  try_route_cross_sched, route_cross_sched, route_delivery_via_directory,
-  deliver_cross_sched_via_producer, deliver_noproc_down, post_wake, ingest,
+  try_route_cross_sched, route_cross_sched,
+  deliver_cross_sched_via_producer, deliver_noproc_down,
+  repost_routed_pid_signal, re_resolve_pid_route, post_wake, ingest,
   ingest_with_activity, fold_staged,
   ingest_by_local_key, ingest_by_local_key_and_check, ingest_and_check,
   send, deliver_routed, deliver_off_vm_send, send_with_token,
@@ -414,14 +424,16 @@ non-PID owner remains separate.
   `ProcessKernel::apply_host_op`; `crates/dreamvm-process/src/signals.rs`:
   `SignalDispatch`; `crates/dreamvm-process/src/process.rs`:
   `Process::wake_eligible`.
-- **Current authority:** resident-local delivery mutates `Process` directly;
-  sibling delivery stages through a stable producer and posts a separate
-  `CrossSchedSignal::Wake`. Signal handlers append PIDs to a table buffer that
-  the interpreter and scheduler later drain into the pool. Send, external,
-  token, priority, exit, immediate-DOWN, link, monitor, flush, and port-badsig
-  fronts choose among those paths independently. BEAM scheduler, cross-scheduler,
-  and native `ProcessKernel` host-op apply functions can each reach the table
-  without one typed ingress transaction.
+- **Current authority:** resident-local delivery mutates `Process` directly
+  after one physical resident-map hit and without a shared route lookup.
+  Sibling send, signal, alias, immediate-DOWN, and Rustler NIF delivery resolve
+  one exact route, stage through that route's producer, and post one typed wake
+  carrying the same observation only after admission succeeds. Receiver
+  schedulers re-resolve and classify before applying, restamping, buffering, or
+  failing closed. Signal handlers still append PIDs to a table buffer that the
+  interpreter and scheduler later drain into the pool. External, host,
+  cross-scheduler control, and native `ProcessKernel` apply functions can still
+  reach the table without the final typed ingress transaction.
 - **C3 authority:** same-owner delivery uses the exact resident under
   `RunLease` after validating generation and route and reconciling causally
   prior entries from the same sender-target lane. If that resident is already
@@ -463,14 +475,21 @@ non-PID owner remains separate.
   `IntrospectReply::{new, deliver, take, is_delivered, routed_waiter_slot}`,
   `MigrationPayload`, and `MigratePayload`;
   `crates/dreamvm-sched/src/io.rs`: `SchedulerIo::{sched_inbox_tx,
-  sched_inbox_rx, sched_inbox_notify}`;
+  sched_inbox_rx, routed_pid_inbox_tx, routed_pid_inbox_rx,
+  sched_inbox_notify}`;
+  `crates/dreamvm-process/src/pid_route.rs`: `RoutedPidSignal` and
+  `PidRouteRelation`;
   `crates/dreamvm-sched/src/run_loop/drain.rs`:
   `drain_scheduler_inbox`, `apply_cross_sched_signal`,
   `apply_local_cross_sched_signal`, and `is_forwardable_cross_sched`.
-- **Current authority:** one MPSC control lane per scheduler carries unrelated
-  process delivery, inspection, timer, tracing, suspension, and migration
-  records. `IntrospectReply` is a cloneable mutex cell locally and a routed
-  result at N>1. Migration erases a move-only payload behind a trait object.
+- **Current authority:** a typed exact-route MPSC lane carries only staged
+  delivery wakes. One raw lane still mixes PID controls, inspection, timer,
+  tracing, suspension, migration, and external-completion wakes. Delivery
+  payload variants remain in `CrossSchedSignal` as construction values but
+  production routing stages them into the exact producer rather than sending
+  them over the raw lane. `IntrospectReply` is a cloneable mutex cell locally
+  and a routed result at N>1. Migration erases a move-only payload behind a
+  trait object.
 - **C3 authority:** every PID-targeted record reserves and stages against the
   exact `ArrivalCell`; the owner drains it under `RunLease`. Reply completion
   retains requester PID and generation and wakes through the same authority.
@@ -482,15 +501,16 @@ non-PID owner remains separate.
   and its consuming transfer fence orders causally prior same-lane work before
   runnable or direct-arrival publication.
 - **Bridge or deletion:** split scheduler-only control from PID ingress; delete
-  generic stale-home forwarding, cloneable shared reply ownership, and the
-  type-erased migration arm after exact arrival and transfer records exist.
+  the remaining raw PID-control forwarding, cloneable shared reply ownership,
+  delivery payload variants retained only as internal construction values, and
+  the type-erased migration arm after exact arrival and transfer records exist.
 - **VM and density risk:** N=1 retains no sibling channels or reply-route maps.
   Per-request cells remain cold and bounded; no reply cell or channel handle is
   embedded in every resident.
 - **Evidence:** `cross_sched.rs`, `io.rs`, and `run_loop/drain.rs`;
   `crates/dreamvm-resources/tests/loom_cross_sched_inbox.rs` and
   `loom_introspect_reply.rs`; scheduler cross-scheduler signal and process-info
-  tests.
+  tests; `migration_mailbox_strand.rs` exact stale-route wake regressions.
 
 ## External and asynchronous ingress
 
@@ -950,9 +970,11 @@ non-PID owner remains separate.
   `crates/dreamvm-resources/src/cross_sched.rs`:
   `CrossSchedulerActivity::{record, snapshot}`.
 - **Current authority:** runnable status, pending wake vectors, run-queue
-  membership, queue tokens, payload-free wake records, Tokio notification
-  permits, and source quiescence generations are separate facts. Queue
-  membership coalesces duplicates but does not encode an arrival frontier.
+  membership, queue tokens, exact-route staged-delivery wakes, raw completion
+  wakes, Tokio notification permits, and source quiescence generations are
+  separate facts. Exact wakes revalidate directory generation, route epoch,
+  state, and producer, but queue membership still does not encode a monotonic
+  arrival frontier and only coalesces duplicates.
   Interpreter slot vectors, scheduler scratch buffers and drains, signal wakes,
   timer-expiry wakes, and preflipped priority wakes each perform part of the
   status-to-queue transition. `resume_after_timeout` separately consumes the
@@ -992,9 +1014,13 @@ non-PID owner remains separate.
   activity cells stay one cache-line-separated vector per scheduler set, not
   per process and not host-global.
 - **Evidence:** the named sources;
-  `crates/dreamvm-resources/tests/loom_current_routing_wake.rs` and
-  `loom_decoupled_inbox.rs`; scheduler bare-receive wake and real-thread stress
-  tests; the process-priority scheduling tests in `beam.rs` and
+  `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
+  `crates/dreamvm-process/tests/loom_pid_route_epoch.rs` and
+  `loom_decoupled_inbox.rs`;
+  `crates/dreamvm-sched/tests/migration_mailbox_strand.rs` exact stale-route
+  wake regressions; scheduler authority conservation counters; scheduler
+  bare-receive wake and real-thread stress tests; the process-priority
+  scheduling tests in `beam.rs` and
   `crates/dreamvm-sched/tests/fairness_oracle.rs`.
 
 ### P14. Demand and owner-granted transfer (`CONTRACT-CLOSED`)
@@ -1200,10 +1226,12 @@ non-PID owner remains separate.
   boxes the `MigratingProcess` and `Task` separately inside
   `MigratableProcess`, publishes a home override, and sends that split-record
   envelope behind a type-erased move-only payload. Refusal repairs the stolen
-  token. Typed BEAM admission publishes the child and its indexed intent
-  together. Spawn-intent drain then constructs tasks and uses a mutable
-  round-robin cursor to choose fresh placement. Push and offline evacuation
-  skip the request leg.
+  token. Exact wakes reaching an announced destination before those records are
+  seated are retained by `ExactRouteKey` and reclassified after install; raw
+  PID controls use a separate numeric-key buffer. Typed BEAM admission
+  publishes the child and its indexed intent together. Spawn-intent drain then
+  constructs tasks and uses a mutable round-robin cursor to choose fresh
+  placement. Push and offline evacuation skip the request leg.
 - **C3 authority:** the destination publishes demand; the source owner selects
   and seals one resident only after accepting the exact grant. The source
   consumes resident quiescence and the applicable causal transfer fence with

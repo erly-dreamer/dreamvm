@@ -14,9 +14,9 @@
 //! `home_of` scheduler (which `home_is_local` misreported as local); the do_call
 //! abandoned its freshly minted alias to the bogus DOWN, never demonitored it,
 //! and the target's real reply orphaned to `PingChannel`'s `handle_info/2`. The
-//! fix (`ProcessTable::route_delivery_via_directory` -- route the monitor by the
-//! authoritative inbox directory, not the pure resolver) makes monitoring a
-//! live-but-migrated pid route cross-scheduler instead of noproc-ing. On a quiet
+//! fix, consuming one exact PID route after a physical resident miss, makes
+//! monitoring a live-but-migrated pid route through its stable producer instead
+//! of noproc-ing from a stale pure-home answer. On a quiet
 //! box this gate is deterministically clean (0 misroutes, ~15-17k cross-scheduler
 //! migrations/run, 5/5). The path remains explicit opt-in while current
 //! fixed-work performance attribution redesigns its migration policy. The

@@ -80,11 +80,14 @@ bridge for already-minted local runtime-helper identities, and the substrate's
 `local_pid` plus unbound test adapters remain identity-only seams. The current
 process-layer cells now own nonwrapping route epochs, one coherent exact route
 resolution including the stable producer, and exact destination activation or
-source restoration from `Moving`. The scheduler handoff has not adopted that
-capability and still uses the compatibility adapter described below. The
-cells do not yet own `Closing`, persistent dead state, PID reuse, lookup pins,
-arrival queues, wake frontiers, reclamation, a boxed resident, or `RunLease`,
-so this is not the complete C3 lifecycle.
+source restoration from `Moving`. Production cross-owner delivery consumes
+that resolution: a resident miss resolves once, stages through the selected
+producer, and posts an exact-route wake carrying the same observation.
+Receiver schedulers re-resolve before acting. The scheduler handoff has not
+adopted `Moving` and still uses the compatibility adapter described below.
+The cells do not yet own `Closing`, persistent dead state, PID reuse, lookup
+pins, the final arrival queue, a wake frontier, reclamation, a boxed resident,
+or `RunLease`, so this is not the complete C3 lifecycle.
 
 Scheduler-wired file-device births carry the same fresh reservation in their
 move-only lifecycle event. The host-side synchronous spawn result waits on a
@@ -241,6 +244,13 @@ single typed `monitors_out` entry retains either the watched pid or the original
 `{Name, Node}` object. Local registered-name entries also retain the pid resolved
 at setup so cleanup can remove the target half without splitting routing and
 semantic identity across parallel maps.
+
+Inbound distributed monitor routing reports success only after the target
+producer accepts the relationship signal. Directory absence or producer
+closure returns routing control to the connection owner, which emits the typed
+PID or registered-name `noproc` reply without publishing a false name binding.
+An in-VM watcher instead receives its ordinary immediate `DOWN` through its
+own exact delivery route.
 
 Introspection requests follow the same lifecycle rule. Once the table accepts
 a request, either the target serves it or exit cleanup supplies the dead-target
@@ -464,31 +474,44 @@ complete published cell. Separate lookups remain observations rather than
 lifecycle leases and must tolerate a racing exit.
 
 Exit marks the cell dead, clears its route, and removes the record under its
-exact shard. The inactive C3-D2 route foundation adds a nonwrapping
-`RouteEpoch` and exhaustive routed `PendingSpawn`, `Active`, and `Moving`
-states inside the same cell. One coherent cell read returns an immutable
+exact shard. The C3-D2 route foundation adds a nonwrapping `RouteEpoch` and
+exhaustive routed `PendingSpawn`, `Active`, and `Moving` states inside the
+same cell. One coherent cell read returns an immutable
 `ResolvedPidRoute`: its `ExactRouteKey` contains PID, directory generation, and
 route epoch, while the resolution also carries the complete state and stable
 `InboxProducer` selected by that read. The producer remains the existing
 delivery handle; the resolution carries no pin, admission, resident, or
 movement authority and may become stale immediately.
 
-The inactive routing foundation can re-resolve one observation and classify
-its relation to the fresh coherent read. An exact match is `Current`. A valid
-same-generation and same-producer advance is `Superseded` and carries only the
-new optimistic resolution needed for a bounded retry. This includes
+The routing foundation re-resolves an observation and classifies its relation
+to a fresh coherent read. An exact match is `Current`. A valid same-generation
+and same-producer advance is `Superseded` and carries only the new optimistic
+resolution needed for a bounded retry. This includes
 `PendingSpawn -> Active` at the same epoch and a later `Active` route epoch.
 Dead, replacement-generation, changed-producer, future-epoch, invalid-phase,
 and unexpected-`Moving` observations remain distinct fail-closed outcomes. An
 older epoch is rejected before retry; a stale generation or producer is
 terminal and cannot be re-targeted.
 
-`RoutedPidSignal` is the matching transport precursor. Its constructor accepts
-only PID-targeted cross-scheduler records whose target equals the route's exact
-PID. It rejects scheduler controls and target mismatches, but grants no arrival,
-resident, wake, or movement authority. No production route consumes either
-precursor yet, so the resident-first local fast path and every scheduler route
-remain unchanged.
+`RoutedPidSignal` binds a PID-targeted scheduler record to that observation.
+Its constructor rejects scheduler controls and target mismatches, but grants
+no arrival, resident, wake, or movement authority. Production delivery uses a
+separate typed lane carrying only exact-route wakes. Send, exit, link, unlink,
+unlink acknowledgement, monitor, demonitor, monitor down, group-leader,
+system-task, alias, and Rustler NIF delivery all check physical residency
+first. A resident hit uses no shared route lookup. A resident miss performs
+one coherent resolution, stages through that resolution's producer, and posts
+one wake with the same observation only after admission succeeds.
+
+The receiver re-resolves every exact wake. `Current` may apply only to the
+physical resident owner. `Superseded` is restamped and reposted before any
+resident action. Terminal classifications fail closed. During the current
+split migration, `MigrationOverride` is consulted only after physical
+residency is absent; an exact record arriving before its resident is buffered
+by `ExactRouteKey` and reclassified after seating. The raw cross-scheduler
+lane still carries scheduler and PID controls, migration, timer access,
+inspection, and external-completion wakes. Splitting or deleting those controls
+is later C3 work.
 
 `begin_migration` consumes that complete resolution rather than accepting a
 separately supplied PID or producer. It revalidates the exact VM, PID,
@@ -535,13 +558,15 @@ generation. It does not claim that the scheduler handoff consumes the
 capability.
 
 The scheduler has no `begin_migration` call site and has not adopted that
-capability. Its current split-record
-handoff still uses the named `prepare_route_home_update` compatibility adapter,
-which validates the retained generation and stable producer, pins the shard
-while the destination seats, and advances the route epoch with the home update.
-This precursor does not move pending spawns, replace `MigrationOverride`, join
-resident or run-lease ownership, forward arrivals, assign wake ownership, or
-add `Closing`, persistent `Dead`, reuse, and reclamation.
+capability. Its current split-record handoff still uses the named
+`prepare_route_home_update` compatibility adapter, which validates the
+retained generation and stable producer, pins the shard while the destination
+seats, and advances the route epoch with the home update. Exact delivery wakes
+remain safe across that split because they retain their observation and are
+reclassified at each receiver. This precursor does not move pending spawns,
+replace `MigrationOverride`, join resident or run-lease ownership, assign the
+final wake frontier, or add `Closing`, persistent `Dead`, reuse, and
+reclamation.
 
 The inbox creates its producer lazily when a route is required, and the handle
 then remains stable while the process moves between tables. The `PidDirectory`
@@ -549,8 +574,9 @@ enables routes only for a scheduler set that needs cross-scheduler addressing
 and returns an `InboxDirectory` with no mutation surface. A one-scheduler VM
 still publishes the same liveness cell, but its route field remains empty and no
 producer is created. An allocated but empty producer avoids its staging lock.
-The separate sixteen-shard `MigrationOverride` remains allocated until the later
-C3 routing transition.
+The separate sixteen-shard `MigrationOverride` remains a temporary placement
+bridge. Delivery consults it only after a physical resident miss; raw control
+routing still uses its combined home resolver.
 
 The current 64-bit Linux `ArrivalCell` value remains 48 bytes with 8-byte
 alignment. A private safe packed word holds the `u32` route epoch, checked
@@ -881,8 +907,9 @@ features:
 - `InboxProducer` is created on first route publication; an empty producer
   avoids its staging lock. A single-scheduler runtime uses the same stable
   liveness cells with empty route fields and does not construct the read-only
-  inbox facade. The separate sixteen-shard `MigrationOverride` remains allocated
-  until the later C3 routing transition.
+  inbox facade. The separate sixteen-shard `MigrationOverride` remains a
+  migration-only compatibility bridge and is not touched by same-owner
+  delivery.
 - Resident lookup packs a local pid's id and serial into `LocalPidKey` and uses
   an identity hasher; the node component has already been checked before that
   hot lookup.
@@ -901,15 +928,21 @@ The nondefault `test-observability` feature adds plain counters to each
 `ProcessTable`. A runtime owner snapshots or takes them on the table's caller
 thread only after its drive loop stops, then merges stopped sibling snapshots.
 `ProcessAuthoritySnapshot` complements the message counters at two physical
-boundaries. `LocalPidMap` counts every immutable and mutable resident-map probe,
-including both keys in a disjoint mutable lookup, and classifies map hits rather
-than inferring them from a later delivery result. `CrossSchedOutbox` counts each
-payload-free `Wake` value when it is posted to a scheduler inbox. The shared
+boundaries. `LocalPidMap` counts every immutable and mutable resident-map
+probe, including both keys in a disjoint mutable lookup, and classifies map
+hits rather than inferring them from a later delivery result.
+`CrossSchedOutbox` counts accepted staged-delivery commits, initial exact wake
+posts, and receiver-classified reposts. A stopped source conserves one initial
+exact wake for every accepted staged delivery. Reposts are separate because
+they represent receiver classification, not a second delivery. Counter
+saturation is sticky within the observation interval and through stopped
+snapshot merges. Precision loss makes the conservation query return no result
+instead of accepting clamped equality. The shared
 `CrossSchedulerActivity` counts generation advances at its own `record`
-authority because both process and host routes use it. The outbox does not
-expose a wake sequence because the current transport has no published or
-observed sequence frontier. Tokio notification permits and pool queue
-membership provide idempotence above this layer.
+authority because both process and host routes use it. The typed record carries
+a route epoch, but the runtime still has no final monotonic arrival-to-drain
+wake sequence. Tokio notification permits and pool queue membership provide
+idempotence above this layer.
 
 The local-delivery attempt contract covers `ProcessTable::send`, a terminal
 resident fast-user-send decision, and a resolved local target entering the

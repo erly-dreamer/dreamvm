@@ -1,4 +1,4 @@
-//! Bounded model for the inactive C3-D2 exact-route foundation.
+//! Bounded model for the C3-D2 exact-route and movement foundation.
 //!
 //! Production uses the PID shard plus one arrival-cell lock. This deliberately
 //! small shadow keeps the complete resolved tuple and terminal state machine so

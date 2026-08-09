@@ -172,8 +172,9 @@ use one sixteen-shard publication backing. Existing helper processes receive
 routes before the completed scheduler set is exposed to traffic; later fresh
 spawns publish liveness and route together. A one-scheduler set does not
 construct the directory facade, so route maps remain disabled only in this
-joined backing. The separate sixteen-shard migration override directory
-remains allocated until the later C3 routing transition.
+joined backing. The set also wires a typed exact-route wake lane beside the raw
+scheduler-control lane. The separate sixteen-shard migration override
+directory remains a temporary movement bridge.
 
 Primary and sibling construction injects one term-owned `VmIdentityDomain`
 into every process table, port table, reply scope, live-node view, eval handle,
@@ -520,13 +521,25 @@ apply-fun path.
 
 ## Multiple schedulers and migration
 
-A pid's initial home is resolved from `pid.id() % scheduler_count`, with a
-per-VM residency override for processes whose actual home differs. Routing
-always consults the override first. A scheduler that does not own the target
-sends a `CrossSchedSignal` to the owner and pokes its notify; it does not reach
-into the sibling's table. Pid-scoped off-VM queries use the same residency
-resolver, but travel over the destination scheduler's query lane. Queries that
-race ahead of a migration handoff are held until the process records arrive.
+A pid's initial placement is resolved from `pid.id() % scheduler_count`, with
+a per-VM migration override for processes whose actual home differs. Delivery
+does not treat either answer as resident authority. It first checks the local
+physical resident map. On a miss it resolves one exact PID route, stages the
+payload or signal through that route's stable producer, and posts a typed wake
+carrying the same directory generation, route epoch, producer, and state
+observation. The raw `CrossSchedSignal` lane remains for scheduler and PID
+controls which have not yet joined exact ingress.
+
+The receiving scheduler re-resolves an exact wake before acting. A current
+observation applies only to a physical resident. A superseded observation is
+restamped and reposted before any resident mutation. Terminal or corrupt
+relations fail closed. During the current split-record migration, the receiver
+consults `MigrationOverride` only after physical residency is absent. A wake
+which reaches the announced destination before its resident is buffered by
+`ExactRouteKey`, then reclassified after the handoff seats. Pid-scoped off-VM
+queries continue to use the compatibility residency resolver and their query
+lane; queries racing ahead of a migration handoff are held until the process
+records arrive.
 
 Node-wide reads follow the state they inspect. Process, memory, and port views
 collect one contribution from each scheduler-owned table and restore OTP's
@@ -1186,23 +1199,31 @@ even when a run reports many successful migrations.
 runtime-authority evidence lane:
 
 - stale-home signal forwards and inbound-migration retries are counted where
-  the inbox drain rejects old residency or buffers work pending a handoff;
-- wake drains and stale-home wake forwards are counted on the scheduler inbox,
-  while `Pool` separately reports membership probes that enqueue, coalesce, or
-  find no resident `Task`;
+  the raw control drain rejects old residency or buffers work pending a
+  handoff;
+- every exact wake is counted at coherent re-resolution as current,
+  superseded, not live, stale generation, stale producer, future epoch,
+  corrupt transition, or unexpected moving state;
+- current and superseded observations conserve into applied, reposted,
+  buffered, or fail-closed actions, while `Pool` separately reports membership
+  probes that enqueue, coalesce, or find no resident `Task`;
 - every dispatcher return records the resident X-register storage extent and
   logically live Y-register extent exposed at that schedule boundary; and
 - migration packing records one `Task` and register-bank handoff plus the X and
   live-Y extents moved with it.
 
+Routed-wake saturation is sticky within the observation interval and across
+stopped-scheduler merges. Classification and action conservation use checked
+sums and return no result after either recorded or merge-time precision loss.
+
 These names are deliberately narrower than the candidate architecture nouns.
-The current runtime has no per-pid route epoch, no published and observed wake
-sequence, and no scheduler-local dirty register bank that is copied into a
-process-owned bank at a statepoint. `Task::interp` owns the register file
-continuously; a schedule boundary exposes that resident state, and migration
-moves the whole `Task`. The counters make those current facts measurable
-without creating shadow protocol state that would change the mechanism under
-evaluation.
+The current runtime has a per-PID route epoch and an exact observation on
+staged-delivery wakes, but no final monotonic arrival-to-drain wake sequence.
+It also has no scheduler-local dirty register bank copied into a process-owned
+bank at a statepoint. `Task::interp` owns the register file continuously; a
+schedule boundary exposes that resident state, and migration moves the whole
+`Task`. The counters make those current facts measurable without inventing the
+remaining protocol state.
 
 A runtime owner stops or joins every scheduler, takes each
 `Scheduler::take_fast_resume_observation` and

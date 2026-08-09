@@ -1930,9 +1930,8 @@ pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_ter
             continue;
         }
         // The old-frame holder may live on another scheduler (or have migrated
-        // since its CPC verdict). Route the exit through the same
-        // directory-first delivery seam as linked exits before trying the
-        // resident table.
+        // since its CPC verdict). Route the exit through the same consuming
+        // exact-route seam as linked exits before trying the resident table.
         let routed = CrossSchedSignal::Exit {
             target: pid.clone(),
             from: from_pid.clone(),
@@ -1940,9 +1939,7 @@ pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_ter
             link_exit: false,
             priority: false,
         };
-        if processes.route_delivery_via_directory(&routed)
-            || processes.try_route_cross_sched(routed)
-        {
+        if processes.try_route_cross_sched(routed) {
             continue;
         }
 
@@ -2746,6 +2743,72 @@ mod tests {
                 .expect("bystander in table")
                 .has_pending_signals(),
             "a bystander not in the decided set must be untouched"
+        );
+    }
+
+    #[test]
+    fn kill_pids_in_old_uses_exact_route_when_pure_home_is_stale() {
+        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut source = ProcessTable::new(Arc::clone(&atoms));
+        let mut owner = ProcessTable::with_pid_directory_in_domain(
+            source.pid_directory_handle(),
+            atoms,
+            source.identity_domain().clone(),
+        );
+        let victim = owner.spawn(SpawnOpts::default());
+        let producer = owner
+            .get(&victim)
+            .expect("victim is resident on its owner")
+            .inbox
+            .producer();
+        let pid_directory = source.pid_directory_handle();
+        let inbox_directory = pid_directory.enable_inbox_routes();
+        let generation = pid_directory
+            .directory_generation(&victim)
+            .expect("victim has one live directory generation");
+        pid_directory
+            .seed_initial_route(&victim, generation, 1, producer)
+            .expect("victim receives one exact route");
+
+        let (raw_zero_tx, raw_zero_rx) = Channel::<CrossSchedSignal>::new();
+        let (raw_one_tx, raw_one_rx) = Channel::<CrossSchedSignal>::new();
+        source.install_cross_sched_outbox(0, vec![raw_zero_tx, raw_one_tx], Box::new(|_| 0));
+        let (exact_zero_tx, exact_zero_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        let (exact_one_tx, exact_one_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        source.install_routed_cross_sched_outbox(
+            vec![exact_zero_tx, exact_one_tx],
+            Box::new(|_| None),
+        );
+        source.install_inbox_directory(inbox_directory);
+
+        kill_pids_in_old(&mut source, std::slice::from_ref(&victim));
+
+        assert!(raw_zero_rx.drain().is_empty());
+        assert!(raw_one_rx.drain().is_empty());
+        assert!(exact_zero_rx.drain().is_empty());
+        assert!(matches!(
+            exact_one_rx.drain().as_slice(),
+            [routed]
+                if matches!(routed.signal(), CrossSchedSignal::Wake { target } if target == &victim)
+        ));
+        assert_eq!(
+            owner
+                .get(&victim)
+                .expect("victim remains resident before owner drain")
+                .inbox
+                .signal_len(),
+            0,
+            "hard-purge exit remains staged until the exact owner ingests"
+        );
+        owner.ingest(&victim);
+        assert!(
+            owner
+                .get(&victim)
+                .expect("victim remains resident after ingest")
+                .has_pending_signals(),
+            "the exact producer receives the hard-purge exit"
         );
     }
 

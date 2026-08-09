@@ -845,9 +845,10 @@ impl Scheduler {
     ///   (proved by the `due_timer` fixtures); reverting to "any armed timer
     ///   blocks" needlessly throttles every timer-bearing workload (proved by the
     ///   `far_future` fixtures).
-    /// - `pending_wakeups` / `sched_inbox_rx` / `dist_inbox_rx` -- a staged wake
-    ///   (possibly a higher-priority process, possibly a cross-scheduler
-    ///   delivery) must be drained and dispatched through the normal path first.
+    /// - `pending_wakeups` / the raw and exact routed scheduler inboxes /
+    ///   `dist_inbox_rx` - a staged wake (possibly a higher-priority process,
+    ///   possibly a cross-scheduler delivery) must be drained and dispatched
+    ///   through the normal path first.
     /// - the `io` / observability guards keep any active port, socket, native
     ///   host, or trace/profile feature on the fully-drained normal path.
     ///
@@ -943,6 +944,7 @@ impl Scheduler {
         }
         if !self.io.dist_inbox_rx.is_empty()
             || !self.io.sched_inbox_rx.is_empty()
+            || !self.io.routed_pid_inbox_rx.is_empty()
             || !self.io.autoload_rx.is_empty()
             || !self.io.code_operation_rx.is_empty()
         {
@@ -1112,7 +1114,7 @@ impl Scheduler {
                 .record_decline(FastResumeDeclineReason::DistributionInbox);
             return false;
         }
-        if !self.io.sched_inbox_rx.is_empty() {
+        if !self.io.sched_inbox_rx.is_empty() || !self.io.routed_pid_inbox_rx.is_empty() {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
                 .record_decline(FastResumeDeclineReason::SchedulerInbox);
@@ -5623,6 +5625,44 @@ mod same_process_continuation_tests {
         )
     }
 
+    /// An exact routed wake is immediate scheduler work. It must stop the
+    /// continuation gate, drain before an idle return, and wake the parked
+    /// receiver whose payload is already staged in its stable producer.
+    #[test]
+    fn exact_routed_wake_is_immediate_work_and_unstrands_receiver() {
+        use dreamvm_resources::cross_sched::CrossSchedSignal;
+
+        let mut schedulers = crate::SchedulerSet::build(new_scheduler(), 2).into_schedulers();
+        let receiver = spawn_receiver_then_exit(&mut schedulers[0], "exact_wake_receiver");
+        assert!(matches!(
+            schedulers[0].run_one(),
+            RunResult::Waiting(ref pid) if pid == &receiver
+        ));
+
+        assert!(schedulers[1].process_table().try_route_cross_sched(
+            CrossSchedSignal::Send {
+                target: receiver.clone(),
+                msg: dreamvm_term::OffHeapTerm::detach(&Term::from(41_i64)),
+                token: dreamvm_resources::StagedToken::Preserve,
+                priority: false,
+            },
+        ));
+        assert!(
+            !schedulers[0].cross_sched_inbox_is_empty(),
+            "an exact queued wake must be visible as immediate work"
+        );
+        assert!(
+            !schedulers[0].fast_resume_world_quiet(0),
+            "an exact queued wake must stop same-process continuation"
+        );
+
+        assert!(matches!(
+            schedulers[0].run_one(),
+            RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &receiver
+        ));
+        assert!(schedulers[0].cross_sched_inbox_is_empty());
+    }
+
     /// A sender that sends `ping` to the pid in X0 (its entry arg), then blocks
     /// on `receive` forever (the target never replies). It parks on `Wait`,
     /// leaving the target as the sole freshly-woken process.
@@ -6352,6 +6392,33 @@ mod native_resume_probe_tests {
         assert!(
             !scheduler_quiet(&sched),
             "a pending cross-scheduler wake must break the batch (not quiet)"
+        );
+    }
+
+    #[test]
+    fn exact_routed_wake_breaks_the_native_batch() {
+        use dreamvm_resources::cross_sched::CrossSchedSignal;
+
+        let mut schedulers = crate::SchedulerSet::build(new_scheduler(), 2).into_schedulers();
+        let target = schedulers[0]
+            .process_table_mut()
+            .spawn(SpawnOpts::default());
+        assert!(
+            scheduler_quiet(&schedulers[0]),
+            "a table-only resident leaves the scheduler-owned probe quiet"
+        );
+
+        assert!(schedulers[1].process_table().try_route_cross_sched(
+            CrossSchedSignal::Send {
+                target,
+                msg: dreamvm_term::OffHeapTerm::detach(&Term::from(1_i64)),
+                token: dreamvm_resources::StagedToken::Preserve,
+                priority: false,
+            },
+        ));
+        assert!(
+            !scheduler_quiet(&schedulers[0]),
+            "an exact routed wake must break the native batch"
         );
     }
 

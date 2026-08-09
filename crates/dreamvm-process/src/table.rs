@@ -66,6 +66,12 @@ use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 
+/// A delivery-wake sender carrying one exact route observation.
+type RoutedCrossSchedSender = CrossSchedSenderT<crate::RoutedPidSignal>;
+
+/// Resolve the temporary scheduler home published during a split migration.
+type MigrationHomeResolver = Box<dyn Fn(&Pid) -> Option<usize> + Send + Sync>;
+
 /// Scheduler-installed hook for ordinary receive tracing at mailbox enqueue.
 ///
 /// The process layer owns the single message-visibility point but not trace
@@ -127,7 +133,10 @@ use crate::pending_work_limits::{
     PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
     PendingWorkLimits,
 };
-use crate::pid_directory::{FreshPidReservation, MigrationPidReservation, PidDirectory};
+use crate::pid_directory::{
+    FreshPidReservation, MigrationPidReservation, PidDirectory, PidMigrationError,
+    ResolvedPidRoute, ResolvedPidRouteState,
+};
 use crate::pid_gen::PidGenerator;
 use crate::process::{
     ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, OutgoingMonitorTarget,
@@ -2042,7 +2051,7 @@ pub struct PreparedNifSend {
 enum PreparedNifSendRoute {
     Resident,
     Sibling {
-        home: usize,
+        route: ResolvedPidRoute,
         reservation: NifSendReservation,
     },
 }
@@ -2864,6 +2873,13 @@ pub struct CrossSchedOutbox {
     /// this scheduler's own inbox (never used by the routing fast path -- a
     /// self-owned target never enqueues).
     senders: Vec<CrossSchedSender>,
+    /// Exact-route lane for staged-delivery wakes. This is installed with the
+    /// shared PID route directory in production multi-scheduler sets. The raw
+    /// lane above remains temporarily for scheduler coordination only.
+    routed_senders: Option<Vec<RoutedCrossSchedSender>>,
+    /// Temporary split-migration override, consulted only after physical
+    /// resident absence while it may lead the exact route-home update.
+    migration_home: Option<MigrationHomeResolver>,
     /// Resolve a target pid to its current scheduler index, including any
     /// migration override.
     home_of: Box<dyn Fn(&Pid) -> usize + Send + Sync>,
@@ -2905,6 +2921,8 @@ impl CrossSchedOutbox {
         let Self {
             home,
             senders,
+            routed_senders,
+            migration_home,
             home_of,
             wake_home,
             activity,
@@ -2913,6 +2931,8 @@ impl CrossSchedOutbox {
         } = self;
         let _: &usize = home;
         let _: &Vec<CrossSchedSender> = senders;
+        let _: &Option<Vec<RoutedCrossSchedSender>> = routed_senders;
+        let _: &Option<MigrationHomeResolver> = migration_home;
         let _: *const Box<dyn Fn(&Pid) -> usize + Send + Sync> = home_of;
         let _: &Option<Box<dyn Fn(usize) + Send + Sync>> = wake_home;
         let _: &Option<Arc<CrossSchedulerActivity>> = activity;
@@ -2929,13 +2949,48 @@ impl CrossSchedOutbox {
     }
 
     #[inline]
-    fn post_wake(&self, home: usize, target: Pid) {
+    fn record_delivery_stage(&self) {
         #[cfg(feature = "test-observability")]
-        self.authority_observation.record_wake_post();
-        self.senders[home].send(CrossSchedSignal::Wake { target });
+        self.authority_observation.record_delivery_stage();
+    }
+
+    #[inline]
+    fn post_routed_wake(&self, home: usize, route: ResolvedPidRoute) -> bool {
+        let target = route.key().pid().clone();
+        let routed = crate::RoutedPidSignal::new(route, CrossSchedSignal::Wake { target })
+            .expect("a wake must retain its resolved route target");
+        let posted = self.post_routed_signal(home, routed);
+        #[cfg(feature = "test-observability")]
+        if posted {
+            self.authority_observation.record_exact_wake_post();
+        }
+        posted
+    }
+
+    #[inline]
+    fn post_routed_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
+        let Some(senders) = &self.routed_senders else {
+            return false;
+        };
+        let Some(sender) = senders.get(home) else {
+            return false;
+        };
+        sender.send(routed);
         if let Some(wake) = &self.wake_home {
             wake(home);
         }
+        true
+    }
+
+    fn staged_wake_home(&self, route: &ResolvedPidRoute) -> Option<usize> {
+        self.migration_home
+            .as_ref()
+            .and_then(|resolve| resolve(route.key().pid()))
+            .or_else(|| match route.state() {
+                ResolvedPidRouteState::PendingSpawn { home }
+                | ResolvedPidRouteState::Active { home } => Some(home),
+                ResolvedPidRouteState::Moving { .. } => None,
+            })
     }
 }
 
@@ -3251,6 +3306,13 @@ impl ProcessTable {
     #[doc(hidden)]
     pub fn pid_directory_handle(&self) -> Arc<PidDirectory> {
         Arc::clone(&self.pid_directory)
+    }
+
+    /// Re-resolve an exact route observation through this table's VM directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn re_resolve_pid_route(&self, route: &ResolvedPidRoute) -> crate::PidRouteRelation {
+        self.pid_directory.re_resolve_route(route)
     }
 
     /// Return the VM identity shared by this table's runtime siblings.
@@ -4644,15 +4706,17 @@ impl ProcessTable {
         // producer. The producer lock serializes admission with exit closure,
         // giving this operation the boolean result ordinary routed sends do not
         // need. A missing directory entry is already-dead, not a handled drop.
-        let (home, producer) = self
-            .inbox_directory
-            .as_ref()
-            .and_then(|directory| directory.get(&exact_target))?;
-        self.cross_sched.as_ref()?;
-        let reservation = producer.reserve_nif_send()?;
+        self.inbox_directory.as_ref()?;
+        let outbox = self.cross_sched.as_ref()?;
+        outbox.routed_senders.as_ref()?;
+        let route = self.pid_directory.resolve_route(&exact_target).ok()?;
+        if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
+            return None;
+        }
+        let reservation = route.producer().reserve_nif_send()?;
         Some(PreparedNifSend {
             target: exact_target,
-            route: PreparedNifSendRoute::Sibling { home, reservation },
+            route: PreparedNifSendRoute::Sibling { route, reservation },
         })
     }
 
@@ -4689,15 +4753,17 @@ impl ProcessTable {
             });
         }
 
-        let (home, producer) = self
-            .inbox_directory
-            .as_ref()
-            .and_then(|directory| directory.get(&exact_target))?;
-        self.cross_sched.as_ref()?;
-        let reservation = producer.reserve_nif_send()?;
+        self.inbox_directory.as_ref()?;
+        let outbox = self.cross_sched.as_ref()?;
+        outbox.routed_senders.as_ref()?;
+        let route = self.pid_directory.resolve_route(&exact_target).ok()?;
+        if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
+            return None;
+        }
+        let reservation = route.producer().reserve_nif_send()?;
         Some(PreparedNifSend {
             target: exact_target,
-            route: PreparedNifSendRoute::Sibling { home, reservation },
+            route: PreparedNifSendRoute::Sibling { route, reservation },
         })
     }
 
@@ -4749,14 +4815,25 @@ impl ProcessTable {
                 debug_assert!(delivered, "prepared resident NIF target disappeared");
                 self.pending_wakeups.push(prepared.target);
             }
-            PreparedNifSendRoute::Sibling { home, reservation } => {
+            PreparedNifSendRoute::Sibling { route, reservation } => {
                 reservation.commit(msg, MsgToken::Undefined, false);
                 let outbox = self
                     .cross_sched
                     .as_ref()
                     .expect("prepared sibling NIF send lost its outbox");
                 outbox.record_activity();
-                outbox.post_wake(home, prepared.target);
+                outbox.record_delivery_stage();
+                // The route and reservation came from one coherent arrival-cell
+                // read. The current split migration may have published its
+                // temporary override since then, so consult that placement hint
+                // only after the resident miss already proven by preparation.
+                let home = outbox
+                    .staged_wake_home(&route)
+                    .expect("prepared NIF route is not Moving");
+                assert!(
+                    outbox.post_routed_wake(home, route),
+                    "prepared sibling NIF send lost its exact-route lane"
+                );
             }
         }
     }
@@ -5162,27 +5239,24 @@ impl ProcessTable {
         }
     }
 
-    /// Deliver `msg` to a resolved *local-node* `target` pid, routing it to a
-    /// sibling scheduler's inbox when `target` is not owned by this table
-    /// (multi-scheduler K-A chunk 5d -- the registered-name cross-scheduler send).
+    /// Deliver `msg` to a resolved local-node `target` PID.
     ///
     /// The single seam every local-node `deliver_send` arm funnels through once
     /// it has a concrete pid (a bare `Pid` target, or a registered name / local
     /// `{Name, Node}` resolved via the node-global registry). It mirrors the
-    /// `op_send` / `route_send` Pid routing: a self-owned target takes the direct
-    /// `send_with_token` fast path; a *sibling*-owned (or mid-migration) target is
-    /// shipped as a `CrossSchedSignal::Send` onto the home scheduler's inbox.
+    /// `op_send` / `route_send` PID routing: a physically resident target takes
+    /// the direct `send_with_token` fast path without a shared lookup. A
+    /// sibling-owned or mid-migration target resolves once, stages through that
+    /// route's producer, and posts the paired exact wake.
     ///
     /// Returns `Some(target)` when the message was delivered locally OR routed to
     /// a sibling (both are "the send found its target"), so the BIF / `!` site does
-    /// NOT raise `badarg` for a registered name whose process lives on a sibling --
-    /// the `erlang:send(mnesia_tm, _) -> badarg` crash on the +S4/+S8 mnesia probe.
-    /// Returns `None` only when the target is genuinely gone (dead pid) -- BEAM's
+    /// NOT raise `badarg` for a registered name whose process lives on a sibling.
+    /// Returns `None` only when the target is genuinely gone (dead PID), BEAM's
     /// silent drop for a Pid, the `badarg`-raising miss for a bare-atom name.
     ///
-    /// At N=1 (no cross-scheduler outbox) `home_is_local` is always true for a
-    /// local-node pid, so this is the bare `send_with_token` it was before --
-    /// byte-identical.
+    /// At N=1 every local PID is resident in this table, so this is the bare
+    /// `send_with_token` path.
     fn deliver_to_local_pid_routed(
         &mut self,
         target: Pid,
@@ -5198,13 +5272,11 @@ impl ProcessTable {
                 .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
             return None;
         };
-        // Sibling-owned (or mid-migration): route onto the home scheduler's inbox.
-        // `try_route_cross_sched` re-checks residency + the home resolver and only
-        // routes when the target is genuinely owned elsewhere; it returns `false`
-        // at N=1 (no outbox) and for a self-owned target, so we fall through to the
-        // local delivery below. The envelope owns one heap-independent copy for
-        // the scheduler hop; the producer consumes that detached value directly.
-        if !self.home_is_local(&target_pid) {
+        // Physical residency is the complete same-owner fast-path test. Do not
+        // consult the shared directory or the migration override when the exact
+        // resident is here. Only a resident miss resolves one coherent route and
+        // stages through the producer selected by that same observation.
+        if self.processes.get_by_key(target_key).is_none() {
             #[cfg(feature = "test-observability")]
             {
                 self.message_observation.record_off_heap_detach();
@@ -5235,61 +5307,16 @@ impl ProcessTable {
                     #[cfg(feature = "test-observability")]
                     self.message_observation
                         .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
+                    // BEAM PID send reports success after target resolution even
+                    // when close wins admission and the payload is dropped.
                     return Some(target);
                 }
                 CrossSchedRouteOutcome::NotRouted => {}
             }
-        }
-        // `home_is_local` said "local" -- but it trusts the STATIC `home_of`
-        // resolver (`pid.id() % N`), which does not track migration. A pid whose
-        // pure home is THIS scheduler but has been STOLEN away is not actually
-        // resident here, yet `home_is_local` (and `try_route_cross_sched`, which
-        // uses the same resolver) both report it self-owned -- so the direct push
-        // below would MISS and silently DROP the message. The directory is the
-        // authoritative live-residency map (published synchronously at migration),
-        // so if the target is absent here but the directory still holds it, route
-        // into its migration-stable producer + wake its real home instead of
-        // dropping. This is the residual steal-on delivery-loss fix (a lost
-        // mnesia_locker `tid_released` reply to a migrated transaction worker). A
-        // target the directory does NOT hold is genuinely dead -> the direct push
-        // misses and returns None, the OTP dead-pid no-op.
-        if self.processes.get_by_key(target_key).is_none()
-            && let Some((home, producer)) =
-                self.inbox_directory.as_ref().and_then(|d| d.get(&target))
-        {
-            #[cfg(feature = "unsafe-arena")]
-            let transient = {
-                #[cfg(feature = "test-observability")]
-                self.message_observation.record_payload_copy();
-                msg.copy_into(&mut dreamvm_term::Arena::off_heap())
-            };
-            #[cfg(not(feature = "unsafe-arena"))]
-            let transient = msg.clone();
-            // Preserve the EEP-76 priority flag across the steal seam: a
-            // priority-alias send to a migrated-away target stages into the
-            // priority prefix, not the tail. Carry the full three-state token
-            // (INSTALL / RESET / PRESERVE) so a tokenless USER send to a
-            // migrated-away target RESETS, matching the resident path -- the
-            // prior `into_installable_boxed()` collapsed `Nil` to PRESERVE.
-            if let Some(outbox) = &self.cross_sched {
-                outbox.record_activity();
-            }
-            #[cfg(feature = "test-observability")]
-            self.message_observation.record_off_heap_detach();
-            let transfer_admitted = producer.try_stage_message_token(transient, token, priority);
-            #[cfg(not(feature = "test-observability"))]
-            let _ = transfer_admitted;
-            if let Some(outbox) = &self.cross_sched {
-                outbox.post_wake(home, target_pid);
-            }
             #[cfg(feature = "test-observability")]
             self.message_observation
-                .record_local_delivery(if transfer_admitted {
-                    LocalDeliveryOutcome::TransferHandoff
-                } else {
-                    LocalDeliveryOutcome::DeadTargetDrop
-                });
-            return Some(target);
+                .record_local_delivery(LocalDeliveryOutcome::DeadTargetDrop);
+            return None;
         }
         // ADR 0022 point 4 (single visibility point) -- the resident direct push
         // must observe the SAME ordered queue every other sender does. Before the
@@ -5317,15 +5344,9 @@ impl ProcessTable {
         if self.inbox_directory.is_some() {
             self.ingest(&target);
         }
-        // Self-owned (or N=1): deliver into the local mailbox / signal queue.
-        // The `priority` flag reaches the mailbox only here, on the resident push
-        // -- the EEP-76 priority-message insertion. The cross-scheduler / stolen
-        // branches above ship a `CrossSchedSignal::Send` (defined in
-        // `dreamvm-resources`) which does not yet carry the priority bit, so a
-        // priority-alias send that resolves to a SIBLING scheduler (N>1) is
-        // delivered as an ordinary message. That is the one enumerated EEP-76 gap;
-        // at N=1 (the escript / single-scheduler differential path) every local
-        // target is resident and takes this branch, so priority order is exact.
+        // Self-owned (or N=1): deliver into the local mailbox or signal queue.
+        // The exact staged route above carries the same EEP-76 priority bit, so
+        // both branches preserve the selected priority prefix.
         if self.send_msg_token_prio(&target, msg, token, priority) {
             if wake_target_on_success {
                 self.pending_wakeups.push(target.clone());
@@ -5343,19 +5364,19 @@ impl ProcessTable {
     }
 
     /// Enqueue a [`Signal::AliasMsg`] to a resolved local-node alias `owner`,
-    /// routed to whichever scheduler currently owns it -- the RECEIVER-SIDE
+    /// routed to whichever scheduler currently owns it, the receiver-side
     /// alias-message delivery seam.
     ///
     /// This is the alias-tagged sibling of [`Self::deliver_to_local_pid_routed`]:
     /// a resident owner takes the direct-push path (fold the migration-stable
     /// producer first, then `push_signal`); a sibling-owned or stolen-away owner
     /// stages the signal DIRECTLY into that owner's producer (the single
-    /// visibility point of decoupled delivery) and posts a payload-free `Wake`
-    /// to its current home. It
-    /// funnels through the producer, NOT the per-scheduler channel, so the alias
+    /// visibility point of decoupled delivery) and posts an exact-route `Wake`
+    /// retaining the producer observation. It funnels through the producer,
+    /// not the raw per-scheduler channel, so the alias
     /// reply signal and the monitor DOWN (which rides the same producer at N>1,
     /// staged as `Signal::Down` by `deliver_cross_sched_via_producer`) share ONE
-    /// arrival-ordered queue -- the property the receiver-side convert-or-drop
+    /// arrival-ordered queue, the property the receiver-side convert-or-drop
     /// relies on to reproduce OTP's DOWN-then-reply drop under the migration
     /// reorder.
     ///
@@ -5365,8 +5386,8 @@ impl ProcessTable {
     /// lets the receiver decide.
     ///
     /// Returns `Some(owner)` when the signal was enqueued (resident or staged),
-    /// `None` when the owner is genuinely gone (absent from this table AND the
-    /// directory) -- the OTP dead-target drop. At N=1 (no directory) every owner
+    /// `None` when the owner is genuinely gone, absent from this table and the
+    /// exact directory. At N=1 every owner
     /// is resident, so this is a bare `push_signal`.
     fn deliver_alias_msg_routed(
         &mut self,
@@ -5396,11 +5417,24 @@ impl ProcessTable {
         // genuinely dead -> drop (OTP dead-target no-op). At N=1 the directory is
         // never installed, so this branch is never taken.
         if self.processes.get_by_key(owner_key).is_none() {
-            if let Some((home, producer)) = self
-                .inbox_directory
-                .as_ref()
-                .and_then(|d| d.get(&exact_owner))
+            let Some(outbox) = self.cross_sched.as_ref() else {
+                #[cfg(feature = "test-observability")]
+                self.message_observation
+                    .record_alias_stage(AliasStageOutcome::DeadDrop);
+                return None;
+            };
+            let Some(_) = outbox.routed_senders.as_ref() else {
+                #[cfg(feature = "test-observability")]
+                self.message_observation
+                    .record_alias_stage(AliasStageOutcome::DeadDrop);
+                return None;
+            };
+            if let Ok(route) = self.pid_directory.resolve_route(&exact_owner)
+                && !matches!(route.state(), ResolvedPidRouteState::Moving { .. })
             {
+                let home = outbox
+                    .staged_wake_home(&route)
+                    .expect("an admitted alias route is not Moving");
                 // The signal crosses a scheduler thread that GCs independently:
                 // detach the message term off-heap so it is heap-independent (the
                 // same contract `deliver_to_local_pid_routed`'s staged transient
@@ -5425,20 +5459,23 @@ impl ProcessTable {
                         "staged-producer",
                     );
                 }
-                if let Some(outbox) = &self.cross_sched {
-                    outbox.record_activity();
-                }
-                let owner_pid = exact_owner.clone();
-                producer.stage_signal(Signal::AliasMsg {
+                outbox.record_activity();
+                if route.producer().try_stage_signal(Signal::AliasMsg {
                     alias,
                     msg: transient,
                     token,
                     priority,
-                });
-                if let Some(outbox) = &self.cross_sched {
-                    outbox.post_wake(home, owner_pid);
+                }) {
+                    outbox.record_delivery_stage();
+                    // The temporary override is placement-only and is consulted
+                    // only after the physical resident miss above. The exact
+                    // route observation still travels with the wake.
+                    assert!(
+                        outbox.post_routed_wake(home, route),
+                        "an admitted alias delivery lost its exact-route lane"
+                    );
+                    return Some(exact_owner);
                 }
-                return Some(exact_owner);
             }
             // Absent from this table and the directory: the owner is dead. Drop.
             #[cfg(feature = "test-observability")]
@@ -5636,6 +5673,8 @@ impl ProcessTable {
         self.cross_sched = Some(CrossSchedOutbox {
             home,
             senders,
+            routed_senders: None,
+            migration_home: None,
             home_of,
             wake_home: None,
             activity: None,
@@ -5649,6 +5688,30 @@ impl ProcessTable {
         // outbox is ever installed, so the wheel keeps `arming_home == None` and
         // the mint shape stays byte-identical.
         self.timers.set_arming_home(home);
+    }
+
+    /// Install the exact-route transport used only by staged-delivery wakes.
+    ///
+    /// Scheduler coordination continues to use the raw cross-scheduler lane
+    /// until its later typed cutover. Delivery never falls back to that lane:
+    /// without this matching vector, a resident miss is not admitted.
+    #[doc(hidden)]
+    pub fn install_routed_cross_sched_outbox(
+        &mut self,
+        senders: Vec<RoutedCrossSchedSender>,
+        migration_home: MigrationHomeResolver,
+    ) {
+        let outbox = self
+            .cross_sched
+            .as_mut()
+            .expect("the raw scheduler-control outbox must be installed first");
+        assert_eq!(
+            senders.len(),
+            outbox.senders.len(),
+            "raw and exact-route scheduler topology must match"
+        );
+        outbox.routed_senders = Some(senders);
+        outbox.migration_home = Some(migration_home);
     }
 
     /// Install the VM-wide cross-scheduler activity tracker.
@@ -5770,19 +5833,41 @@ impl ProcessTable {
     /// owned by a *sibling* scheduler (multi-scheduler R2).
     ///
     /// Returns `true` when the sibling route handled the signal, including a
-    /// monitor whose closed target produced an immediate `noproc` DOWN. Returns
-    /// `false` when the target is self-owned, no outbox is installed, or closure
-    /// rejected Link, Unlink, UnlinkAck, or Demonitor admission. Callers then run
-    /// that operation's dead-target fallback: `noproc` for Link, source-side
-    /// cleanup for teardown operations, and a dropped UnlinkAck.
+    /// monitor whose closed target actually received an immediate `noproc` DOWN
+    /// on its local watcher route. An external watcher cannot consume that
+    /// local transfer, so failed monitor admission returns `false` and lets the
+    /// distribution owner emit its typed remote `noproc` reply. Also returns
+    /// `false` when the target is self-owned, no outbox is installed, or the
+    /// operation's caller must observe failed admission. That includes Link,
+    /// Unlink, UnlinkAck, Demonitor, GroupLeader, and SystemTask. Callers then
+    /// run their exact dead-target or source-cleanup behavior.
     ///
-    /// This is the single point cross-scheduler delivery leaves this table. The
-    /// target scheduler drains the signal at its next slot boundary
-    /// (`drain_scheduler_inbox`) and applies it under its own `&mut`, exactly as
-    /// `apply_dist_events` applies a `DistEvent`. At N=1 no outbox is installed,
-    /// so this always returns `false` and the send stays byte-identical.
+    /// This is the single point cross-scheduler delivery leaves this table.
+    /// Delivery variants stage through one exact route and send only the paired
+    /// typed wake; coordination records use the raw scheduler lane. At N=1 no
+    /// outbox is installed, so this always returns `false` and the send stays on
+    /// the resident path.
     pub fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         self.route_cross_sched(signal).handled()
+    }
+
+    /// Repost one already-classified exact PID record to a scheduler home.
+    ///
+    /// This does not resolve, restamp, stage, or otherwise reinterpret the
+    /// record. The scheduler receiver may call it only after classifying the
+    /// carried observation against the current arrival cell.
+    #[doc(hidden)]
+    pub fn repost_routed_pid_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
+        let Some(outbox) = &self.cross_sched else {
+            return false;
+        };
+        outbox.record_activity();
+        let posted = outbox.post_routed_signal(home, routed);
+        #[cfg(feature = "test-observability")]
+        if posted {
+            outbox.authority_observation.record_exact_wake_repost();
+        }
+        posted
     }
 
     fn route_cross_sched(&self, signal: CrossSchedSignal) -> CrossSchedRouteOutcome {
@@ -5800,29 +5885,25 @@ impl ProcessTable {
         if self.contains(&target) {
             return CrossSchedRouteOutcome::NotRouted;
         }
+        // ADR 0022 splits DELIVERY from PLACEMENT. A delivery signal, one that
+        // ends up in the target's `Inbox` as a message or a
+        // drained signal (Send/Exit/Link/Unlink/UnlinkAck/Monitor/Demonitor/
+        // MonitorDown/GroupLeader), is decoupled. It is staged directly into the
+        // receiver's migration-stable `InboxProducer`, one ordered queue which
+        // preserves per-sender FIFO across migration, then a payload-free
+        // exact-route `Wake` is posted using that observation plus any active
+        // split-migration placement override. A coordination signal
+        // (Introspect / CheckProcessCode / Migrate) acts on the scheduler/table,
+        // not a mailbox, so it rides the surviving raw per-scheduler inbox.
+        if is_cross_sched_delivery(&signal) {
+            outbox.record_activity();
+            return self.deliver_cross_sched_via_producer(outbox, &signal);
+        }
         let home = (outbox.home_of)(exact_target);
         if home == outbox.home {
             return CrossSchedRouteOutcome::NotRouted;
         }
-        // Sibling-owned. ADR 0022 splits DELIVERY from PLACEMENT. A DELIVERY
-        // signal -- one that ends up in the target's `Inbox` as a message or a
-        // drained signal (Send/Exit/Link/Unlink/UnlinkAck/Monitor/Demonitor/
-        // MonitorDown/GroupLeader) -- is decoupled: staged DIRECTLY into the
-        // receiver's migration-stable `InboxProducer` (one ordered queue -> per-
-        // sender FIFO by construction, stable across migration), then a payload-
-        // free `Wake` hint is posted to the receiver's CURRENT owning scheduler so
-        // it ingests the producer + schedules the target. A COORDINATION signal
-        // (Introspect / CheckProcessCode / Migrate) -- and the `Wake` hint itself
-        // -- acts on the scheduler/table, not a mailbox, and is unordered against
-        // the message stream, so it rides the surviving per-scheduler inbox
-        // unchanged.
-        if let Some(dir) = &self.inbox_directory
-            && is_cross_sched_delivery(&signal)
-        {
-            outbox.record_activity();
-            return self.deliver_cross_sched_via_producer(outbox, dir, &signal);
-        }
-        // Coordination signal (or no directory installed -- the R2 routing unit
+        // Coordination signal (or no directory installed in the R2 routing unit
         // test drives the outbox without a directory): the per-scheduler inbox,
         // drained at the owning scheduler's next slot boundary. Enqueue-then-poke
         // so a woken sibling sees the signal already present. `wake_home` is
@@ -5835,66 +5916,16 @@ impl ProcessTable {
         CrossSchedRouteOutcome::TransferHandoff
     }
 
-    /// Route a DELIVERY signal to a target using the inbox DIRECTORY as the
-    /// authoritative residency + liveness oracle, independent of the pure
-    /// `home_of` (`id % N`) resolver.
-    ///
-    /// [`Self::try_route_cross_sched`] and [`Self::home_is_local`] trust the pure
-    /// `home_of` resolver: a pid whose `home_of` names THIS scheduler is treated
-    /// as self-owned even when it has MIGRATED AWAY and physically lives on a
-    /// sibling (its directory override points elsewhere). For a plain message that
-    /// is harmless -- `home_is_local` short-circuits `contains_key` first and a
-    /// resident-miss falls through to the directory forward-on-miss. But a caller
-    /// that must distinguish "alive on a sibling" from "genuinely dead" (the
-    /// monitor BIF, which otherwise fires a spurious `noproc` DOWN for a live
-    /// migrated target monitored from its pure-home scheduler) needs the
-    /// directory, which is published synchronously at spawn AND migration and so
-    /// is authoritative post-migration. This mirrors `deliver_alias_msg_routed`'s
-    /// "directory absence is the liveness oracle" rule.
-    ///
-    /// Returns `true` when the target is not physically resident here and the
-    /// directory route handled the signal. That includes Monitor admission
-    /// rejected by a closed producer, because this path sends its immediate
-    /// `noproc` DOWN. Returns `false` when the target is resident here (the caller
-    /// handles it locally), is remote-node, has no directory entry, no
-    /// outbox/directory is installed (N=1), or a closed producer rejects Link,
-    /// Unlink, UnlinkAck, Demonitor, or SystemTask and the caller must run its
-    /// operation-specific dead-target fallback.
-    ///
-    /// The envelope is borrowed so a caller can consume that same move-only
-    /// value through the static-home fallback when the directory does not handle
-    /// it. A successful producer route clones only the detached fields it stages.
-    pub fn route_delivery_via_directory(&self, signal: &CrossSchedSignal) -> bool {
-        let Some(outbox) = &self.cross_sched else {
-            return false;
-        };
-        let Some(target) = self.project_local_pid(signal.target()) else {
-            return false; // remote-node: the dist queue handles it.
-        };
-        if self.contains(&target) {
-            return false; // resident here: the caller delivers locally.
-        }
-        let Some(dir) = &self.inbox_directory else {
-            return false;
-        };
-        if dir.get(&target).is_some() && is_cross_sched_delivery(signal) {
-            outbox.record_activity();
-            return self
-                .deliver_cross_sched_via_producer(outbox, dir, signal)
-                .handled();
-        }
-        false
-    }
-
     /// Deliver a sibling-owned DELIVERY signal by the decoupled path:
     /// stage it into the receiver's migration-stable producer, then post a
-    /// payload-free [`CrossSchedSignal::Wake`] to the receiver's current owning
-    /// scheduler (`home`) so it ingests the producer + schedules the target.
+    /// payload-free exact-route [`CrossSchedSignal::Wake`] using the observed
+    /// home or temporary migration placement so the receiver can re-resolve,
+    /// ingest the producer, and schedule the target.
     ///
     /// The caller has already confirmed the target is sibling-owned and the
     /// signal is a delivery signal ([`is_cross_sched_delivery`]). The signal's
     /// heap terms are already off-heap-detached by the transport contract (the
-    /// same one the per-scheduler-inbox path relied on -- the terms cross a
+    /// same one the per-scheduler-inbox path relied on, because the terms cross a
     /// sibling thread that GCs independently), so staging them into the producer
     /// needs no further detach. This helper borrows the move-only envelope and
     /// clones only those detached identity, term, and operation fields that the
@@ -5902,42 +5933,50 @@ impl ProcessTable {
     fn deliver_cross_sched_via_producer(
         &self,
         outbox: &CrossSchedOutbox,
-        dir: &InboxDirectory,
         signal: &CrossSchedSignal,
     ) -> CrossSchedRouteOutcome {
         let target = signal.target().clone();
-        let Some(target_key) = self.project_local_pid(&target) else {
+        let Some(_) = self.project_local_pid(&target) else {
             return CrossSchedRouteOutcome::NotRouted;
         };
-        // The Wake goes to the DIRECTORY's home (published synchronously at spawn /
-        // migration), NOT the pure `home_of` -- so it reaches the scheduler the
-        // target is actually resident on even inside the spawn window.
-        let Some((wake_home, producer)) = dir.get(&target_key) else {
-            // Dead target: directory absence is the liveness oracle (the directory
-            // holds every live process). A `Monitor` of a dead pid delivers an
-            // immediate `noproc` DOWN to the watcher (OTP's inline noproc DOWN);
-            // every other delivery signal to a dead pid is the OTP dead-process
-            // no-op (drop) -- matching the old drain arms, which no-op'd when
-            // `get_mut(target)` missed.
-            match signal {
-                CrossSchedSignal::Link { .. } => return CrossSchedRouteOutcome::NotRouted,
-                CrossSchedSignal::Monitor {
+        if outbox.routed_senders.is_none() {
+            return CrossSchedRouteOutcome::NotRouted;
+        }
+        let route = match self.pid_directory.resolve_route(&target) {
+            Ok(route) if !matches!(route.state(), ResolvedPidRouteState::Moving { .. }) => route,
+            Ok(_) => return CrossSchedRouteOutcome::NotRouted,
+            Err(PidMigrationError::NotLive) => {
+                // Dead target: directory absence is the liveness oracle (the directory
+                // holds every live process). A `Monitor` of a dead pid delivers an
+                // immediate `noproc` DOWN to the watcher (OTP's inline noproc DOWN);
+                // every other delivery signal to a dead pid is the OTP dead-process
+                // no-op (drop), matching the old drain arms, which no-op'd when
+                // `get_mut(target)` missed.
+                if let CrossSchedSignal::Monitor {
                     from,
                     mref,
                     target: watched,
-                } => self.deliver_noproc_down(
-                    outbox,
-                    dir,
-                    from.clone(),
-                    mref.clone(),
-                    watched.clone(),
-                ),
-                _ => {}
+                } = signal
+                {
+                    return if self.deliver_noproc_down(
+                        outbox,
+                        from.clone(),
+                        mref.clone(),
+                        watched.clone(),
+                    ) {
+                        CrossSchedRouteOutcome::HandledWithoutTransfer
+                    } else {
+                        CrossSchedRouteOutcome::NotRouted
+                    };
+                }
+                return CrossSchedRouteOutcome::NotRouted;
             }
-            // Existing non-link deliveries treat a dead target as handled: send
-            // drops, and monitor has already emitted its single noproc DOWN.
-            return CrossSchedRouteOutcome::HandledWithoutTransfer;
+            // Missing routes, corrupt state, and every stale/future authority
+            // error are not evidence of death. Fail closed without staging or
+            // redirecting the record.
+            Err(_) => return CrossSchedRouteOutcome::NotRouted,
         };
+        let producer = route.producer();
         match signal {
             CrossSchedSignal::Send {
                 msg,
@@ -5967,12 +6006,14 @@ impl ProcessTable {
                 priority,
                 ..
             } => {
-                let _ = producer.stage_detached_signal(StagedSignal::exit_detached(
+                if !producer.stage_detached_signal(StagedSignal::exit_detached(
                     from.clone(),
                     reason.clone(),
                     *link_exit,
                     *priority,
-                ));
+                )) {
+                    return CrossSchedRouteOutcome::HandledWithoutTransfer;
+                }
             }
             CrossSchedSignal::Link { from, .. } => {
                 if !producer.stage_relationship_signal(Signal::Link { from: from.clone() }) {
@@ -6000,8 +6041,11 @@ impl ProcessTable {
                     ref_id: mref.clone(),
                     by: from.clone(),
                 }) {
-                    self.deliver_noproc_down(outbox, dir, from.clone(), mref.clone(), target);
-                    return CrossSchedRouteOutcome::HandledWithoutTransfer;
+                    return if self.deliver_noproc_down(outbox, from.clone(), mref.clone(), target) {
+                        CrossSchedRouteOutcome::HandledWithoutTransfer
+                    } else {
+                        CrossSchedRouteOutcome::NotRouted
+                    };
                 }
             }
             CrossSchedSignal::Demonitor { mref, .. } => {
@@ -6017,16 +6061,20 @@ impl ProcessTable {
                 reason,
                 ..
             } => {
-                let _ = producer.stage_detached_signal(StagedSignal::down_detached(
+                if !producer.stage_detached_signal(StagedSignal::down_detached(
                     mref.clone(),
                     crate::MonitorObject::Pid(watched.clone()),
                     reason.clone(),
-                ));
+                )) {
+                    return CrossSchedRouteOutcome::HandledWithoutTransfer;
+                }
             }
             CrossSchedSignal::GroupLeader { group_leader, .. } => {
-                producer.stage_signal(Signal::SetGroupLeader {
+                if !producer.try_stage_signal(Signal::SetGroupLeader {
                     new_leader: group_leader.clone(),
-                })
+                }) {
+                    return CrossSchedRouteOutcome::NotRouted;
+                }
             }
             CrossSchedSignal::SystemTask {
                 requester,
@@ -6061,15 +6109,25 @@ impl ProcessTable {
             // is_cross_sched_delivery gates this arm to the delivery variants only.
             other => unreachable!("non-delivery signal staged into a producer: {other:?}"),
         }
-        // Fault-injection seam (test-only, compiled OUT in the default build via the
+        outbox.record_delivery_stage();
+        // Fault-injection seam (test-only, compiled out in the default build via the
         // `fault-inject` feature): stretch the gap between the producer stage and the
         // wake post so a racing migration can move the receiver's directory home and
-        // make this `Wake` target a stale home.
+        // make this `Wake` carry a stale route observation.
         #[cfg(feature = "fault-inject")]
         dreamvm_resources::fault_inject::point(
             dreamvm_resources::fault_inject::Point::AfterStageBeforeWake,
         );
-        self.post_wake(outbox, wake_home, target);
+        // The separate split-migration override is a placement hint only. It is
+        // consulted after the resident miss above; the wake itself retains the
+        // exact route observation that selected `producer`.
+        let wake_home = outbox
+            .staged_wake_home(&route)
+            .expect("an admitted delivery route is not Moving");
+        assert!(
+            outbox.post_routed_wake(wake_home, route),
+            "an admitted delivery lost its exact-route lane"
+        );
         CrossSchedRouteOutcome::TransferHandoff
     }
 
@@ -6079,38 +6137,46 @@ impl ProcessTable {
     /// path -- the watcher is alive (it just issued the monitor), so it is in the
     /// directory; stage the `Signal::Down` + `Wake` its home. `noproc` is an
     /// immediate atom (no process-local heap), so it crosses without detaching.
+    /// Returns whether that local transfer was admitted and paired with a wake.
     fn deliver_noproc_down(
         &self,
         outbox: &CrossSchedOutbox,
-        dir: &InboxDirectory,
         watcher: Pid,
         mref: dreamvm_term::Ref,
         watched: Pid,
-    ) {
-        let Some(watcher_key) = self.project_local_pid(&watcher) else {
-            return;
+    ) -> bool {
+        let Some(_) = self.project_local_pid(&watcher) else {
+            return false;
         };
-        let Some((watcher_home, producer)) = dir.get(&watcher_key) else {
-            return; // watcher also gone: nothing to notify.
+        let Ok(route) = self.pid_directory.resolve_route(&watcher) else {
+            return false;
+        };
+        if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
+            return false;
         };
         let noproc =
             Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
-        producer.stage_signal(Signal::Down {
+        if route.producer().try_stage_signal(Signal::Down {
             ref_id: mref,
             object: crate::MonitorObject::Pid(watched),
             reason: noproc,
-        });
-        self.post_wake(outbox, watcher_home, watcher);
-    }
-
-    /// Post a payload-free [`CrossSchedSignal::Wake`] for `target` onto the
-    /// scheduler at `home` and poke its wakeup, so it ingests `target`'s producer
-    /// and marks it runnable. A `Wake` carries no ordering obligation, so posting
-    /// it AFTER the producer stage is sufficient (the stage is already visible);
-    /// a stale-home `Wake` is forwarded one hop by the drain's forward-on-miss
-    /// like any process-targeted signal, and can never reorder messages.
-    fn post_wake(&self, outbox: &CrossSchedOutbox, home: usize, target: Pid) {
-        outbox.post_wake(home, target);
+        }) {
+            outbox.record_delivery_stage();
+            let watcher_home = if self.contains(&watcher) {
+                outbox.home
+            } else {
+                outbox
+                    .staged_wake_home(&route)
+                    .expect("an admitted DOWN route is not Moving")
+            };
+            assert!(
+                outbox.post_routed_wake(watcher_home, route),
+                "an admitted noproc DOWN lost its exact-route lane"
+            );
+            true
+        } else {
+            false
+        }
     }
 
     /// Fold `pid`'s staged cross-scheduler entries into its `Inbox`, routing each
@@ -6220,8 +6286,7 @@ impl ProcessTable {
                         link_exit: true,
                         priority: false,
                     };
-                    if self.route_delivery_via_directory(&exit) || self.try_route_cross_sched(exit)
-                    {
+                    if self.try_route_cross_sched(exit) {
                         continue;
                     }
                     let should_wake = if let Some(process) = self.get_mut(&from) {
@@ -6258,7 +6323,7 @@ impl ProcessTable {
                         from: dying_pid.clone(),
                         id,
                     };
-                    if self.route_delivery_via_directory(&ack) || self.try_route_cross_sched(ack) {
+                    if self.try_route_cross_sched(ack) {
                         continue;
                     }
                     let should_wake = if let Some(process) = self.get_mut(&from) {
@@ -6295,8 +6360,7 @@ impl ProcessTable {
                         watched: dying_pid.clone(),
                         reason: OffHeapTerm::detach(&noproc),
                     };
-                    if self.route_delivery_via_directory(&down) || self.try_route_cross_sched(down)
-                    {
+                    if self.try_route_cross_sched(down) {
                         continue;
                     }
                     let should_wake = if let Some(process) = self.get_mut(&by) {
@@ -9777,9 +9841,7 @@ impl ProcessTable {
             // is physically resident on a sibling; a direct lookup then misses
             // and would silently lose the signal. Keep the older route as the
             // fallback for N>1 unit configurations without a directory.
-            if self.route_delivery_via_directory(&exit_signal)
-                || self.try_route_cross_sched(exit_signal)
-            {
+            if self.try_route_cross_sched(exit_signal) {
                 continue;
             }
             // ADR 0022 point 4 (single visibility point): fold any cross-scheduler
@@ -11623,6 +11685,27 @@ mod tests {
             .expect("the test route is seeded once for the exact generation");
     }
 
+    fn install_test_routed_lanes(
+        table: &mut ProcessTable,
+        homes: usize,
+    ) -> Vec<dreamvm_resources::cross_sched::Receiver<crate::RoutedPidSignal>> {
+        use dreamvm_resources::cross_sched::Channel;
+
+        if table.cross_sched.is_none() {
+            let raw_senders = (0..homes)
+                .map(|_| Channel::<CrossSchedSignal>::new().0)
+                .collect();
+            table.install_cross_sched_outbox(0, raw_senders, Box::new(|_| 0));
+        }
+        let pairs: Vec<_> = (0..homes)
+            .map(|_| Channel::<crate::RoutedPidSignal>::new())
+            .collect();
+        let senders = pairs.iter().map(|(sender, _)| sender.clone()).collect();
+        let receivers = pairs.into_iter().map(|(_, receiver)| receiver).collect();
+        table.install_routed_cross_sched_outbox(senders, Box::new(|_| None));
+        receivers
+    }
+
     /// The table-global distribution queue is not owned by any one process
     /// heap. A queued sequential-trace label must therefore detach when the
     /// send is parked, before the sender reaches its slot-boundary GC.
@@ -12581,7 +12664,7 @@ mod tests {
 
     #[cfg(feature = "test-observability")]
     #[test]
-    fn message_observation_calls_a_channel_handoff_a_transfer_not_a_completion() {
+    fn message_observation_calls_an_exact_wake_handoff_a_transfer_not_a_completion() {
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
@@ -12589,6 +12672,13 @@ mod tests {
         let caller = sender_table.spawn(SpawnOpts::default());
         let mut receiver_table = sibling_table(&sender_table, atoms);
         let target = receiver_table.spawn(SpawnOpts::default());
+        let producer = receiver_table
+            .get(&target)
+            .expect("target is resident on its owner")
+            .inbox
+            .producer();
+        let directory = sender_table.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&sender_table, &target, 1, producer);
         let (sender_tx, _sender_rx) = Channel::<CrossSchedSignal>::new();
         let (receiver_tx, receiver_rx) = Channel::<CrossSchedSignal>::new();
         let routed_target = target.clone();
@@ -12597,6 +12687,8 @@ mod tests {
             vec![sender_tx, receiver_tx],
             Box::new(move |pid| if pid == &routed_target { 1 } else { 0 }),
         );
+        let routed_inboxes = install_test_routed_lanes(&mut sender_table, 2);
+        sender_table.install_inbox_directory(directory);
 
         let delivered = sender_table
             .deliver_send(
@@ -12607,7 +12699,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(delivered, Some(target));
-        assert_eq!(receiver_rx.drain().len(), 1, "the handoff is observable");
+        assert!(receiver_rx.drain().is_empty());
+        assert_eq!(
+            routed_inboxes[1].drain().len(),
+            1,
+            "the exact wake handoff is observable"
+        );
 
         let snapshot = sender_table.message_observation();
         assert_eq!(snapshot.local_delivery_attempts(), 1);
@@ -12629,11 +12726,14 @@ mod tests {
         let mut sender_table = ProcessTable::new(Arc::clone(&atoms));
         let caller = sender_table.spawn(SpawnOpts::default());
         let mut receiver_table = sibling_table(&sender_table, atoms);
-        let directory = sender_table.pid_directory_handle().enable_inbox_routes();
-        sender_table.install_inbox_directory(Arc::clone(&directory));
-        receiver_table.install_inbox_directory(directory);
         let target = receiver_table.spawn(SpawnOpts::default());
-        receiver_table.exit_process(&target, ExitReason::Normal);
+        let producer = receiver_table
+            .get(&target)
+            .expect("target is resident on its owner")
+            .inbox
+            .producer();
+        let directory = sender_table.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&sender_table, &target, 1, producer);
 
         let (sender_tx, _sender_rx) = Channel::<CrossSchedSignal>::new();
         let (receiver_tx, receiver_rx) = Channel::<CrossSchedSignal>::new();
@@ -12643,6 +12743,9 @@ mod tests {
             vec![sender_tx, receiver_tx],
             Box::new(move |pid| if pid == &routed_target { 1 } else { 0 }),
         );
+        let routed_inboxes = install_test_routed_lanes(&mut sender_table, 2);
+        sender_table.install_inbox_directory(directory);
+        receiver_table.exit_process(&target, ExitReason::Normal);
 
         let delivered = sender_table
             .deliver_send(
@@ -12652,8 +12755,13 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(delivered, Some(target));
+        assert_eq!(delivered, None);
         assert!(receiver_rx.drain().is_empty());
+        assert!(
+            routed_inboxes
+                .iter()
+                .all(|receiver| receiver.drain().is_empty())
+        );
 
         let snapshot = sender_table.message_observation();
         assert_eq!(snapshot.local_delivery_attempts(), 1);
@@ -13556,6 +13664,7 @@ mod tests {
         let producer = owner_inbox.producer();
         let dir = t.pid_directory_handle().enable_inbox_routes();
         seed_initial_test_route(&t, &owner, 1, std::sync::Arc::clone(&producer));
+        let routed_inboxes = install_test_routed_lanes(&mut t, 2);
         t.install_inbox_directory(std::sync::Arc::clone(&dir));
 
         let alias = t
@@ -13575,6 +13684,11 @@ mod tests {
             t.take_pending_dist_sends().is_empty(),
             "a LOCAL alias must never queue a dist send"
         );
+        assert!(matches!(
+            routed_inboxes[1].drain().as_slice(),
+            [routed]
+                if matches!(routed.signal(), CrossSchedSignal::Wake { target } if target == &owner)
+        ));
 
         // The signal is staged in the owner's producer; ingest it into the inbox
         // and confirm it arrived as an AliasMsg (NOT committed as a message).
@@ -13629,10 +13743,16 @@ mod tests {
         let mut owner_inbox = Inbox::new();
         let directory = sender_table.pid_directory_handle().enable_inbox_routes();
         seed_initial_test_route(&sender_table, &owner, 1, owner_inbox.producer());
+        let routed_inboxes = install_test_routed_lanes(&mut sender_table, 2);
         sender_table.install_inbox_directory(directory);
-        sender_table.insert_alias(alias.clone(), owner);
+        sender_table.insert_alias(alias.clone(), owner.clone());
 
         assert!(sender_table.deliver_external_alias(&alias, Term::from(124i64), None, false));
+        assert!(matches!(
+            routed_inboxes[1].drain().as_slice(),
+            [routed]
+                if matches!(routed.signal(), CrossSchedSignal::Wake { target } if target == &owner)
+        ));
         owner_inbox.ingest();
         assert_eq!(owner_inbox.message_len(), 0);
         match owner_inbox.signal_iter().next() {
@@ -17061,12 +17181,10 @@ mod tests {
         );
     }
 
-    /// The R2 DoD: two `ProcessTable`s standing in for two schedulers (no real
-    /// threads), each with its own cross-scheduler inbox. A send from table A to
-    /// a pid homed on B routes through B's inbox (A does NOT deliver locally) and
-    /// lands in B's mailbox after B drains and applies the signal.
+    /// Delivery may not fall back to the raw scheduler-control lane when exact
+    /// routes have not been installed.
     #[test]
-    fn cross_scheduler_send_routes_through_sibling_inbox() {
+    fn cross_scheduler_send_does_not_use_raw_control_inbox() {
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
@@ -17112,36 +17230,43 @@ mod tests {
             token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
         });
-        assert!(routed, "a sibling-homed send must route through the inbox");
+        assert!(!routed, "delivery requires the exact-route lane");
         assert!(
             sched_a.get(&receiver).is_none(),
             "the cross-scheduler target must not exist in A's table"
         );
 
-        // B drains its inbox and applies each signal -- the exact primitive
-        // `Scheduler::apply_cross_sched_signal` uses for `Send`: deliver into the
-        // mailbox + queue a wakeup.
-        let queued = b_rx.drain();
-        assert_eq!(queued.len(), 1, "exactly one signal must reach B's inbox");
-        for signal in queued {
-            match signal {
-                CrossSchedSignal::Send { target, msg, .. } => {
-                    if sched_b.send(&target, msg.into_term()) {
-                        sched_b.pending_wakeups.push(target);
-                    }
-                }
-                other => panic!("expected a Send signal, got {other:?}"),
-            }
-        }
-
-        // The message landed in B's mailbox after B's drain, and B queued the
-        // wakeup so the scheduler would unpark a parked receiver.
+        assert!(b_rx.drain().is_empty(), "the raw lane stays control-only");
         let proc = sched_b.get(&receiver).expect("receiver lives on B");
-        assert_eq!(proc.inbox.peek_all(), vec![msg], "message must land on B");
-        assert_eq!(
-            sched_b.pending_wakeups,
-            vec![receiver],
-            "B must queue a wakeup for the delivered-to receiver"
+        assert!(proc.inbox.peek_all().is_empty());
+    }
+
+    #[test]
+    fn exact_route_dead_target_preserves_observable_failure_variants() {
+        let mut table = table();
+        let dead = table
+            .identity_domain()
+            .mint_pid(98_765, 0)
+            .expect("dead PID coordinates are valid in this VM");
+        let requester = table.spawn(SpawnOpts::default());
+        let _directory = table.pid_directory_handle().enable_inbox_routes();
+        let routed_inboxes = install_test_routed_lanes(&mut table, 2);
+
+        assert!(!table.try_route_cross_sched(CrossSchedSignal::GroupLeader {
+            target: dead.clone(),
+            group_leader: requester.clone(),
+        }));
+        assert!(!table.try_route_cross_sched(CrossSchedSignal::SystemTask {
+            target: dead,
+            requester,
+            request_id: off(Term::from(1_i64)),
+            task: dreamvm_resources::CrossSchedSystemTask::GarbageCollect { major: true },
+        }));
+        assert!(
+            routed_inboxes
+                .iter()
+                .all(|receiver| receiver.drain().is_empty()),
+            "failed exact-route admission cannot post a wake"
         );
     }
 
@@ -17184,6 +17309,7 @@ mod tests {
                 },
             ),
         );
+        let routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         // Route a Send from A. With a directory installed, delivery decouples:
@@ -17198,13 +17324,22 @@ mod tests {
         assert!(routed, "a sibling-homed send must be handled");
 
         // B's inbox carries the Wake HINT, not the Send payload.
-        let queued = b_rx.drain();
+        assert!(b_rx.drain().is_empty(), "delivery bypasses the raw lane");
+        let queued = routed_inboxes[1].drain();
         assert_eq!(queued.len(), 1, "exactly one Wake hint reaches B");
-        match &queued[0] {
+        match queued[0].signal() {
             CrossSchedSignal::Wake { target } => {
                 assert_eq!(target, &receiver, "the Wake names the receiver")
             }
             other => panic!("expected a Wake hint, got {other:?}"),
+        }
+        #[cfg(feature = "test-observability")]
+        {
+            let snapshot = sched_a.authority_observation();
+            assert_eq!(snapshot.staged_delivery_commits(), 1);
+            assert_eq!(snapshot.exact_wake_posts(), 1);
+            assert_eq!(snapshot.exact_wake_reposts(), 0);
+            assert_eq!(snapshot.exact_delivery_wakes_conserve(), Some(true));
         }
 
         // The message is staged, not yet in the mailbox.
@@ -17248,12 +17383,14 @@ mod tests {
             vec![a_tx, b_tx],
             Box::new(move |pid| usize::from(pid == &target_for_home)),
         );
+        let routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(directory);
 
         assert!(nif_send(&mut sched_a, &caller, &target, &Term::from(7_i64)));
+        assert!(b_rx.drain().is_empty());
         assert!(matches!(
-            b_rx.drain().as_slice(),
-            [CrossSchedSignal::Wake { target: wake }] if wake == &target
+            routed_inboxes[1].drain().as_slice(),
+            [routed] if matches!(routed.signal(), CrossSchedSignal::Wake { target: wake } if wake == &target)
         ));
         sched_b.ingest(&target);
         let process = sched_b.get_mut(&target).unwrap();
@@ -17273,7 +17410,7 @@ mod tests {
             &target,
             &Term::from(8_i64)
         ));
-        assert!(b_rx.drain().is_empty());
+        assert!(routed_inboxes[1].drain().is_empty());
 
         // Halt removal drops the process while this test deliberately retains
         // both the directory entry and a cloned producer. Neither stale handle
@@ -17287,7 +17424,7 @@ mod tests {
             &target,
             &Term::from(9_i64)
         ));
-        assert!(b_rx.drain().is_empty());
+        assert!(routed_inboxes[1].drain().is_empty());
     }
 
     #[test]
@@ -17320,6 +17457,7 @@ mod tests {
             vec![a_tx, b_tx],
             Box::new(move |pid| usize::from(pid == &target_for_home)),
         );
+        let _routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         // Keep the directory entry to model a sender that cloned the producer
@@ -17407,6 +17545,7 @@ mod tests {
                 },
             ),
         );
+        let _routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         // Route a PRIORITY Send from A -> stages into the receiver's producer.
@@ -17458,6 +17597,7 @@ mod tests {
         // `pid.id() % N` shape. So `home_is_local(target)` is wrongly TRUE (pure home
         // matches) even though the target migrated to B and is absent from A.
         sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &Pid| 0));
+        let routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         // A `!`-send from A to the migrated-away target: must NOT drop.
@@ -17478,10 +17618,11 @@ mod tests {
         // A Wake hint reaches B (the target's real home), and the payload is staged
         // in the target's producer -- delivered on B's next ingest, not lost.
         assert_eq!(
-            b_rx.drain().len(),
+            routed_inboxes[1].drain().len(),
             1,
             "one Wake reaches the target's real home"
         );
+        assert!(b_rx.drain().is_empty());
         sched_b.ingest(&target);
         assert_eq!(
             sched_b.get(&target).expect("target").inbox.peek_all(),
@@ -17568,6 +17709,7 @@ mod tests {
                 },
             ),
         );
+        let routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         // The reply: `deliver_send` with the alias REF as the target (the gen:reply
@@ -17594,9 +17736,10 @@ mod tests {
 
         // A Wake hint for the OWNER reached B (its current home), and the payload is
         // staged in the owner's producer -- delivered on B's next ingest.
-        let queued = b_rx.drain();
+        assert!(b_rx.drain().is_empty());
+        let queued = routed_inboxes[1].drain();
         assert_eq!(queued.len(), 1, "exactly one Wake hint reaches B");
-        match &queued[0] {
+        match queued[0].signal() {
             CrossSchedSignal::Wake { target } => {
                 assert_eq!(target, &owner, "the Wake names the alias owner")
             }
@@ -17656,6 +17799,7 @@ mod tests {
         // is wrongly TRUE for the owner even though it migrated to B and is absent
         // from A -- exactly the stale pure-home shape.
         sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &Pid| 0));
+        let routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(Arc::clone(&dir));
 
         let reply = Term::from(777i64);
@@ -17676,10 +17820,11 @@ mod tests {
 
         // Wake reached B; ingest delivers the reply to the owner.
         assert_eq!(
-            b_rx.drain().len(),
+            routed_inboxes[1].drain().len(),
             1,
             "one Wake reaches the owner's real home"
         );
+        assert!(b_rx.drain().is_empty());
         sched_b.ingest(&owner);
         // RECEIVER-SIDE model: the reply arrives as an `AliasMsg` signal on the
         // migrated owner's current home (converted at its drain), not a committed
@@ -17853,15 +17998,17 @@ mod tests {
         // The migration-blind resolver says every pid belongs on A. The parent
         // has moved to B, and only the directory records that live placement.
         sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_| 0));
+        let routed_inboxes = install_test_routed_lanes(&mut sched_a, 2);
         sched_a.install_inbox_directory(directory);
 
         sched_a.exit_process(&child, ExitReason::Normal);
 
         assert_eq!(
-            b_rx.drain().len(),
+            routed_inboxes[1].drain().len(),
             1,
             "the parent's current scheduler must receive a wake hint"
         );
+        assert!(b_rx.drain().is_empty());
         sched_b.ingest(&parent);
         assert!(
             matches!(

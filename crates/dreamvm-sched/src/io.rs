@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use dreamvm_node_substrate::NativeApplyPending;
 use dreamvm_port::{PortIdGenerator, PortTable};
+use dreamvm_process::RoutedPidSignal;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
@@ -78,27 +79,35 @@ pub struct SchedulerIo {
     /// type-erased `Fn()`.
     pub dist_inbox_notify: Arc<tokio::sync::Notify>,
 
-    /// Cross-scheduler signal inbox: producer half.
+    /// Raw cross-scheduler control and compatibility inbox: producer half.
     ///
-    /// A sibling scheduler routing a send/signal to a pid *this* scheduler owns
-    /// holds a clone of this sender (via [`crate::Scheduler::cross_sched_inbox_sender`])
-    /// and pushes a [`CrossSchedSignal`] onto it. The scheduler drains the
-    /// receiver at slot entry via `drain_scheduler_inbox`, applying each signal
-    /// into its `&mut ProcessTable`. This transport generalizes the dist-inbox
-    /// pattern (`dist_inbox_tx`/`rx` above) to cross-scheduler delivery.
+    /// A sibling scheduler routing a control to this scheduler holds a clone of
+    /// this sender (via [`crate::Scheduler::cross_sched_inbox_sender`]) and
+    /// pushes a [`CrossSchedSignal`] onto it. Production staged delivery uses
+    /// the separate exact-route wake lane below. External-completion wakes and
+    /// controls which have not joined exact PID ingress remain here.
     ///
     /// The sender is held so the receiver outlives every sibling; at N=1 nothing
     /// clones it (no sibling exists) and the inbox is always empty, so the drain
     /// is a no-op and behaviour is byte-identical.
     pub sched_inbox_tx: CrossSchedSender<CrossSchedSignal>,
 
-    /// Cross-scheduler signal inbox: consumer half.
+    /// Raw cross-scheduler control and compatibility inbox: consumer half.
     ///
     /// Drained at slot entry by `drain_scheduler_inbox`, ordered alongside
     /// `drain_dist_inbox` / `drain_host_ops` and before `pool.dequeue`.
     /// Non-blocking: `drain` is a single lock + `std::mem::take`, returning an
     /// empty `Vec` when nothing is queued (every slot at N=1).
     pub sched_inbox_rx: CrossSchedReceiver<CrossSchedSignal>,
+
+    /// Exact-route staged-delivery wake lane: producer half.
+    ///
+    /// Every record retains the route observation which selected the producer.
+    /// The receiver re-resolves it before any resident action.
+    pub routed_pid_inbox_tx: CrossSchedSender<RoutedPidSignal>,
+
+    /// Exact-route staged-delivery wake lane: single-consumer half.
+    pub routed_pid_inbox_rx: CrossSchedReceiver<RoutedPidSignal>,
 
     /// Wake signal for the daemon's idle select when a cross-scheduler signal
     /// arrives. Mirrors `dist_inbox_notify`: a sibling that enqueues onto
@@ -353,6 +362,7 @@ impl SchedulerIo {
     ) -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new_in_domain(identity_domain.clone());
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
+        let (routed_pid_inbox_tx, routed_pid_inbox_rx) = Channel::<RoutedPidSignal>::new();
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
         Self {
@@ -368,6 +378,8 @@ impl SchedulerIo {
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             sched_inbox_tx,
             sched_inbox_rx,
+            routed_pid_inbox_tx,
+            routed_pid_inbox_rx,
             sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             autoload_tx,
             autoload_rx,
@@ -387,7 +399,7 @@ impl SchedulerIo {
 
     /// Raw-pointer read of the cross-scheduler / halt-drain quietness for the
     /// JIT native-resume probe. Reads only the fields a running process's
-    /// `ProcessBifCtx` does not `&mut`-borrow (the two inbox receivers, the
+    /// `ProcessBifCtx` does not `&mut`-borrow (the inbox receivers, the
     /// apply-result routes, and the halt drain) via narrow `addr_of!`
     /// projections, never forming a
     /// `&SchedulerIo` that would overlap the ctx's `&mut self.io.port_table` /
@@ -411,6 +423,7 @@ impl SchedulerIo {
         // never a `&SchedulerIo`.
         unsafe {
             (*addr_of!((*this).sched_inbox_rx)).is_empty()
+                && (*addr_of!((*this).routed_pid_inbox_rx)).is_empty()
                 && (*addr_of!((*this).dist_inbox_rx)).is_empty()
                 && (*addr_of!((*this).autoload_rx)).is_empty()
                 && (*addr_of!((*this).code_operation_rx)).is_empty()

@@ -273,6 +273,10 @@ mod rig {
                             let _ = ack.send(progressed);
                         }
                         Cmd::Report { pid, ack } => {
+                            let pid = sched
+                                .vm_identity_domain()
+                                .classify_pid(pid, None)
+                                .expect("the reported pid belongs to this scheduler set's VM");
                             let res = match sched.process_table().get(&pid) {
                                 Some(p) => Residency {
                                     present: true,
