@@ -1,7 +1,9 @@
 # 0029: The v0.8 Rust<->BEAM interop architecture
 
-Status: Accepted
+Status: Accepted (ordinary import endpoint amended by ADR 0045)
 Date: 2026-07-11
+
+Amended by: ADR 0045 (Rust and BEAM execution share one process).
 
 Relates to: ADR 0025 (Rust-native NIF boundary: the parent decision),
 ADR 0004 (identity types), ADR 0012 (Rust-AC sunset / erly cores), ADR
@@ -61,11 +63,17 @@ citable independently of the design prose.
    (signals, node topology, pg membership) are opt-in members of the
    same receive loop. seq_trace tokens propagate through native sends
    ambiently.
-6. **Imports.** `eval` (crash-isolated ephemeral helper) is the
-   default; `#[import(inline)]` is the opt-in hot-path rung shipping
-   WITH its catchable fault (R6); served processes cover hot stateful
-   callees; pooled helpers stay reserved. Validation is boot +
-   reload-time re-check; the runtime failure is BEAM-parity `undef`.
+6. **Imports (amended by ADR 0045).** Production currently uses `eval`
+   through a crash-isolated ephemeral helper as the plain typed-import and
+   off-VM `Node` path. `#[import(inline)]` remains the current opt-in
+   non-suspending BIF rung shipping with its catchable fault (R6), and served
+   processes cover real stateful process calls. ADR 0045 replaces the endpoint
+   for ordinary MFA and fun invocation from a live native process: execution
+   stays on that process's pid, mailbox, lifecycle, resident, and exclusive
+   execution authority. Explicit isolated eval retains the helper operation;
+   pooled or persistent companion helpers cannot implement same-process
+   semantics. Validation remains boot plus reload-time re-check, and runtime
+   failure retains BEAM-parity `undef`.
 7. **Lifecycle.** The proc_lib init handshake is mandatory across
    tiers; the panic contract isolates to `{rust_panic, Msg}` with the
    P2 exit-to-peers close in-scope; opt-in mobility moves STATE, never
@@ -89,16 +97,26 @@ preserving an unusable second route to the same capability.
 
 ## Consequences
 
-- The one genuinely new VM seam is the native mailbox-await
-  implementation; everything else is library/macro/tooling over
-  shipped mechanics (the substrate doc's R1-R6 delta map).
+- In the shipped v0.8 isolated-helper posture, the one genuinely new VM seam
+  was the native mailbox-await implementation. The rest of that increment was
+  library, macro, and tooling over its already shipped mechanics (the
+  substrate doc's R1-R6 delta map).
 - The fiber tier ships at EXPERIMENTAL stability, sequenced after
   async/thread (capability parity first; the headline quarantined from
   the milestone's schedule risk).
-- Acceptance is the one-sentence Tokenboard test
-  (`docs/reference/rust-sdk/acceptance.md`).
+- The one-sentence Tokenboard test
+  (`docs/reference/rust-sdk/acceptance.md`) remains acceptance for that shipped
+  isolated-helper surface. It does not certify ordinary same-process
+  invocation. ADR 0045 activation requires its C1 through C5 runtime
+  authorities and full cross-home acceptance gates in the
+  [convergence plan](../plans/rust-beam-process-convergence.md).
 - Misuse the types cannot catch is caught by the lint ladder
   (`docs/reference/native-lints.md`).
+- Current public import documentation remains accurate until ADR 0045's
+  activation gate changes behavior and documentation together.
+- A `Node` remains VM and routing authority, not process identity. Live native
+  process imports eventually require an exclusive exact-process context, while
+  off-VM evaluation remains explicitly isolated.
 
 ## Alternatives rejected
 

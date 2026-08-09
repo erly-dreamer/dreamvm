@@ -17,6 +17,25 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
+### Rust and BEAM process convergence - selected, implementation open
+
+ADR 0045 selects ordinary MFA and fun invocation from a live native process as
+an execution-mode transition of that same process. Rust and BEAM therefore
+share one pid, mailbox, resident, lifecycle, process-local state authority, and
+execution owner. A real call to another process and explicit isolated eval
+remain different operations.
+
+Production still routes native apply through fresh transient processes, and
+async and thread homes still use `TaskBridge` as a second message owner. The
+high-priority convergence program consumes C1 through C5 of the runtime
+architecture plan rather than creating temporary term, mailbox, root, or code
+lifetime authority. It begins with semantic fixtures and counters, then joins
+the resident mailbox, exact-pid apply, parent publication, fun generation, and
+every native home. Public guides continue to describe current helper behavior
+until the activation and bridge-deletion gates pass. See the
+[process-convergence plan](../plans/rust-beam-process-convergence.md) and its
+[normative design](../design/process/rust-beam-process-convergence.md).
+
 ### Rustler compatibility - certified high-level profile
 
 The high-level Rustler 0.37.4 source shim lets unchanged native code be tested
@@ -115,6 +134,8 @@ kinds, typed host child admission, exhaustive substrate-query handling, narrow
 process services, queue-consuming run leases, per-sender-target ordering, wake
 and park, close, consuming quiescence, owner-granted movable transfer, and
 pinned final-thread terminalization. It makes no production adoption claim.
+ADR 0045 selects the same-pid Rust-to-BEAM consumer across those authorities;
+its production packages remain open.
 `RootInventory` is already a production authority and precursor. The one-way
 family bridge, move-only transport, `DemandCell`, and owner-grant authority are
 production-safe precursors, but their target consumers are not integrated.

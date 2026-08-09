@@ -13,6 +13,11 @@ do not belong in these plans.
 
 The current portfolio is:
 
+- [Rust and BEAM process convergence](rust-beam-process-convergence.md):
+  implement ordinary MFA and fun invocation as an execution-mode transition
+  of the live native process, with one pid, mailbox, resident, lifecycle, and
+  execution owner. Current helper-process behavior remains explicit until the
+  activation gate passes.
 - [Rustler compatibility](rustler-compatibility.md): preserve the certified
   high-level Rustler 0.37.4 surface and its explicit VM identity-provenance
   foundation up to DREAM's permanent semantic boundaries. It owns *sequencing*
@@ -39,8 +44,10 @@ The current portfolio is:
   contracts needed to remove structural ceilings while preserving process
   density and Rust interop.
 
-The AOT arc is closed and stays private under its completed product decision.
-Further NIF-cost automation remains paused. Performance gap closure remains the
+The process-convergence plan is the high-priority Rust interop consumer of the
+runtime plan's term, resident, statepoint, and binding authorities. The AOT arc
+is closed and stays private under its completed product decision. Further
+NIF-cost automation remains paused. Performance gap closure remains the
 measurement and acceptance engine. Runtime architecture ceiling removal owns
 the structural prototype and migration program it exposed. Both may use AOT as
 an inspection surface without reopening its product or startup boundary.

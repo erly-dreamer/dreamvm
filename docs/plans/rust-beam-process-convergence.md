@@ -1,0 +1,639 @@
+# Rust and BEAM process convergence
+
+## Purpose
+
+This is the self-expanding implementation and evidence plan for
+[ADR 0045](../decisions/0045-rust-and-beam-execution-share-one-process.md).
+The endpoint is ordinary same-pid MFA and fun invocation from a live native
+process, with one mailbox, lifecycle, resident, and execution owner. The
+[normative design](../design/process/rust-beam-process-convergence.md) owns the
+semantic contract. This plan owns dependency order, packages, acceptance,
+measurements, findings, reprioritization, and bridge deletion.
+
+This program is high priority because it removes both an identity mismatch and
+a structural per-call process cost from DREAM's primary Rust and BEAM interop
+story. It does not interrupt the authority order in the
+[runtime architecture ceiling-removal plan](runtime-architecture-ceiling-removal.md).
+It specializes that plan's C1 through C5 work into one product vertical and
+keeps incomplete prerequisites visible.
+
+No public behavior changes in the contract or precursor packages. Public
+guides, references, examples, generated wrappers, and rustdoc change only in
+the activation package which makes same-pid invocation available.
+
+## Priority and maintenance law
+
+This plan grows as evidence reveals new authorities, failure modes, or
+performance owners. Every implementation package must update:
+
+- its checklist and evidence status;
+- the mismatch or bridge row it changes;
+- new structural counters and conservation equations;
+- the semantic and performance matrices;
+- memory-density results when retained process state changes; and
+- the findings queue with disposition and reprioritization.
+
+A finding is not removed because another package may address it. It leaves the
+queue only when linked evidence proves it fixed, invalid, duplicated by a more
+authoritative row, or outside this program with an exact owner.
+
+Priority order is:
+
+1. identity, mailbox, lifecycle, root, and cancellation correctness;
+2. prerequisites which prevent a permanent bridge or double authority;
+3. the narrowest complete process-owned MFA vertical;
+4. fun generation, reload, purge, and nested re-entry;
+5. cross-home capability and observability parity;
+6. helper-lifecycle and boundary-work removal measured by counters;
+7. retained memory and broader throughput; and
+8. optional native-payload representation work.
+
+## Current code-grounded mismatch
+
+| Boundary | Current production behavior | Selected endpoint | Status |
+| --- | --- | --- | --- |
+| Plain typed import and `Node::eval` | Fresh transient process through `spawn_apply_trampoline` | Live process imports use process-owned apply; `Node` retains explicit isolated eval | Open |
+| Fiber eval | `Desire::Eval` parks the fiber while a transient process runs | Park the fiber parent and run the BEAM child as the fiber pid | Open |
+| Native callback MFA and fun apply | Out-of-band one-shot reply from a transient process | Exact-pid process-owned apply when a live process is the caller; explicit off-VM callback mode stays labeled | Open |
+| Async and thread mailbox | `TaskBridge` removes terms into a channel and counts them separately | One resident mailbox and receive cursor, with notification only outside it | Open |
+| Standard mailbox introspection | `message_queue_len` reads the process inbox and can omit forwarded native pending work | One logical queue for BEAM and Rust introspection, limits, tracing, and close | Open |
+| Process-local state | `Process`, interpreter state, and native context caches split dictionary, current function, flags, and subscriptions | One resident authority with explicit handoff synchronization | Open |
+| Native process call identity | async and thread contexts lack a process-owned call and can fall back to off-VM `Node` paths | send, call, reply, registry resolution, and tracing originate as the real pid | Open |
+| Registry callbacks | async and thread reject `global` and `via`; fiber uses transient apply | Registry callback runs through process-owned apply, then uses an ordinary process protocol | Open |
+| Cancellation | isolated helper may be killed or a native callback result discarded | Active same-process child reaches a terminal before parent resume | Open |
+| Local fun lifetime | Term metadata and interpreter paths exist, but native apply uses a transient runner and exact execution leases are not converged | Dormant exact-generation identity, invocation-time callable-generation lease, generated-only native binding, OTP stale-fun behavior | Open |
+| External Rust scope | `Node` is the off-VM entry and no ordinary reusable process-owned import scope exists | Explicit scope owns one pid and exclusive context | Open |
+| Rust-only density | Native-only boundary exists without the BEAM engine | Preserve zero fixed BEAM execution payload per Rust-only process | Continuous gate |
+
+The table records behavior, not blame. Several current paths are coherent for
+their explicit isolated or native-only contract. They become bridges only when
+used as the ordinary same-process endpoint.
+
+## Dependency map
+
+```text
+C1 execution word, heap, roots
+              |
+              v
+C2 canonical Fragment
+              |
+              v
+C3 one resident, mailbox, ingress, RunLease
+              |
+              v
+C5 parent publication and re-entry
+              |
+              v
+interpreter process-owned MFA and fun vertical
+              |
+              v
+cross-home adoption and public activation
+
+C4 P3 bounded VM store -> C4 P4 binding open
+              |
+              v
+generated execution joins the same vertical
+```
+
+The current prerequisite checkpoint activates none of ADR 0045:
+
+- C1 has completed its private Slice 4 guarded unique attachment, borrowed
+  projection, and immediate tuple-and-cons scan. The 5a typed full-scan audit,
+  `ProcessHeap` integration, public and mailbox consumers, and retirement
+  remain absent.
+- C3 has an inactive process-layer exact resolved-route and source-restoration
+  foundation. The production scheduler does not publish `Moving` or consume
+  its movement capability. Scheduler cutover, `MigrationOverride` deletion,
+  resident flight, and wake ownership remain absent.
+- C4 has the P2 closed artifact and one store-free prepared-build prerequisite.
+  The VM-local P3 store, P4 binding publication, and production hook adoption
+  remain absent. Canonical runtime identity and conservative pre-build budgets
+  remain prerequisites for P3, not current implementation facts.
+
+### C1 and C2
+
+Arguments, results, exceptions, parked continuations, and mailbox values need
+one non-owning execution word and canonical process or Fragment ownership. No
+same-pid package may invent a special detached graph, retain `TermRef`, or scan
+an arbitrary Rust stack because C1 or C2 is incomplete.
+
+Canonical Fragment is the first production mailbox representation. A future
+native-payload entry is a later candidate within that queue, never a fallback
+for missing Fragment work.
+
+### C3
+
+The resident, one mailbox, `RunLease`, close, and pinned-attachment protocols
+must be production authority before a native parent can park and expose its
+mailbox to a BEAM child. C3 does not need to make every attachment movable.
+Pinned async, thread, or fiber payload can remain valid when its final-thread
+and close rules are exact.
+
+TaskBridge cannot survive C3 as a second message owner. A readiness transport
+may remain only when unconsumed entries stay resident and standard
+introspection observes them.
+
+### C4
+
+Every process-owned invocation needs exact callable-generation authority when
+child dispatch starts. A local fun retains dormant generation identity and
+acquires its callable-generation execution lease only at invocation. An
+external fun instead resolves the latest export and acquires that current
+generation's execution lease.
+
+This universal execution lease is code-generation authority, not P4
+`BindingOpen` or `CodeBindingLease` authority.
+
+C4 P3 is bounded VM-local ownership and deduplication only. It has no entry
+address, `BindingOpen`, publication, invocation, or authority to disable or
+delete `LegacyPerHookBindingV1`. A raw-BEAM store request must carry canonical
+runtime identity and conservative pre-build mapped-byte and metadata-byte
+declarations. Placeholder identity, post-build-only admission, or a default
+hook which double-compiles or double-maps is a stop gate.
+
+The P3 store key remains VM-neutral and generation-neutral. Identical current
+and old candidate bytes may share one artifact inside one VM, while P4 later
+mints distinct bindings for those generations. Separate VMs retain separate
+stores, maps, and provenance. One owner is rooted once in the shared
+`Environment`; it closes new admission before term-domain shutdown. A
+same-key construction join presented to a scheduler must remain nonblocking,
+with interpreter fallback while the artifact is unavailable.
+
+Production hook adoption, native exact-generation binding, generated
+invocation, and deletion of `LegacyPerHookBindingV1` wait for P4. The
+convergence vertical cannot invent entry authority in P3 to shorten that
+order. Canonical identity and pre-build budgets are prerequisites for P3, not
+claims about the current implementation.
+
+P4 is not a prerequisite for interpreter or feature-off invocation. Only
+generated execution uses its publication path and retains a
+`CodeBindingLease`. Artifact or store miss, native refusal, or abandoned
+publication falls back to the interpreter under the callable-generation lease
+without leaving a partial native binding.
+
+### C5
+
+C5 supplies descriptor-verified parent publication, exact roots, typed child
+terminal, exception reconstruction, reduction and interrupt ledgers, and
+generated or interpreter resume. It generalizes the same-process re-entry
+kernel from a Rust helper called by generated BEAM to every eligible native
+process home.
+
+C5 cannot open process-owned apply until C1 through C3 provide the exact
+storage, resident, and mailbox authorities it consumes and the code path
+supplies the exact callable-generation execution lease. Generated adoption
+additionally waits for C4 P4 binding authority. This keeps the interpreter and
+feature-off vertical independent of native artifact availability.
+
+## Sequencing judgment and controls
+
+Do not retrofit same-pid execution onto the old split process and task runtime
+solely to obtain an A/B number. Such a retrofit would need temporary mailbox,
+root, cancellation, and execution-owner authority which constrains the real
+design. It would also compare different semantics if it quietly omitted
+receive, signals, GC, or code lifetime.
+
+Retain these labeled controls:
+
+- current isolated helper for explicit isolated-eval cost and behavior;
+- ordinary pure-BEAM local calls as the same-process semantic control;
+- a real served-process call for the independent-process protocol control;
+- the closest pure-Rust computation for conversion and dispatch context; and
+- current public imports until the activation gate passes.
+
+When attribution needs a counterfactual with semantic parity, build it inside
+the converged kernel. Examples include a no-op parent publication, an
+interpreter-only child, a Fragment attach versus heap-copy policy, or a
+generated versus interpreter child under the same pid and roots. Label every
+control by semantics and do not collapse them into one speed ranking.
+
+## Ordered packages
+
+### R0: select and integrate the contract
+
+- [x] Accept ADR 0045 without claiming production adoption.
+- [x] Add the normative process design and this self-expanding plan.
+- [x] Amend ADR 0029's import endpoint and clarify ADR 0043's resident-kind
+  model.
+- [x] Amend the runtime authority, statepoint, ingress, scheduler-row, and
+  active architecture docs without changing public current-behavior guides.
+- [x] Complete an independent fresh-eyes review of the staged contract packet.
+
+### R1: freeze semantic fixtures and load-agnostic observation
+
+This package can proceed while C1 through C4 implementation continues because
+it changes no execution authority.
+
+- [ ] Add pinned-OTP fixtures for native pid versus BEAM `self()`, Rust-to-BEAM
+  and BEAM-to-Rust mailbox visibility, dictionary retention, and exception
+  identity.
+- [ ] Add received local and external fun fixtures for applying pid, captured
+  creator, arity, reload, soft purge, hard purge, missing code, distribution,
+  and stacktrace.
+- [ ] Add one application-shaped mixed Rust loop and one yielding or receiving
+  target. Keep source and committed `.beam` provenance together.
+- [ ] Define counter reset, readiness, terminal snapshot, aggregation, and
+  saturation rules before adding production counters.
+- [ ] Add current isolated-helper, served-process, pure-BEAM, and pure-Rust
+  controls with semantic labels.
+- [ ] Record the cross-home public compile shapes as unresolved fixtures. Do
+  not bless placeholder method names as API.
+
+### R2: converge mailbox and process-local authority under C3
+
+- [ ] Select one resident representation for active execution mode plus a
+  parked native-parent attachment. Prove there is one lifecycle, mailbox,
+  runnable token, and `RunLease`.
+- [ ] Replace TaskBridge message ownership with a resident receive operation or
+  reversible cursor. An external channel may carry readiness only.
+- [ ] Make standard `process_info`, Rust summaries, pending limits, tracing,
+  close, and memory accounting observe one logical queue.
+- [ ] Inventory every process-local field and name one resident authority.
+  Remove caches or bind them to an exact synchronization generation.
+- [ ] Preserve receive order, priority messages, save position, markers,
+  timeout, signal conversion, and close while Rust and BEAM alternate.
+- [ ] Cover async and thread channel close, fiber final-thread drop, service
+  serialization, migration refusal, and VM teardown.
+- [ ] Delete the second mailbox and pending-authority bridges before marking
+  this package complete.
+
+### R3: implement exact process-owned apply admission
+
+- [ ] Define one exact-pid effect carrying VM, pid, directory generation,
+  target, arguments, exception edge, parent attachment, and completion
+  terminal.
+- [ ] Admit it through P07a and the resident owner, not through unscoped
+  `HostOp::Eval` or a numeric scheduler home.
+- [ ] Publish arguments and parent roots with no heap borrow, `TermRef`, raw
+  stack root, or live `RunLease` borrow crossing the handoff.
+- [ ] Dispatch the child under the same resident and ordinary scheduler
+  protocol. Charge reductions and preserve signals, tracing, purge, GC, yield,
+  receive, and migration eligibility.
+- [ ] Make return, caught exception, uncaught exception, cancellation, process
+  exit, and VM stop consume exactly one child and parent terminal.
+- [ ] Keep explicit isolated eval on its existing helper control throughout
+  this package.
+
+### R4: complete the first same-pid MFA vertical
+
+The first supported home is selected only after the R2 resident and R3 root
+packet compare the eligible attachment mechanics. The gate records why its
+choice provides the shortest complete proof, not merely the easiest demo.
+
+- [ ] Select the first home from fiber, async, thread, service, or an existing
+  process-owned Rust callback. Record root, pinning, cancellation, and resume
+  evidence for each candidate.
+- [ ] Prove `self()`, both mailbox directions, dictionary persistence, normal
+  return, caught raise, uncaught failure, yield, receive, forced moving GC,
+  tracing takeover, and process exit as one pid.
+- [ ] Prove no helper pid admission, runnable publication, mailbox, or cleanup
+  occurs for process-owned apply.
+- [ ] Exercise interpreter child execution first. Generated child execution
+  uses the same parent continuation only after C5 certification.
+- [ ] Compare complete fixed work with the labeled controls through structural
+  and hardware counters. Do not require a quiet host for iteration.
+
+### R5: complete fun and nested-generation semantics
+
+- [ ] Retain local-fun VM, arity, module, closure, and exact generation
+  identity while dormant. A fun term never owns `Arc<TextArtifact>`; dormant
+  clone and drop pin neither callable-generation nor native binding leases.
+- [ ] Acquire an exact callable-generation execution lease at every local-fun
+  invocation and retain it across suspension and parent resume. Match stale-fun
+  behavior after purge in interpreter, feature-off, and generated modes.
+- [ ] For generated execution only, consume P4 `BindingOpen` when publication
+  is needed and retain `CodeBindingLease` across active and suspended use.
+  Fall back to the interpreter on artifact or store miss, native refusal, or
+  abandoned publication without leaving a partial native binding.
+- [ ] Resolve external funs through the latest exported generation at
+  invocation.
+- [ ] Prove BEAM to Rust to BEAM nesting with parent and child GC, yield,
+  migration, exception, tracing, reload, purge, and stacktrace.
+- [ ] Prove cross-VM rejection and distributed fun behavior against pinned OTP.
+- [ ] Delete transient native MFA and fun apply routes only after every
+  process-owned caller has an exact replacement and explicit off-VM users have
+  a labeled isolated route.
+
+### R6: adopt every native home and adjacent process operation
+
+- [ ] Async task: exclusive call future, parked parent, one mailbox, coherent
+  owner-drop cancellation.
+- [ ] OS thread: admitted blocking park, pinned attachment, final-thread
+  cleanup, no stack roots.
+- [ ] Fiber: replace transient `Desire::Eval`, retain home-thread poll and drop,
+  support child suspension.
+- [ ] Typed and raw service: keep callback serialization while the child is
+  active and define the suspending callback action.
+- [ ] Scheduler-driven native and BIF re-entry: publish general parents before
+  arbitrary child execution; retain a proven leaf optimization only as policy.
+- [ ] External Rust scope: own one pid and exclusive context with exact panic,
+  cancellation, return, VM-stop, and drop terminals.
+- [ ] Give every live home process-owned call and registry resolution so
+  caller identity never falls back to an off-VM `Node` path.
+- [ ] Close group-leader inheritance, supervision ancestry, initial call,
+  current function, dictionary, crash reporting, and restart evidence.
+- [ ] Keep Rust-only processes free of fixed BEAM execution state.
+
+### R7: optimize and establish retained performance
+
+- [ ] Attribute cold setup, warm handoff, target execution, conversion,
+  scheduling, GC, and retained-state work independently.
+- [ ] Remove redundant helper lifecycle, process admission, alias, scheduling,
+  and cleanup work only where process-owned semantics no longer require it.
+- [ ] Run contention and fairness packets. A single-process latency win cannot
+  hide scheduler starvation or unbounded host ingress.
+- [ ] Run 10K and 100K Rust-only, initialized-mixed, idle-mixed, receiving, and
+  mailbox-bearing process density packets.
+- [ ] After canonical Fragment and one-mailbox adoption, run the
+  canonical-Fragment versus native-payload tournament if Rust-to-Rust message
+  evidence still justifies it.
+- [ ] Bank several meaningful improvements before a quiet-host baseline. Use
+  counters and hardware instructions for ordinary iteration.
+
+### R8: activate public behavior and delete superseded bridges
+
+- [ ] Close the exclusive process-context, external scope, caught versus
+  uncaught exception, service action, cancellation, and isolated-eval naming
+  gates.
+- [ ] Change generated imports and process-home APIs in one coherent pre-1.0
+  activation series.
+- [ ] Update guides, references, examples, rustdoc, crate scopes, acceptance,
+  performance guidance, and known issues in the same series.
+- [ ] Preserve explicit isolated eval and process calls as distinct documented
+  operations.
+- [ ] Delete every bridge whose replacement matrix is complete.
+- [ ] Run focused checks and per-commit gates, then one integrated preflight at
+  the checkpoint. Establish the quiet-host baseline only after the retained
+  changes make it meaningful.
+
+## Cross-home acceptance matrix
+
+Each cell advances from `current`, to `proof`, to `production`, to `public`.
+No home is called complete because another home uses the same internal enum.
+
+| Home | Current invocation | Same-pid target | Required suspension proof | Activation state |
+| --- | --- | --- | --- | --- |
+| Async task | Captured `Node::eval` or native callback helper | Park exclusive future owner | no concurrent poll, exact owner-drop terminal, one mailbox | Current only |
+| OS thread | Blocking isolated eval or native callback helper | Park admitted thread | pinned attachment, final-thread cleanup, no stack root | Current only |
+| Fiber | `Desire::Eval` transient process | Park fiber attachment | home-thread poll/drop, owned retained values, child yield | Current only |
+| Typed service | Captured off-VM or callback path | Park serialized callback | no second callback, exact state and reply continuation | Current only |
+| Raw service | Captured off-VM or callback path | Park serialized callback | open mailbox and unmatched-message behavior | Current only |
+| Scheduler native specialist | Internal direct or callback-specific paths | Publish one process parent | exact roots, effects, reductions, general child exit | Current only |
+| BIF or Rust callback entered by BEAM | Non-suspending inline or transient callback path | Preserve original BEAM pid | unwind parent before general re-entry | Partial current identity, re-entry open |
+| External Rust scope | No reusable ordinary process-owned import scope | Create and own one pid | exclusive context, panic, cancellation, VM scope | Missing |
+| Off-VM `Node` | Fresh isolated helper | Remains isolated | helper kill, timeout, completion cleanup | Retained control |
+| Rust-only process | BEAM unavailable | Typed unavailable | zero fixed BEAM payload | Retained boundary |
+
+For every production home, acceptance covers self identity, send, call,
+receive, MFA apply, fun apply, registry resolution, links, monitors, timers,
+flags, exception, panic, cancellation, tracing, reload, shutdown, and
+introspection. An intentionally unavailable cell is documented with its exact
+reason.
+
+## Semantic evidence matrix
+
+| Evidence | Independent authority | Required observation | Status |
+| --- | --- | --- | --- |
+| Applying identity | Pinned OTP and real `.beam` fixture | Rust pid equals imported `self()` | Missing |
+| Mailbox Rust to BEAM | Pinned OTP ordering | Message sent to `P` is received by child without requeue | Missing |
+| Mailbox BEAM to Rust | Pinned OTP ordering | Child self-send remains next eligible Rust receive | Missing |
+| Selective receive and priority | Pinned OTP differential | Save position, markers, signals, and priority survive mode switches | Missing |
+| Dictionary and flags | Pinned OTP differential | state persists and native caches cannot become stale | Missing |
+| Links, monitors, aliases, timers | Pinned OTP differential | effects and failures retain `P` identity | Missing |
+| Observability | Trace and `process_info` oracle | one queue, status, current function, stack, dictionary, and memory | Missing |
+| Exception and panic | Independent interpreter plus OTP | caught and uncaught edges, one lifecycle terminal | Missing |
+| Cancellation | Fault injection and Loom | no active orphan child and no double parent resume | Missing |
+| Local fun | OTP reload and purge oracle | exact callable generation and universal execution lease at call, generated-only native binding, stale after purge, applying pid | Missing |
+| External fun | OTP reload oracle | latest exported callable generation and execution lease at call, generated-only native binding | Missing |
+| Nested re-entry | Independent interpreter plus OTP | parent and child survive GC, yield, migration, raise, takeover | Missing |
+| Supervision and registry | OTP application fixtures | caller, ancestry, group leader, restart, registry callback parity | Missing |
+| Pure-BEAM compatibility | Pinned OTP differential | no behavior changes for ordinary BEAM inputs | Continuous |
+
+## Performance evidence matrix
+
+| Workload | Required variants | Primary load-tolerant evidence | Quiet-host role |
+| --- | --- | --- | --- |
+| Small repeated MFA | process-owned, isolated helper, pure BEAM, pure Rust | instructions, helper and handoff counters, allocations | baseline after retained win |
+| Cold first process-owned call | first attach and warm repeat | setup events, mapped and retained bytes, instructions | final cold latency |
+| Yielding or receiving apply | process-owned and isolated | reductions, parks, wakes, statepoints, queue transitions | tail latency after correctness |
+| Received local fun | transfer once, repeated invoke | Fragment work, callable-generation leases, generated-only P4 opens and native binding leases, child terminals | final latency |
+| External fun reload | old and latest targets | current-generation lease and dispatch counters, generated-only native binding counters | none required |
+| Nested BEAM to Rust to BEAM | interpreter and certified generated child | statepoints, spills, roots, resumes | final latency |
+| Real served-process call | mailbox protocol control | sends, aliases, receives, reductions | comparative baseline |
+| Contended mixed processes | each supported home | fairness, reductions, run leases, ingress backlog | final throughput |
+| Native P1 to P2 messages | small, deep, shared binary/resource | encode, Fragment, attach/copy, decode, scheduling | later tournament only |
+| Cross-mode mailbox and forwarding | tracing, inspection, BEAM switch, remote target | canonical fallback and queue counters | none required |
+
+Fixed logical work, executable identity, runtime topology, reset, readiness,
+terminal snapshot, and aggregation are declared before samples. A wall-time
+result without counter conservation cannot select an authority change.
+
+## Counters and conservation
+
+Counters are feature-gated, saturating, and load-agnostic. Saturation is sticky
+and makes every dependent equation and packet explicitly inconclusive.
+Ordinary production builds show that disabled observation adds no material
+common-path work.
+
+Minimum counters:
+
+- process-owned apply attempts, rejected-before-publication, and published
+  parents;
+- child dispatch by interpreter, AOT, JIT, MFA, local fun, and external fun;
+- child return, raised-to-parent, parent unwind, process terminal, and invalid
+  duplicate terminal;
+- parent publication words, roots, Fragments, callable-generation leases,
+  generated native binding leases, and resume reconstruction;
+- helper process admission, activation, schedule, and cleanup by operation
+  class;
+- mailbox admission, Rust receive, BEAM receive, selective skip, close discard,
+  live pending, mode switch, and reconciliation attempt;
+- run-lease acquisition, release, park, wake, transfer, migration refusal, and
+  pinned attachment;
+- statepoint, forced collection, root rewrite, yield, receive, interrupt,
+  tracing takeover, and deopt;
+- local-fun generation validation, callable-generation lease acquisition,
+  release, and live count, stale generation, and external latest resolution;
+- P4 binding-open request, refusal, mint, successful publication, abandonment,
+  and live count, plus native binding-lease acquisition, release, and live
+  count;
+- host-effect accepted, applied, cancelled, process-terminal, and outstanding;
+  and
+- bytes for resident, native attachment, BEAM lazy state, heap, Fragment,
+  spill, continuation, code binding, and external manifest.
+
+Required identities include:
+
+```text
+apply_attempts
+  = rejected_before_publication + parent_published
+
+parent_published
+  = child_returned + child_raised_to_parent + parent_unwound
+    + process_terminal
+
+mailbox_accepted
+  = rust_received + beam_received + close_discarded + live_pending
+
+p4_binding_open_requests
+  = p4_binding_open_refused + p4_binding_open_minted
+
+p4_binding_open_minted
+  = p4_binding_open_published + p4_binding_open_abandoned
+    + live_p4_binding_opens
+
+native_binding_lease_acquired
+  = native_binding_lease_released + live_native_binding_leases
+
+callable_generation_lease_acquired
+  = callable_generation_lease_released
+    + live_callable_generation_leases
+
+host_effect_accepted
+  = host_effect_applied + host_effect_cancelled
+    + host_effect_process_terminal + host_effect_outstanding
+```
+
+Every category is mutually exclusive at the terminal snapshot. A process-owned
+apply must report zero helper-process admission and activation. Cold lazy state
+setup is counted separately and cannot be renamed as a helper.
+
+## Memory and density gate
+
+The memory packet separates requested payload, resident core, directory and
+arrival, queue, heap, Fragment and manifest, native attachment, parked parent,
+BEAM lazy state, running bank, compact spill, code binding, allocator capacity,
+and OS totals. Shared code and artifacts use proportional set size.
+
+Required populations include:
+
+- 10K and 100K idle Rust-only processes which never enter BEAM;
+- 10K and 100K mixed processes after one small call and after cold storage
+  compaction;
+- sleeping, runnable, receiving, mailbox-bearing, linked, monitored, and
+  supervised mixed processes;
+- representative async, thread where safe at its pool bound, fiber, and service
+  populations; and
+- post-peak shrink after transient child heap and continuation pressure.
+
+Rust-only processes must report zero fixed BEAM heap, register bank, spill,
+parent continuation, and binding payload. A lazy mixed attachment may be
+performance-neutral and still win when it enables the one-process design, but
+its density slope must be explicit and bounded.
+
+## Bridge deletion ledger
+
+| Bridge | Current purpose | Delete or narrow only after |
+| --- | --- | --- |
+| `spawn_apply_trampoline` for ordinary imports | Real isolated execution and completion | process-owned MFA is active for live contexts; retain only explicit isolated and genuinely separate internal users |
+| `Desire::Eval` transient route | Fiber waits for helper | fiber parent publication and same-resident child pass |
+| `ApplyMfaNative` and `ApplyFunNative` transient route | Native callback result through one-shot | exact process callers use process-owned apply; explicit off-VM users have a labeled route |
+| `TaskBridge` message channel | Async and thread mailbox delivery | one resident queue and cursor serve Rust receive and BEAM receive |
+| `PendingMessageTracker` as split visibility | Count channel-forwarded messages | standard and Rust introspection observe one queue; retain only if it measures, not owns, work |
+| Native `trap_exit` and kernel-mask caches | Fast native reads | one resident authority plus exact generation synchronization or direct effect exists |
+| Off-VM `Node` used from a native process | Missing process-owned call and registry capability | each home has exact-pid operations; keep `Node` for VM and off-VM work |
+| Split dictionary and current-function presentation | Interpreter-only execution state | resident process-local state and mode-aware inspection pass |
+| Callback receiver-drop result discard | Safe with separate helper | same-process cancellation has an exact child terminal |
+| `LegacyPerHookBindingV1` | Current executable text and generation bridge | C4 P4 opens exact bindings for every production route; P3 alone cannot delete or disable it |
+
+Bridge deletion is functional. Renaming a channel, route, or registry while it
+retains the same second authority does not close a row.
+
+## Findings and reprioritization queue
+
+Append new rows at discovery time. Rank `Critical` when identity, ordering,
+root safety, or lifecycle can be wrong; `High` when a structural bridge blocks
+the first vertical or creates order-of-magnitude work; `Medium` for cross-home
+parity or material retained memory; and `Later` for optional representation or
+DX work after activation.
+
+| Priority | Finding | Evidence needed or owner | Disposition |
+| --- | --- | --- | --- |
+| Critical | TaskBridge can hide forwarded messages from BEAM receive and standard `message_queue_len` | R2 one-mailbox fixture and inspection differential | Open |
+| Critical | Dropped callback reply is not a same-process cancellation terminal | R3 fault and cancellation matrix | Open |
+| Critical | Parked Rust roots cannot be inferred from arbitrary future, thread, or fiber stacks | C1/C2 root types and C5 parent verifier | Open |
+| High | Resident kind alone does not encode active BEAM with parked Rust parent | R2 representation and invalid-state proof | Open |
+| High | Native process calls and registry callbacks can lose caller identity through `Node` | R6 process-call and registry matrix | Open |
+| High | P3 cannot activate or delete the legacy hook and can double compile or map if wired early | C4 P3 request bounds and P4 publication gate | Open |
+| Medium | Process dictionary and current-function truth are split by active engine | R2 state inventory and observability matrix | Open |
+| Medium | Native context caches can become stale after BEAM mutation | R2 generation or cache deletion proof | Open |
+| Medium | Group leader and supervision ancestry need complete cross-home evidence | R6 OTP application fixtures | Open |
+| Medium | Arbitrary native work and host effects remain outside BEAM reduction preemption | bounded admission and fairness packet | Open |
+| Later | Native payload retention may avoid encode and decode for compatible local Rust peers | post-R7 Fragment versus payload tournament | Deferred by gate |
+| Later | Restricted local execution realm may need process-shaped private authority | separate trust and realm design | Outside first vertical |
+
+Reprioritize after every retained packet. A lower-priority item moves ahead when
+it becomes a dependency for an active package. A benchmark delta alone cannot
+move an item ahead of a correctness or authority blocker.
+
+## Documentation and ADR effects
+
+Contract package:
+
+- ADR 0045 amends ADR 0029 and clarifies ADR 0043.
+- The runtime authority, native statepoint, process ingress, scheduler row, and
+  runtime architecture plan name the selected target and current bridges.
+- Maintainer plan indexes and the v0.8 interop backlog put this program first.
+
+Implementation packages update the relevant crate scope and design in the same
+functional commit. Public behavior remains unchanged until R8. R8 updates at
+least:
+
+- the calling-BEAM guide;
+- imports, process homes, lifecycle, and performance references;
+- generated import and process-scope rustdoc;
+- examples and the Rust interop acceptance scenario;
+- known issues and SDK surface inventory; and
+- release notes when the public milestone is prepared.
+
+Current-behavior statements remain truthful until activation. Internal docs
+must label selected endpoint separately so a helper path is not mistaken for
+the final architecture.
+
+## Stop and revision gates
+
+Stop a package when it:
+
+- creates a companion pid or claims same-process semantics through one;
+- retains TaskBridge or another channel as a second mailbox authority;
+- allows a heap borrow, `TermRef`, raw execution pointer, or arbitrary Rust
+  stack root to cross a handoff;
+- resumes a parent while its child remains active or terminalizes twice;
+- bypasses reductions, signals, tracing, purge, GC, or scheduler fairness;
+- infers process context from an OS thread or cloneable ambient handle;
+- adds fixed BEAM execution state to Rust-only processes;
+- makes native payload retention a prerequisite for canonical Fragment;
+- activates C4 P3 as an executable hook, double-compiles or double-maps beside
+  the legacy hook, uses placeholder runtime identity, or admits only after
+  actual build size is known;
+- adds a permanent dual authority or compatibility bridge;
+- improves one micro-row while regressing application work or process density
+  materially; or
+- cannot produce exact semantic and counter conservation evidence.
+
+Revise rather than automatically reject a performance-neutral change that
+removes an authority split, improves safety or clarity, or enables a retained
+downstream design. Name the consumer and deletion gate. If evidence disproves a
+semantic premise, amend ADR 0045 rather than silently routing around it.
+
+## Completion gate
+
+The program completes only when:
+
+1. ordinary MFA and fun invocation from every supported live native process
+   home runs as that same pid;
+2. one mailbox, resident, lifecycle, process-local state authority, and
+   `RunLease` cover Rust and BEAM alternation;
+3. roots, statepoints, code generations, effects, cancellation, and terminals
+   pass independent interpreter and pinned OTP evidence;
+4. explicit isolated eval and real process calls remain distinct and
+   documented;
+5. the helper, TaskBridge, split-state, off-VM caller, and code-lifetime bridges
+   are deleted or narrowed to their truthful retained use;
+6. structural counters conserve, helper admission is zero for process-owned
+   apply, and application-shaped performance is retained;
+7. 10K and 100K density gates pass without fixed BEAM payload on Rust-only
+   processes;
+8. every supported home passes the acceptance matrix; and
+9. public APIs, guides, references, examples, rustdoc, acceptance, and the
+   integrated verification checkpoint describe the activated behavior.

@@ -6,8 +6,10 @@ This document defines the target contracts for the runtime architecture
 ceiling-removal program. It gives prototypes one vocabulary for ownership,
 lifetime, publication, migration, native reconstruction, and code retirement.
 ADR 0043 closes the PID, resident, ingress, wake, close, and transfer portion
-of this target. This document does not describe the current production
-implementation and does not select a tournament layout.
+of this target. ADR 0045 closes the same-process Rust-to-BEAM consumer of the
+resident, mailbox, run-lease, root, and binding authorities. This document does
+not describe the current production implementation and does not select a
+tournament layout.
 
 Accepted ADRs own the selected contracts, while current crate designs remain
 authoritative for production behavior until a replacement is measured and
@@ -43,7 +45,7 @@ split one role across private types, but it cannot merge their authority.
 | Root scope | Call-scoped, GC-safe access to public borrowed terms | Suspension, escape, or exposure of private execution words |
 | Fragment | One self-contained transferable term graph and its external manifest | References into a mutable sender or receiver heap |
 | `ArrivalCell` | Stable delivery admission, PID generation, route epoch, close state, and wake publication | Access to the mutable resident process body |
-| `ResidentBody` | Lifecycle, heap, stack, mailbox, suspended execution state, and cold process state | Cross-thread mutation without a run lease |
+| `ResidentBody` | Lifecycle, heap, stack, one mailbox, one active execution mode, a parked native-parent attachment when present, suspended execution state, and cold process state | Cross-thread mutation without a run lease or a second process lifecycle |
 | `RunLease` | Exclusive scheduler mutation of one resident body | Concurrent activation or implicit ownership of ingress |
 | `ProcessServices` | Narrow scheduler and VM registry, timer, resource, distribution, host, code, and topology operations | Resident ownership, arrival admission, queue membership, close, or transfer |
 | Child admission | One exact host child request from private reservation through activation, reply, claim, or close | Whole-scheduler mutation or construction of another PID |
@@ -516,6 +518,13 @@ the resident and block transfer or collection, but it cannot own another
 lifecycle, mailbox, wake, queue membership, or close path. Fiber polling and
 drop stay on the final permitted thread.
 
+ADR 0045 makes active execution mode orthogonal to that durable payload
+classification. A Rust host or fiber may publish and park its native parent
+inside the resident while interpreter or generated BEAM becomes the only
+active mode. The parked attachment is not another execution kind, resident,
+mailbox, or lease. A representation must reject simultaneous active Rust and
+BEAM continuations and must retain exactly one child completion terminal.
+
 Before production combines `Process` and `Task`, it extracts
 `ProcessServices` from the table, process-kernel, and scheduler aggregates.
 These narrow service views let a leased resident use registries, timers,
@@ -556,10 +565,13 @@ classification of pinned attachments. A Boolean or reusable counter snapshot
 cannot replace it. Local restoration, terminal close, or transfer consumes the
 token exactly once.
 
-Same-process nested execution may reuse the same lease through an explicit
-re-entry record. It cannot acquire a competing lease, run another BEAM process
-while unpublished cached roots remain live, or permit two native activations to
-mutate one process concurrently.
+Same-process nested execution consumes an explicit process-owned re-entry
+record. A live native home uses the same protocol for ordinary MFA and fun
+apply: it publishes an exact parent attachment and every root before the BEAM
+child runs as that pid. Re-entry cannot acquire a competing lease, run another
+BEAM process while unpublished cached roots remain live, or permit active Rust
+and BEAM continuations to mutate one process concurrently. Cancellation cannot
+resume the parent until the child reaches a declared terminal.
 
 The tournament may store running registers in a scheduler-local bank, a small
 process-inline bank with pooled overflow, or a dirty cache over one suspended
@@ -750,6 +762,22 @@ non-evicting, VM-local, and shared by that VM's schedulers. Host-wide sharing
 is later work. Reaching the store's byte or entry cap causes compile bypass or
 an explicit admission failure, not unbounded retention.
 
+The P3 store owner is rooted once in the shared `Environment` and closes new
+admission before term-domain shutdown. Its keys remain VM-neutral and
+generation-neutral. Identical current and old candidate bytes may share one
+artifact inside that VM, while separate VMs retain separate stores, maps, and
+provenance. A raw-BEAM request supplies canonical runtime identity plus
+conservative pre-build mapped-byte and metadata-byte declarations. Placeholder
+identity and post-build admission are invalid. A same-key construction join
+cannot block a scheduler; an unavailable artifact falls back to the
+interpreter.
+
+P3 grants immutable ownership and deduplication only. It has no entry address,
+`BindingOpen`, publication, invocation, or authority to replace the current
+per-scheduler compile and map path. Wiring it into the default hook before P4
+would duplicate compile or mapping work. Production hook adoption and deletion
+of `LegacyPerHookBindingV1` wait for P4's exact binding transaction.
+
 `LegacyOwningAbi12` is the only executable product. ABI major 2 and
 `ExecutionWordV1` are reservations without an exact executable tuple. Product
 equality is checked before one product's `AbiHeader` provider-prefix support.
@@ -770,6 +798,16 @@ dispatch publication, epochs, and lease on compatible text. Local calls within
 old code remain in the exact old generation. External and dynamic calls resolve
 through the VM-local current-export state. Cross-artifact direct calls require
 a common lifetime lease or a stable trampoline.
+
+A dormant local fun retains VM and generation identity, never an
+`Arc<TextArtifact>`, and pins neither a callable-generation execution lease nor
+a native binding lease. Invocation first acquires an exact
+callable-generation execution lease which proves the retained generation is
+callable through suspension. Interpreter and feature-off execution use only
+that lease. Generated execution additionally consumes P4 `BindingOpen` when
+publication is needed and retains a `CodeBindingLease` for every active or
+suspended use. Artifact or store miss, native refusal, or abandoned publication
+falls back to the interpreter without a partial native binding.
 
 Raw source identity finds VM-neutral candidates but never identifies a module
 generation. Each successful scheduler load transaction creates a distinct
@@ -795,8 +833,10 @@ under the same binding or published complete suspended state. An exit record
 cannot outlive the binding needed to interpret its descriptor.
 
 Purge first prevents new eligible entries, then waits for active frames,
-suspended continuations, statepoints, and exact-generation term references to
-quiesce. Text can retire only after every binding and active frame lease is
+suspended continuations, statepoints, callable-generation execution leases,
+and native binding leases to quiesce. A dormant local-fun identity is not a
+lease and does not delay purge; a later invocation observes the stale
+generation. Text can retire only after every binding and active frame lease is
 gone. A late compilation result may enter a compatible artifact store, but it
 cannot publish over a newer VM generation.
 

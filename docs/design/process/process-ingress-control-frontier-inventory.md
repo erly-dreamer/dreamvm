@@ -113,10 +113,13 @@ non-PID owner remains separate.
   The first C3-D2 process-layer precursor adds a nonwrapping route epoch and an
   exact `Active -> Moving -> Active` capability. Its observational snapshot
   grants no authority, begin revalidates the complete route under the shard,
-  activation publishes the destination, and abandonment terminalizes only the
+  exact destination activation or source restoration publishes `Active` at the
+  incremented epoch, and dropping live movement authority terminalizes only the
   matching moving generation. The scheduler has not adopted this capability.
-  The cell does not yet implement `Closing`, persistent dead state, reuse,
-  lookup pins, arrival ownership, or reclamation reservations.
+  It never publishes `Moving`, and `MigrationOverride`, resident flight, and
+  wake ownership remain unchanged. The cell does not yet implement `Closing`,
+  persistent dead state, reuse, lookup pins, arrival ownership, or reclamation
+  reservations.
 - **C3 authority:** one VM-local transaction reserves the exact vacant
   directory generation and process-limit admission before publication. It
   privately constructs `Reserved`, then seats one boxed `PendingSpawn`
@@ -270,10 +273,12 @@ non-PID owner remains separate.
   removes the same cell. The process layer also owns a nonwrapping route epoch
   and exact `Active -> Moving -> Active` capability. Begin revalidates PID,
   directory generation, epoch, source, destination, and producer before
-  publishing `Moving`; activation or abandonment consumes the exact movement
-  capability. Current scheduler migration instead retains the exact directory
-  generation, validates the stable producer, and retains the shard until
-  destination seating before changing home. That compatibility adapter
+  publishing `Moving`; exact destination activation or source restoration
+  consumes the movement capability and publishes `Active` at the incremented
+  epoch. Dropping a still-live capability instead terminalizes only its
+  matching moving generation. Current scheduler migration retains the exact
+  directory generation, validates the stable producer, and retains the shard
+  until destination seating before changing home. That compatibility adapter
   advances the route epoch with the home update but never publishes `Moving`.
   At one scheduler the cell's route field remains empty. Scheduler-set
   assembly enables routes through `PidDirectory` and uses one exact
@@ -509,18 +514,29 @@ non-PID owner remains separate.
 - **Current authority:** a trusted per-scheduler host channel plus router wakes
   the scheduler. Both PID effects and VM-level queries or fences share the
   enum. `ProcessKernel` and the BEAM scheduler have parallel apply paths.
+  `Eval`, `ApplyMfaNative`, and `ApplyFunNative` are VM-scoped requests whose
+  scheduler consumer creates a transient process; they carry no live native
+  caller pid or process-owned parent continuation.
 - **C3 authority:** PID-targeted effects resolve to an exact `ArrivalCell` and
   are applied under the resident `RunLease`. VM-level operations retain
   separate environment, registry, distribution, or quiescence authority and
-  may only emit PID consequences through arrival admission.
+  may only emit PID consequences through arrival admission. ADR 0045 adds one
+  exact-pid process-owned apply effect for a live native caller. It carries the
+  target, owned arguments, exception edge, parked parent attachment, and one
+  terminal into that caller's resident. Off-VM and explicitly isolated eval
+  remain VM-scoped operations which create a real process.
 - **Required law:** `HostOpSender` keeps its VM identity capability. Send and
   relationship commit order is preserved. Acknowledgement means applied work,
   not channel enqueue. Close and reuse reject stale targets. Native
   quiescence observes accepted ingress and in-flight activation before transfer
-  or teardown.
+  or teardown. Process-owned apply validates VM, pid, directory generation,
+  route, resident, attachment, roots, and child terminal. It cannot resume the
+  parent while a child is active or use a companion pid as caller identity.
 - **Bridge or deletion:** unify the duplicated BEAM and native-kernel
   PID-effect apply contract. Replace raw per-home routing and reply cells with
   exact target capabilities. Keep non-PID operations out of the resident API.
+  Narrow transient apply routes to explicit isolated and genuinely off-VM
+  users after C5 supplies the process-owned parent continuation.
 - **VM and density risk:** host routes, reply scopes, and fences remain per VM
   and cold. A VM without Rust hosts allocates no process-local host state.
 - **Evidence:** `host_op.rs`, both scheduler apply paths, and
@@ -869,12 +885,16 @@ non-PID owner remains separate.
   tokens and a pending cancellation queue. Fiber polling and drop are pinned
   to one scheduler thread, but options, bootstrap claim or reap, apply-route
   completion, and native-registry lifetime are separate transitions.
+  `Desire::Eval` parks the fiber while a new transient BEAM process runs; it is
+  current isolated behavior, not same-pid execution.
 - **C3 authority:** one boxed `Fiber` resident owns the BEAM lifecycle and
   parked continuation. A specialized attachment store may retain the external
   stack payload under one exact VM, PID, directory, and attachment generation.
   That payload pins transfer and final-thread destruction when required, but
-  only `RunLease` may mutate resident state. Completion and transient apply
-  results return through exact arrival admission and wake.
+  only `RunLease` may mutate resident state. Explicit isolated completion still
+  returns through exact arrival admission and wake. ADR 0045's ordinary fiber
+  apply instead publishes the fiber as the parked parent attachment and makes
+  BEAM the active mode of the same resident and pid.
 - **Required law:** final-thread polling and drop remain enforced. Every route
   carries VM and PID generation. Completion, exception, cancellation, process
   exit, route loss, and VM teardown consume one owner. A pinned external fiber
@@ -882,14 +902,19 @@ non-PID owner remains separate.
   route endpoint is recoverable while the final thread remains alive. Loss of
   that final thread requires its owner to close admission, terminalize the
   resident, and poll or destroy the attachment there before exit. A generic
-  recovery scheduler cannot perform that terminal action or resurrect it.
+  recovery scheduler cannot perform that terminal action or resurrect it. No
+  fiber-stack value is treated as a GC root; every BEAM value retained across
+  apply is owned and published. Cancellation never abandons an active child
+  and resumes the fiber.
 - **Bridge or deletion:** replace the current parallel keys with the selected
   one-to-one resident and attachment-generation association. Close first
   prevents new attachment effects, then makes bootstrap finish or reap,
   pending-cancel drain, apply-route retirement, and final-thread fiber drop
   terminals of that association. Delete direct process mutation from a fiber
   registry or route-map consumer and prevent spawn options from creating a
-  second resident lifecycle.
+  second resident lifecycle. Replace ordinary transient `Desire::Eval` only
+  after the same-resident parent continuation passes; retain a separately
+  named isolated operation where its helper semantics are required.
 - **VM and density risk:** external stacks and route cells exist only for
   fibers or transient calls. Ordinary BEAM processes keep no fiber pointer or
   fixed completion allocation.

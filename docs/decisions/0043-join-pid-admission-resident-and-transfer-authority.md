@@ -1,10 +1,12 @@
 # 0043: Join PID admission, resident, and transfer authority
 
-Status: Accepted
+Status: Accepted (resident execution model clarified by ADR 0045)
 Date: 2026-08-08
 
 Amends: ADR 0014 (multi-scheduler ownership and migration) and ADR 0022
 (delivery independent of scheduler placement).
+
+Clarified by: ADR 0045 (Rust and BEAM execution share one process).
 
 Relates to: ADR 0033 (thread-affine fibers), ADR 0040 (identity provenance),
 ADR 0041 (execution words and storage ownership), and the
@@ -185,6 +187,14 @@ packing, hot and cold field splits, indirection, size classes, and the placement
 of movable native payloads remain measured implementation choices. No variant
 may own a second PID lifecycle, mailbox, ingress cell, status, close path, or
 queue membership.
+
+ADR 0045 distinguishes durable resident payload from active execution mode. A
+`RustHost` or `Fiber` process may park its native parent attachment while BEAM
+becomes the active mode of that same resident. The parked parent is not a
+second resident kind, lifecycle, mailbox, runnable token, or `RunLease`.
+Exactly one Rust, interpreter, or generated continuation is active. The
+physical representation may use a transition, nested state, or another
+exhaustive union, but it cannot make active Rust and BEAM ownership coexist.
 
 Opaque or thread-affine host and fiber payloads may remain in specialized
 scheduler-local attachment stores. The resident holds an exact VM, PID,
@@ -463,6 +473,8 @@ quiescence proof, global ordering tax, or thief-selected movement does.
   resident eligibility result rather than forcing unsafe movement.
 - Process density remains a gate. The contract does not mandate an `Arc`,
   mutex, timer record, attachment pointer, or grant word in every process.
+- Same-process Rust-to-BEAM invocation consumes this one resident and run-lease
+  contract. A companion evaluator or second native mailbox cannot satisfy it.
 - Production work must proceed as a joined migration with focused evidence and
   bridge deletion. This ADR by itself changes no code, runtime behavior, public
   API, or performance result.

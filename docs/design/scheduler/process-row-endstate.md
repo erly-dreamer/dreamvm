@@ -2,7 +2,9 @@
 
 Status: active performance design. Per-slot by-value process checkout was
 measured and rejected; the production runtime keeps lifecycle records in the
-process table.
+process table. ADR 0043 selects the later joined resident, and ADR 0045 selects
+same-process Rust-to-BEAM invocation on that resident. Current measurements and
+current-behavior statements below remain evidence, not the final endpoint.
 
 This document describes the next coherent change to DREAM's process and
 message hot path. It is deliberately a structural design, not a list of small
@@ -188,9 +190,18 @@ The process-row design serves both interpreted and native processes:
   and timeout machinery as an interpreted receive.
 - `AliasTarget::Channel` remains a first-class reply destination alongside a
   process pid.
-- `Node::eval` and fiber evaluation spawn ordinary per-call BEAM processes;
-  their startup and receive floor should improve through the shared process
-  path, not through a second evaluator-specific scheduler path.
+- `Node::eval` currently spawns an ordinary per-call BEAM process and remains
+  the explicit isolated operation selected by ADR 0045. Fiber evaluation also
+  currently spawns a per-call process, but ordinary invocation from a live
+  fiber must eventually park the fiber attachment and run BEAM as that same
+  resident and pid.
+- Async and thread `TaskBridge` channels are current delivery bridges. They
+  cannot remain a second mailbox authority when BEAM runs as the native pid.
+  Unconsumed entries, selective-receive state, pending limits, tracing, and
+  `process_info` must stay in one resident receive view.
+- Process-owned apply publishes the native parent and exact roots before the
+  BEAM child runs under the resident's exclusive execution authority. It does
+  not add an evaluator-specific scheduler or lifecycle path.
 - In-VM message copying and detaching an `OwnedTerm` for Rust are distinct
   boundaries. Performance accounting must not claim that removing one removes
   the other.

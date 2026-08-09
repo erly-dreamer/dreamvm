@@ -5,7 +5,7 @@ the current direction, and the [roadmap](../design/roadmap.md) describes the
 milestone outcomes. Remove an entry when it is complete; Git history and the
 owning design or scope document preserve the result.
 
-The four current focused programs have bounded sequencing and completion gates
+The current focused programs have bounded sequencing and completion gates
 under [`docs/plans/`](../plans/). Keep this backlog for work outside those
 plans, and link rather than copy a focused plan when the same item appears in a
 milestone queue.
@@ -55,6 +55,14 @@ ADR 0029 owns the architecture. Task guides live in
 [`docs/reference/rust-sdk/`](../reference/rust-sdk/README.md), and detailed known limitations live in
 [`known-issues.md`](../process/rust-interop-known-issues.md).
 
+- **Same-process Rust and BEAM execution.** Implement ADR 0045 so ordinary MFA
+  and fun invocation from a live native process alternates execution modes on
+  that process instead of creating a companion pid. Preserve one mailbox,
+  lifecycle, resident, process-local state owner, and exact cancellation
+  terminal across every native home. Current helper behavior remains public
+  until the activation package passes. The self-expanding
+  [convergence plan](../plans/rust-beam-process-convergence.md) owns dependency
+  order, evidence, findings, reprioritization, and bridge deletion.
 - **Network compatibility.** Close the standard-OTP successes recorded in the
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern
   `socket` registry and global-control behavior, open options, and options that

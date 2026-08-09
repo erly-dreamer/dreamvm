@@ -896,17 +896,23 @@ authority for BEAM-visible behavior.
 
 ## Same-process re-entry
 
-A Rust helper or native callback may invoke BEAM code in the same process. It
-does not create a second process and cannot acquire a competing `RunLease`.
-General BEAM execution may yield, suspend, migrate, raise, or activate tracing,
-so the parent cannot remain as a borrowed machine-stack frame during the call.
+A Rust helper, native callback, or eligible async, thread, fiber, service, or
+scheduler-native process home may invoke BEAM code in the same process. MFA and
+fun targets consume one exact-pid protocol. Re-entry does not create a second
+process and cannot acquire a competing `RunLease`. General BEAM execution may
+yield, suspend, migrate, raise, or activate tracing, so the parent cannot remain
+as a borrowed machine-stack frame, arbitrary Rust stack root, or active native
+continuation during the call.
 
-The helper returns `Reenter` rather than recursively dispatching BEAM. The
+The helper returns `Reenter` rather than recursively dispatching BEAM. A native
+home submits the same operation through its exclusive process context. The
 parent activation publishes its complete materialization and binding lease,
-moves them into a process-owned re-entry continuation, unwinds generated code,
-and releases the scheduler bank. The interpreter then establishes the child
-call through its ordinary process stack under the same run lease. If the child
-yields or migrates, the parent continuation moves with the process.
+moves them into a process-owned re-entry continuation or parked native-parent
+attachment, unwinds or parks native execution, and releases every borrowed
+bank or resident field. The interpreter then establishes the child call
+through its ordinary process stack under the same resident authority. If the
+child yields or migrates, the parent continuation moves with the process when
+its attachment contract permits movement.
 
 On child completion, the runtime:
 
@@ -921,15 +927,24 @@ On child completion, the runtime:
    continuation.
 
 No parent raw pointer, `ExecutionState` borrow, active machine frame,
-machine-stack root, or thread-local scratch reference crosses child execution.
-A bounded synchronous leaf-call optimization may be measured later, but it is
-not the semantic re-entry mechanism.
+machine-stack root, process-heap borrow, `TermRef`, arbitrary Rust stack root,
+or thread-local scratch reference crosses child execution. Arguments, results,
+and exceptions use process roots or canonical Fragments. A bounded synchronous
+leaf-call optimization may be measured later, but it is not the semantic
+re-entry mechanism.
 
-The first production vertical rejects re-entering helpers and proves that
-rejection. Same-process re-entry is admitted only after the process-owned
-parent-continuation protocol and its forced-GC, yield, migration, exception,
-and takeover tests exist. This prevents a convenient callback path from
-silently weakening the initial proof.
+Each begun child has one terminal. Cancellation may unwind through a verified
+edge, terminalize the process, or leave the parent parked until completion. It
+cannot drop a reply receiver, abandon the child, and resume the same process.
+Explicit isolated eval remains the separate helper operation for
+kill-the-callee behavior.
+
+The first production vertical rejects re-entering helpers and process-home
+apply and proves that rejection. Same-process re-entry is admitted only after
+the process-owned parent-continuation protocol, one-mailbox resident handoff,
+and forced-GC, yield, migration, exception, cancellation, and takeover tests
+exist. This prevents a convenient callback path from silently weakening the
+initial proof.
 
 ## Yield, suspension, migration, and takeover
 
@@ -1542,6 +1557,8 @@ retains an 8 KiB native frame or per-statepoint metadata dominates small code.
 - single-commit effects, exact reductions, and monotonic interrupt observation;
 - exact source/subsite identity plus VM-generation-local binding leases;
 - full publication before same-process re-entry, migration, or takeover;
+- one exact-pid MFA and fun re-entry protocol for every eligible native home,
+  with the native parent parked inside the same resident;
 - no Rust unwind through generated frames; and
 - one shared compiler semantic and inspection contract for AOT and JIT.
 
@@ -1586,7 +1603,8 @@ It cannot change descriptor semantics or introduce a second term kernel.
 - no runtime-bound production `StatepointDescriptor`, `ExecutionState<'run>`,
   typed exit, or compact suspended-spill implementation exists;
 - current helpers do not all have exact effect classes or panic containment;
-- same-process re-entry lacks the process-owned parent continuation and
+- same-process re-entry lacks the process-owned parent continuation,
+  one-mailbox native-parent attachment, exact cancellation terminal, and
   generated-or-interpreter resume protocol;
 - migration has not carried descriptor-bound native state across schedulers;
 - active and suspended binding leases do not yet replace raw-address recovery
@@ -1659,8 +1677,9 @@ RA-6 is complete only when:
    takeover paths;
 3. exact effects, reductions, interrupts, and code lifetime conserve under
    fault injection;
-4. same-process re-entry survives child collection, yield, migration,
-   exception, and tracing takeover without retaining a parent machine frame;
+4. same-process MFA and fun re-entry from every supported native home survives
+   child collection, yield, migration, exception, cancellation, and tracing
+   takeover without retaining a parent machine frame or second mailbox;
 5. the independent interpreter and pinned OTP differentials pass;
 6. generated-code artifacts connect source and subsite through CLIF, VCode when
    available, machine ranges, disassembly, metadata, and dynamic counters;
