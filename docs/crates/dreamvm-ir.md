@@ -319,9 +319,12 @@ instruction range, and source sequence before returning a borrowed
 `CompilerExecutionBinding`. The binding resolves source offsets into the
 storage-owning `DreamModule`, and its Rust lifetimes prevent either the module
 or overlay from being released while that authority remains usable. This is a
-planning prerequisite, not the runtime `CodeBinding` that will eventually own
-executable text leases, literal ownership, imports, dispatch cells, and code
-epochs.
+planning prerequisite, not the runtime ownership split selected by ADR 0050.
+The code server owns generation lifecycle and the exact module and literal
+owner. The VM-local `NativeCodeService` owns the artifact store and exact
+`CodeBinding` entry, whose binding leases the code-server-owned literal owner
+and compatible text and owns imports, helpers, dispatch cells, and epochs.
+Every activation or continuation owns its outstanding `CodeBindingLease`.
 
 The feature-gated current Cranelift observation packet consumes this binding
 seam directly. It retains each `ExecutionStatepoint` unchanged, including

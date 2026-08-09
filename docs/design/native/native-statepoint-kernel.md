@@ -6,6 +6,14 @@ Status: selected architecture for RA-6. Production generated execution remains
 disabled under the term and heap kernel migration until the admission and
 validation gates in this document pass.
 
+ADR 0050 fixes the activation order for this design. The current pre-5b
+`LegacyOwningAbi12` product remains default-on. Slice 5b deletes every legacy
+production admission and creates an interpreter-only era. Only after C1, the
+completed C3 resident cutover with production `RunLease`, and the minimum C5
+packet may one narrow new product open through the VM-local service, initially
+default-off. No P1 through P4 proof, broad route conversion, or statepoint
+precursor changes that order.
+
 Implementation status: `dreamvm-native-statepoint` now contains a shared V1
 static schema and fail-closed schema verifier precursor for the future live
 and object paths. Its transient certificate borrows the complete
@@ -479,40 +487,41 @@ after collection. A recompute recipe cannot allocate, raise, inspect mutable
 global state, or perform an observable effect.
 
 `Literal` is binding-relative, not a mutable process-heap root location. Its
-ordinal resolves through the exact `CodeBindingLease`, which retains the
-literal generation and its attachment. The descriptor does not embed a
-runtime attachment slot or epoch.
+ordinal resolves through the exact `CodeBindingLease`, which leases the exact
+code-server-owned literal owner and compatible text. The descriptor does not
+embed a process descriptor slot or generation.
 
-A dynamic external-space term remains a `TermWord` in a canonical bank or
-spill slot. Its word names the selected process attachment slot and word
-offset. `RegionSet` validates that slot under the process's one current
-attachment-table epoch, and an attachment lease prevents replacement until
-every live running, resident, and detached reference is quiescent. Any
-quiescent slot replacement advances the table epoch. Reaching the maximum
-table epoch makes further replacement terminal rather than wrapping or merely
-retiring one slot. The underlying fragment or literal may have its own owner
-generation, but that is retained inside the attachment and manifest authority.
-It is not a second statepoint location identity.
+A dynamic external-space term remains an `ExecutionWord` in a canonical bank or
+spill slot. Its word names one cold process descriptor slot and word offset.
+`RegionSet` validates owner generation, scope epoch, and the nonwrapping
+`DescriptorSlotGeneration`, plus the complete qualified payload, bounds,
+object start, and shape. Descriptor reuse advances only that slot generation
+after a major or explicit full trace proves that no old qualified reference
+survives. Exhaustion permanently retires the slot rather than wrapping. The
+underlying Fragment, literal, or external payload may have its own owner
+generation inside its manifest authority. It is not a second statepoint
+location identity.
 
-The execution word need not carry the attachment epoch. The current run or
-resident owner supplies the validated attachment incarnation, and a detached
-exit record temporarily transfers an attachment pin until it is installed in
-the resident process. A compact suspended spill uses the same attachment-table
-epoch and quiescent-reuse contract as the term kernel. It does not invent a
-native-only owner table.
+The current run or resident owner supplies the exact owner and scope
+authorities around the qualified word. A detached exit record transfers the
+Fragment, manifest, or code-binding owner needed for later installation, not a
+5b attachment pin. A compact suspended spill uses the same three-clock
+descriptor qualification and reuse contract as the term kernel. It does not
+invent a native-only owner table. If 5c selects attachment, it extends the same
+neutral descriptor-slot law rather than adding an attachment-table epoch.
 
-The first production verifier includes every live dynamic `TermWord` in the
+The first production verifier includes every live dynamic `ExecutionWord` in the
 mutable root mask, including one whose runtime tag selects an external owner.
-The collector classifies that word, retains its attachment, and leaves its
-owner-relative bits unchanged rather than treating it as a process-heap
+The collector classifies that word, traces its qualified descriptor, and leaves
+its owner-relative bits unchanged rather than treating it as a process-heap
 address. A descriptor-known immediate or `Literal(binding_ordinal)` can stay
 out of the mask because it is reconstructed without a dynamic slot and the
-binding already retains its owner. Excluding another external-only value is a
-future provenance optimization and requires an explicit attachment pin in the
-materialization, not merely a type guess.
+binding already leases its owner. Excluding another external-only value is a
+future provenance optimization and requires an explicit manifest or binding
+lease in the materialization, not merely a type guess.
 
 Detaching or suspending an external value transfers the exact binding,
-attachment, or manifest lease before the running owner can retire.
+Fragment, or manifest lease before the running owner can retire.
 
 Location aliases are rejected unless the descriptor explicitly identifies one
 canonical slot and treats every other copy as dead. The collector rewrites the
@@ -1034,10 +1043,14 @@ authority protocols and the
   transitive admission gates unless lowering later embeds one. Text owns no
   VM-local atom index, generation, literal, import, export, helper pointer,
   dispatch epoch, or process.
-- `CodeBinding` owns one VM module generation's literal, import, helper,
-  dispatch, and epoch material plus a compatible text lease.
-- `CodeBindingLease` pins that binding for an active activation, runtime helper,
-  exit record, re-entry parent, or suspended continuation.
+- The code server owns module-generation lifecycle and the exact module/literal
+  owner. Its committed-generation capability is the only generation key the
+  VM-local service accepts.
+- The service owns the binding directory. `CodeBinding` owns import, helper,
+  dispatch, and epoch material plus leases on the code-server literal owner and
+  compatible text; it owns neither the generation nor literal storage.
+- An active activation or suspended continuation owns each `CodeBindingLease`
+  that pins the binding for helpers, exit records, and re-entry parents.
 
 A running bound statepoint is always a borrow of `(CodeBindingLease,
 descriptor ordinal)`, and a cold one owns that pair. A raw native address is
@@ -1054,27 +1067,31 @@ guard, deregisters after the last binding and text lease, and unmaps only
 afterwards. A module-borrowed table or compiler flag cannot certify that order.
 
 Raw source and artifact digests identify VM-neutral inputs, never a committed
-generation. The future durable generation seal follows the complete scheduler
-commit transaction. A late non-cloneable `BindingOpen` is consumed once to
-publish a complete binding after exact product, generation, lifecycle, and
-provider-prefix revalidation. Current and old get separate bindings even when
-they lease the same text. C0 retains `LegacyPerHookBindingV1`; C4 implements
-this handoff and deletes that bridge.
+generation. The code server issues an exact durable capability only after its
+complete commit transaction. The service alone mints a late non-cloneable
+`BindingOpen` from that capability and consumes it once to publish a complete
+binding after exact product, lifecycle, route, and provider-prefix
+revalidation. Current and old receive separate service bindings even when they
+lease the same text.
 
-ADR 0044 splits that C4 handoff into P1 safe closed-object loading and real
-reclaim, P2 closed artifact seal, P3 bounded VM-local store, and P4 generation
-seal and binding publication. The current C4 A+B exact-product static selection
-proves none of those packets. Statepoint admission can remain closed while P1
-through P3 run their ownership proofs; P4 still cannot make a definition
-statepoint-eligible.
+ADR 0044's P1 safe closed-object loading, P2 artifact seal, P3 bounded VM-local
+store, and P4 capability-keyed service directory may be proved while
+unreachable. They do not prolong or replace the legacy product. Slice 5b first
+deletes `LegacyPerHookBindingV1` production admission and makes all generated
+routes interpreter-only. After C1, completed C3 with production `RunLease`, and
+minimum C5, ADR 0050 opens only the proved narrow new product. Every excluded
+route remains structurally interpreter-only.
 
-Purge proceeds in this order:
+Purge of the later product proceeds in this order:
 
-1. prevent new entries through dispatch and admission;
-2. wait for active generated activations and borrowed execution states;
+1. have the code server prevent new callable entries and close the exact
+   generation capability;
+2. have the service close the keyed binding and wait for active generated
+   activations and borrowed execution states;
 3. materialize or wait for suspended continuations and re-entry parents;
-4. wait for exit records and exact-generation literal references;
-5. retire the VM-local binding; and
+4. wait for exit records and activation- or continuation-owned binding leases;
+5. retire the service binding without taking generation or literal ownership;
+   and
 6. reclaim text only after every compatible binding and active text lease is
    gone.
 
@@ -1598,8 +1615,8 @@ It cannot change descriptor semantics or introduce a second term kernel.
   with any unknown restored Y slot remains typed unresolved, while a proven-safe
   path retains both sites but still lacks the later compiler evidence above;
 - static word extents and resident-slot compatibility do not prove runtime
-  allocation, base alignment, lifetime, binding-relative literal ownership,
-  or publication ordering;
+  allocation, base alignment, lifetime, binding-relative literal leasing, or
+  publication ordering;
 - no runtime-bound production `StatepointDescriptor`, `ExecutionState<'run>`,
   typed exit, or compact suspended-spill implementation exists;
 - current helpers do not all have exact effect classes or panic containment;
@@ -1637,8 +1654,8 @@ ledger gives each bridge one owner and one deletion boundary.
 | Pre-GC detachment of scheduler return, exception, and staged-apply values | Production; `dreamvm-sched` protects values that escaped the current root inventory | Delete after typed exit and result owners are process-resident or contribute sealed dynamic root segments until transfer completes | Detachment can clone graphs or allocate fragments at every boundary; parallel VMs multiply temporary owners |
 | Pending-trap publication and candidate polling | Production; `dreamvm-process` owns the future and index, `dreamvm-sched` owns polling and resume | Retain the readiness index, but delete the native conversion bridge when typed `Suspend { wait }` publishes through the same owner without a second wait protocol | One future and publication entry scale with each parked process; a full-table fallback would be prohibitive at high process counts |
 | Signals, trap candidates, `CodeLoadEpoch`, and `FastResumeProbe`/world-quiet checks | Production but fragmented across interpreter, process table, scheduler, and JIT | Join only after one monotonic interrupt state and descriptor policy prove bounded polls and typed observed reasons | Thread-local probe installation is not a nested multi-VM stack, while sparse native polls risk unfair work between observations |
-| `LegacyPerHookBindingV1`: per-hook `JitCache`, `CompiledFunction`, legacy context binding, `PublishedNativeTarget`, retained-static binding, and dispatch slots | Production; `dreamvm-jit-cranelift` owns dynamic and retained-static publication | C0 retains the complete named bridge. ADR 0044 P1 through P4 must establish safe by-value text and material map ownership, closed artifact sealing, one VM-local store, and late one-shot exact-generation publication for every route. Active and suspended leases then cover reload and purge before deletion | Scheduler threads duplicate compiled text and caches; each compiler reserves a large code arena, and sequential VMs retain one thread's arena until hook teardown |
-| Process-global artifact-key-v2 catalog followed by scheduler-local retained binding | Production but private AOT; `dreamvm-native-code` owns exact-product registration identity, while `dreamvm-jit-cranelift` owns the catalog, binding, and execution | Keep key-v1 inactive. Replace raw linked text and inferred generation authority only after the route has a conforming independently owned backing and separate VM-generation bindings pass | One linked inventory is process-global while bindings duplicate per scheduler and VM; interleaved VMs can repeatedly rebuild exact contexts |
+| `LegacyPerHookBindingV1`: per-hook `JitCache`, `CompiledFunction`, legacy context binding, `PublishedNativeTarget`, retained-static binding, and dispatch slots | Production only in the current pre-5b era; `dreamvm-jit-cranelift` owns dynamic and retained-static publication | Slice 5b deletes every production admission and invocation route, leaving only stale-tag rejection. Later ADR 0050 opens a narrow new default-off service product after C1, completed C3 with `RunLease`, and minimum C5; it does not convert every legacy route | Scheduler threads duplicate compiled text and caches; each compiler reserves a large code arena, and sequential VMs retain one thread's arena until hook teardown |
+| Process-global artifact-key-v2 catalog followed by scheduler-local retained binding | Production but private AOT only in the current pre-5b product; `dreamvm-native-code` owns exact-product registration identity, while `dreamvm-jit-cranelift` owns the legacy catalog, binding, and execution | Slice 5b makes the route incapable of publication. A later AOT product needs conforming text ownership and enters the same VM-local service directory from an exact code-server capability; it cannot revive linked raw entry authority | One linked inventory is process-global while legacy bindings duplicate per scheduler and VM; interleaved VMs can repeatedly rebuild exact contexts |
 | Raw-address binding registry and retired-code graveyard | Production compatibility backstops; `dreamvm-jit-cranelift` owns both | Delete after move-only active-frame, helper, exit-record, re-entry, and suspended binding leases make purge quiescence exact | The address registry is global rather than VM-keyed, and graveyard retention is coarse under reload-heavy or multi-VM workloads |
 | Thread-local `JitScratch` plus lazy process X widening | Production; `dreamvm-jit-cranelift` and `dreamvm-interp` own the temporary homes | Delete after the scheduler bank and exact activation spill cover every continuing and exiting path | A native process retains about 8 KiB of X payload; each nested scratch depth requests about 2 KiB of Y homes and 64 KiB of continuation words |
 | `run-transfer-tournament::RunLease` and code-lifetime tournament leases and binding tables | Proof-only; `dreamvm-sched` and `dreamvm-jit-cranelift` own isolated shadow models | Promote their invariants into production capabilities, then delete the tournament implementations after the real migration, purge, and Loom matrices pass | Leaving proof and production structures resident together would create additive metadata and misleading duplicate authority |

@@ -6,6 +6,27 @@ with the C0 inventory closed. Exact native product and static catalog
 classification are active, while the replacement unsafe owners in this ledger
 are not implemented.
 
+ADR 0049 supersedes this inventory's RegionSet tournament disposition. The B4
+evidence row remains historical input only. Coallocated B5 is the sole selected
+64-bit foundation representation in
+`execution_word/region_set/storage.rs`; there is no production feature, safe
+physical peer, selector, or shadow owner. The B4 source, feature, candidate,
+session, report, hot-ledger, quarantine, attachment-initialization, and fault
+scaffolding are deleted before 5b. Ordinary algorithmic unsafe work remains
+fully governed by ADR 0009.
+
+ADR 0050 fixes the native rows below. The code server owns generation
+lifecycle and each exact module/literal owner. One VM-local
+`NativeCodeService` owns the bounded text store and capability-keyed binding
+directory and mints `BindingOpen` only from an exact code-server capability.
+Active activations and suspended continuations own `CodeBindingLease`. The
+current legacy product remains executable until Slice 5b deletes every
+production admission and creates an interpreter-only era. Only after C1,
+completed C3 with production `RunLease`, and minimum C5 may the narrow new
+default-off product open. Any row below that assigns generation or literal
+ownership to a binding, extends the legacy bridge until P4, or converts every
+route is superseded by this split.
+
 This is the C0 ledger for unsafe runtime seams that C1, C3, C4, and C5 must
 delete or recertify. It records current code, not permission to add unsafe
 code. Current measurements, Miri runs, and accepted ADRs do not certify a
@@ -163,9 +184,10 @@ Flags: `UNGATED`.
   `Rc` escape, exact final release, and cross-thread teardown. Benchmark and
   density evidence belongs to any performance-based fragment representation;
   an unsafe `Send` or `Sync` assertion still needs a direct soundness review.
-- Deletion or recertification condition: delete generic `OffHeapTerm` transfer
-  authority after C1/C2, or recertify the smallest final detached owner after
-  every family has an exact manifest rule.
+- Deletion or recertification condition: Slice 5b deletes generic
+  `OffHeapTerm` transfer authority after every family and durable holder has an
+  exact Fragment or named-owner manifest and scanner. C2 cannot retain or
+  recertify the generic owner.
 - Trust, multi-VM, and density risk: a missed nested owner can expose a dead
   process region on another thread. VM identities must be recanonicalized, and
   shared graph ownership can amplify reference counts and retained bytes.
@@ -297,39 +319,39 @@ Flags: `GATED`, `PLANNED`, `FEATURE-OPEN`.
 
 Flags: `GATED`, `ACTIVE`, `EVIDENCE-ONLY`.
 
-- Current operation and invariant: the first B4 evidence packet performs real
-  checked owner-core and unified-backing allocation, initialization,
+- Current operation and invariant: the historical B4 evidence packet performs
+  real checked owner-core and unified-backing allocation, initialization,
   higher-ranked copied projection, stopped growth through the actual core,
   descriptor-based layout reconstruction, exact retirement, and fail-closed
   corruption quarantine. Raw allocation and provenance operations are
   confined to `storage_kernel_raw.rs`; safe wrappers expose no pointer,
-  address integer, raw layout, backing reference, or owned handle. B5 and
-  production ownership remain absent.
-- Current gate and default: ADR 0046 reserves the default-off direct
+  address integer, raw layout, backing reference, or owned handle. This is
+  retained decision evidence, not a production candidate.
+- Current gate and default: ADR 0046 reserved the default-off direct
   `dreamvm-term/unsafe-region-set-storage-tournament` evidence feature. It
   implies `term-heap-kernel-migration`, is not forwarded by a facade or release
   composition, and rejects legacy `unsafe-arena` and
-  `legacy-owning-term-abi` combinations.
+  `legacy-owning-term-abi` combinations. ADR 0049 supersedes its selection
+  authority and requires the feature and tournament scaffolding to be deleted
+  before 5b.
 - Present owner and evidence: `dreamvm-term` owns the safe planner and semantic
-  oracle. B4 now exists only as the separate unified-backing control behind the
-  direct evidence feature. Its lifecycle, deterministic preparation faults,
-  requested-byte ledger, safe-oracle properties, and pinned Miri teardown
-  subset are implemented. B5 remains the unimplemented coallocated
-  nonselected leader.
-- Selected future owner or capability: a later ADR may select one canonical
-  physical RegionSet implementation after the tournament. ADR 0046 grants no
-  production owner, constructor, projection, collector, holder, mailbox, or
-  public SDK authority.
-- Fresh evidence required: both candidates must use one audited module and
-  common safe oracle. B5, attachment reuse and stale-generation behavior,
-  cross-domain projection, root and interior rewrite, collection, density,
-  allocator usable-size observation, representative workloads, and selection
-  evidence remain open joined gates rather than B4 failures. Production
-  integration additionally requires pinned-OTP differentials and the complete
-  Slice 5b and 5c gates.
-- Deletion or recertification condition: a failed or inconclusive tournament
-  deletes the raw module and feature. A later selection deletes the losing
-  candidate and temporary feature before separately authorizing production.
+  oracle. B4 exists only as the separate unified-backing historical control
+  behind the direct evidence feature. Its lifecycle, deterministic preparation
+  faults, requested-byte ledger, safe-oracle properties, and pinned Miri
+  teardown subset are implemented.
+- Selected owner or capability: ADR 0049 selects B5 as the sole 64-bit
+  production RegionSet representation in
+  `execution_word/region_set/storage.rs`. It admits no B4 selector, safe
+  physical peer, shadow owner, or tournament feature to production.
+- Fresh evidence required: the selected B5 production kernel still must prove
+  checked allocation and teardown, provenance, cross-domain projection, root
+  and interior rewrite, collection, current-main density, allocator usable
+  size, representative workloads, pinned-OTP differentials, and the complete
+  heap-only Slice 5b gate. Attachment reuse and attachment-generation behavior
+  are independent optional 5c evidence and are not joined B5 admission gates.
+- Deletion or recertification condition: delete B4, the raw tournament module,
+  feature, selectors, and temporary evidence scaffolding before authorizing
+  B5 production. The historical B4 results remain decision inputs only.
 - Trust, multi-VM, and density risk: a structurally valid address is not live
   provenance. Partial initialization, stale owner or scope clocks, foreign
   domains, stopped relocation, allocation rounding, and simultaneous old and
@@ -395,14 +417,18 @@ Flags: `GATED`.
 - Present owner and evidence: `dreamvm-process` owns receiver homing and
   `dreamvm-gc` owns the arena capability. Existing mailbox and transfer tests
   certify the current `Term` copy route only.
-- Selected future owner or capability: ADR 0041 selects queue entries of
-  `Heap(ExecutionWord)` or `AttachedFragment(AttachedFragmentRoot)`, with a
-  parked-receiver `TermBuilder` for copy-home. Normal ingress belongs in the
-  process and term companion inventories.
-- Fresh evidence required: prove the receiver-park token, complete nested
-  family copy, exact attachment release, mailbox ordering, and fault behavior.
-  Any new unsafe copy-home kernel joins the replacement arena's ADR 0009 packet;
-  mailbox entry size and retained fragment density are required either way.
+- Selected future owner or capability: ADR 0041 as amended by ADR 0049 selects
+  queue entries of exactly `Heap(ExecutionWord)` for Slice 5b, with a
+  parked-receiver `TermBuilder` for copy-home. Slice 5c may later open
+  `AttachedFragment(AttachedFragmentRoot)` after its independent evidence.
+  Normal ingress belongs in the process and term companion inventories.
+- Fresh evidence required: Slice 5b proves the receiver-park token, complete
+  nested family copy, mailbox ordering, and fault behavior with no attachment
+  arm. If Slice 5c selects attachment, it separately proves exact attachment
+  release and retained Fragment density before opening that schema. Any new
+  unsafe copy-home kernel joins the replacement arena's ADR 0009 packet;
+  the 5b heap-only mailbox entry size remains required, as does the entry size
+  of any selected 5c schema.
 - Deletion or recertification condition: delete the direct `young_arena` call
   and current `Term` copy route. If a narrow unsafe builder adapter remains,
   recertify it under the receiver's exclusive build capability.
@@ -624,12 +650,12 @@ Flags: `GATED`.
   lifetime. ADRs 0024 and 0042 name the sole current bridge
   `LegacyPerHookBindingV1` over `LegacyOwningAbi12`; their evidence does not
   certify a replacement memory owner.
-- Selected future owner or capability: ADR 0044 selects safe loading of one
-  closed `ObjectModule` product into separate by-value text and material maps,
-  a private mapping provenance, a bounded VM-local scheduler-shared store, and
-  exact `CodeBinding` leases. The loader grants no invocation authority. C5
-  must select the generated ABI, frame, provider tuple, and entry product in a
-  later ADR.
+- Selected future owner or capability: ADRs 0044 and 0050 select safe loading
+  of one closed `ObjectModule` product into separate by-value text and material
+  maps owned by the VM-local service's bounded store. The code server owns
+  generation lifecycle and module/literal storage. The service owns the
+  capability-keyed binding directory, while activations and continuations own
+  exact `CodeBindingLease` values. The loader grants no invocation authority.
 - Fresh evidence required: C4 needs nonzero power-of-two target-page and bounded
   section-alignment admission. Before the first copy or write of any kind, it
   validates each actual map base against target-page alignment and every
@@ -641,9 +667,12 @@ Flags: `GATED`.
   0009 native
   boundary benchmarks, safe execution fallback, ABI and differential tests,
   sanitizer or equivalent checks, and forced reload, purge, and close races.
-- Deletion or recertification condition: delete the per-hook compiler arena,
-  raw `CompiledFunction` address authority, address registry, and graveyard
-  retention. Recertify only entry invocation from a live exact `CodeBinding`.
+- Deletion or recertification condition: Slice 5b first deletes every legacy
+  production admission and invocation route. At the later ADR 0050 switch,
+  delete residual per-hook compiler arena, raw `CompiledFunction` address
+  authority, address registry, and graveyard needed by the admitted narrow
+  route. Recertify only entry invocation under an activation-owned binding
+  lease and consumed production `RunLease`.
 - Trust, multi-VM, and density risk: DREAM generates text from loader-validated
   IR; this is not permission to invoke arbitrary machine code. The current
   1 GiB virtual reservation per compiler or scheduler and duplicate text across
@@ -674,19 +703,22 @@ Flags: `GATED`.
 - Present owner and evidence: `dreamvm-jit-cranelift` owns contexts, binding
   groups, registry, and dispatch. Static artifact validation and ADR 0042's
   named legacy bridge certify only current hook-local publication.
-- Selected future owner or capability: C4 selects `CommittedGenerationSeal`,
-  one-shot `BindingOpen`, exact `CodeBinding`, VM-local generation ownership,
-  and leases after ADR 0044's by-value artifact seal and bounded VM-local
-  store. Raw addresses cannot themselves mint publication authority.
+- Selected future owner or capability: the code server owns the committed-
+  generation capability, generation lifecycle, and exact module/literal owner.
+  The VM-local service consumes that exact capability to mint one
+  `BindingOpen` in its binding directory and publish a `CodeBinding` that
+  leases literals and text. Active activations and suspended continuations own
+  each `CodeBindingLease`. Raw addresses cannot mint publication authority.
 - Fresh evidence required: validate complete-generation sealing, exact product
   equality, one-shot binding, duplicate and stale publication rejection,
   concurrent reload and purge, lease-delayed reclamation, two-VM isolation, and
   committed versus reserved memory. Any remaining unsafe raw publication joins
   C5's fresh ADR 0009 packet.
-- Deletion or recertification condition: delete the process-global
-  `binding_registry`, raw handle minting, per-hook target context, and atomic
-  pointer publication without a binding lease. Recertify only the minimal
-  interior pointer access owned by a live `CodeBinding`.
+- Deletion or recertification condition: Slice 5b makes all generated routes
+  incapable of publication. When the later narrow ADR 0050 product opens,
+  delete the process-global `binding_registry`, raw handle minting, per-hook
+  target context, and atomic pointer publication for that route. Recertify only
+  the minimal interior pointer access under an activation-owned binding lease.
 - Trust, multi-VM, and density risk: a valid entry paired with the wrong code
   context can be immediate UB. Process-global address maps can cross VM
   ownership, while per-binding materials, `Arc`s, caches, and duplicate code
@@ -715,18 +747,20 @@ Flags: `GATED`.
 - Present owner and evidence: `dreamvm-jit-cranelift` owns `JitFrame`, lowering,
   shims, and exit decoding. ADR 0024's benchmark and differential evidence is
   scoped to the current widened `Term` frame and legacy ABI.
-- Selected future owner or capability: C5 selects a scheduler-local execution
-  bank, compact spill storage, `ExecutionState`, `StatepointDescriptor`, typed
-  exits, `RootInventory`, and live `CodeBinding` lease. A later ADR must close
-  the exact frame and ABI product.
+- Selected future owner or capability: after C1 and completed C3, minimum C5
+  selects a scheduler-local execution bank, compact spill storage,
+  `ExecutionState`, `StatepointDescriptor`, typed exits, `RootInventory`,
+  consumed production `RunLease`, and an activation-owned `CodeBindingLease`.
+  ADR 0050 closes the initially default-off product and service admission.
 - Fresh evidence required: fresh ADR 0009 generated-ABI measurements,
   layout assertions, arbitrary-input helper tests, safe-versus-native
   differential tests, forced GC and movement, typed exit coverage, mutation and
   lifetime rejection, and sanitizer or equivalent runs are required.
-- Deletion or recertification condition: delete permanent X-bank widening,
-  broad root extent, untyped integer status, unowned material pointers, and
-  machine-stack values across statepoints. Recertify the exact closed product,
-  not individual helpers in isolation.
+- Deletion or recertification condition: Slice 5b removes legacy frame
+  admission. Delete permanent X-bank widening, broad root extent, untyped
+  integer status, unowned material pointers, and machine-stack values across
+  statepoints when the later narrow product replaces their admitted route.
+  Recertify the exact closed product, not individual helpers in isolation.
 - Trust, multi-VM, and density risk: the runtime creates the frame and generated
   code from validated IR, but every length and context is still a dereference
   precondition. Module, BIF, process, and binding contexts must belong to one
@@ -757,12 +791,15 @@ Flags: `UNGATED`, `GATED` at invocation.
   `dreamvm-native-code` owns safe registration validation, and
   `dreamvm-jit-cranelift::static_catalog` owns binding and materialization.
   ADRs 0038, 0024, and 0042 scope current evidence to the legacy bridge.
-- Selected future owner or capability: C4 selects key-v2 lookup, exact product
-  validation, complete-generation seal, `BindingOpen`, and `CodeBinding`; C5
-  must select the generated AOT ABI and statepoint product.
+- Selected future owner or capability: the code server owns the exact committed-
+  generation capability and module/literal owner. The VM-local service owns
+  key-v2 artifact storage and the binding directory, mints `BindingOpen` only
+  from that capability, and publishes a binding that leases literals and text.
+  AOT later uses the same ADR 0050 product and statepoint contract as JIT.
 - Linked process-image text is not an independently owned `TextArtifact` under
-  ADR 0044. It stays in `LegacyPerHookBindingV1` until a conforming backing owns
-  its mapping and reclaim order or the route becomes incapable of publication.
+  ADR 0044. Slice 5b makes its legacy route incapable of publication. It may
+  execute later only after gaining conforming backing and entering the same
+  VM-local service and narrow default-off product as JIT.
 - Fresh evidence required: prove emitted-source lint posture, symbol and
   manifest equality, duplicate and malformed rejection before publication,
   linker and object-format behavior, exact materials, reload and close, two-VM
@@ -802,16 +839,19 @@ Flags: `INERT`.
   maps remain private to the JIT adapter but need no unsafe feature. A future
   registration guard, raw pointer derivation, and invocation remain separately
   gated. A safe ledger cannot certify bytes it does not own.
-- Selected future owner or capability: C4 owns exact product identity and
-  `CodeBinding`; C5's later ADR must select the entry signature, execution
-  frame, provider tuple, statepoint relation, and typed exits.
+- Selected future owner or capability: `dreamvm-native-code` keeps value-level
+  product identity. The code server owns generation lifecycle and each exact
+  module/literal owner, the service owns bindings and text, and activations or
+  continuations own binding leases. ADR 0050 selects the later entry signature,
+  execution frame, provider tuple, statepoint relation, and typed exits after
+  C1, completed C3, and minimum C5.
 - Fresh evidence required: no ADR 0009 result is inherited from an inert type.
   The consuming C5 boundary needs its own ABI layout, behavior, performance,
   lifetime, and invalid-product evidence before activation.
-- Deletion or recertification condition: retire `LegacyOwningAbi12` as an
-  executable product when the exact successor lands. It may remain only as
-  inactive decoding or rejection vocabulary if a durable compatibility need is
-  selected.
+- Deletion or recertification condition: Slice 5b retires
+  `LegacyOwningAbi12` as an executable product before a successor lands. It may
+  remain only as stale-artifact rejection vocabulary until the later narrow
+  product opens and that rejection window closes.
 - Trust, multi-VM, and density risk: an opaque pointer is harmless until a
   consumer invokes it; that consumer must bind entry and context to the same VM
   generation. ABI vocabulary must not grow permanent resident fields merely to

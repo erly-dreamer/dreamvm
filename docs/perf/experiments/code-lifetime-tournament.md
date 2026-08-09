@@ -7,10 +7,13 @@
   0044 P1 loader, P2 sealed artifact, and OS reclaim proof. No production text
   sharing, native publication, store, binding, or purge completion.
 - **Decision**: ADR 0044 selects a safe loader for one closed `ObjectModule`
-  product, separate by-value text and material maps, and one bounded
-  non-evicting VM-local store. The shadow host store, one-VM mutex, and
-  per-token `Arc` shape remain counterfactuals and are not selected production
-  layouts. Do not promote either shadow authority.
+  product and separate by-value text and material maps. ADR 0050 selects one
+  bounded non-evicting VM-local service store and binding directory. The code
+  server owns generation lifecycle and each exact module and literal owner;
+  the service owns each `CodeBinding` entry; activations and continuations own
+  outstanding `CodeBindingLease` values. The shadow host store, one-VM mutex,
+  and per-token `Arc` shape remain counterfactuals and are not selected
+  production layouts. Do not promote either shadow authority.
 
 ## Question
 
@@ -25,12 +28,16 @@ immutable text for the executable lifetime, while each installed entry still
 needs VM-local literals, helpers, imports, dispatch slots, epochs, and exact
 module-generation semantics.
 
-RA-7 asks whether both producers can eventually use one lifetime protocol:
+RA-7 asked whether both producers could use one lifetime protocol. ADR 0050
+answers with:
 
 1. an immutable, VM-neutral `TextArtifact` authority that owns its text and
    optional material maps by value; and
-2. a VM-owned `CodeBinding` authority that leases text and owns every
-   generation-sensitive value.
+2. one VM-local `NativeCodeService` that owns the artifact store and exact
+   `CodeBinding` entries. Each binding leases compatible text and the
+   code-server-owned exact literal owner and owns imports, helpers, dispatch,
+   epochs, and statepoint schema. Activations and continuations own every
+   outstanding `CodeBindingLease`.
 
 The first slice is a state-machine and accounting tournament. It deliberately
 does not change the current compiler, code context, dispatch table, static
@@ -659,10 +666,11 @@ in either path.
 
 ### P4: generation and publication
 
-P4 reuses the shadow's route and lease matrix against production owners. It
-adds the complete scheduler transaction as the only
-`CommittedGenerationSeal` mint and one late non-cloneable `BindingOpen` for
-each current, old, dynamic, retained, and host publication route. Stale,
+P4 reuses the shadow's route and lease matrix against production owners. After
+the complete coordinated load transaction, the code server mints and owns the
+exact committed-generation capability. The service uses it to mint one late
+non-cloneable `BindingOpen` for each current, old, dynamic, retained, and host
+publication route. Stale,
 duplicate, purging, retired, foreign-table, wrong-VM, wrong-product, and
 runtime-fingerprint mismatches consume or abandon the open without partial
 publication.

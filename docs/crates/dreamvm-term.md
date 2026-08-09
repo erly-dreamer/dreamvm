@@ -2,6 +2,26 @@
 
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
+ADR 0049 amends this scope's future RegionSet disposition. Coallocated B5 is
+the sole selected 64-bit physical owner; B4 and the evidence tournament are
+deleted before production 5b. Slice 5b is heap-only with no dormant attachment
+arm, and 5c may separately select zero-copy attachment after fresh evidence.
+Slice 5b uses owner generation, scope epoch, and nonwrapping
+`DescriptorSlotGeneration` to qualify every cold descriptor payload and
+reference. That neutral third clock creates no `RegionAttachment`, attachment
+occupancy, publication guard, `AttachmentGeneration`, or receipt. The same 5b
+cut closes every
+reachable running, stopped, detached, literal, public, metadata, and durable
+holder across spawn, distribution, ETF, timers, scheduler I/O, ETS, persistent
+terms, ports, sockets, native inboxes, resources, configuration, tracing,
+registries, host replies, operands, debugger, loader, and code-server state.
+No generic `OffHeapTerm`, owning-`Term` carrier, or conversion authority
+survives for C2. C2 may optimize canonical Fragment sharing, adoption,
+integration, chunking, and placement only. Any later section that calls B5
+nonselected, preserves the tournament as a production option, defers a durable
+holder to C2, or uses the old process-density control as current authority is
+historical evidence rather than the production contract.
+
 ## Purpose
 
 `dreamvm-term` owns DREAM's in-VM representation of BEAM values. The
@@ -243,21 +263,21 @@ state nor backing alive, and an ID alone grants no backing, coordinate, word,
 projection, or retirement authority. The compact backing, complete group,
 manifest, and lifecycle registration retire as one private unit.
 
-Destination admission consumes `InTransit` after checking source VM, Fragment
-generation, manifest generation, and the intended and observed destination VM,
-owner generation, and scope epoch. Success yields
-`UniqueAttachmentCandidate`. The candidate reserves no `RegionSetOwner` slot,
-exposes no storage or root projection, and grants no integration authority.
-The private Slice 4 transaction consumes it under `TermPublicationGuard`,
-revalidates the live owner generation and scope epoch, selects a fresh nonzero
-slot attachment generation, and publishes that generation with the complete
-Fragment payload. Only after publication does it commit the slot cursor and
-mint the nonowning `AttachedUnique` capability. The admission check alone
-cannot close that time-of-check to time-of-use window. The focused contract
-lives in the
+The following destination transaction is private Slice 4 evidence for a
+possible 5c design only. It selects no 5b slot, clock, guard, receipt, or
+attachment schema. Destination admission consumes `InTransit` after checking
+source VM, Fragment generation, manifest generation, and the intended and
+observed destination VM, owner generation, and scope epoch. Success yields
+`UniqueAttachmentCandidate`. The candidate reserves no production
+`RegionSetOwner` slot, exposes no storage or root projection, and grants no
+integration authority. The proof transaction consumes it under
+`TermPublicationGuard`, publishes a complete Fragment payload, then mints its
+private nonowning `AttachedUnique` capability. These proof names do not replace
+5b's neutral `DescriptorSlotGeneration` or authorize attachment occupancy. The
+focused contract lives in the
 [unique Fragment lifecycle packet](../perf/experiments/term-fragment-unique-lifecycle.md).
 
-Slice 4 completes the private term-only `RegionSetOwner` proof. Its 4a
+Slice 4 completes that private term-only attachment proof. Its 4a
 prerequisite joins the marker from slice 3, two completed stable boxed
 direct-space prototypes, and one lazy cold attachment directory. Each direct
 space validates range, alignment, exact start, and boxed-or-cons shape through
@@ -299,7 +319,7 @@ Fragment path is universal BEAM-semantic storage and adds no language-specific
 queue or ownership distinction, preserving the one-PID, one-ordered-mailbox
 model for later runtime integration.
 
-The expanded physical-placement tournament selects nothing. Boxing the
+The historical expanded physical-placement tournament selected nothing. Boxing the
 128-byte semantic prototype exceeds the empty-byte bound; lazily boxing its
 components exceeds placement allocations and path depth. A safe 40-byte core
 with a 16-byte generation-and-epoch marker layout and three fixed backing boxes
@@ -309,28 +329,28 @@ BEAM objects. Boxed chains lose bounded depth and O(1) owner lookup.
 The joined
 [compact storage-kernel tournament](../perf/experiments/term-region-set-storage-kernel.md)
 retains the full 24-byte exact-domain marker through the existing higher-ranked
-owner callback. It retains a separate 32-byte core plus unified backing as B4,
+owner callback. It records a separate 32-byte core plus unified backing as B4,
 the falsification control, and a 32-byte header coallocated with all sections
-as B5, the leading hypothesis. Safe checked layout, dense-versus-packed
+as B5, the candidate ADR 0049 selects. Safe checked layout, dense-versus-packed
 exact-start equivalence, and stopped-relocation transaction observations are
 implemented. The direct ADR 0046 evidence feature additionally implements only
 B4's first real allocation lifetime in one audited raw module. It proves
 checked construction, higher-ranked copied projection, stopped growth through
 the live core, descriptor-based deallocation reconstruction, fail-closed
 corruption quarantine, deterministic fault conservation, and pinned Miri
-teardown for that control. It still selects no kernel; B5 and the joined
-runtime and benchmark rows remain open.
+teardown for that control. Those historical results do not reopen selection;
+B5's production lifecycle and current-main evidence remain open.
 
 The policy result rejects an ADR 0009 representation fork because no safe
 physical fallback satisfies the production structural bounds. ADR 0046 now
 authorizes exactly one evidence-only direct-crate feature for an audited B4
 and B5 raw tournament. It is default off, has no facade forwarding, runtime
-consumer, production constructor, or public SDK promise, and is deleted if the
-tournament fails. B4 remains the control and B5 the nonselected leader. The
+consumer, production constructor, or public SDK promise. ADR 0049 supersedes
+that evidence authorization, selects B5, and requires B4, the feature, and
+tournament scaffolding to be deleted before 5b production authorization. B5's
 mandatory Miri, property, fault, allocator, density, relocation, projection,
-and workload matrix must close before a later ADR may select either candidate.
-ADR 0009 remains unchanged for production and swappable algorithms over any
-accepted canonical representation.
+and workload matrix must still close. ADR 0009 remains unchanged for
+swappable algorithms over the accepted canonical representation.
 
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
@@ -396,93 +416,92 @@ sealed Fragment root. Every compound or boxed owner is Fragment-backed, with
 external values retained through its manifest. Borrowing is scoped, converting
 from a borrowed value builds a Fragment, and cloning explicitly shares the
 immutable backing. Raw and old-owner conversions are deleted in favor of
-scoped copy, borrow, `install_owned`, and `attach_owned`. `DetachedTerm` is the
-move-only signal carrier with the corresponding portable immediate or unique
-sealed Fragment root forms. Only an explicit consuming share operation creates
-a shared Fragment root. Neither owner exposes an execution word or permits a
-borrowed process value to escape into async, dirty, cross-thread, or cross-VM
-work.
+scoped copy, borrow, and `install_owned`. A separately selected 5c schema may
+add `attach_owned`. `DetachedTerm` is the move-only signal carrier with the
+corresponding portable immediate or unique sealed Fragment root forms. Only an
+explicit consuming share operation creates a shared Fragment root. Neither
+owner exposes an execution word or permits a borrowed process value to escape
+into async, dirty, cross-thread, or cross-VM work.
 
-Slice 5b completes the minimum `fragment-v1` build, seal, unique transfer,
-heap-copy installation, and pre-publication failure terminals required by
-migrated lists and tuples. It atomically converts the resident mailbox schema,
-but runtime and public installation construct only its heap arm and cannot
-mint or use `AttachedFragment`. Slice 5c supplies the complete major or
-explicit full trace, typed quiescence, receiver-exit cleanup, retirement and
-reuse, and density evidence. Only then does it open public and inbox zero-copy
-attachment, atomically publishing slot attachment generation, owner kind,
-bounds, backing, manifest, and `RootGroup` before minting the handle. Nested
-projection follows that backing's local segment directory; it performs no
-global owner lookup. V1a completes only at the end of 5c. Exact literals,
-public `OwnedTerm` values, call Fragments, and
-reached message, thread, scheduler, and VM boundaries cannot fall back to
-graph-shaped `OffHeapTerm`. V1a also supplies the exhaustive `DetachedTerm`
-process message, signal, cross-scheduler, and fiber multi-call boundary; exact
-owned fiber eval and trap/native completion; and process-owned mailbox resume
-recipes. C2 reuses those carriers for remaining timer, distribution, ETS,
-persistent-term, native-inbox, socket, resource, configuration, and other
-durable detached subsystems, then selects sharing, integration, adoption, and
-placement policy.
+Slice 5b completes the canonical `fragment-v1` build, seal, unique and explicit
+shared ownership, transfer, heap-copy installation, cancellation,
+exactly-once manifest release, retirement, and pre-publication failure
+terminals required by every reachable durable holder. It atomically converts
+the resident mailbox schema, but runtime and public installation construct only
+its heap value and cannot mint or use `AttachedFragment`. If Slice 5c selects
+attachment, it extends the complete major or explicit full trace with typed
+quiescence, receiver-exit cleanup, attachment retirement and reuse, fresh
+current-main layout, and density evidence. Any selected attachment must extend
+the neutral `DescriptorSlotGeneration` qualification and publish complete
+occupancy before minting a handle. Nested projection would follow that
+backing's local segment directory; it performs no global owner lookup. Exact
+literals, public `OwnedTerm` values, call Fragments, and every message, thread,
+scheduler, VM, timer, distribution, ETF, ETS, persistent-term, native-inbox,
+socket, resource, configuration, and other durable boundary cannot fall back
+to graph-shaped `OffHeapTerm`. Slice 5b also supplies the exhaustive
+`DetachedTerm` process message, signal, cross-scheduler, and fiber multi-call
+boundary; exact owned fiber eval and trap/native completion; and process-owned
+mailbox resume recipes. C2 reuses only these already-correct carriers to select
+sharing, integration, adoption, chunking, and placement policy.
 
 Selection evidence accounts separately for descriptor registries and child
 storage; persistent HAMT nodes, root handles, Fragment backings, caches,
 bounded cursors, ordered materializations, and `Arc` operations; queued
-detached carriers and attachment tables; and resume-recipe state under large
-nested maps and deep signal or mailbox backlogs. The
+detached carriers and possible future attachment tables; and resume-recipe
+state under large nested maps and deep signal or mailbox backlogs. The
+historical
 [resident-mailbox layout packet](../perf/experiments/term-resident-mailbox-layout.md)
-selects the direct heap-or-attached closed value at 16 bytes and the complete
-common entry at no more than 32 bytes, with 8-byte alignment and zero pointer
-indirections or placement allocations for both arms. Its exact nonowning
-attached locator is an external `ExecutionWord` plus a nonzero slot attachment
-generation; the resident scope supplies the owner. These are pinned-toolchain
-implementation measurements, not a portable ABI promise, and no production
-mailbox or attachment authority changes in that evidence packet.
+measured an old direct two-arm candidate at 16 bytes and its old complete
+common entry at 32 bytes on a pinned toolchain. It is 5c candidate evidence
+only. It selects no current schema, size bound, locator, generation, or
+indirection budget. Slice 5c must rerun the packet against current main before
+making any such decision.
 
 This crate owns the backend-neutral `RegionSetOwner` storage and projection
-core. Each occupied attachment is one closed `RegionAttachment` payload that
-atomically owns its Fragment, literal, or deferred storage authority together
-with `ExternalManifest<ExternalLease>` and one complete `RootGroup`. The core
-validates range, alignment, exact object start, and boxed or cons kind in
-owner-local O(1) work. It does not select heap growth, collection, scheduling,
-or mailbox policy. Object-start metadata, block directories, bitmap layout, and
-other physical indexing remain private and reversible behind density evidence.
-`dreamvm-gc` composes this core inside `ProcessHeap` and owns its exclusive
-mutation and collection policy.
+core. In 5b each occupied cold descriptor slot contains one complete qualified
+payload under `DescriptorSlotGeneration`. The core validates owner generation,
+scope epoch, slot generation, payload kind, range, alignment, exact object
+start, and boxed or cons kind in owner-local O(1) work. A reference carries no
+receipt or ownership. The core does not select heap growth, collection,
+scheduling, or mailbox policy. Object-start metadata, block directories,
+bitmap layout, and other physical indexing remain private and reversible
+behind density evidence. `dreamvm-gc` composes this core inside `ProcessHeap`
+and owns its exclusive mutation and collection policy. `RegionAttachment`,
+attachment occupancy, publication guards, attachment-specific ownership, and
+attached receipts remain unselected 5c concerns.
 
 The owner replaces the safe young and old vectors and old `HeapRegions` in C1
 slice 5b. It is never an additive sidecar, `ProcessRareState` field, scheduler
-table, or PID table. Fixed direct process-space authority is hot; attachment
-and descriptor storage is lazy and cold. Before C3, B4 and B5 remain only
-measured out-of-line organizations. A later inline owner after C3 remains a
-private placement question. Owner generation, scope epoch, and per-slot
-attachment generation are distinct nonzero, nonwrapping clocks.
+table, or PID table. Fixed direct process-space authority is hot; descriptor
+storage is lazy and cold. Coallocated B5 is the sole production organization;
+B4 and its selector are deleted before 5b. A later inline owner after C3
+remains a private placement question. Owner generation, scope epoch, and
+per-slot `DescriptorSlotGeneration` are the three distinct nonzero,
+nonwrapping 5b clocks.
 
 Direct process projection touches only fixed owner-local process-space state.
 It performs zero attachment-page or VM-domain work and no lookup, lock,
 reference count, allocation, atomic operation, counter update, or observation.
-External attachment publication is cold and spans admission with
-`TermPublicationGuard`. The guard owns rollback and publishes the selected or
-advanced per-slot attachment generation, owner kind, bounds, backing, manifest,
-and roots as one closed slot before an attached handle exists. The guard stays
-live through publication and cursor commit. Its release is nonpanicking:
-ordinary state records exact conservation, while impossible telemetry or
-control-lock poison becomes sticky inconclusive and cannot support an exact
-accounting claim.
+In 5b exclusive owner or collection authority installs a complete descriptor
+payload while unreachable, assigns or advances its
+`DescriptorSlotGeneration`, and only then makes qualified references
+constructible. Slice 5c may select a cold publication guard and its
+nonpanicking rollback and accounting law only with the attachment schema.
 
 The VM runtime-owner group claims one `TermDomainState` exactly once and the
 scheduler-owned `Environment` holds that domain only to coordinate
-nonwrapping generations, publication-guard accounting, and terminal state. It
-never owns, discovers, or projects process RegionSets. Teardown seals new
-publication admission without blocking. Because every publication guard
-borrows a scheduler lease, each scheduler drops its guards, `ProcessHeap`
-values, `RegionSetOwner` values, and local term stores before it can release
-that lease. The final lease terminalizes the term domain exactly once; the
-identity owner terminalizes only afterward.
+nonwrapping owner and scope generations and terminal state. It never owns,
+discovers, or projects process RegionSets. Teardown seals new owner, scope, and
+descriptor-slot admission without blocking. Each scheduler drops its
+`ProcessHeap` values, `RegionSetOwner` values, and local term stores before it
+can release that lease. A later selected 5c publication guard must borrow and
+drain under the same lease. The final lease terminalizes the term domain
+exactly once; the identity owner terminalizes only afterward.
 
 The RegionSet storage owner is `Send + !Sync`; its blocks and inert words may
 move by value, but running access cannot. `TermScope`, `TermRef`, resident
-builders, publication guards, and the exact RegionSet execution or collection
-authority remain
+builders, a future 5c publication guard, and the exact RegionSet execution or
+collection authority remain
 `!Send + !Sync`. C3 may transfer a resident only after a consuming quiescence
 transition publishes every root and continuation, ends all such access, and
 removes or pins thread-affine attachments. The resulting safe-by-type `Send`
@@ -494,13 +513,14 @@ tuple and cons backing plus root identity; VM term-domain and publication
 ownership; focused internal append-only attachment, projection, and read scan;
 then
 production scan and reuse convergence. The final slice is reviewed as 5a typed
-full-scan adapter; 5b atomic holder, heap-owner, and resident-mailbox schema
-replacement with heap-copy-only runtime and public installation; and 5c
-complete major or explicit full trace, typed quiescence, receiver-exit cleanup,
-retirement and reuse, and density evidence. Public and inbox zero-copy
-attachment opens only at 5c, and V1a completes only at its end. Empty,
-single-root, and tiny backing measurements must pass before that mailbox
-integration.
+full-scan adapter; 5b atomic complete-holder, B5 heap-owner, and heap-only
+resident-mailbox replacement, including the complete major or explicit full
+trace for descriptor retirement and reuse. If 5c selects attachment, it extends
+that trace with typed quiescence, receiver-exit cleanup, attachment retirement
+and reuse, current-main layout, and density evidence before opening public and
+inbox zero-copy attachment. Holder correctness is already complete in 5b.
+Empty, single-root, and tiny backing measurements must pass before any such
+mailbox integration.
 
 Slices 1 through 4 and both Slice 5a proof packets are implemented under
 `term-heap-kernel-migration`. One
@@ -509,22 +529,25 @@ private `TermDomainOwner` starts with the first non-cloneable
 group. Primary assembly moves that owner into shared `Environment` and retains
 the first lease; every successfully constructed sibling acquires one fresh
 lease. Cloned and independently acquired runtime owners share the claim, so a
-second term domain cannot open for the same `VmIdentityDomain`. Its cold
-coordination state records exact lease accounting and exact guard accounting
-while its sticky precision remains conclusive, distinct
-nonwrapping `RegionOwnerGeneration` and `TermScopeEpoch` clocks, and open,
-closing, or terminal publication phase. The environment-backed VM-wide
-shutdown authority idempotently and nonblockingly seals new lease, target,
-epoch, and guard admission. Worker-local drain does not seal the domain. The
-final lease closes and terminalizes the domain exactly once. The private owner
-core retains that target marker, two direct spaces, and an empty cold directory
-with zero requested backing as one `Send + !Sync` lifetime. Its guarded
-append-only transaction now owns the first focused internal attachment and
-`AttachedUnique` mint. Both 5a packets are now present in the migration
-vertical. The representation-neutral category seal performs one exact mutable
-enumeration, retains typed zero proofs, and gives the current `Term`-only
-collector adapter the same completed allocation. The owner-bound packet adds a
-non-authoritative root-scan identity carrying only a weak term-domain stamp,
+second term domain cannot open for the same `VmIdentityDomain`. Its
+implemented cold proof-only coordination state records exact lease and guard
+accounting, distinct nonwrapping `RegionOwnerGeneration` and `TermScopeEpoch`
+clocks, and open, closing, or terminal publication phase. Its guard accounting
+and admission are historical 5c candidate evidence. Production 5b retains
+lease, owner, scope, and terminal coordination without a publication guard.
+The environment-backed VM-wide shutdown authority idempotently and
+nonblockingly seals new lease, owner, scope, and descriptor-slot admission.
+Worker-local drain does not seal the domain. The final lease closes and
+terminalizes the domain exactly once. The private owner core retains that
+target marker, two direct spaces, and an empty cold directory with zero
+requested backing as one `Send + !Sync` lifetime. Its guarded
+append-only transaction and `AttachedUnique` mint are proof-only historical
+evidence for 5c, not 5b authority. Both 5a packets are now present in the
+migration vertical. The representation-neutral category seal performs one
+exact mutable enumeration, retains typed zero proofs, and gives the current
+`Term`-only collector adapter the same completed allocation. The owner-bound
+packet adds a non-authoritative root-scan identity carrying only a weak
+term-domain stamp,
 `RegionOwnerGeneration`, and lexical `TermScopeEpoch`. It retains no VM
 identity, term domain, RegionSet backing, or projection authority. Capturing
 that identity does not advance the epoch. An exclusive `RegionRootAdmission`
@@ -538,15 +561,18 @@ escape the callback or cross a thread. Production holders and
 `LegacyRootsetAdapter` remain `Term`; `ProcessHeap` embedding and holder
 conversion remain the atomic 5b boundary.
 
-`TermPublicationGuard` borrows both a scheduler lease and a private exclusive
-publication-target witness and remains `!Send + !Sync`. Admission validates
-the exact marker-owned domain, owner generation, and scope epoch against a
-target-owned claim. Only a lease can mint the private marker; only exclusive
-mutable access to that marker can advance its scope epoch or derive the live
-witness. Guard telemetry loss, including control-lock poison, does not change
-those authority checks or unwind a completed publication. The marker is now a
-private field of the term-only owner core. Its weak domain stamp and the shared
-cold lock are coordination metadata, not process lookup or process storage.
+The proof-only `TermPublicationGuard` borrows both a scheduler lease and a
+private exclusive publication-target witness and remains `!Send + !Sync`.
+Admission validates the exact marker-owned domain, owner generation, and scope
+epoch against a target-owned claim. Only a lease can mint the private marker;
+only exclusive mutable access to that marker can advance its scope epoch or
+derive the live witness. Guard telemetry loss, including control-lock poison,
+does not change those authority checks or unwind a completed publication. This
+is 5c candidate evidence. It does not replace 5b's
+`DescriptorSlotGeneration`, authorize attachment occupancy, or add a receipt.
+The marker is now a private field of the term-only owner core. Its weak domain
+stamp and the shared cold lock are coordination metadata, not process lookup
+or process storage.
 Under `term-heap-kernel-migration`, the primary runtime owner now claims this
 owner before publishing `Environment`, and the atomically returned first lease
 enters the primary scheduler. Every successful
@@ -728,7 +754,8 @@ Its private field ensures construction goes through the detach operation.
 tools for the same boundary; the atomic-allocation scope is crate-private so
 callers cannot wrap an atomic outer box around process-local children and
 mistake the result for a detached graph. The selected migration removes these
-seams from V1a boundaries and deletes the remaining uses with C2.
+seams from every reachable boundary and deletes all remaining runtime uses in
+Slice 5b. C2 cannot recreate them.
 
 `Arena::for_region(&mut Region)` is an unsafe scheduler/collector capability.
 The caller keeps every escaped term in the owning process's GC root set until
@@ -817,16 +844,15 @@ and `dreamvm-process` owns mailbox and Fragment share-state policy; neither
 owns a second attachment representation.
 
 `ExternalAttachmentTable<L>` is a safe proof nucleus with one global epoch.
-That proof layout is not the selected production RegionSet clock model.
-Production uses distinct nonwrapping owner generation, scope epoch, and
-per-slot attachment generation. Replacement, integration partition, segment
-partition, and vacant-slot reuse remain unavailable until a major or explicit
-full trace and typed quiescence. The table is only the attachment-authority
-nucleus. A higher `RegionSetOwner`
-core pairs each slot atomically with validated storage and proves that its root
-and interior-edge scan is complete. The production table is a closed
-`RegionAttachment::{Fragment, Literal, Deferred}` shape rather than parallel
-storage and manifest vectors.
+That proof layout is historical 5c candidate evidence, not the selected 5b
+clock model. Production 5b uses distinct nonwrapping owner generation, scope
+epoch, and `DescriptorSlotGeneration`. A higher `RegionSetOwner` core pairs
+each descriptor slot with one complete qualified payload and proves that its
+root and interior-edge scan is complete. It uses no
+`RegionAttachment::{Fragment, Literal, Deferred}` shape, attachment receipt,
+or publication guard in 5b. Slice 5c may extend the neutral slot law only after
+fresh selection and its full trace, quiescence, cleanup, retirement, reuse, and
+density proof.
 
 ADR 0041 freezes `external-manifest-v1` around this consuming law. The
 production join additionally records one entry per descriptor edge, including
@@ -915,12 +941,14 @@ contains its audited tagged-pointer kernel.
   Fragment-local, special, header, forwarding, and allocator-control classes.
   Direct words preserve the complete address and require an owner-minted
   projection scope; external process words carry a 28-bit one-based owner slot
-  and 33-bit word offset and require a live owner ticket. Fragment-local words
-  carry checked `SegmentId` and `WordOffset` coordinates, admit canonical
-  headers, and reject every process or mutable-heap state. Raw constructors and
-  decoders remain private, and no production holder accepts any word type. All
-  three words prove the selected inert `Send + Sync` contract. The proof facade
-  and every projection or mutation authority remain `!Send + !Sync`. The
+  and 33-bit word offset. Production projection also requires the exact owner
+  generation, scope epoch, and `DescriptorSlotGeneration`; the current proof
+  ticket does not supply that production authority. Fragment-local words carry
+  checked `SegmentId` and `WordOffset` coordinates, admit canonical headers,
+  and reject every process or mutable-heap state. Raw constructors and decoders
+  remain private, and no production holder accepts any word type. All three
+  words prove the selected inert `Send + Sync` contract. The proof facade and
+  every projection or mutation authority remain `!Send + !Sync`. The
   [word proof packet](../perf/experiments/term-heap-word-proof.md) records the
   strict-provenance and complete-quiescence obligations that still block
   production integration. The proof-only consuming structural candidate is
@@ -940,10 +968,10 @@ contains its audited tagged-pointer kernel.
   tuple-and-cons scan remain private and thread-bound. `ProcessHeap` receives
   the owner only through the atomic 5b replacement, never through an optional
   or parallel sidecar.
-- `unsafe-region-set-storage-tournament` is the direct, default-off ADR 0046
-  evidence feature. It implies `term-heap-kernel-migration`, is not forwarded
-  by another crate, and rejects both `unsafe-arena` and
-  `legacy-owning-term-abi`. Its current B4 owner core and unified backing are
+- `unsafe-region-set-storage-tournament` is the historical direct, default-off
+  ADR 0046 evidence feature. It implies `term-heap-kernel-migration`, is not
+  forwarded by another crate, and rejects both `unsafe-arena` and
+  `legacy-owning-term-abi`. Its B4 owner core and unified backing remain
   private, doc-hidden, and unreachable from production constructors, process
   storage, collectors, mailboxes, facades, and the public SDK. All raw
   allocation, provenance, projection, growth, and deallocation operations live
@@ -951,10 +979,14 @@ contains its audited tagged-pointer kernel.
   callback lends the private one-word owner and returns copied values and
   reports without exposing an address, raw layout, backing reference, or owned
   handle. Detected descriptor corruption clears the core and quarantines the
-  still-live backing without claiming deallocation. B5, attachment
-  publication, roots, collection, density,
-  allocator usable-size observation, representative workloads, and selection
-  remain open.
+  still-live backing without claiming deallocation. ADR 0049 already selects
+  B5 as the sole 64-bit production representation. Its production module,
+  durable-owner lifecycle, qualified projection, roots and interior rewrite,
+  collection, current-main density, allocator usable-size observation, and
+  representative workloads remain implementation and admission gaps. B4, the
+  feature, and tournament scaffolding are deletion inputs before 5b.
+  Attachment publication is independent optional 5c work and is not part of
+  the selected B5 production proof.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
@@ -1181,8 +1213,9 @@ facade.
   `OwnedTerm`), whose constructors detach the value from process-owned regions
   before transfer. Under the selected migration, signal transport uses
   `DetachedTerm`, public ownership uses sealed Fragment-backed `OwnedTerm`, and
-  C2-owned subsystems use exact Fragment owners. Raw execution words stay
-  private and on their owning scheduler thread.
+  every durable subsystem uses canonical Fragment or an exact named owner by
+  the Slice 5b cut. Raw execution words stay private and on their owning
+  scheduler thread. C2 changes policy only.
 
 ## Verification
 

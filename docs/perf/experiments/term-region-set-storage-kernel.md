@@ -1,14 +1,29 @@
 # Compact RegionSet storage-kernel tournament
 
-Status: joined authority and backing tournament complete, ADR 0046 accepted,
-the first A1+B4 raw evidence packet implemented as the falsification control,
-A1+B5 still unimplemented as the leading hypothesis, no production
-representation selected
+Status: historical tournament and B4 evidence retained; B5 selected by ADR
+0049; no process storage change
+
+ADR 0049 supersedes this packet's selection posture. B5 is now the sole
+selected 64-bit production representation, while the measurements and safe
+oracle below remain historical decision evidence. The production train does
+not extend this tournament in place: it implements B5 in
+`execution_word/region_set/storage.rs`, closes the durable-owner matrix, and
+deletes B4, the feature, selectors, report and session types, hot ledger,
+quarantine, attachment-initialization evidence, and fault scaffolding before
+the direct heap-only 5b switch.
+
+Production 5b adds a third neutral nonwrapping
+`DescriptorSlotGeneration` beside owner generation and scope epoch. It
+qualifies one complete cold descriptor payload and every reference to it,
+without `RegionAttachment`, attachment publication, or a receipt. Any
+attachment-initialization or receipt language below is historical 5c candidate
+evidence only.
 
 ## Outcome
 
-No production `RegionSetOwner` storage kernel is selected. The tournament does
-close the safe-design search and narrows the next review to two mechanically
+At the time of this tournament, no production `RegionSetOwner` storage kernel
+was selected. ADR 0049 subsequently selects B5. The historical tournament
+closed the safe-design search and narrowed review to two mechanically
 different allocation organizations under one authority mechanism:
 
 - A1 keeps the existing 24-byte `PublicationTargetMarker`, including its exact
@@ -20,17 +35,18 @@ different allocation organizations under one authority mechanism:
   allocation plus one unified backing allocation.
 - B5 begins one allocation with the same 32-byte marker and layout header,
   then co-locates a checked descriptor, young words and start metadata, old
-  words and start metadata, and cold slots. It is the retained leading
-  hypothesis. An inhabited owner still has one allocation.
+  words and start metadata, and cold slots. It was the retained leading
+  hypothesis and ADR 0049 subsequently selected it. An inhabited owner still
+  has one allocation.
 
-Both backing candidates require allocation-layout and provenance operations
+Both backing candidates required allocation-layout and provenance operations
 that safe Rust cannot supply. The default migration packet still contains
 only safe checked layout planning, paired exact-start observations, and
 semantic transaction tests. The separate, direct
 `unsafe-region-set-storage-tournament` feature now implements the first B4
 evidence lifetime in one audited raw module. It creates no production
 constructor and changes no process, heap, collector, mailbox, or publication
-path. B5 is not implemented in this packet.
+path. At packet close, B5 was not implemented.
 
 Machine-readable candidate reports use four evidence states. `Proved` means
 concrete code in this packet or an existing authority path mechanically
@@ -39,9 +55,10 @@ but no candidate implementation does. `Unproven` marks a mandatory admission
 obligation. `Disproved` records a known structural failure. Retention and
 evidence are independent: a retained leader may still have unproven fields.
 
-`RetainedLeader` is deliberately not `Selected`. B5 cannot become production
-storage until its pointer provenance, checked construction and deallocation,
-stopped relocation, receipt and address independence, typed allocation
+Within the historical candidate report, `RetainedLeader` is deliberately not
+`Selected`. ADR 0049 later supplies the policy selection. B5 still cannot
+become production storage until its pointer provenance, checked construction
+and deallocation, stopped relocation, address independence, typed allocation
 failure, exact-start and shape validation, independent region growth, Miri,
 property, fault, and representative benchmark evidence all pass.
 
@@ -96,13 +113,13 @@ proof callback or grant a production mint.
 
 ## Backing tournament
 
-| ID | Organization | Full-marker core | Typed fallible growth | Stable direct address | Arbitrary contiguous object | Result |
+| ID | Organization | Full-marker core | Typed fallible growth | Stable direct address | Arbitrary contiguous object | Historical packet result |
 | --- | --- | ---: | --- | --- | --- | --- |
 | B1 | Standard `Vec`, boxed slice, or `SmallVec` owners | at least 96 bytes for three `Vec` owners | yes for `Vec` reserve | no across implicit growth | yes | reject layout, depth, and relocation |
 | B2 | Third-party thin vectors | 48 bytes for three handles | no | no across implicit reallocation | yes | reject fallibility, stability, local audit, and core size |
 | B3 | Three local one-word owners | 48 bytes | unproven | unproven | projected | reject joined 40-byte core bound |
 | B4 | Full marker plus separate unified backing | 32 bytes | proved by the first raw evidence packet | proved between stopped relocations | projected beyond the exercised semantic envelope | retained control |
-| B5 | Full marker coallocated with all sections | 32-byte empty header | unproven | unproven | projected by checked layout only | retained leader, not selected |
+| B5 | Full marker coallocated with all sections | 32-byte empty header | unproven | unproven | projected by checked layout only | retained leader, not selected in this packet |
 | B6 | Fixed or chained segmented backing | shape dependent | yes | only within blocks | no arbitrary contiguous object or bounded chain lookup | reject |
 | B7 | Huge virtual reservation | shape dependent | OS dependent | yes | yes | reject density, portability, and independent policy |
 
@@ -170,9 +187,9 @@ Alignment brings B4's separate backing allocation to 208 bytes. Its 32-byte
 owner core makes 240 out-of-line bytes across two live allocations. B5 places
 the 32-byte header before the same sections, and alignment brings its one
 allocation to 240 bytes. Including the process handle, both request 248 bytes
-for this geometry. Their requested-byte equality is important: B5's current
-advantage is one allocation and one fewer projection dereference, not a
-fabricated byte saving.
+for this geometry. Their requested-byte equality is important: B5's measured
+candidate advantage is one allocation and one fewer projection dereference,
+not a fabricated byte saving.
 
 The paths remain mechanically distinct:
 
@@ -186,9 +203,10 @@ The paths remain mechanically distinct:
 | Direct `Arc` operations | 0 | 0 | 0 |
 
 The B4 second allocation is final backing, not a descriptor-only placement
-allocation, so it remains a valid control under the placement law. B5 must not
-win merely by redefining that accounting category. It must win on actual
-allocation, projection, density, growth, and workload evidence.
+allocation, so it remained a valid historical control under the placement law.
+B5 was not allowed to win merely by redefining that accounting category. Its
+production proof still must cover actual allocation, projection, density,
+growth, and workload evidence.
 
 ## Safe semantic evidence
 
@@ -212,8 +230,10 @@ The observation kernel proves properties that do not require raw pointers:
   unchanged.
 
 This safe oracle is not pointer-provenance evidence by itself. The B4 packet
-below exercises the same geometry and value laws through its raw allocation;
-B5 and the remaining joined behaviors still need equivalent evidence.
+below exercised the same geometry and value laws through its raw allocation.
+At tournament close B5 and the remaining behaviors had not received equivalent
+evidence. ADR 0049 later selected B5 and carries those gaps into its production
+admission work rather than extending the B4 tournament.
 
 ## First B4 raw evidence packet
 
@@ -290,11 +310,11 @@ from that toolchain. Strict-provenance runs name the lifecycle, exhaustive
 build fault, exhaustive growth fault, swap restoration, empty-first growth,
 corrupt-descriptor quarantine, and observer-unwind groups explicitly.
 
-This is deliberately incomplete B4 evidence. It does not implement B5,
+This is deliberately incomplete B4 evidence. It did not implement B5,
 attachment publication or slot reuse, roots or interior rewrites, collection,
 cross-owner projection, density observations, allocator usable-size
 observation, representative workloads, or a candidate-selection benchmark.
-It therefore cannot close the joined matrix or justify selection.
+It therefore did not close the joined matrix or itself justify selection.
 
 ## Preliminary exact-start cost
 
@@ -322,31 +342,32 @@ The two policy paths are not equivalent:
 | Policy | Consequence | Ruling for production RegionSet storage |
 | --- | --- | --- |
 | ADR 0009 algorithm feature split | Requires a default safe implementation with the same behavior and realistic evidence for the unsafe alternative | Rejected as the representation policy. The available safe physical fallbacks violate mandatory owner bytes, allocation count, depth, or address stability. A feature split would therefore compare different process layouts and invalidate one common production density and projection evidence set. |
-| ADR 0013 and ADR 0041 as amended by ADR 0046 | Classifies eventual RegionSet backing as a canonical foundation representation separate from the word, while withholding production authority | Authorizes one default-off, production-unreachable B4 and B5 evidence kernel only. A later ADR must select one exact implementation before production authority exists. |
+| ADR 0013 and ADR 0041 as amended by ADR 0046 | Classified eventual RegionSet backing as a canonical foundation representation separate from the word while withholding production authority | Authorized one default-off, production-unreachable B4 and B5 evidence kernel. ADR 0049 subsequently selected B5 as the sole 64-bit production representation and requires deletion of B4 and the tournament surface before 5b. |
 
 ADR 0009 still governs a later swappable collector, growth heuristic, or other
 unsafe algorithm operating on the same canonical storage representation. It
 does not justify shipping a structurally noncompliant safe RegionSet beside a
 different unsafe production RegionSet. ADR 0046 explicitly extends the
 foundation-representation policy class to separate RegionSet ownership in two
-stages. Only its evidence stage is active: one default-off direct-crate feature
-may compile the real B4 and B5 candidates under one audited module and shared
-harness. It has no facade forwarding, runtime consumer, production
-constructor, or public production API and is ineligible for release or default
-enablement. The later selection stage remains blocked.
+stages. Its historical evidence stage remains default off and
+production-unreachable: the direct-crate feature compiles B4 under the audited
+module and shared harness but has no facade forwarding, runtime consumer,
+production constructor, or public production API. ADR 0049 completes the
+selection stage with B5 and turns B4, the feature, and the temporary harness
+into deletion inputs rather than current candidates.
 
 ## Mandatory admission matrix
 
 These are admission gates, not optional polish:
 
-| Gate | Required evidence before selection |
+| Gate | Required evidence before B5 production |
 | --- | --- |
 | Provenance and lifecycle | One narrow audited allocation module; checked layout, initialization bitmap or equivalent, projection, growth, drop, and exact deallocation reconstruction; old allocation remains live through stopped rewrite; no pointer or reference survives retirement |
 | Miri | Empty, first allocation, every section alignment, maximum representable layout rejection, partial initialization, growth, successful swap, each failed preparation stage, drop, stale address, and cross-owner projection |
 | Property differential | Safe semantic oracle versus candidate for exact-start and shape, arbitrary object extents, young and old relocation, cold growth and slot reuse, stale generations, cross-domain rejection, and receipt independence from backing address |
 | Fault injection | Every fallible allocation and initialization point before publication, root and interior rewrite, pre-swap, post-swap infallible completion, teardown, and allocation-clock exhaustion, all with exact conservation |
 | Counters | Requested and allocator-observed bytes, live and peak allocations, padding, usable size, projection dereferences, index operations, root rewrites, copies, and `Arc` operations at empty, one-object, growth-boundary, 10,000-process, and 100,000-process densities |
-| Benchmarks | Dense versus packed point projection and scan; B4 versus B5 allocate, project, young grow, old grow, cold grow, collect, and drop; safe semantic reference; realistic process and message workloads; pinned OTP density and runtime reference |
+| Benchmarks | Dense versus packed point projection and scan; B5 allocate, project, young grow, old grow, cold grow, collect, and drop against the safe semantic reference and current production control; realistic process and message workloads; pinned OTP density and runtime reference |
 | Feature matrix | Migration safe oracle, the one canonical kernel under every collector algorithm, old arena and legacy ABI rejection, default build isolation, and full workspace integration before cutover |
 
 Allocator-observed usable size is mandatory because the checked planner reports
@@ -355,31 +376,34 @@ kernel, not a parallel mock. The benchmark gate must include complete
 operations and representative workloads, not only the exact-start
 microbenchmark above.
 
-The first B4 packet closes only the lifecycle subset it implements. Rows that
-require B5, published attachments, roots, collection, density, usable-size
-observation, or representative workloads remain open. In particular, the
-requested-byte `stats_alloc` cross-check is not allocator-usable-size evidence.
+The historical B4 packet closes only the lifecycle subset it implemented as
+decision evidence. The selected B5 production proof still must close its raw
+lifecycle, roots and interior rewrite, collection, current-main density,
+usable-size observation, and representative workloads. Published attachment
+is not part of that matrix. It is independent optional 5c work that would need
+fresh evidence after heap-only 5b. In particular, the requested-byte
+`stats_alloc` cross-check is not allocator-usable-size evidence.
 
 ## Next implementation boundary
 
-ADR 0046 authorizes an evidence-only raw tournament, not a Slice 5b conversion.
-The default-off direct
-`dreamvm-term/unsafe-region-set-storage-tournament` feature now implements the
-first B4 lifecycle packet as the falsification control. The next implementation
-boundary is B5 in the same audited module, followed by the shared attachment,
-root, collection, density, usable-size, and benchmark evidence that neither
-candidate yet has. The feature cannot enter a production composition or create
-a production owner. B5 can be selected only by a later ADR after the complete
-matrix closes. That later decision also owns whether neutral structural
-necessity can satisfy or amend ADR 0009's production measurement bar. A failed
-B5 leaves B4 available for comparison; a failed B4 does not make B5 correct by
-default.
+ADR 0046 authorized the historical evidence-only raw tournament, not a Slice
+5b conversion. Its default-off
+`dreamvm-term/unsafe-region-set-storage-tournament` feature implements the B4
+lifecycle packet as the falsification control. ADR 0049 does not extend that
+tournament: it selects B5 and places its production implementation in
+`execution_word/region_set/storage.rs`.
 
-If neither candidate clears the evidence, the raw feature and module are
-deleted, production stays unchanged, and the 40-byte placement bound reopens
-only with a measured full-process compensation. No temporary sidecar,
-secondary owner, safe representation fork, or production constructor is
-permitted while the decision is open.
+The next implementation boundary is therefore the selected B5 durable owner,
+including checked partial initialization and teardown, provenance-derived
+projection, three-clock qualification, stopped relocation, root and interior
+rewrite, collection, current-main density, usable-size observation, and
+representative workload evidence. Attachment publication or reuse is excluded
+from this heap-only 5b proof. A later 5c proposal would need a separate current
+schema, clocks, quiescence, retirement, reuse, layout, and density decision.
+B4, the feature, selectors, report and session types, hot ledger, quarantine,
+attachment-initialization evidence, and fault scaffolding are deleted before
+B5 production. No temporary sidecar, secondary owner, safe representation
+fork, or production selector is permitted.
 
 ## Reproduction
 
@@ -446,5 +470,5 @@ test proves the fail-closed terminal whose contract intentionally leaves the
 untrusted allocation live and records it as quarantined. Every ordinary
 lifecycle group retains leak checking.
 
-These commands produce no B4 versus B5 selection result and no representative
-benchmark result.
+These commands produced no B4 versus B5 selection result and no representative
+benchmark result. ADR 0049, not this historical command packet, selects B5.

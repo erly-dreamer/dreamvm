@@ -1,6 +1,6 @@
 # 0043: Join PID admission, resident, and transfer authority
 
-Status: Accepted (resident execution model clarified by ADR 0045)
+Status: Accepted (clarified by ADR 0045; cutover governed by ADR 0048)
 Date: 2026-08-08
 
 Amends: ADR 0014 (multi-scheduler ownership and migration) and ADR 0022
@@ -11,6 +11,11 @@ Clarified by: ADR 0045 (Rust and BEAM execution share one process).
 Relates to: ADR 0033 (thread-affine fibers), ADR 0040 (identity provenance),
 ADR 0041 (execution words and storage ownership), and the
 [runtime authority protocols](../design/runtime-authority-protocols.md).
+
+Production replacement follows ADR 0048. Inactive precursors may land first,
+but the resident switch leaves one PID lifecycle, arrival authority, resident,
+queue membership, and run lease. Comparison and rollback use separate
+revisions rather than a shadow resident or runtime selector.
 
 ## Context
 

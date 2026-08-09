@@ -596,9 +596,12 @@ share the overlay.
 `CompilerExecutionIr::bind` validates and borrows one VM-local `DreamModule`
 before resolving storage-owning instructions. Its lifetimes keep both inputs
 live, but it is not the runtime `CodeBinding` described by the architecture
-protocols. The later binding still must own the exact code generation,
-literals, imports, helpers, dispatch cells, invalidation epochs, executable
-text lease, and quiescence obligations.
+protocols. The code server owns generation lifecycle and the exact module and
+literal owner. The VM-local `NativeCodeService` owns the artifact store and
+exact `CodeBinding` entry, whose binding leases that literal owner and
+compatible text and owns imports, helpers, dispatch cells, invalidation epochs,
+and statepoint schema. Every activation or continuation owns its outstanding
+`CodeBindingLease` through quiescence.
 
 The overlay's VM-neutral source key may identify reusable semantic analysis or
 pointer-free `TextArtifact` input. It must never be used by itself as an

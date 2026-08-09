@@ -1,7 +1,17 @@
 # 0038: AOT native ABI and static artifact contract
 
-Status: Accepted
+Status: Accepted (amended by ADRs 0042, 0044, and 0050)
 Date: 2026-07-18
+
+Amended 2026-08-09 by ADR 0050: `LegacyOwningAbi12` is executable only in the
+current pre-5b era. Slice 5b removes its owning-term admission and makes all
+generated routes interpreter-only; the legacy persistent tag may then exist
+only to reject stale artifacts. A replacement product is selected only after
+C1, the completed C3 resident cutover with production `RunLease`, and the
+initial C5 statepoint packet. It enters through the VM-local artifact and
+binding service, is initially default-off, and needs fresh ADR 0009 evidence
+and a separate explicit decision before becoming default-on. Later AOT uses
+that same exact product and service rather than reviving a linked raw entry.
 
 Amended 2026-08-08: the shared live-JIT/object-AOT compiler contract now
 includes one versioned, owned, bounded, rejection-only backend-dataflow audit
@@ -10,7 +20,8 @@ no native entry ABI, persistent artifact, or runtime admission.
 
 Amended 2026-08-08 by ADR 0042: executable compatibility now requires exact
 closed `NativeExecutionProduct` equality before concrete `AbiHeader` prefix
-validation. `LegacyOwningAbi12` is the only executable product. Persistent
+validation. In the current pre-5b era, `LegacyOwningAbi12` is the only
+executable product. Persistent
 execution requires artifact-key-v2 with manifest-v1; key-v1 cannot express the
 selected product and is inactive for executable selection. This amendment
 changes no current code or product activation.
@@ -20,8 +31,10 @@ sealed text and material mappings by value after safe loading of one closed
 `ObjectModule` product. A linked process-image entry, raw pointer, `JITModule`,
 or backend arena cannot be relabeled as that owner. Static
 key-v2/manifest-v1 classification remains valid evidence, but retained-static
-execution stays in the legacy bridge until it gains a conforming backing.
-This amendment changes no current code or product activation.
+execution stays in the current legacy bridge only until 5b. It becomes
+nonexecutable evidence after 5b and may execute later only by gaining a
+conforming backing for the newly selected product and entering ADR 0050's
+service. This amendment changes no current code or product activation.
 
 Relates to: ADR 0005 (scope before dependents), ADR 0008 (BEAM
 compatibility), ADR 0009 and 0024 (the native-execution unsafe boundary), ADR
@@ -244,9 +257,11 @@ the later one-shot binding-open protocol selected by ADR 0042.
 
 Parked `NativeRecursionContinuation` values contain no process-heap term words.
 They retain scalar logical state, a `Vec<usize>` continuation stack, and exact
-module and site `Arc`s, but not a native entry or `CodeCtx`. `UnwoundFrame` is a
-separate term-bearing reconstruction carrier whose `Vec<Term>` must remain
-rooted until it moves back into interpreter storage. After invalidation a
+module and site `Arc`s, but not a native entry or `CodeCtx`. The current
+`UnwoundFrame` is a separate term-bearing reconstruction carrier whose
+`Vec<Term>` remains rooted until it moves back into interpreter storage. Slice
+5b replaces that owning carrier with exact execution-word roots or a canonical
+Fragment; no post-5b product may retain it. After invalidation a
 parked continuation can bind the exact artifact again or materialize
 interpreter state. Any future design that stores a native pointer in parked
 state must also retain its binding arena and extend purge scanning before it
@@ -261,9 +276,12 @@ code-server, object-emission, async-runtime, or dynamic-loader dependency.
 The crate contains no unsafe block and never invokes native code. The unsafe
 entry type accurately states the caller's obligation. Execution, raw
 frame/context access, and helper calls remain within
-`dreamvm-jit-cranelift/unsafe-jit`, whose safe opt-out and evidence obligations
-remain governed by ADR 0009 and 0024. Object construction itself is safe and
-does not justify another unsafe feature.
+`dreamvm-jit-cranelift/unsafe-jit` in the current pre-5b product, whose safe
+opt-out and evidence obligations remain governed by ADRs 0009 and 0024. Slice
+5b ends that product's default-on execution. A replacement invocation kernel
+uses a specifically named default-off unsafe boundary with fresh ADR 0009
+evidence; object construction itself is safe and does not justify another
+unsafe feature.
 
 The inactive mapping construction selected by ADR 0044 remains in
 `dreamvm-jit-cranelift`, but uses safe `ObjectModule`, object-inspection, and
@@ -465,8 +483,9 @@ one and focused link evidence.
   generations.
 - Target support and dynamic loading remain narrow and honest.
 - Static registration does not establish independent text ownership. The
-  retained-static route remains in `LegacyPerHookBindingV1` until a conforming
-  backing exists.
+  retained-static route remains in current `LegacyPerHookBindingV1` only until
+  5b, then becomes nonexecutable. A later conforming backing enters the same
+  VM-local service as JIT text under the newly selected product.
 - Shared statepoint diagnostics can compare live and object compiler products
   without making rejection evidence executable or persistent.
 - The foundation crate is useful before object emission as the one place where

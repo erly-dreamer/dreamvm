@@ -82,10 +82,10 @@ A live process has one exact identity tuple:
 VM domain + pid + directory generation
 ```
 
-Route epoch, scheduler home, attachment generation, and active execution mode
-are authority or placement fields. They are not observable process identity.
-Every process-owned apply validates the exact identity before publishing its
-parent and again before resuming it.
+Route epoch, scheduler home, and active execution mode are authority or
+placement fields. A future 5c attachment generation would also be such a
+field. None is observable process identity. Every process-owned apply validates
+the exact identity before publishing its parent and again before resuming it.
 
 For native process `P`:
 
@@ -248,15 +248,21 @@ native delivery a condition for the first process-owned apply vertical.
 
 ### Boundary values
 
-Arguments are converted before parent publication into values valid under the
-process's term ownership law. Results and caught exceptions are materialized
-before parent resume. The accepted carriers are:
+Under the required heap-only 5b contract, arguments are copied into values
+owned by the process heap before parent publication. Results and caught
+exceptions are likewise copied into that heap before parent resume. A
+canonical `Fragment` may own a graph at the detached boundary, but 5b consumes
+it through heap copy rather than retaining it as an attached resident owner.
+The accepted resident carriers are:
 
 - process heap roots owned by the resident;
-- attached canonical Fragments and their exact manifests;
 - public owned boundary values converted deliberately at the handoff;
 - resources and external payloads with exact VM and lifetime leases; and
 - compact process-owned continuation roots named by `RootInventory`.
+
+An attached `Fragment` carrier may be added only if a separate future 5c
+decision selects and proves its schema, clocks, quiescence, retirement, reuse,
+layout, and density. It is not a required 5b convergence mechanism.
 
 The following cannot cross the handoff:
 
@@ -274,9 +280,9 @@ exclusive across an apply.
 
 ### Parent publication
 
-The parent publication record includes:
+The 5b parent publication record includes:
 
-- exact process, resident, activation, and attachment generations;
+- exact process, resident, activation, and selected term-storage generations;
 - the requested MFA or fun and validated arity;
 - owned argument roots and the declared result conversion;
 - caught or uncaught exception policy and exceptional continuation;
@@ -285,6 +291,9 @@ The parent publication record includes:
 - tracing and observability epochs;
 - exact active code binding when the parent is generated; and
 - one completion terminal.
+
+A future 5c parent schema may add an exact attachment generation only after
+that independent decision exists.
 
 Publication is all or nothing. Child dispatch cannot observe partially moved
 arguments or a parent whose cleanup owner is still outside the resident.

@@ -3,6 +3,14 @@
 Status: authoritative feature-gated private C1 prerequisite, no production
 path change
 
+ADR 0049 amends the production clock interpretation of this V0 proof. The
+surrogate table generation and global replacement epoch below remain
+historical proof inputs only. Production 5b uses distinct nonwrapping owner
+generation, scope epoch, and `DescriptorSlotGeneration`. It installs one
+complete qualified cold descriptor payload while unreachable before permitting
+a reference, and it has no attachment occupancy, receipt, publication guard,
+or `AttachmentGeneration`.
+
 ## Outcome
 
 The selected hybrid address contract fits in one exact 64-bit word without an
@@ -150,14 +158,14 @@ The word deliberately carries no generation. This proof backend uses a table
 generation and global replacement epoch to exercise stale-ticket rejection.
 Those test clocks are not the production RegionSet layout. `region-set-v1`
 instead keeps distinct full-width, nonzero, nonwrapping owner generation, scope
-epoch, and per-slot attachment generation outside the hot word. Future
-production resolution must validate those exact authorities before the slot,
-then check offset plus object length with checked arithmetic. The separate
-anchors are:
+epoch, and per-slot `DescriptorSlotGeneration` outside the hot word.
+Production resolution validates those exact authorities and the complete
+qualified payload before the slot, then checks offset plus object length with
+checked arithmetic. The separate anchors are:
 
 ```text
 execution-word-external-proof-v0: owner-slot=28,word-offset=33,table-generation=u64,global-replacement-epoch=u64
-region-set-v1: owner-generation=u64,scope-epoch=u64,slot-attachment-generation=u64
+region-set-v1: owner-generation=u64,scope-epoch=u64,descriptor-slot-generation=u64
 ```
 
 Slot replacement follows the analogous explicit proof path:
@@ -302,7 +310,7 @@ schemas. The encoding implementation contains no unsafe block.
 
 This V0 evidence does not prove independent production clocks. Future
 `region-set-v1` evidence must reject stale owner generation, stale scope epoch,
-and stale slot attachment generation independently before slot access. It must
+and stale `DescriptorSlotGeneration` independently before slot access. It must
 also exercise each clock's nonwrapping exhaustion terminal without mutating or
 reviving the relevant owner, scope source, or slot.
 

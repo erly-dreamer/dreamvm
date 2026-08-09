@@ -628,9 +628,10 @@ adjudication, cross-entry ordering, and bridge deletion.
   platform, lifecycle, packaging, fallback, observability, and support
   contract plus measured user value.
 - **Authorities consumed and produced:** Consume shared AOT/JIT lowering,
-  `TextArtifact`, `CodeBinding`, exact literals, loader transactions, reload
-  and purge, generated-project assembly, and readiness measurement. Produce a
-  public artifact contract and startup selection only if admitted.
+  `TextArtifact`, `CodeBinding`, a lease on the code-server-owned exact literal
+  owner, loader transactions, reload and purge, generated-project assembly,
+  and readiness measurement. Produce a public artifact contract and startup
+  selection only if admitted.
 - **Dependencies and schemas:** Artifact, target, native ABI, statepoint,
   binding, module-generation, loader, archive, runtime-profile, and fallback
   schemas are versioned and compatible. Dynamic JIT and interpreter fallback

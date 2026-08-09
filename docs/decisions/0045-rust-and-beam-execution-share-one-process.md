@@ -1,6 +1,6 @@
 # 0045: Rust and BEAM execution share one process
 
-Status: Accepted
+Status: Accepted (cutover governed by ADR 0048)
 Date: 2026-08-09
 
 Amends: ADR 0029 (the ordinary Rust import endpoint).
@@ -10,6 +10,11 @@ Clarifies: ADR 0043 (resident execution kinds and native attachments).
 Relates to: ADR 0033 (fiber suspension), ADR 0041 (execution words and
 storage ownership), ADR 0042 (native generation bindings), and the
 [Rust and BEAM process convergence design](../design/process/rust-beam-process-convergence.md).
+
+Production replacement follows ADR 0048. Process-owned apply may use inactive
+precursors, but opening one same-pid home deletes the corresponding helper and
+second-mailbox authority. The old split runtime is not retained as a selector,
+shadow, or A/B backend.
 
 ## Context
 

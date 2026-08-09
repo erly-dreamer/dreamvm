@@ -2,6 +2,19 @@
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
+ADR 0049 amends the future C1 heap cutover in this scope. Slice 5b directly
+installs the sole B5 owner and a heap-only resident mailbox, preserves all five
+binary-vheap policy words and their introspection, and admits every valid BEAM
+graph through migrated and durable boundaries. The same cut closes every
+reachable runtime holder through `ExecutionWord`, canonical Fragment, or an
+exact named owner; no generic `OffHeapTerm`, owning-`Term` carrier, conversion,
+or holder migration remains for C2. Owner generation, scope epoch, and
+nonwrapping `DescriptorSlotGeneration` qualify every cold 5b descriptor payload
+and reference. Attachment remains an unselected 5c schema opening, and C2 is
+policy optimization only. Existing descriptions of current
+production collectors remain current; conflicting future default-flip,
+dormant-arm, durable-holder deferral, or rejection language does not.
+
 ## Purpose
 
 `dreamvm-gc` owns the per-process heap, generational collection policy, mutable
@@ -59,21 +72,23 @@ mutation authority. `ProcessHeap` contains exactly one term-owned
 `RegionSetOwner` and owns generational allocation and collection policy. C1
 slice 5b atomically replaces the safe young and old vectors, old `HeapRegions`,
 and the zero-sized witness with that owner. It never adds a sidecar. Each
-occupied attachment slot atomically owns one Fragment, literal, or deferred
-backing together with its concrete manifest and move-only `RootGroup`.
+occupied cold descriptor slot contains one complete qualified payload before a
+reference can name it.
 
 Direct projection derives provenance from fixed process-space authority and
 checks range, alignment, exact object start, and boxed-or-cons shape in
 owner-local O(1) work. It performs zero attachment-page or VM-domain work and
 no lookup, lock, reference count, allocation, atomic operation, counter update,
 or observation. External projection checks the one-based slot, owner
-generation, scope epoch, per-slot attachment generation, segment bound, object
-start, and shape. The three clocks are separate, nonzero, and nonwrapping.
-A cold `TermPublicationGuard` spans attachment admission and atomic
-publication. While the slot is closed, the guard selects or advances its
-attachment generation and publishes that generation, owner kind, bounds,
-backing, manifest, and `RootGroup` as one unit before minting the attached
-handle. It owns rollback. Direct projection never acquires it.
+generation, scope epoch, `DescriptorSlotGeneration`, qualified payload kind,
+segment bound, object start, and shape. The three clocks are separate, nonzero,
+and nonwrapping. In 5b exclusive owner or collection authority installs the
+complete payload while unreachable and assigns or advances its slot generation
+before a qualified reference exists. The reference carries no receipt or
+ownership. `RegionAttachment`, `TermPublicationGuard`, attachment occupancy,
+`AttachmentGeneration`, and attachment-specific ownership remain unselected
+5c concerns. Direct projection never enters cold descriptor or later
+attachment state.
 
 The safe backend and every later arena backend implement that identical
 validation law. Object-start indexes, block directories, bitmaps, and other
@@ -81,15 +96,17 @@ physical metadata are reversible collector choices. Their capacity, retained
 bytes, lookup work, and locality are measured before the default flip; none is
 part of the execution-word or public projection ABI.
 
-RegionSet attachments and descriptors use lazy paged cold storage beside fixed
-hot process spaces. `RegionSetOwner` never lives in `ProcessRareState`, a
+RegionSet descriptors use lazy paged cold storage beside fixed hot process
+spaces. Any attachment storage remains a separate 5c selection.
+`RegionSetOwner` never lives in `ProcessRareState`, a
 scheduler table, or a PID table. A lazy move-stable owner before C3 and an
-inline owner after C3 remain private measured placements. Retirement and reuse
-remain closed until C1 slice 5c consumes a major or explicit full trace of all
-roots, reachable interiors, descriptor children, attached handles, manifests,
-and native statepoints plus typed quiescence. Single-root and tiny backing
-density evidence and receiver-exit cleanup must pass in that slice. Only
-afterward does it open public and inbox zero-copy attachment.
+inline owner after C3 remain private measured placements. Descriptor retirement
+and reuse in 5b require a major or explicit full trace of every root, reachable
+interior, descriptor child, and native-statepoint class, with stale
+`DescriptorSlotGeneration` rejection. Attachment retirement and reuse remain
+closed until 5c additionally proves attached handles, manifests, typed
+quiescence, receiver-exit cleanup, and fresh current-main density. Only
+afterward may it select and open public and inbox zero-copy attachment.
 
 The scheduler's typed `RootInventory` remains the only root classification.
 Its versioned adapter consumes one lifecycle scope with a non-cloneable
@@ -136,11 +153,12 @@ process holders, list and tuple storage, the resident mailbox schema, and the
 minimum Fragment build, seal, transfer, and heap-copy installation path
 atomically. Runtime and public installation cannot mint or use
 `AttachedFragment` there. Pre-publication candidates retain their consuming
-failure terminals. Slice 5c supplies the complete major or explicit full
-trace, typed quiescence, receiver-exit cleanup, retirement and reuse, and
-density evidence before opening public and inbox zero-copy attachment. V1a
-completes only at the end of 5c. Every other family is reached only through an
-owner-level descriptor. Resident descriptors expose
+failure terminals. Slice 5b supplies the complete major or explicit full trace
+needed for descriptor retirement and reuse, and V1a completes at the end of
+5b. If 5c selects attachment, it extends that trace with typed quiescence,
+receiver-exit cleanup, attachment retirement and reuse, and density evidence
+before opening public and inbox zero-copy attachment. Every other family is
+reached only through an owner-level descriptor. Resident descriptors expose
 `ResidentChildren` execution-word slots to the collector; immutable Fragment
 and literal descriptors use `ImmutableChildren`, contain no execution words,
 and are never rewritten during process collection. The old arena and all
@@ -230,8 +248,10 @@ are not yet coupled to the runtime `RootInventory`, so the backend proves the
 conditional reuse algorithm and is not production authority. Safe process-block
 generation and global replacement-epoch exhaustion are terminal in this V0
 proof. Independent RegionSet owner generation, scope epoch, and slot attachment
-generation stale and exhaustion validation remain required future
-`region-set-v1` evidence. Checked local counters prove a direct projection does
+generation were the historical vocabulary. Production `region-set-v1`
+requires owner generation, scope epoch, and neutral
+`DescriptorSlotGeneration` stale and exhaustion validation instead. Checked
+local counters prove a direct projection does
 one direct-owner probe and zero external-table probes; counter overflow is a
 typed failure rather than a saturated observation. This backend does not
 change `ProcessHeap`, the current collector, or any production term path. Its

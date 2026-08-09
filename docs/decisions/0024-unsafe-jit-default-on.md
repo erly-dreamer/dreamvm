@@ -1,6 +1,28 @@
 # ADR 0024: `unsafe-jit` is DEFAULT-ON in the shipped binary
 
-Status: accepted (2026-07-02)
+Status: Accepted (amended by ADRs 0042, 0044, 0049, and 0050)
+Date: 2026-07-02
+
+Amended 2026-08-09 by ADRs 0049 and 0050: this decision has three exact
+execution eras.
+
+- Current production, before Slice 5b, keeps `unsafe-jit` in the shipped
+  executable's default features and admits only `LegacyOwningAbi12` through
+  `LegacyPerHookBindingV1`.
+- Slice 5b ends that default-on legacy era. It deletes owning-term native
+  admission and invocation, makes every generated route interpreter-only, and
+  permits the legacy product tag only as rejection data for stale artifacts.
+  An existing feature name or compiler tool grants no callable authority.
+- Only after C1, the completed C3 resident cutover with production `RunLease`,
+  and the initial C5 statepoint packet may a new exact product execute. Its
+  product-specific unsafe boundary is initially default-off and needs fresh
+  ADR 0009 evidence. It becomes default-on only through an explicit later
+  decision, unless that C5 ADR itself supplies the evidence and deliberately
+  amends this default posture.
+
+The replacement cannot inherit this decision's feature composition,
+measurements, default status, or opt-out contract merely because it shares JIT
+lowering or the `unsafe-jit` name.
 
 Amended 2026-08-08 by ADR 0042: the evidence-backed default applies only to
 the closed `LegacyOwningAbi12` execution product. It does not authorize native
@@ -84,9 +106,9 @@ can meet.
   the equivalence suite.
 - Perf A/Bs comparing "DREAM default" to C BEAM now measure the JIT build;
   interpreter-floor comparisons must opt out explicitly.
-- Future JIT increments (mutual recursion, further Tier-2 ops) land behind the
-  same admission gates on what is now the default path: the correctness bar
-  per increment is unchanged (the 4-part gate pattern).
+- Legacy-product JIT increments before 5b land behind the same admission gates
+  on the current default path. A post-5b product instead follows the amendment
+  above and cannot inherit this default.
 - `AbiHeader` prefix compatibility inside the legacy product cannot extend
   this evidence to another execution product. Exact product equality is a
   separate prerequisite under ADR 0042.

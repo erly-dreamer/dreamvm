@@ -1,7 +1,21 @@
 # 0013: Narrow `Term` representation (tagged immediate word)
 
-Status: Accepted (amended by ADRs 0040, 0041, and 0046)
+Status: Accepted (amended by ADRs 0040, 0041, 0046, and 0049)
 Date: 2026-06-12
+
+## ADR 0049 amendment
+
+ADR 0049 supersedes ADR 0046 and selects coallocated B5 as the sole physical
+`RegionSetOwner` behind the execution word. B5 is a separate canonical
+foundation boundary in one private audited module; it does not share this
+decision's tagged-word unsafe allowance or transfer its evidence to a
+collector, arena, or other algorithm.
+
+The production Slice 5b switch also closes the owning-value transition begun
+by ADR 0041. Every reachable running, stopped, detached, literal, public, and
+durable runtime holder moves to `ExecutionWord`, the canonical Fragment, or an
+exact named owner. The current owning `Term` remains historical implementation
+state until that switch, not a conversion authority that C2 may retain.
 
 ## ADR 0046 amendment
 

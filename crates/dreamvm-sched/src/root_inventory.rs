@@ -1420,6 +1420,7 @@ impl<'roots> RootInventory<'roots> {
     }
 }
 
+// TEMP_RUNTIME_SHIM(term/compatibility-root-scan)
 /// Temporary scheduler authority for one owner-bound execution-word scan.
 ///
 /// The grant is minted only by [`RootScope::with_compatibility_root_scan`]

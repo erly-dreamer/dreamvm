@@ -142,58 +142,75 @@ production-safe precursors, but their target consumers are not integrated.
 Term representation, collector and Fragment paths, resident layout and
 adoption, scheduler consumption of owner grants, runtime consumption of
 compiler and statepoint schemas, and scheduler-shared text and code-lifetime
-integration remain shadow or unfinished.
+integration remain inactive precursors or unfinished.
+
+ADR 0048 now governs production replacement across the arc. Each complete
+authority cuts over directly; repository history supplies comparison and
+rollback. Production shadows, selectors, compatibility backends, and A/B
+scaffolding do not survive a switch. Focused checks and `just gate` prove each
+coherent commit, workspace nextest follows each production switch, and one
+serialized preflight closes the integrated arc.
 
 The current C1 term checkpoint has completed Slice 4 and both Slice 5a proof
 packets. A feature-gated term-only `RegionSetOwner` owns the publication
 marker, two stable prototype direct spaces, and a lazy cold directory as one
-move-only lifetime. Its private guarded transaction consumes one unique
-candidate into a boxed sole-owner Fragment payload, publishes the complete
-slot, then mints a move-only nonowning capability. Borrowed projection and its
-allocation-free immediate tuple-and-cons scan revalidate every owner, receipt,
-generation, identity, packed-bound, exact-start, and shape boundary.
+move-only lifetime. Its private guarded transaction, projection, immediate
+scan, representation-neutral category seal, and owner-bound `ExecutionWord`
+adapter remain inactive precursors.
 
-The representation-neutral category seal and its owner-bound `ExecutionWord`
-adapter are also complete under the migration feature. A higher-ranked
-callback lends one empty proof owner, and a weak-only root-scan stamp supplies
-shallow domain, generation, epoch, and exact-start validation without
-retaining VM, term-domain, RegionSet, or backing ownership. The seam grants no
-projection, trace, completion, quiescence, retirement, or reuse authority. The
-owner remains outside `ProcessHeap`, has no production or mailbox consumer,
-and supplies no retirement, reuse, or sharing policy. The compact
-storage-kernel tournament for atomic 5b is now complete without selecting a
-production representation. It retains the full exact-domain marker and
-higher-ranked owner callback. B4, a separate 32-byte core plus unified backing,
-is the falsification control. B5, a 32-byte header coallocated with all backing
-sections, is the leading hypothesis. Both request 40 empty bytes including the
-`ProcessHeap` handle. Safe checked layouts, exact-start equivalence, and a
-failure-conserving stopped-relocation oracle are implemented under the
-migration feature. The direct, default-off ADR 0046 evidence feature now adds
-the first real B4 lifecycle packet: one thin handle to the live core, checked
-owner and unified-backing allocation, canonical descriptor reconstruction,
-higher-ranked copied projection, prevalidated one-write stopped growth,
-fail-closed corruption quarantine, generated preparation faults, exact
-requested-byte conservation, and pinned strict-provenance Miri coverage. It is
-not a production constructor and B5 does not exist yet.
+ADR 0049 supersedes the evidence-only tournament decision and selects
+coallocated B5 as the sole C1 physical owner on the explicit 64-bit target
+contract. The production module will have one eight-byte `ProcessHeap` handle,
+one 32-byte header allocation when empty, and one audited private unsafe
+module. It has no candidate discriminant, safe physical peer, feature,
+selector, or shadow owner. The current B4 lifecycle code remains only as
+production-unreachable decision evidence; B5 is not implemented yet.
 
-The policy ruling rejects an ADR 0009 representation fork because every safe
-physical fallback violates mandatory structure and would invalidate common
-production density evidence. ADR 0046 closes the next boundary narrowly: one
-default-off direct `dreamvm-term` feature may implement B4 and B5 in one
-audited, production-unreachable evidence module. B4 remains the control and B5
-the nonselected leader. The feature has no facade forwarding, runtime
-consumer, production constructor, or public SDK promise and must be deleted if
-the tournament fails. A later ADR alone may select a candidate after the full
-Miri, property, fault, allocator, density, relocation, projection, and workload
-matrix closes. Selection, atomic holder replacement, and the default flip
-remain separate later boundaries.
+The next C1 train closes B5's fallible layout, partial initialization,
+provenance, deallocation, stopped relocation, rollback, complete roots and
+interiors, valid graphs, DAG sharing, map and HAMT behavior, five binary-vheap
+policy words, and current-main density. It then deletes the B4 source,
+tournament feature, selector vocabulary, report and session types, hot ledger,
+quarantine, attachment-initialization, and fault scaffolding before the direct
+5b switch. Slice 5b is heap-only and carries no dormant attachment arm. Slice
+5c may separately open a heap-or-attached schema only after tracing,
+quiescence, cleanup, retirement, reuse, current-main layout, and density pass.
+The historical two-arm mailbox packet is 5c evidence, not a selected schema.
 
-The implemented B4 subset does not silently close rows it cannot exercise.
-B5, attachment reuse and stale generations, cross-domain projection, root and
-interior rewrites, collection, density, allocator usable-size observation,
-representative workloads, and selection evidence remain open joined gates.
-They are not recorded as B4 failures merely because their owners do not exist
-in the first control packet.
+The 5b switch covers every reachable durable holder, not only V1a process
+messages and signals. It replaces generic `OffHeapTerm` and owning-`Term`
+conversion across spawn, host/public boundaries, distribution, ETF, timers,
+scheduler I/O and completion, ETS, persistent terms, ports, sockets, native
+inboxes, resources, configuration, tracing, registries, operands, literals,
+metadata, debugger, loader, and code-server state. C2 may optimize Fragment
+sharing, integration, adoption, chunking, and placement, but cannot retain a
+correctness boundary for later conversion.
+
+The same 5b switch removes owning-term native authority and disables every
+generated route. The interpreter is the only execution tier until the later C5
+execution-word-safe product opens through ADR 0050 after completed C3. The
+legacy product tag may remain only to reject stale artifacts during that
+interval. This ends ADR 0024's current default-on legacy era. The new product
+is initially default-off and needs its own evidence and explicit default
+decision.
+
+ADR 0050 selects one `NativeCodeService` per VM as the sole P3 text store and
+P4 binding-directory authority. The code server retains generation lifecycle
+and each exact module/literal owner, while activations and continuations own
+outstanding binding leases. P3 and P4 proof work may proceed while unreachable,
+but the production switch follows C1, the complete C3 resident cutover with
+production `RunLease`, and an initial C5 packet that selects the exact
+execution-word-safe product, verifier, roots, reductions, yield, resume, and
+typed exits. Its first surface is
+committed-generation scheduled local `Call`, `CallOnly`, collapsed `CallLast`,
+and same-binding fused recursion. Entry consumes `RunLease`; yield or
+suspension returns it, and resume consumes a fresh one. Every other route is
+interpreter-only. The service, P3 store, P4 directory, C5 product, completed C3,
+and production cutover are not implemented; P1, P2, and the store-free P3
+prerequisites are current inactive inputs. The eventual switch deletes the
+rejection-only `LegacyOwningAbi12` tag plus residual global, thread-local,
+per-scheduler, raw-target, and graveyard source. Later AOT submits the same
+closed object and manifest through this service.
 
 The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
 owns the dependency waves, evidence and deletion matrix, and exact checkpoint.
@@ -276,7 +293,10 @@ recorded budget. See the
   A user-visible behavior or API change is incomplete until its guide,
   reference, example, and rustdoc effects are handled.
 - Run ordinary commits through `just gate`; use `just preflight` at integration
-  and release checkpoints as described in the [working loop](loop.md).
+  and release checkpoints as described in the [working loop](loop.md). For the
+  ADR 0048 direct-cutover arc, run workspace nextest after each production
+  switch and one serialized preflight only after the integrated arc and bridge
+  deletion are complete.
 
 ## Last completed
 

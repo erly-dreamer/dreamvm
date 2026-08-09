@@ -539,11 +539,15 @@ procedural detach pass.
 `cross_sched::Channel` continues to carry the same typed records and preserve
 its publication edge. The one `InboxProducer` ordered queue remains the
 process delivery spine. The receiving scheduler consumes each detached owner
-through its `TermBuilder` into a heap execution-word root or an attached
-Fragment root. This crate does not add a second Fragment queue or an ownership
-Boolean. V1a uses unique publication and attachment retention. C2 owns sharing,
-integration, adoption, placement, and conversion of distribution, timer,
-socket, native-inbox, resource-retained, and VM-setting payloads.
+through its `TermBuilder` into the Slice 5b heap-only resident
+`Heap(ExecutionWord)` value. This crate does not add a second Fragment queue,
+an attached arm, or an ownership Boolean. The same 5b cut converts every
+reachable distribution, timer, socket, native-inbox, resource-retained, and
+VM-setting payload to `DetachedTerm`, canonical Fragment, or its exact named
+owner before queue admission. No `OffHeapTerm` fallback or durable conversion
+remains. C2 may optimize sharing, integration, adoption, chunking, and
+placement over those already-correct carriers only. A later 5c attachment
+schema requires its own fresh selection and does not alter this 5b contract.
 
 The `native_trap` substrate also changes in V1a. A `Send` future publishes
 either `Result<OwnedTerm, OwnedException>` or a consuming `Send` resume recipe

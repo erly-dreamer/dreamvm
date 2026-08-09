@@ -21,6 +21,10 @@ tasks touch the same crate, public API, generated file, or design decision.
 - Existing worktree changes belong to their author. Inspect and preserve them.
 - A merged result is not complete until the integrated tree passes the required
   checks.
+- Runtime authority replacements follow ADR 0048. Workers may prepare
+  unreachable precursors in parallel, but one owner performs each production
+  switch and deletes the replaced authority. Do not integrate a production
+  shadow, selector, or compatibility backend for comparison or rollback.
 
 ## Dispatch a bounded task
 
@@ -56,7 +60,10 @@ adjudicates conflicting findings, and verifies the combined result.
 - Inspect the worker's diff and commits before applying them.
 - Resolve API and architecture questions before mechanical conflicts.
 - Run the focused tests that prove each task, then `just gate` on the combined
-  result. Use `just preflight` for a meaningful integration batch.
+  result. For an ADR 0048 production switch, run workspace nextest after the
+  focused checks. Run one serialized `just preflight` after the complete
+  direct-cutover integration and deletion series, rather than after each
+  precursor merge.
 - Check `git status`, recent history, and worktree state after integration.
 - Remove obsolete branches or worktrees only after confirming their commits are
   present on `main` and no uncommitted work remains.

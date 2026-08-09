@@ -11,6 +11,18 @@ resident, mailbox, run-lease, root, and binding authorities. This document does
 not describe the current production implementation and does not select a
 tournament layout.
 
+ADR 0049 fixes the term portion of this target: coallocated B5 is the sole
+production owner; Slice 5b converts every reachable durable holder and installs
+only `Heap(ExecutionWord)` in the resident mailbox; Slice 5c may separately
+select and open attachment from current-main evidence; and C2 optimizes policy
+only.
+No generic `OffHeapTerm`, owning-`Term` carrier, conversion authority, dormant
+5b attached arm, or holder migration survives the 5b cut. Slice 5b has exactly
+three qualification clocks: owner generation, scope epoch, and neutral
+nonwrapping `DescriptorSlotGeneration`. That third clock qualifies cold
+descriptor payloads and references without creating attachment occupancy,
+publication, or receipts.
+
 Accepted ADRs own the selected contracts, while current crate designs remain
 authoritative for production behavior until a replacement is measured and
 integrated. In particular, changes to term representation, scheduler ownership,
@@ -41,7 +53,7 @@ split one role across private types, but it cannot merge their authority.
 | Role | Owns or authorizes | Does not authorize |
 | --- | --- | --- |
 | `VmTermContext` | VM-local atoms, identity projection, literal lookup, and semantic tables | Keeping a term graph alive or routing by itself |
-| `RegionSetOwner` or detached `TermStorage` | One process's direct spaces, cold attachments and descriptors, or one detached backing and its exact roots and manifests | Concurrent process mutation or VM semantic identity |
+| `RegionSetOwner` or detached `TermStorage` | One process's direct spaces and cold descriptor slots, or one detached backing and its exact roots and manifests; any selected attachment occupancy remains a 5c extension | Concurrent process mutation or VM semantic identity |
 | Root scope | Call-scoped, GC-safe access to public borrowed terms | Suspension, escape, or exposure of private execution words |
 | Fragment | One self-contained transferable term graph and its external manifest | References into a mutable sender or receiver heap |
 | `ArrivalCell` | Stable delivery admission, PID generation, route epoch, close state, and wake publication | Access to the mutable resident process body |
@@ -54,7 +66,10 @@ split one role across private types, but it cannot merge their authority.
 | `ExecutionState` | Borrowed cursors, cached values, and hot state for the process under the current run lease | Ownership of the heap, stack, resident body, or state after publication |
 | `NativeExitRecord` | Cold payload for a typed side exit | Routine helper-call state materialization |
 | `TextArtifact` | Immutable native text and native-offset metadata | VM-local literals, imports, exports, or code-generation policy |
-| `CodeBinding` | One VM module generation's literals, imports, helpers, dispatch, epochs, and text lease | Host-global semantic state or a text-cache identity by itself |
+| Code-server generation | Current and old generation lifecycle plus the exact module and literal owner | Native text storage, service binding-directory ownership, or activation lifetime |
+| `NativeCodeService` | One VM-local bounded artifact store and binding directory; it mints `BindingOpen` only from an exact code-server generation capability | Module-generation lifecycle, literal ownership, or execution admission |
+| `CodeBinding` | Exact imports, helpers, dispatch, epochs, and leases on the code-server-owned literal owner and compatible text | Owning the module generation, literal storage, or activation |
+| `CodeBindingLease` | One active native activation or suspended continuation | Generation lifecycle, service-directory mutation, or another activation |
 
 Semantic equality, ordering, and hashing are separate from routing authority.
 A VM-domain capability may authorize a local route, but it cannot become an
@@ -70,15 +85,15 @@ not yet choose absolute pointers, owner-relative offsets, or a hybrid encoding.
 A live process can read several spaces through one access context:
 
 - its mutable process heap;
-- attached immutable fragments;
 - exact-generation module literals; and
-- declared external binary, resource, identity, and finalizer payloads.
+- declared external binary, resource, identity, and finalizer payloads; and
+- immutable fragments only if 5c separately selects attachment.
 
 Reachability is directed:
 
 | Source | Allowed ordinary edges | Forbidden ordinary edges |
 | --- | --- | --- |
-| Process heap | Its own heap, attached immutable fragments, exact-generation literals, external payloads | Another mutable process heap |
+| Process heap | Its own heap, exact-generation literals, external payloads, and any 5c-selected attached immutable fragments | Another mutable process heap |
 | Transferable fragment | The same fragment and external payloads in its manifest | Sender or receiver heaps and unrelated fragments |
 | Literal generation | The same immutable literal generation and declared external payloads | Process heaps and short-lived fragments |
 | Detached owner | Its self-contained fragment, or an explicitly pinned exact literal generation | Unpinned VM storage and mutable process storage |
@@ -90,10 +105,10 @@ Cross-context maps use canonical keys or retain the complete term context and
 storage lifetime needed by their keys.
 
 The address encoding and collector remain separate decisions. Each candidate
-must demonstrate projection, validation, collection, fragment attachment,
-literal access, generated-code access, and a safe backend. Guessing storage
-ownership from an arbitrary address without a validated region contract is not
-an accepted design.
+must demonstrate projection, validation, collection, literal access,
+generated-code access, and a safe backend. A 5c attachment candidate must also
+demonstrate Fragment attachment. Guessing storage ownership from an arbitrary
+address without a validated region contract is not an accepted design.
 
 ## RegionSet ownership and publication
 
@@ -101,8 +116,9 @@ One process-owned `RegionSetOwner` lives inside that process's `ProcessHeap`.
 It replaces the safe young and old vectors and feature-gated `HeapRegions` in
 the atomic V1a holder conversion. It is never an additive sidecar, a member of
 `ProcessRareState`, or state found through a scheduler or PID-indexed table.
-Fixed hot process-space authority is present for every process. Attachment and
-descriptor slots use lazy paged cold storage.
+Fixed hot process-space authority is present for every process. Descriptor
+slots use lazy paged cold storage in 5b. Attachment storage remains a separate
+5c selection.
 
 Completed Slice 4 is the private term-only owner core, not that physical
 embedding. It joins the publication marker, two stable prototype direct
@@ -124,62 +140,61 @@ Three nonzero, nonwrapping clocks remain distinct:
 
 - owner generation identifies one `RegionSetOwner` lifetime;
 - scope epoch identifies one projection, collection, or publication scope; and
-- per-slot attachment generation advances only on reuse.
+- `DescriptorSlotGeneration` identifies one cold descriptor-slot lifetime and
+  advances only on reuse.
 
 Exhaustion terminalizes the relevant owner, scope source, or slot. A global
 manifest-proof epoch cannot substitute for these clocks.
 
-A cold `TermPublicationGuard` spans admission through atomic publication. It is
-admitted only while the VM term domain, exact destination owner generation,
-and scope epoch are live. The guard owns rollback of an unpublished candidate.
-While the slot is closed, publication selects a fresh nonzero attachment
-generation, or advances it for reuse, then atomically installs that generation,
-the owner kind and bounds, one backing, one manifest, and one move-only
-`RootGroup`. Only after the complete slot is visible may it mint an attached
-handle. Its still-live guard releases without unwinding the return path;
-detected accounting corruption or control-lock poison makes precision sticky
-inconclusive rather than changing authority. Opaque `RootId` values have
-meaning only within that group; all roots in the group share one backing and
-retirement unit.
+In 5b, exclusive owner or collection authority installs one complete
+descriptor payload while its slot is unreachable, assigns or advances the
+nonwrapping `DescriptorSlotGeneration`, and only then permits a qualified
+reference. Projection revalidates the owner generation, scope epoch, slot
+generation, payload kind, bounds, exact object start, and shape. A reference
+owns no receipt. `RegionAttachment`, `TermPublicationGuard`, attachment
+occupancy, `AttachmentGeneration`, and attachment-specific owner state remain
+5c concerns. If 5c selects attachment, it may extend the same neutral slot-
+generation law only after fresh trace, quiescence, cleanup, retirement, reuse,
+and density evidence.
 
 Direct process projection stays independent of this cold machinery. It uses
 only fixed owner-local process-space authority and exact-start metadata. It
 does zero attachment-page or VM-domain work and no lookup, lock, reference
 count, allocation, atomic operation, counter update, or VM-count-dependent
-branch. Observability records focused attachment or stopped-owner events and is
-absent from ordinary projection.
+branch. Observability records focused descriptor or stopped-owner events and
+is absent from ordinary projection. A selected 5c attachment may add its own
+cold observations.
 
 The first three C1 slices freeze contracts, compact tuple and cons backing,
-root identity, VM domain state, and publication authority without minting
-`AttachedUnique`. Completed Slice 4 adds the term-local private owner core and
-the first internal guarded append-only installation allowed to mint it. The
-capability is nonowning and thread-bound; projection and immediate scan borrow
-the owner. Slice 4 adds no process-heap embedding, production constructor,
-mailbox integration, retirement, reuse, or sharing policy. Both Slice 5a proof
+root identity, and VM domain state without minting `AttachedUnique`. Completed
+Slice 4's private guarded append-only installation and receipt are historical
+5c candidate evidence, not 5b authority. Its projection and immediate scan
+remain useful proof, but Slice 4 adds no process-heap embedding, production
+constructor, mailbox integration, retirement, reuse, or sharing policy. Both
+Slice 5a proof
 packets now supply the typed full-scan seal and its non-authoritative,
 owner-bound shallow word adapter. Slice 5b atomically replaces all legacy heap
-and holder authority and the resident mailbox schema, while runtime and public
-installation use heap copy and cannot mint or use `AttachedFragment`. Slice
-5c supplies the complete major or explicit full trace, typed quiescence,
-receiver-exit cleanup, retirement and reuse, and density evidence. Only then
-does it open public and inbox zero-copy attachment. V1a completes only at the
-end of 5c.
+and holder authority and installs only `Heap(ExecutionWord)` in the resident
+mailbox. Slice 5b supplies the complete major or explicit full trace needed for
+descriptor retirement and reuse. If 5c selects attachment, it extends that
+trace with typed quiescence, receiver-exit cleanup, attachment retirement and
+reuse, current-main layout, and density evidence before opening public and
+inbox zero-copy attachment. Holder correctness is already complete in 5b.
 
 The VM identity runtime-owner group claims one term domain exactly once, and
 one shared `Environment` owns its `TermDomainState`, including open, closing,
-and terminal publication state, nonwrapping generation coordination,
-publication guard accounting with sticky exact or inconclusive precision, and
-terminal-state coordination. Each scheduler
-holds one non-cloneable term-domain lease. `TermDomainState` never owns,
-discovers, or projects process RegionSets. Closing nonblockingly seals new
-lease, target, epoch, and publication-guard admission. After 5b embeds the
-owner, every guard borrows its scheduler lease, so each scheduler must drain
-and drop its guards, scheduler-owned `ProcessHeap` values, their embedded
-`RegionSetOwner` values, and its other local term stores before releasing that
-lease. The final lease closes and terminalizes the term domain exactly once.
-Identity terminalization occurs only afterward. A retained identity projection
-can read the final identity snapshot, but neither identity mutation nor term
-publication reopens.
+and terminal state, nonwrapping generation coordination, and terminal-state
+coordination. Each scheduler holds one non-cloneable term-domain lease.
+`TermDomainState` never owns, discovers, or projects process RegionSets.
+Closing nonblockingly seals new lease, target, epoch, and descriptor-slot
+admission. After 5b embeds the owner, each scheduler drops its scheduler-owned
+`ProcessHeap` values, their embedded `RegionSetOwner` values, and its other
+local term stores before releasing that lease. If 5c selects a publication
+guard, its accounting extends `TermDomainState`, the guard borrows the same
+lease, and closing drains it before lease release. The final lease closes and
+terminalizes the term domain exactly once. Identity terminalization occurs
+only afterward. A retained identity projection can read the final identity
+snapshot, but neither identity mutation nor term publication reopens.
 
 ## Public root scope
 
@@ -226,13 +241,13 @@ This is a narrow runtime-boundary claim, not a claim that Rust forbids every
 ## Fragment and manifest lifecycle
 
 A fragment owns one flat, self-contained term graph plus a manifest of external
-payload leases. Its lifecycle is:
+payload leases. Slice 5b uses the build, seal, transfer, copy-install, share,
+and retirement states only:
 
 ```text
-Building -> SealedUnique -> InTransit -> AttachedUnique -> Integrated
-                  |                         |                 |
-                  |                         +-> Retired <-----+
-                  +-> SharedImmutable -> AttachedShared -> Retired
+Building -> SealedUnique -> InTransit -> Retired after heap-copy installation
+                  |
+                  +-> SharedImmutable -> Retired after copies or owners end
 ```
 
 `Building` is private and mutable. Construction failure releases every manifest
@@ -240,19 +255,16 @@ entry already recorded. Sealing validates graph bounds, directed reachability,
 the root offset, and the external manifest before publication.
 
 Only `SealedUnique` can transfer without shared ownership. Sharing makes the
-fragment immutable. Attachment adds the complete fragment to the receiver's
-`RegionSetOwner`; it does not copy graph nodes or transfer mutable access. One
-cold `TermPublicationGuard` selects or advances the per-slot attachment
-generation while the slot is closed, then atomically publishes that generation
-with the owner kind, bounds, backing, manifest, and complete `RootGroup`. Only
-after the slot is visible may it mint an attached handle. Only an attached
-fragment proven unique may be integrated into process storage.
+fragment immutable. Slice 5b copies every resident destination into its heap,
+so no attached state, publication guard, generation, or receipt exists.
 
-If a subterm escapes a mailbox entry, the whole containing fragment is attached
-before the mailbox root is removed. A small escaped root must not retain an
-unbounded large dead graph silently. Retained bytes, live bytes, root offsets,
-age, and compaction work are measured so the selected policy can copy or
-integrate when that retention cliff is reached.
+Slice 5c may select `AttachedUnique`, `AttachedShared`, and integration only
+after fresh current-main evidence. A selected attachment must extend the
+neutral `DescriptorSlotGeneration` qualification and atomically publish the
+complete occupancy before minting a handle. If a subterm then escapes a
+mailbox entry, the selected policy must retain or integrate it without losing
+its root. Retained bytes, live bytes, root offsets, age, and compaction work
+decide that later policy; none is a current schema or bound.
 
 Every binary, resource, external identity, and finalizer lease enters the
 manifest exactly once. Retirement either transfers a lease into another
@@ -279,15 +291,14 @@ real fragment header, mailbox attachment, collector policy, and lease APIs.
 
 The feature-gated
 [unique Fragment lifecycle precursor](../perf/experiments/term-fragment-unique-lifecycle.md)
-now joins the real tuple and cons structural backing to VM-wide owner
-generation and an exact statically empty manifest. Its consuming owner reaches
-`Building`, `SealedUnique`, `InTransit`, and `UniqueAttachmentCandidate`.
-The final state is pre-install evidence, not `AttachedUnique`: it reserves no
+joins the real tuple and cons structural backing to VM-wide owner generation
+and an exact statically empty manifest. Its consuming owner reaches `Building`,
+`SealedUnique`, `InTransit`, and `UniqueAttachmentCandidate`. The final state
+is pre-install evidence, not `AttachedUnique`: it reserves no production
 `RegionSetOwner` slot and grants no projection. Slice 4's focused append-only
-installation now consumes it and mints private `AttachedUnique` after
-revalidating the live owner generation and scope epoch, selecting the slot
-attachment generation, and publishing the complete slot under
-`TermPublicationGuard`.
+installation and private `AttachedUnique` mint are historical 5c candidate
+evidence. They do not supply a 5b `RegionAttachment`, publication guard,
+attachment generation, or receipt.
 
 The collector follow-on consumes that same shadow protocol for a nested
 multi-root call fragment. It does not define parallel builder, attachment,
@@ -693,8 +704,11 @@ and cold side-exit payloads:
 - `NativeExitRecord` carries only the cold payload selected by a typed exit.
 
 The descriptor never recovers a VM module generation. Runtime interpretation
-joins its artifact-local identity to an exact `CodeBindingLease`; the binding
-is the sole generation authority.
+joins its artifact-local identity to an exact `CodeBindingLease`. The code
+server remains the sole generation-lifecycle and module/literal owner. The
+service binding named by the lease borrows that exact generation capability
+and leases its literal owner plus compatible text; it cannot become generation
+authority.
 
 Statepoint construction consumes one exhaustive semantic-facts authority. A
 verifier must account for explicit and implicit register uses and writes,
@@ -763,68 +777,75 @@ non-evicting, VM-local, and shared by that VM's schedulers. Host-wide sharing
 is later work. Reaching the store's byte or entry cap causes compile bypass or
 an explicit admission failure, not unbounded retention.
 
-The P3 store owner is rooted once in the shared `Environment` and closes new
-admission before term-domain shutdown. Its keys remain VM-neutral and
-generation-neutral. Identical current and old candidate bytes may share one
-artifact inside that VM, while separate VMs retain separate stores, maps, and
-provenance. A raw-BEAM request supplies canonical runtime identity plus
-conservative pre-build mapped-byte and metadata-byte declarations. Placeholder
-identity and post-build admission are invalid. A same-key construction join
-cannot block a scheduler; an unavailable artifact falls back to the
-interpreter.
+One `NativeCodeService` is rooted in the shared `Environment`. It owns the P3
+bounded artifact store and P4 binding directory and closes new admission before
+term-domain shutdown. Artifact keys remain VM-neutral and generation-neutral.
+Identical current and old candidate bytes may share one artifact inside that
+VM, while separate VMs retain separate stores, maps, and provenance. A raw-BEAM
+request supplies canonical runtime identity plus conservative pre-build
+mapped-byte and metadata-byte declarations. Placeholder identity and post-build
+admission are invalid. A same-key construction join cannot block a scheduler;
+an unavailable artifact falls back to the interpreter.
 
 P3 grants immutable ownership and deduplication only. It has no entry address,
-`BindingOpen`, publication, invocation, or authority to replace the current
-per-scheduler compile and map path. Wiring it into the default hook before P4
-would duplicate compile or mapping work. Production hook adoption and deletion
-of `LegacyPerHookBindingV1` wait for P4's exact binding transaction.
+`BindingOpen`, publication, or invocation authority. The service mints a
+non-cloneable one-shot `BindingOpen` only from an exact capability supplied by
+the code server after its complete generation transaction. The code server
+continues to own generation lifecycle and the exact module/literal owner; the
+service cannot infer either from artifact identity or current lookup.
 
-`LegacyOwningAbi12` is the only executable product. ABI major 2 and
-`ExecutionWordV1` are reservations without an exact executable tuple. Product
-equality is checked before one product's `AbiHeader` provider-prefix support.
-Persistent execution requires artifact-key-v2 with manifest-v1; the key does
-not duplicate the manifest's `ArtifactAbiRequirements` record. ADR 0041 owns
-the transitive term-storage admission schemas. They enter a persistent product
-only if later lowering makes them code-affecting.
+There are three exact execution eras. In the current pre-5b era,
+`LegacyOwningAbi12` is the sole executable product and remains default-on in
+the shipped CLI. Slice 5b deletes every legacy production admission and
+invocation route, making all generated routes interpreter-only; the legacy tag
+may remain only for stale-artifact rejection. After C1, the completed C3
+resident cutover with production `RunLease`, and the minimum C5 statepoint
+packet, ADR 0050 may open one narrow replacement through the service. It is
+initially default-off, and every excluded route remains structurally
+interpreter-only. Product equality is checked before one product's
+`AbiHeader` provider-prefix support.
 
-`CodeBinding` follows:
+The code-server generation follows:
 
 ```text
 Staged -> Current -> Old -> Purging -> Retired -> Reclaimed
           Current -> Purging -> Retired -> Reclaimed
 ```
 
-A binding owns one VM module generation's literals, imports, helper bindings,
-dispatch publication, epochs, and lease on compatible text. Local calls within
-old code remain in the exact old generation. External and dynamic calls resolve
-through the VM-local current-export state. Cross-artifact direct calls require
-a common lifetime lease or a stable trampoline.
+The code server owns that lifecycle and the exact module/literal owner. A
+service `CodeBinding` is keyed by the code server's capability and owns imports,
+helper bindings, native dispatch context, epochs, and leases on that literal
+owner plus compatible text. It does not own the generation or literal storage.
+Local calls within old code remain in the exact old generation. External and
+dynamic calls resolve through the VM-local current-export state. Cross-
+artifact direct calls require a common lifetime lease or a stable trampoline.
 
 A dormant local fun retains VM and generation identity, never an
 `Arc<TextArtifact>`, and pins neither a callable-generation execution lease nor
 a native binding lease. Invocation first acquires an exact
 callable-generation execution lease which proves the retained generation is
 callable through suspension. Interpreter and feature-off execution use only
-that lease. Generated execution additionally consumes P4 `BindingOpen` when
-publication is needed and retains a `CodeBindingLease` for every active or
-suspended use. Artifact or store miss, native refusal, or abandoned publication
-falls back to the interpreter without a partial native binding.
+that lease. Generated execution additionally asks the service for one
+`BindingOpen`, minted only from the exact code-server capability when
+publication is needed. Each active activation or suspended continuation owns
+its `CodeBindingLease`. Artifact or store miss, native refusal, or abandoned
+publication falls back to the interpreter without a partial native binding.
 
 Raw source identity finds VM-neutral candidates but never identifies a module
-generation. Each successful scheduler load transaction creates a distinct
-VM-local committed generation, even for identical bytes. The durable seal is
-available only after code-server commit and NIF bookkeeping, dispatch
-registration, the module-generation increment, and the code-cache epoch bump
-all succeed. Current and old generations own separate bindings even when they
-lease the same text.
+generation. Each successful code-server load transaction creates a distinct
+VM-local committed generation, even for identical bytes. Its durable
+capability is available only after code-server commit and NIF bookkeeping,
+dispatch registration, the module-generation increment, and the code-cache
+epoch bump all succeed. The service directory stores separate current and old
+bindings even when they lease the same text.
 
-A later native publication mints a non-cloneable `BindingOpen` on request from
-one sealed callable current or old generation. It is consumed once to publish
-one complete binding or abandoned. Compilation and immutable text validation
-may run outside scheduler locks; consumption revalidates VM, exact generation,
-binding table, lifecycle, route, product, fingerprints, and concrete provider
-prefixes. A stale result may retain compatible text but cannot publish over
-replacement or purge.
+A later native publication asks the service to mint a non-cloneable
+`BindingOpen` from one exact code-server capability for a callable current or
+old generation. It is consumed once to publish one complete binding or
+abandoned. Compilation and immutable text validation may run outside scheduler
+locks; consumption revalidates VM, exact generation, binding table, lifecycle,
+route, product, fingerprints, and concrete provider prefixes. A stale result
+may retain compatible text but cannot publish over replacement or purge.
 
 A native entry receives a VM-local binding context together with the
 artifact-local definition or statepoint identity. The artifact identity alone
@@ -833,13 +854,14 @@ held across helper calls and typed exits until execution has either resumed
 under the same binding or published complete suspended state. An exit record
 cannot outlive the binding needed to interpret its descriptor.
 
-Purge first prevents new eligible entries, then waits for active frames,
-suspended continuations, statepoints, callable-generation execution leases,
-and native binding leases to quiesce. A dormant local-fun identity is not a
-lease and does not delay purge; a later invocation observes the stale
-generation. Text can retire only after every binding and active frame lease is
-gone. A late compilation result may enter a compatible artifact store, but it
-cannot publish over a newer VM generation.
+Purge first has the code server prevent new callable entries and close the
+generation capability. The service then closes the keyed binding and waits for
+leases owned by active activations and suspended continuations to quiesce. A
+dormant local-fun identity is not a lease and does not delay purge; a later
+invocation observes the stale generation. Text can retire only after every
+binding and activation or continuation lease is gone. A late compilation
+result may enter a compatible artifact store, but it cannot publish over a
+newer VM generation.
 
 Absent, stale, inactive, unsupported, and pre-key-v2 artifacts use typed
 non-native fallback without partial binding. Malformed or duplicate artifacts

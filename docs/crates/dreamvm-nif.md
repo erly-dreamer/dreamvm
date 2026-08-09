@@ -102,8 +102,9 @@ factory and never reinterprets source storage.
 The selected V1a boundary removes ambient arena construction and the
 doc-hidden `from_raw`, `into_raw`, `from_off_heap`, and `into_off_heap` style
 escapes. Generated dispatch and derives use scoped copy, borrow,
-`TermBuilder::install_owned`, or `TermBuilder::attach_owned`. Async and dirty
-code must own an `OwnedTerm`, `OwnedException`, resource, or plain
+or `TermBuilder::install_owned`. A separately selected 5c attachment schema
+may add `TermBuilder::attach_owned`. Async and dirty code must own an
+`OwnedTerm`, `OwnedException`, resource, or plain
 `Send + 'static` data for a consuming resume recipe before the call ends. The
 current ambient arena remains only production behavior until that atomic
 migration lands; it is not the selected facade contract.

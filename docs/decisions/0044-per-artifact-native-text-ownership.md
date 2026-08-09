@@ -1,7 +1,22 @@
 # 0044: Per-artifact native text ownership
 
-Status: Accepted
+Status: Accepted (amended by ADR 0050)
 Date: 2026-08-08
+
+Amended 2026-08-09 by ADR 0050: one VM-local `NativeCodeService` owns P3 and
+the P4 binding directory for the first exact native surface. The code server
+continues to own generation lifecycle and each exact module/literal owner,
+while activations and continuations own outstanding binding leases. P3 and P4
+proofs may precede C1 and C3 while unreachable, but production binding waits
+for both cutovers and the initial C5 execution-word-safe local-region product,
+`RunLease`, and statepoint contract.
+The service closes build terminals and physical accounting and binds only
+after the complete generation transaction commits. Nonadmitted routes use the
+interpreter; `LegacyOwningAbi12` is rejection-only after 5b and residual old
+global, thread-local, per-scheduler, and raw-target scaffolding is deleted at
+the native switch. Later retained AOT objects enter through the same store and
+binding service. The replacement product is default-off until a fresh
+evidence-backed decision says otherwise.
 
 Amends: ADR 0024 (`unsafe-jit` default), ADR 0038 (native artifacts), and
 ADR 0042 (native products and generation bindings).
@@ -62,17 +77,22 @@ Those authorities remain phased below.
 
 ### Retain the exact current execution product
 
-`LegacyOwningAbi12` remains the only executable `NativeExecutionProduct`.
-This decision selects replacement text ownership inside that exact product. It
-does not select ABI major 2, `ExecutionWordV1`, a production statepoint
-fingerprint, or a public AOT product.
+In the current pre-5b era, `LegacyOwningAbi12` remains the only executable
+`NativeExecutionProduct`. P1 and P2 use that exact product to prove text
+ownership without publishing it. ADR 0050 forbids the later production service
+from admitting that product: Slice 5b makes it rejection-only, and the initial
+C5 packet selects a different execution-word-safe product after completed C3.
+This decision does not select ABI major 2, `ExecutionWordV1`, a production
+statepoint fingerprint, or a public AOT product.
 
 The selected P1 and P2 construction path uses safe Rust and introduces no new
 unsafe feature or unsafe category. This decision packet adds no implementation
 or production route. The shipped `unsafe-jit` default continues to select only
-`LegacyPerHookBindingV1` until P1 through P4 pass and a later ADR evaluates
-representative performance, density, regression, lifecycle, and activation
-evidence. ADR 0024's existing measurements do not activate the replacement.
+`LegacyPerHookBindingV1` until Slice 5b ends that execution era. P3 and P4 may
+then proceed as unreachable proofs, but production waits for completed C3 and
+the initial C5 packet's fresh performance, density, regression, lifecycle, and
+activation evidence. ADR 0024's existing measurements do not activate the
+replacement.
 
 Object emission and ownership tests may run without native invocation.
 Neither an emitted object nor a sealed map grants generation, binding,
@@ -233,18 +253,21 @@ and a process-global store belong to the continuation program.
 
 ### P4: join text to a committed generation and publish once
 
-P4 begins only after P1 through P3 pass. The complete scheduler-owned load
-transaction mints `CommittedGenerationSeal` after code-server commit, NIF
-bookkeeping, dispatch registration, module-generation increment, and
-code-cache epoch bump all succeed. A later request for one callable current or
-old generation mints one non-cloneable `BindingOpen`.
+P4 begins only after P1 through P3 pass. The code server mints the exact
+committed-generation capability only after code-server commit, NIF bookkeeping,
+dispatch registration, module-generation increment, and code-cache epoch bump
+all succeed. A later request asks the service to mint one non-cloneable
+`BindingOpen` in its directory for that callable current or old generation
+capability.
 
 The open joins one sealed generation to one compatible stored artifact. It
-builds a complete unpublished `CodeBinding` with exact literals, imports,
-helpers, dispatch, epochs, runtime fingerprints, and an artifact lease.
-Consumption revalidates the table, VM, generation, lifecycle, route, product,
-provider prefixes, and runtime fingerprints, then atomically publishes the
-entry and context pair. Success or abandonment consumes the open once.
+builds a complete unpublished `CodeBinding` with imports, helpers, dispatch,
+epochs, runtime fingerprints, and leases on the compatible artifact and exact
+code-server-owned literal owner. The code server retains generation lifecycle
+and module/literal ownership. Consumption revalidates the table, VM,
+generation, lifecycle, route, product, provider prefixes, and runtime
+fingerprints, then atomically publishes the entry and context pair. Success or
+abandonment consumes the open once.
 
 Current and old generations get distinct bindings even when their source and
 artifact identities match. A late compile may leave compatible text in the
@@ -252,10 +275,11 @@ VM-local store, but a replaced, purging, or retired generation cannot publish
 it. No compile request, source digest, artifact digest, raw pointer, address
 registry, or current-code lookup can mint the seal or open.
 
-P4 does not by itself delete `LegacyPerHookBindingV1`. Every dynamic and
-retained-static publication route must use the new transaction or become
-incapable of native publication, and active and suspended leases must cover
-the complete purge matrix before the bridge is removed.
+P4 does not by itself delete residual `LegacyPerHookBindingV1` source. Slice
+5b has already made every legacy route incapable of native publication. ADR
+0050 later admits only its exact local surface through the new transaction;
+every excluded route stays interpreter-only. Active and suspended leases must
+cover the complete purge matrix before residual bridge source is removed.
 
 ### Static linked text is not relabeled
 
@@ -268,9 +292,9 @@ The selected loader consumes the relocatable object before static linking and
 supports only the exact P1 subset. It is not a general object loader, dynamic
 library loader, foreign-symbol resolver, or
 `TextArtifact::from_raw_pointer` escape hatch. The retained-static route stays
-inside `LegacyPerHookBindingV1` until a later implementation gives it an
-independently owned backing that satisfies the same seal, ledger, lease, and
-reclaim rules.
+inside current pre-5b `LegacyPerHookBindingV1`; Slice 5b makes it
+nonexecutable. A later AOT route needs independently owned backing satisfying
+the same seal, ledger, lease, and reclaim rules under the new product.
 
 ### Failure terminals and final map destruction
 
@@ -326,8 +350,9 @@ silently widen this safe subset.
 This decision does not authorize pointer-to-entry conversion, invocation,
 publication, raw frame or context access, platform-unwind registration,
 statepoint mutation, or a new execution fast path. Existing unsafe execution
-remains inside the separately governed `unsafe-jit` bridge until P4 and a
-later activation ADR decide its replacement.
+remains inside the separately governed `unsafe-jit` bridge only in the current
+pre-5b era. Slice 5b disables it. P4 remains unreachable until a later
+activation ADR admits the replacement after C3.
 
 ### Evidence and activation gates
 
@@ -385,10 +410,13 @@ shutdown, and exhaustion matrix selected by ADR 0042.
 
 Before production activation, P3 and P4 add representative performance,
 density, regression, interpreter-equivalence, pinned-OTP, multi-VM, shutdown,
-reload, and purge evidence. A later ADR decides whether that evidence permits
-production admission or a default change. Any new speed-motivated unsafe work
-still requires fresh ADR 0009 evidence. This decision supplies no production
-benchmark or activation result.
+reload, and purge evidence. Production also waits for C1, the completed C3
+resident cutover with production `RunLease`, and the minimum C5 packet. That
+packet admits only ADR 0050's exact local surface, whose first call consumes
+the run lease. Any new speed-motivated unsafe work requires fresh ADR 0009
+evidence, and the replacement starts default-off unless an explicit
+evidence-backed decision changes that posture. This decision supplies no
+production benchmark or activation result.
 
 ## Consequences
 

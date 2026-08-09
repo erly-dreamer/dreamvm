@@ -1,7 +1,21 @@
 # 0042: Native execution products and generation bindings
 
-Status: Accepted
+Status: Accepted (amended by ADRs 0044 and 0050)
 Date: 2026-08-08
+
+Amended 2026-08-09 by ADR 0050: one VM-local `NativeCodeService` becomes the
+sole P3 artifact store and P4 binding-directory owner. The code server retains
+generation lifecycle and each exact module/literal owner, while activations
+and continuations own outstanding binding leases. Production binding follows
+C1, the completed C3 resident
+cutover with production `RunLease`, and an initial C5 packet that selects an
+exact execution-word-safe product and minimum local-region statepoint and
+yield contract. The surface is committed-generation scheduled local `Call`,
+`CallOnly`, collapsed `CallLast`, and same-binding fused recursion; other
+routes select the interpreter. `LegacyOwningAbi12` is rejection-only after 5b
+and is deleted with residual legacy lifetime scaffolding at the later native
+switch. The replacement product is initially default-off and inherits no ADR
+0024 activation evidence.
 
 Amended 2026-08-08 by ADR 0044: `TextArtifact` now has selected by-value
 ownership of separate sealed text and material maps produced by a safe closed
@@ -24,8 +38,9 @@ DREAM has several compatibility checks that answer different questions. A raw
 BEAM digest identifies source bytes. A persistent artifact key identifies a
 VM-neutral compiler product. `AbiHeader` checks whether one concrete runtime
 provider covers a requested layout prefix. A code-server generation identifies
-one successful load in one VM. A `CodeBinding` keeps that generation's
-literals, helpers, dispatch state, and text alive.
+one successful load in one VM. A `CodeBinding` owns helpers, dispatch state,
+and epochs while leasing that generation's exact code-server-owned literal
+owner and compatible text.
 
 Those identities cannot substitute for one another. In particular, the
 current native ABI 1.2 prefix rule does not prove compatibility with a future
@@ -48,8 +63,8 @@ for migrated terms, or activate an AOT product.
 
 ### One closed execution product
 
-`NativeExecutionProduct` is a closed typed identity. The only executable
-product is:
+`NativeExecutionProduct` is a closed typed identity. In the current pre-5b
+era, the only executable product is:
 
 ```text
 LegacyOwningAbi12
@@ -179,10 +194,11 @@ source digests cannot be promoted into one.
 
 ### Binding opens late and publishes once
 
-Native publication requires a non-cloneable `BindingOpen`. The scheduler-side
-transaction owner mints it only on request from a sealed callable current or
-old generation. It binds one binding table, VM, committed generation,
-lifecycle state, publication route, and open identity.
+Native publication requires a non-cloneable `BindingOpen`. The service mints
+it in its binding directory only on request carrying the code server's exact
+capability for a sealed callable current or old generation. It binds one
+directory, VM, committed generation, lifecycle state, publication route, and
+open identity without transferring generation lifecycle to the service.
 
 The token is one-shot. Consumption either publishes one complete unpublished
 `CodeBinding` atomically or abandons the open. Text compilation and immutable
@@ -213,7 +229,8 @@ ADR 0044 orders the remaining C4 work into four non-collapsible packets:
    accounting and no public raw pointers.
 3. P3 retains sealed artifacts in one bounded, non-evicting store rooted once
    per VM and shared by all of that VM's schedulers.
-4. P4 mints `CommittedGenerationSeal`, consumes late `BindingOpen`, and
+4. P4 accepts the code server's exact committed-generation capability. The
+   service mints and consumes a late `BindingOpen` keyed by that capability and
    publishes a complete exact-generation `CodeBinding` once.
 
 The current C4 A+B product/key/manifest classification and static catalog
@@ -247,11 +264,15 @@ legacy context binding, `PublishedNativeTarget`, retained static binding, and
 dispatch publication is named `LegacyPerHookBindingV1` for deletion tracking.
 This name is a bridge classification, not a new implementation type.
 
-C0 retains that bridge and changes no executable path. C4 deletes it only
-after a real late-opened generation-specific `CodeBinding` serves every native
-publication route and leases cover active and suspended uses. Evidence must
-include reload and purge, current and old code, identical bytes loaded into
-distinct generations, two VMs, stale late compilation, active helpers and
+C0 retains that bridge and changes no executable path. Slice 5b deletes every
+production admission and invocation through it, leaving generated execution
+interpreter-only. C4 may then prove the replacement store and binding
+directory while unreachable. The later ADR 0050 switch deletes residual
+bridge source after its exact local surface uses a real late-opened
+generation-specific `CodeBinding`; excluded routes remain structurally
+interpreter-only rather than waiting for their own service bindings. Evidence
+must include reload and purge, current and old code, identical bytes loaded
+into distinct generations, two VMs, stale late compilation, active helpers and
 statepoints, suspended continuations, and shutdown.
 
 The linked retained-static route remains part of the bridge. Exact static

@@ -21,6 +21,15 @@ No public behavior changes in the contract or precursor packages. Public
 guides, references, examples, generated wrappers, and rustdoc change only in
 the activation package which makes same-pid invocation available.
 
+ADR 0050 fixes native ordering for this plan. The current pre-5b legacy product
+remains executable and default-on. Slice 5b deletes all legacy generated
+production admission and creates an interpreter-only era. The same-pid
+interpreter vertical can proceed after its C1 and C3 authorities close. A
+narrow generated local-call product opens only after C1, completed C3 with
+production `RunLease`, the minimum C5 packet, and the VM-local service binding
+proof. It is initially default-off. No P3 or P4 proof keeps the legacy bridge
+alive or requires converting every legacy route.
+
 ## Priority and maintenance law
 
 This plan grows as evidence reveals new authorities, failure modes, or
@@ -72,10 +81,7 @@ used as the ordinary same-process endpoint.
 ## Dependency map
 
 ```text
-C1 execution word, heap, roots
-              |
-              v
-C2 canonical Fragment
+C1 execution word, heap, roots, canonical Fragment correctness
               |
               v
 C3 one resident, mailbox, ingress, RunLease
@@ -89,11 +95,18 @@ interpreter process-owned MFA and fun vertical
               v
 cross-home adoption and public activation
 
-C4 P3 bounded VM store -> C4 P4 binding open
+5b legacy admission deletion -> interpreter-only runtime
+
+P3 service store + P4 capability-keyed service directory
+              |
+C1 + completed C3/RunLease + minimum C5
               |
               v
-generated execution joins the same vertical
+narrow default-off generated execution joins the same vertical
 ```
+
+C2 Fragment and heap policy optimization runs after correctness and is not a
+gate for C3 or the same-pid vertical.
 
 The current prerequisite checkpoint activates none of ADR 0045:
 
@@ -106,20 +119,22 @@ The current prerequisite checkpoint activates none of ADR 0045:
   its movement capability. Scheduler cutover, `MigrationOverride` deletion,
   resident flight, and wake ownership remain absent.
 - C4 has the P2 closed artifact and one store-free prepared-build prerequisite.
-  The VM-local P3 store, P4 binding publication, and production hook adoption
-  remain absent. Canonical runtime identity and conservative pre-build budgets
-  remain prerequisites for P3, not current implementation facts.
+  The VM-local service's P3 store and P4 capability-keyed binding directory
+  remain absent. Those proofs may proceed while unreachable, but neither is
+  production hook adoption or a reason to retain the legacy bridge past 5b.
 
-### C1 and C2
+### C1 and later C2 policy
 
 Arguments, results, exceptions, parked continuations, and mailbox values need
 one non-owning execution word and canonical process or Fragment ownership. No
 same-pid package may invent a special detached graph, retain `TermRef`, or scan
-an arbitrary Rust stack because C1 or C2 is incomplete.
+an arbitrary Rust stack. Slice 5b and C1 close that ownership law; C2 may tune
+only already-correct Fragment and heap policy.
 
-Canonical Fragment is the first production mailbox representation. A future
-native-payload entry is a later candidate within that queue, never a fallback
-for missing Fragment work.
+Canonical Fragment is the detached transfer owner, while Slice 5b installs
+exactly `Heap(ExecutionWord)` as the resident mailbox value. A future native-
+payload or attached entry is a later separately selected candidate within that
+queue, never a fallback for missing Fragment or heap-copy work.
 
 ### C3
 
@@ -141,35 +156,26 @@ acquires its callable-generation execution lease only at invocation. An
 external fun instead resolves the latest export and acquires that current
 generation's execution lease.
 
-This universal execution lease is code-generation authority, not P4
-`BindingOpen` or `CodeBindingLease` authority.
+This universal callable lease is code-server-issued call admission, not
+generation-lifecycle, service `BindingOpen`, or `CodeBindingLease` authority.
+The code server owns generation lifecycle and the exact module/literal owner
+throughout interpreter and native execution.
 
-C4 P3 is bounded VM-local ownership and deduplication only. It has no entry
-address, `BindingOpen`, publication, invocation, or authority to disable or
-delete `LegacyPerHookBindingV1`. A raw-BEAM store request must carry canonical
-runtime identity and conservative pre-build mapped-byte and metadata-byte
-declarations. Placeholder identity, post-build-only admission, or a default
-hook which double-compiles or double-maps is a stop gate.
+One VM-local `NativeCodeService` owns P3's bounded artifact store and P4's
+binding directory. P3 is immutable ownership and deduplication only. P4 lets
+the service mint one `BindingOpen` only from an exact code-server capability
+after the complete generation transaction. A service `CodeBinding` leases the
+code-server literal owner and compatible text; active activations and suspended
+continuations own its `CodeBindingLease` values. The service cannot infer or
+own generation lifecycle.
 
-The P3 store key remains VM-neutral and generation-neutral. Identical current
-and old candidate bytes may share one artifact inside one VM, while P4 later
-mints distinct bindings for those generations. Separate VMs retain separate
-stores, maps, and provenance. One owner is rooted once in the shared
-`Environment`; it closes new admission before term-domain shutdown. A
-same-key construction join presented to a scheduler must remain nonblocking,
-with interpreter fallback while the artifact is unavailable.
-
-Production hook adoption, native exact-generation binding, generated
-invocation, and deletion of `LegacyPerHookBindingV1` wait for P4. The
-convergence vertical cannot invent entry authority in P3 to shorten that
-order. Canonical identity and pre-build budgets are prerequisites for P3, not
-claims about the current implementation.
-
-P4 is not a prerequisite for interpreter or feature-off invocation. Only
-generated execution uses its publication path and retains a
-`CodeBindingLease`. Artifact or store miss, native refusal, or abandoned
-publication falls back to the interpreter under the callable-generation lease
-without leaving a partial native binding.
+P3 and P4 may be proved while unreachable. Slice 5b independently deletes
+`LegacyPerHookBindingV1` production admission and makes generated routes
+interpreter-only. Later generated adoption does not convert every route. It
+opens only ADR 0050's narrow default-off product after C1, completed C3 with
+`RunLease`, and minimum C5. Artifact or store miss, native refusal, excluded
+route, or abandoned publication falls back to the interpreter under the
+callable-generation lease without leaving a partial binding.
 
 ### C5
 
@@ -182,8 +188,9 @@ process home.
 C5 cannot open process-owned apply until C1 through C3 provide the exact
 storage, resident, and mailbox authorities it consumes and the code path
 supplies the exact callable-generation execution lease. Generated adoption
-additionally waits for C4 P4 binding authority. This keeps the interpreter and
-feature-off vertical independent of native artifact availability.
+additionally waits for the service binding proof and the minimum C5 packet,
+then remains default-off. This keeps the interpreter and feature-off vertical
+independent of native artifact availability.
 
 ## Sequencing judgment and controls
 
@@ -301,10 +308,12 @@ choice provides the shortest complete proof, not merely the easiest demo.
 - [ ] Acquire an exact callable-generation execution lease at every local-fun
   invocation and retain it across suspension and parent resume. Match stale-fun
   behavior after purge in interpreter, feature-off, and generated modes.
-- [ ] For generated execution only, consume P4 `BindingOpen` when publication
-  is needed and retain `CodeBindingLease` across active and suspended use.
-  Fall back to the interpreter on artifact or store miss, native refusal, or
-  abandoned publication without leaving a partial native binding.
+- [ ] For the narrow later generated product only, ask the service to mint one
+  `BindingOpen` from the exact code-server capability when publication is
+  needed. Make each active activation or suspended continuation own its
+  `CodeBindingLease`. Fall back to the interpreter on an excluded route,
+  artifact or store miss, native refusal, or abandoned publication without
+  leaving a partial native binding.
 - [ ] Resolve external funs through the latest exported generation at
   invocation.
 - [ ] Prove BEAM to Rust to BEAM nesting with parent and child GC, yield,
@@ -416,7 +425,7 @@ reason.
 | Small repeated MFA | process-owned, isolated helper, pure BEAM, pure Rust | instructions, helper and handoff counters, allocations | baseline after retained win |
 | Cold first process-owned call | first attach and warm repeat | setup events, mapped and retained bytes, instructions | final cold latency |
 | Yielding or receiving apply | process-owned and isolated | reductions, parks, wakes, statepoints, queue transitions | tail latency after correctness |
-| Received local fun | transfer once, repeated invoke | Fragment work, callable-generation leases, generated-only P4 opens and native binding leases, child terminals | final latency |
+| Received local fun | transfer once, repeated invoke | Fragment work, callable-generation leases, service `BindingOpen` values from exact code-server capabilities, native binding leases, and child terminals | final latency |
 | External fun reload | old and latest targets | current-generation lease and dispatch counters, generated-only native binding counters | none required |
 | Nested BEAM to Rust to BEAM | interpreter and certified generated child | statepoints, spills, roots, resumes | final latency |
 | Real served-process call | mailbox protocol control | sends, aliases, receives, reductions | comparative baseline |
@@ -534,7 +543,7 @@ its density slope must be explicit and bounded.
 | Off-VM `Node` used from a native process | Missing process-owned call and registry capability | each home has exact-pid operations; keep `Node` for VM and off-VM work |
 | Split dictionary and current-function presentation | Interpreter-only execution state | resident process-local state and mode-aware inspection pass |
 | Callback receiver-drop result discard | Safe with separate helper | same-process cancellation has an exact child terminal |
-| `LegacyPerHookBindingV1` | Current executable text and generation bridge | C4 P4 opens exact bindings for every production route; P3 alone cannot delete or disable it |
+| `LegacyPerHookBindingV1` | Current pre-5b executable text and binding bridge | Slice 5b deletes every production admission and invocation route, leaving only stale-tag rejection. The later narrow service product is a new default-off authority, not a conversion of every route |
 
 Bridge deletion is functional. Renaming a channel, route, or registry while it
 retains the same second authority does not close a row.
@@ -551,10 +560,10 @@ DX work after activation.
 | --- | --- | --- | --- |
 | Critical | TaskBridge can hide forwarded messages from BEAM receive and standard `message_queue_len` | R2 one-mailbox fixture and inspection differential | Open |
 | Critical | Dropped callback reply is not a same-process cancellation terminal | R3 fault and cancellation matrix | Open |
-| Critical | Parked Rust roots cannot be inferred from arbitrary future, thread, or fiber stacks | C1/C2 root types and C5 parent verifier | Open |
+| Critical | Parked Rust roots cannot be inferred from arbitrary future, thread, or fiber stacks | Slice 5b and C1 root types plus the C5 parent verifier | Open |
 | High | Resident kind alone does not encode active BEAM with parked Rust parent | R2 representation and invalid-state proof | Open |
 | High | Native process calls and registry callbacks can lose caller identity through `Node` | R6 process-call and registry matrix | Open |
-| High | P3 cannot activate or delete the legacy hook and can double compile or map if wired early | C4 P3 request bounds and P4 publication gate | Open |
+| High | P3 cannot activate a native hook and can double compile or map if wired early | P3 request bounds, 5b interpreter-only proof, and later ADR 0050 service admission | Open |
 | Medium | Process dictionary and current-function truth are split by active engine | R2 state inventory and observability matrix | Open |
 | Medium | Native context caches can become stale after BEAM mutation | R2 generation or cache deletion proof | Open |
 | Medium | Group leader and supervision ancestry need complete cross-home evidence | R6 OTP application fixtures | Open |
@@ -603,9 +612,9 @@ Stop a package when it:
 - infers process context from an OS thread or cloneable ambient handle;
 - adds fixed BEAM execution state to Rust-only processes;
 - makes native payload retention a prerequisite for canonical Fragment;
-- activates C4 P3 as an executable hook, double-compiles or double-maps beside
-  the legacy hook, uses placeholder runtime identity, or admits only after
-  actual build size is known;
+- activates P3 as an executable hook, double-compiles or double-maps beside the
+  current legacy hook before 5b, uses placeholder runtime identity, or admits
+  only after actual build size is known;
 - adds a permanent dual authority or compatibility bridge;
 - improves one micro-row while regressing application work or process density
   materially; or

@@ -153,12 +153,14 @@ plans in separate VMs have separate ownership. No scheduler path reads the
 plan during dispatch, compilation, loading, or shutdown, and generic or
 inexact composition retains none.
 
-The selected C1 contract adds one `TermDomainState` to this same
-`Environment`. It owns open, closing, and terminal publication state,
-nonwrapping generation coordination, publication guard accounting, and
+The current C1 proof precursor adds one `TermDomainState` to this same
+`Environment`. It owns open, closing, and terminal state, nonwrapping
+generation coordination, proof-only publication guard accounting, and
 terminal-state coordination. Every scheduler holds one non-cloneable
-term-domain lease. This shared state admits cold `TermPublicationGuard` values,
-but it never owns, discovers, or projects process RegionSets. Each
+term-domain lease. Its cold `TermPublicationGuard` values are historical 5c
+candidate evidence, not production 5b authority. The selected 5b contract
+retains the state and leases without a publication guard or guard accounting.
+`TermDomainState` never owns, discovers, or projects process RegionSets. Each
 `RegionSetOwner` remains inside the scheduler-owned resident's `ProcessHeap`.
 
 Under `term-heap-kernel-migration`, this scheduler join is current. Primary
@@ -197,14 +199,14 @@ retains identity state, not a scheduler or registry. A separate shared
 runtime-owner token follows scheduler-set lifetime: dropping one sibling does
 not freeze either domain. That runtime-owner group claims its single term
 domain once. VM close nonblockingly transitions the term domain to closing and
-seals new publication admission. Every publication guard borrows its
-scheduler's term-domain lease, so the lease cannot retire while a guard remains
-live. Each scheduler drains and drops its guards, scheduler-owned `ProcessHeap`
-values, their `RegionSetOwner` values, and every other scheduler-local term
-store before releasing the lease. Releasing the final term lease closes and
-terminalizes `TermDomainState` exactly once. Only afterward does the runtime
-owner terminalize the identity domain. Retained projections can still read
-that final complete identity, but no later term publication or distribution
+seals new owner, scope, and descriptor-slot admission. Each scheduler drains
+and drops its scheduler-owned `ProcessHeap` values, their `RegionSetOwner`
+values, and every other scheduler-local term store before releasing the lease.
+If 5c selects a publication guard, it borrows the same lease and must drain
+before release. Releasing the final term lease closes and terminalizes
+`TermDomainState` exactly once. Only afterward does the runtime owner
+terminalize the identity domain. Retained projections can still read that
+final complete identity, but no later term publication or distribution
 transition can mutate either terminal domain.
 
 Environment construction takes the immutable cost overlay retained by the

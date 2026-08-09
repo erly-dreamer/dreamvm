@@ -308,9 +308,11 @@ available through the opaque lookup error's source chain.
 `NativeSpawner` is a separate object-safe hook used only by
 `dreamvm:spawn_native/2,3`. Its current request and reply carry `OffHeapTerm`,
 making the scheduler-channel ownership boundary explicit while preserving the
-exact BEAM initialization reason. Spawn remains a C2 durable-subsystem
-conversion and will move to exact Fragment ownership without changing this
-crate into a codec or ETF owner; the host-runtime registration adapter retains
+exact BEAM initialization reason. Slice 5b converts that scheduler-channel
+boundary to canonical Fragment or an exact named owner as part of the complete
+durable-holder cut. C2 may optimize the already-correct ownership policy, but
+cannot retain `OffHeapTerm` or another conversion seam. This crate still does
+not become a codec or ETF owner; the host-runtime registration adapter retains
 that policy.
 
 ### Out of scope

@@ -61,13 +61,15 @@ from v0.2 onward (ADR 0003); real `.beam` fixtures for bytecode
 execution tests (mocks that pass while reality is broken are an
 explicit anti-pattern); differential testing against C BEAM for any
 crate whose behaviour must match (ADR 0008); safe Rust is the default
-and production or swappable algorithmic `unsafe` is allowed only behind a
-per-crate Cargo feature gate with benchmark evidence (ADR 0009). A raw
-evidence kernel may precede comparative measurement only under an accepted
-coordinated ADR, a default-off direct-crate feature with no facade forwarding
-or runtime consumer, one narrow audited module, Miri, property, and fault CI,
-and mandatory deletion after a failed tournament (ADR 0046). No fabrication:
-verify against OTP source.
+and swappable algorithmic `unsafe` is allowed only behind a per-crate Cargo
+feature gate with benchmark evidence (ADR 0009). The canonical tagged word and
+coallocated B5 RegionSet use only the narrow audited foundation exceptions
+selected by ADRs 0013 and 0049. No raw evidence tournament is currently open;
+a future one needs a fresh coordinated ADR, a default-off direct-crate feature
+with no facade forwarding or runtime consumer, one narrow audited module,
+Miri, property, and fault CI, and mandatory deletion after rejection. ADR 0046
+is superseded and grants no reusable exception. No fabrication: verify against
+OTP source.
 
 ### Trust model
 
@@ -167,14 +169,21 @@ No silent OTP-version drift: the supported OTP is named in
 - Treat hostile bytecode as safely contained in-process -> decline. Resilience
   against accidental malformed input remains required; hostile workloads need
   a separately designed process and OS sandbox boundary.
-- "Add `unsafe` for a production perf win" -> decline unless behind a
-  per-crate Cargo feature gate (default off) with criterion benchmark evidence
-  showing >=20% on a realistic workload (ADR 0009).
+- "Add `unsafe` to a swappable production algorithm" -> decline unless behind
+  a per-crate Cargo feature gate (default off) with criterion benchmark
+  evidence showing >=20% on a realistic workload (ADR 0009).
+- "Add `unsafe` to a canonical foundation representation" -> decline unless a
+  governing ADR proves that no conforming safe physical peer exists and
+  selects one private audited representation with Miri, property, fault,
+  provenance, allocator, density, and pinned-OTP evidence. ADRs 0013 and 0049
+  are the current narrow exceptions; they grant no evidence to later
+  algorithms.
 - "Add `unsafe` merely to measure a candidate" -> decline unless an accepted
-  coordinated ADR closes one evidence tournament under a default-off
+  fresh coordinated ADR closes one evidence tournament under a default-off
   direct-crate feature, forbids facade forwarding and runtime consumers,
   confines one audited module, requires Miri, property, and fault CI, and
-  deletes the kernel if the tournament fails (ADR 0046).
+  deletes the kernel after rejection. ADR 0046 is superseded and cannot be
+  reused as standing authority.
 - "Add sync `Handle::block_on` in a BIF body" -> decline; it blocks
   the scheduler thread, freezing every other BEAM process. For sync
   syscalls wrapped in tokio types (close, peer_addr, bind), use
@@ -184,6 +193,14 @@ No silent OTP-version drift: the supported OTP is named in
 - "Add the Rust-AC back to main" -> decline; superseded by ADR 0012.
   The Rust-AC shape is preserved on the `rust-ac` branch; a revival
   needs a fresh ADR with a real trigger.
+- "Keep the old runtime authority as a selector or shadow during structural
+  convergence" -> decline under ADR 0048. Use inactive precursors and source
+  history, cut each complete authority over directly, and ledger only one-way,
+  state-free temporary shims with the exact
+  `// TEMP_RUNTIME_SHIM(<domain>/<kebab-id>)` full comment line and a
+  path-matched row in
+  `docs/plans/runtime-shim-ledger.toml`. Existing owners awaiting deletion and
+  permanent semantic compatibility are not shims.
 - Novel question that does not map -> research, form a judgment, and
   proceed. Document the reasoning in the relevant design doc or plan.
   Only escalate when the question has material consequences beyond
@@ -269,6 +286,12 @@ The justfile recipes are the canonical entry points:
 just gate        # fmt-check + clippy + check-layers + check-version-stamps -- run before every commit
 just preflight   # full local CI sweep -- run before push or when in doubt
 ```
+
+The ADR 0048 direct-cutover arc uses focused checks plus `just gate` for each
+coherent commit, workspace nextest after each production authority switch, and
+one serialized `just preflight` after the integrated switch and deletion
+series. This changes sweep frequency for that arc, not the requirement that
+every commit remain functional and preflight-capable.
 
 `just preflight` delegates to `cargo xtask preflight`, which runs 37 stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is

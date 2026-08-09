@@ -66,18 +66,19 @@ Algorithmic unsafe optimizations follow ADR 0009:
 These rules remain unchanged for production and swappable algorithmic unsafe
 paths.
 
-An evidence kernel may precede comparative measurement only under the narrower
-[ADR 0046](../decisions/0046-region-set-storage-evidence-kernel.md) rule. Its
-accepted coordinated ADR names one closed tournament. A default-off
-direct-crate feature has no facade forwarding or runtime consumer, one audited
-module, Miri, property, and injected-fault CI, and mandatory deletion if the
-tournament fails. It grants no production constructor or authority and is
-ineligible for release or default enablement. The later selection decision,
-not the evidence feature, must satisfy or explicitly amend the applicable
-production measurement bar.
+ADR 0046's evidence kernel was one closed tournament and is superseded by
+[ADR 0049](../decisions/0049-coallocate-the-production-region-set.md). It
+grants no standing evidence feature or reusable exception. A future raw
+evidence tournament needs a fresh coordinated ADR, no facade forwarding or
+runtime consumer, one default-off direct-crate feature, one audited module,
+Miri, property, and injected-fault CI, plus mandatory deletion after
+rejection.
 
 Necessary FFI and selected canonical foundation representations follow their
-own ADRs. None of these exceptions creates general permission for
+own ADRs. ADR 0049 selects B5 as one audited foundation representation because
+no safe physical composition meets its mandatory contract; ordinary collectors
+and every other swappable algorithm retain ADR 0009's safe peer and evidence
+requirements. None of these exceptions creates general permission for
 opportunistic unsafe code.
 
 ## Regression discipline

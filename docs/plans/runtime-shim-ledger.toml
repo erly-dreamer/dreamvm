@@ -1,0 +1,13 @@
+# Runtime authority shim ledger governed by ADR 0048.
+#
+# Each entry records one existing temporary one-way, state-free runtime
+# adapter with exactly id, path, owner, plan, and delete_when.
+
+schema_version = 1
+
+[[shim]]
+id = "term/compatibility-root-scan"
+path = "crates/dreamvm-sched/src/root_inventory.rs"
+owner = "term-kernel"
+plan = "docs/plans/runtime-architecture-ceiling-removal.md"
+delete_when = "production RunLease is the sole RegionRootAdmission mint and LegacyRootsetAdapter, CompatibilityRootScanGrant, RootScope::with_compatibility_root_scan, and the owning-Term root visitor have zero non-test references"

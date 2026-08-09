@@ -2,6 +2,23 @@
 
 Status: in-flight design checkpoint, production authority unchanged
 
+ADR 0049 selects coallocated B5 and amends this inventory. The detailed holder
+names remain the 5b cut set, but B4, the tournament feature, candidate and
+report surfaces, hot ledger, quarantine, and attachment-initialization evidence
+are deletion inputs, not production choices. The 5b resident mailbox value is
+heap-only with no dormant attachment arm. A valid BEAM graph cannot be rejected
+at a migrated or durable boundary; an exact owner descriptor must exist before
+that boundary switches. The cut includes every reachable running, stopped,
+detached, public, literal, metadata, and durable subsystem holder, including
+spawn, distribution, ETF, timers, scheduler I/O, ETS, persistent terms, ports,
+sockets, native inboxes, resources, configuration, tracing, registries, host
+replies, operands, debugger, loader, and code-server state. No generic
+`OffHeapTerm`, owning-`Term` carrier, conversion authority, or holder migration
+survives for C2. C2 optimizes canonical Fragment sharing, adoption,
+integration, chunking, and placement only. Any conflicting candidate,
+rejection, attachment-arm, C2 holder deferral, or later-selection row below is
+superseded by ADR 0049.
+
 ## Outcome
 
 C1 Slice 5b is not currently safe to land as a production cutover. The old
@@ -16,57 +33,18 @@ It supplements the broader
 [term and heap migration design](term-heap-kernel-migration.md). It does not
 authorize a sidecar, a mixed holder process, or an attached mailbox path.
 
-One physical choice still blocks the cut. The independent resident-mailbox
-tournament is now closed:
+No representation selection remains open. ADR 0049 selects the coallocated B5
+organization with one eight-byte `ProcessHeap` handle and one 32-byte header as
+the sole production owner and requires B4 plus tournament scaffolding to be
+deleted before authorization. The resident-mailbox packet is historical 5c
+evidence only. Its measured two-arm layout does not select a production schema,
+and Slice 5b carries exactly `Heap(ExecutionWord)` with no attached tag,
+constructor, branch, or size cost. Before Slice 5c may select attachment, it
+must remeasure current main and close tracing, quiescence, cleanup, retirement,
+reuse, and density.
 
-- The current 128-byte `RegionSetOwner` is a semantic prototype. The first
-  concrete [placement tournament](../../perf/experiments/term-region-set-placement-candidates.md)
-  rejected boxing that owner because it requests 128 empty placement bytes. It
-  rejected a 32-byte lazy split because inhabited state needs a second
-  structural allocation and raises direct and cold depths to three and four.
-  The expanded tournament also rejects compact boxed components and a compact
-  fixed backing. The latter passes every numeric limit, but imposes a toy
-  object ceiling; adding safe boxed chunks loses bounded depth and O(1) owner
-  lookup.
-  The selected placement still requires one eight-byte `ProcessHeap` handle,
-  no more than 40 requested empty out-of-line bytes, zero empty direct or cold
-  backing, no more than one placement allocation, direct and cold access depths
-  no greater than two and three, and zero direct-path `Arc` operations. It also
-  requires compact fallible backing growth, stable direct addresses outside
-  stopped rewrite transactions, and scalable arbitrary-object storage. The
-  follow-on
-  [storage-kernel tournament](../../perf/experiments/term-region-set-storage-kernel.md)
-  retains the current full exact-domain marker and higher-ranked owner scope.
-  It retains B4, a separate 32-byte core and unified backing, as the control,
-  and B5, a 32-byte header coallocated with all sections, as the leading
-  hypothesis. Checked layout and semantic observations do not select either
-  candidate. A representation feature split under ADR 0009 is rejected
-  because no safe physical fallback satisfies the production structure. ADR
-  0046 authorizes one default-off direct-crate B4 and B5 evidence feature under
-  the mandatory Miri, property, fault, allocator, density, relocation,
-  projection, and workload matrix. It has no production constructor or
-  consumer, and a later ADR must select one candidate before Slice 5b can use
-  a raw kernel.
-- The resident mailbox layout tournament selects the direct nested closed enum
-  for `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. Its
-  proof-only attached root is the exact resident nonowning locator rather than
-  a placeholder for later authority. It stores one external word and one
-  nonzero attachment generation. The word carries the attachment slot, root
-  offset, and kind; the generation closes stale-slot validation before word
-  interpretation, and the resident scope supplies the owner. The value is 16
-  bytes, the complete common entry including the current token and outer
-  variant is 32 bytes, alignment is 8 bytes, and both arms have zero
-  queue-entry-to-value pointer indirections and zero placement allocations.
-  This matches the current 32-byte `InboxEntry` control at 10K, 100K, and
-  one-million-entry backlogs. The
-  [resident mailbox layout packet](../../perf/experiments/term-resident-mailbox-layout.md)
-  owns the accepted numeric bound and rejected controls. Safe enum niche use is
-  measured pinned-toolchain evidence rather than a portable ABI promise. The
-  attached handle remains test-only and unconstructible; Slice 5b still
-  constructs only the heap arm.
-
-The production cut remains closed until the owner placement and implementation
-closure below are complete in one functional packet.
+The production cut remains closed until the selected B5 implementation and
+complete holder closure below are functional in one coherent train.
 
 ## Exact heap and root replacement
 
@@ -75,13 +53,23 @@ closure below are complete in one functional packet.
 | `dreamvm_gc::ProcessHeap` in `crates/dreamvm-gc/src/heap.rs` | Safe `young: Vec<Term>` and `old: Vec<Term>`, collection policy words, feature-gated `Box<HeapRegions>`, and the zero-sized migration witness | The collection policy plus exactly one thin handle to one `RegionSetOwner`. The vectors, `HeapRegions`, and witness disappear. No optional owner exists. |
 | `dreamvm_gc::Rootset` in `crates/dreamvm-gc/src/rootset.rs` | `Vec<Option<&mut Term>>` reused from the category seal | A one-shot mutable `ExecutionWord` view consumed directly by the collector. No owning root list or copied slot-reference list survives. |
 | `dreamvm_sched::root_inventory::LegacyRootsetAdapter` | The sole production `Term` consumer of `VerifiedRootCategorySeal` | Deleted. The existing owner-bound V1 adapter becomes the only category-major root scan. |
-| `dreamvm_term::execution_word::RegionSetOwner` | Private 128-byte prototype containing `PublicationTargetMarker`, two `DirectProcessSpace` values, and `ColdAttachmentDirectory`; constructible only through proof callbacks | A production constructor and selected placement with the same three-clock and owner-qualified validation law. The proof callback remains test-only. |
-| External manifests | No process-production parallel manifest table exists. `ExternalAttachmentTable` is a lower proof nucleus; Slice 4 co-locates the Fragment backing, manifest, root group, and identity in one private slot payload. | Every occupied production slot owns storage and its concrete manifest in one `RegionAttachment`. Slice 5b must not introduce a storage vector plus a manifest vector. |
+| `dreamvm_term::execution_word::RegionSetOwner` | Private 128-byte prototype containing `PublicationTargetMarker`, two `DirectProcessSpace` values, and `ColdAttachmentDirectory`; constructible only through proof callbacks | A production constructor and selected placement with owner generation, scope epoch, and nonwrapping `DescriptorSlotGeneration`. Every cold descriptor payload and reference is qualified by those clocks. The proof callback remains test-only and its attachment names do not enter 5b. |
+| External manifests | No process-production parallel manifest table exists. `ExternalAttachmentTable` is a lower proof nucleus; Slice 4 co-locates the Fragment backing, manifest, root group, and identity in one private slot payload. | Every occupied 5b descriptor slot contains one complete qualified payload and any exact owner or manifest required by that payload. No parallel storage and manifest vectors, `RegionAttachment`, attachment occupancy, publication guard, or attached receipt enters 5b. |
 
 The safe collector must allocate, project, trace, rewrite, and copy-install the
 new word and owner directly. The old arena is rejected by the migration feature
 and remains rejected for this packet. A later unsafe backend requires fresh ADR
 0009 evidence and cannot preserve `HeapRegions` behind the new owner.
+
+The three 5b clocks are exact and independent. Owner generation qualifies one
+`RegionSetOwner` lifetime, scope epoch qualifies one lexical execution or
+collection scope, and `DescriptorSlotGeneration` qualifies one cold descriptor
+slot lifetime. Slot generation never wraps; exhaustion permanently retires the
+slot. Installation makes one complete descriptor payload visible before a
+qualified reference can be constructed. Projection revalidates all three
+clocks plus payload kind, bounds, object start, and shape. Slice 5c may extend
+this neutral slot-generation law only after selecting attachment occupancy from
+fresh evidence; it cannot reinterpret the 5b clock as an attachment receipt.
 
 ## Exact resident execution holders
 
@@ -119,8 +107,8 @@ values that the 5b process conversion must change:
 | `ProcessRareState::io_reply_waiters` | `Arc<Mutex<Option<OffHeapTerm>>>` | The same exact detached reply-cell law as introspection. It is not a zero-owner field merely because it contributes no mutable process word. |
 | `PendingSystemGc::request_id` | `OffHeapTerm` retained between signal drain, collection, and reply | Move-only `DetachedTerm`; successful reply building consumes it under the receiver destination, while target exit, request cancellation, failed reply installation, and drop retire it once. |
 | `PendingSystemCodeCheck::request_id` | `OffHeapTerm` retained until the target scans its live code state | Move-only `DetachedTerm` with the same terminal law. The module remains canonical `AtomIndex`; it is not an arbitrary-term owner. |
-| `DistSpawnReplyState::{reply_tag, monitor_tag}` | Required and optional `OffHeapTerm` values retained in the requester cold map, and the state is currently cloneable | Full distributed-spawn storage remains C2. During 5b, reject a reached migrated list or tuple tag before mutating the cold map or sending the distribution request. This cloneable C2 owner cannot adopt a unique Fragment and cannot open shared ownership in 5b. C2 selects explicit shared ownership or removes cloning and proves reply, disconnect, abandonment, requester exit, and late-confirmation terminals. |
-| `TakeMatching::Matched` | Removes and returns `term: Term` plus `MsgToken` from the inbox | Return an owner-bound heap resident value and token under the same exclusive process scope. Its `ExecutionWord` occupies one temporary root slot until the caller either installs or consumes it, so a resume builder cannot collect an unrooted word. The value never becomes detached or outlives the receiver owner. The 5b attached mailbox arm is unconstructible. |
+| `DistSpawnReplyState::{reply_tag, monitor_tag}` | Required and optional `OffHeapTerm` values retained in the requester cold map, and the state is currently cloneable | Slice 5b uses canonical Fragment ownership or an exact named distribution owner for the complete valid graph. The holder either becomes move-only or uses explicit shared canonical ownership, with reply, disconnect, abandonment, requester-exit, and late-confirmation terminals proved before the cut. C2 may tune that already-correct sharing policy. |
+| `TakeMatching::Matched` | Removes and returns `term: Term` plus `MsgToken` from the inbox | Return an owner-bound heap resident value and token under the same exclusive process scope. Its `ExecutionWord` occupies one temporary root slot until the caller either installs or consumes it, so a resume builder cannot collect an unrooted word. The value never becomes detached or outlives the receiver owner. No attached mailbox arm exists in 5b. |
 | `MailboxAwaitResolution` | `Matched` carries raw `reply: Term`, `message: Term`, token, and `MailboxAwait`; `TimedOut` carries raw `reply: Term` and `MailboxAwait` | Remove both raw reply fields. A matched heap value remains in its temporary root slot while the consuming `MailboxResumeRecipe` runs under `ResumeContext`; timeout and interruption invoke the same recipe without fabricating a raw term. `StillWaiting` retains the exact installed recipe. Every terminal consumes or drops it once. |
 | `ExitDelivery::Trapped` | Returns a constructed `msg: Term` and token before mailbox insertion | Construct the exit tuple with the receiver builder and retain its heap word in a temporary root slot with the token. Publication consumes that typed value at the original signal position. Build or publication failure leaves no owning `Term` and retires detached inputs once. |
 
@@ -129,10 +117,14 @@ lifecycle state only. `PendingSystemGc` and `PendingSystemCodeCheck` otherwise
 retain pid or atom identity. These scalar fields need no execution root and do
 not weaken the detached terminal laws above.
 
-Generated native holders are not converted in this packet. The migration
-feature must continue rejecting `legacy-owning-term-abi`, `unsafe-jit`, JIT
-frames, `UnwoundFrame`, and native materialization stores. The versioned native
-statepoint remains `Zero`; `Dynamic` stays unconstructible.
+Slice 5b disables every generated route and removes owning-term native
+admission. Every reachable native completion, materialization, frame, spill,
+continuation, or retained value still crosses the holder cut to execution words,
+canonical Fragment, or an exact named owner; no owning carrier survives merely
+because execution is disabled. The legacy product tag is rejection-only. The
+new runtime statepoint and generated product remain unconstructible until after
+C1, completed C3 with production `RunLease`, the minimum C5 packet, and the
+VM-local service binding proof.
 
 ## Exact transfer and suspension holders
 
@@ -150,11 +142,12 @@ boundary. The following current owners are therefore Slice 5b, not C2 cleanup.
 | `dreamvm_process::FiberDeliver` | Eval result, reason, and stacktrace contain `OffHeapTerm` | Eval return owns `OwnedTerm`; eval raise owns class plus two `OwnedTerm` values. Poll consumes them; every non-poll terminal drops them once. |
 | `ProcessRareState` reply cells | I/O and introspection cells contain `Option<OffHeapTerm>` behind `Arc<Mutex<_>>` | Exact move-only detached reply ownership. Filling, taking, cancellation, target death, and cell drop have one owner terminal. |
 
-The central types named by the selected contract do not yet exist in source:
-`DetachedTerm`, `AttachedFragmentRoot`, `TrapCompletion`, `OwnedException`,
-`ResumeRecipe`, and `MailboxResumeRecipe`. Their absence is a compile-time
-closure blocker, not an invitation to emulate them with aliases around
-`OffHeapTerm`.
+The central types named by the selected 5b contract do not yet exist in source:
+`DetachedTerm`, `TrapCompletion`, `OwnedException`, `ResumeRecipe`, and
+`MailboxResumeRecipe`. Their absence is a compile-time closure blocker, not an
+invitation to emulate them with aliases around `OffHeapTerm`.
+`AttachedFragmentRoot` is not a 5b prerequisite. It may exist only if a fresh
+5c decision later selects an attachment schema.
 
 ### Central native and interpreter protocol closure
 
@@ -167,7 +160,7 @@ of the same 5b commit:
 | `BifFn` and `BifCostFn` | Stateless BIF dispatch and dynamic cost callbacks inspect `&[Term]` | The callback is higher-ranked as `for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>) -> NativeOutcome<'call>`. Cost inspection uses branded arguments or projected scalar facts, never a second raw owning slice. Delete the raw slice aliases and every dispatch shim that reconstructs one. |
 | `ProcessBifFn` | Accepts caller pid, `&[Term]`, and mutable `ProcessTable`, then returns `NativeOutcome` | Use the same branded arguments and outcome with explicit process-effect authority supplied through `NativeCall`. Caller identity stays typed. The callback cannot recover a raw argument slice or retain table access beyond the call brand. |
 | `EnvBifFn` | Accepts an erased mutable `EnvOps` plus `&[Term]`; dispatch currently materializes owning arguments to resolve the mutable process borrow | Fold the environment authority into `NativeCall` and project `BifArgs` lazily. No owning argument copy or raw slice survives the call. |
-| `EtsBifFn` | Accepts caller pid, `&[Term]`, and the ETS registry, then returns `Result<Term, Exception>` | Use branded arguments, explicit ETS capability, and installed return or exception outcomes. ETS durable storage remains C2 and must reject a reached migrated graph before table mutation during 5b. Converting the callback does not admit Fragment ownership into ETS. |
+| `EtsBifFn` | Accepts caller pid, `&[Term]`, and the ETS registry, then returns `Result<Term, Exception>` | Use branded arguments, explicit ETS capability, and installed return or exception outcomes. Slice 5b converts ETS durable storage to canonical Fragment or an exact ETS owner with a complete scanner, preserving table semantics for every valid graph. C2 may tune storage policy only. |
 | Capability-gated `RustDoubleFn` | Accepts `&[Term]` and returns `Result<Term, Exception>` when the VM enables the test-double capability | Convert registrations to the same branded call and installed outcome contract. The capability gate does not preserve the old ABI or permit a scoped handle to escape. |
 | Generated `RustlerDirtyBifFn` | Accepts `RustlerDirtyDispatch` and `&[Term]`, and returns the old `NativeOutcome` from generated dirty entry code | Keep it explicitly rejected with every generated native entry under the migration feature. It converts only in the native statepoint vertical; 5b adds no compatibility shim. |
 | `NativeOutcome::Return` and `NativeOutcome::Except` | Own `Term` or resident `Exception` across dispatch | Return a scope-bound installation result or resident exception whose word fields were built through `NativeCall`. The dispatcher installs it before the call brand ends. Neither arm can contain `Term`, `OffHeapTerm`, `TermRef`, or a bare `ExecutionWord` that escapes its owner. |
@@ -175,7 +168,7 @@ of the same 5b commit:
 | `NativeOutcome::ApplyFunCall` | Moves `ApplyFunContinuation` with owning term fields plus typed execution metadata | Convert all continuation fields to exact resident words and keep bytecode or native execution metadata typed. The outcome and `InterpError::ApplyFunRequested` move one continuation; neither clones it nor detaches resident words. |
 | `NativeOutcome::AwaitMailbox` | Moves `MailboxAwait`, whose continuation consumes and returns raw terms | Move identity, deadline, scan, and cleanup data plus exactly one `MailboxResumeRecipe`. `InterpError::AwaitingMailbox` installs that recipe once; `MailboxAwaitContinue` re-parks the already-installed state and carries no second owner. |
 | `YieldingBifStep::Complete` | Returns `Result<Term, Exception>` from a retained continuation | Resume under the process call context and complete as an installed result or resident exception before the continuation is dropped. The step carries no raw owning result across the handoff. |
-| `DeferredMessageBuildStep::Complete` | Returns `Vec<Term>` plus an `off_heap` ownership Boolean | Return one typed completed-message batch whose 5b entries are heap-built resident words. Consume it into the reserved inbox positions in order. Delete the raw vector and Boolean; no attached entry is constructible until 5c. |
+| `DeferredMessageBuildStep::Complete` | Returns `Vec<Term>` plus an `off_heap` ownership Boolean | Return one typed completed-message batch whose 5b entries are heap-built resident words. Consume it into the reserved inbox positions in order. Delete the raw vector and Boolean; no attached entry is constructible unless 5c separately selects it. |
 | `InterpError::Exception` | Carries resident `Exception` with owning term fields | Carry the converted resident exception with exact word enumeration. Scheduler injection, catch handling, process exit, and replacement stay under the same process owner. Escaped async errors use `OwnedException`, never this arm. |
 | `InterpError::Trapped` | Carries a future returning `Result<Term, Exception>` | Carry only the future returning `TrapCompletion`. Scheduler completion validates re-entry and consumes owned completion or a resume recipe into the process builder. |
 | `InterpError::ApplyFunRequested` | Carries the owning continuation from `NativeOutcome::ApplyFunCall` | Move the converted word-bearing continuation and typed execution metadata into `pending_apply_fun` under one owner. Every sentinel, tail, nested, failure, and exception handoff uses that same representation. |
@@ -204,21 +197,21 @@ Slice 4 and Slice 5a are necessary but insufficient:
   switch to `ExecutionWord`.
 
 Every transport-specific signal, staged handoff, resume recipe, literal build,
-ETF conversion, and cross-VM carrier admitted in 5b constructs and moves only
-a unique Fragment. The one narrow shared use is promotion of a sealed unique
-root into public `OwnedTerm::FragmentRoot(SharedImmutable, RootId)`, because the
-selected public owner is explicitly cloneable. A completion schema that names
-`OwnedTerm` may move that already-promoted public owner, but it cannot promote
-or clone on behalf of a transport or C2 subsystem. Promotion consumes the
-unique capability and cannot be used as general durable-owner adoption.
+ETF conversion, cross-VM carrier, and durable subsystem holder admitted in 5b
+uses canonical Fragment ownership or an exact named owner. Unique carriers stay
+move-only. A boundary that semantically requires cloning uses explicit shared
+canonical ownership with its complete final-owner and manifest law rather than
+an `OffHeapTerm` compatibility wrapper. Public
+`OwnedTerm::FragmentRoot(SharedImmutable, RootId)` is the natural shared Rust
+boundary, not a hidden VM carrier.
 
-The public promotion must also freeze the final shared terminal before C2
-relies on the type. A non-final explicit public-owner clone or drop changes only
-the shared-owner count and releases no backing or manifest entry. Dropping the
+Slice 5b freezes the final shared terminal before any durable owner uses the
+type. A non-final explicit shared-owner clone or drop changes only the
+shared-owner count and releases no backing or manifest entry. Dropping the
 final `SharedImmutable` owner retires the backing and releases every retained
 manifest entry exactly once. Failure before promotion releases only entries
-already acquired. No C2 durable-owner adoption, `AttachedShared`, integration,
-or general sharing policy opens in 5b.
+already acquired. C2 may optimize sharing, adoption, integration, and
+placement under this law, but opens no missing correctness authority.
 
 The descriptor closure is:
 
@@ -249,7 +242,7 @@ Slice 5b installs the selected facade as one coherent boundary:
 | `TermRef<'call>` | Copyable branded projection of a resident, Fragment, or literal locus. Its owner origin remains private and mandatory for nested projection. It is not an owning term and cannot escape the scope. |
 | `BifArgs<'call>` | Retains one resident word slice plus the scope and projects handles lazily. It never materializes `&[Term]` or a vector of wider handles. |
 | `NativeCall<'call>` and `TermBuilder<'call>` | Hold the explicit process or call-Fragment allocation authority. Every constructor receives this destination; ambient arena construction disappears. A structural borrow freezes process movement and redirects further allocation to the call Fragment until thaw. |
-| `OwnedTerm` | Exactly a portable immediate or the narrowly admitted public `SharedImmutable` sealed Fragment root. Promotion consumes one unique root; explicit public-owner clone shares it; installation heap-copies during 5b. This does not authorize any C2 durable owner to adopt the shared root. |
+| `OwnedTerm` | Exactly a portable immediate or an explicit public `SharedImmutable` sealed Fragment root. Promotion consumes one unique root; explicit public-owner clone shares it; installation heap-copies during 5b. Durable VM owners use canonical Fragment or exact named ownership rather than hiding this public value as a carrier. |
 
 The current `from_raw`, `from_off_heap`, `into_off_heap`, and `into_raw`
 methods, raw `TermRef` projection, owning `BifFn` argument slice, and ambient
@@ -267,15 +260,15 @@ old owner for a list or tuple reached by 5b.
 
 | Current owner or operation | Exact current term use | Slice 5b requirement |
 | --- | --- | --- |
-| `Operand::Literal` | Holds one `OffHeapTerm` for an atom, integer, literal, nil, or character lowered into an operand | Portable immediates stay inline. A reached list or tuple uses an exact immutable literal Fragment and owner-qualified projection. If its full graph cannot be converted, lowering rejects before producing the instruction. |
-| `Instruction::SelectVal` | Its case table is `Vec<(OffHeapTerm, Label)>`; matching compares a live process `Term` with each detached case | Store each migrated list or tuple case in the same exact literal authority used by ordinary operands. Comparison borrows both live and literal loci under their owners. Dense scalar indices remain typed. Unsupported conversion rejects before module publication. |
-| `DreamModule::metadata` | `ModuleMetadata::{attributes, compile}` are optional `OffHeapTerm` graphs | Convert reached lists and tuples to module-owned immutable literal Fragments. `module_info` heap-copies the selected root into the caller through its builder. No metadata return may clone an old owner into a process. |
-| `DreamModule::records` | Every `RecordFieldDef::default` is an optional `OffHeapTerm` copied when `put_record` creates a value | Convert reached lists and tuples to exact literal roots owned with the defining module. Record construction projects and copies them through the destination builder. Reject the module before publication if a required default graph is unsupported. |
-| `Arc<DreamModule>` and code-server current, old, and pending generations | The module transitively owns operands, select tables, metadata, and record defaults; current code binding is only the `Arc` and surrounding tables | During 5b, every reached list or tuple is already an exact Fragment or causes pre-publication rejection. C2 and the code-lifetime vertical replace the `Arc`-only generation authority with `CodeBinding` and prove staging, on-load, reload, purge, stale frame, and shutdown lifetimes. 5b does not fabricate the final binding. |
+| `Operand::Literal` | Holds one `OffHeapTerm` for an atom, integer, literal, nil, or character lowered into an operand | Portable immediates stay inline. Every compound valid graph uses an exact immutable literal Fragment or named literal owner with owner-qualified projection. Missing family coverage blocks the 5b switch rather than rejecting valid bytecode. |
+| `Instruction::SelectVal` | Its case table is `Vec<(OffHeapTerm, Label)>`; matching compares a live process `Term` with each detached case | Store every compound case in the same exact literal authority used by ordinary operands. Comparison borrows both live and literal loci under their owners. Dense scalar indices remain typed. Missing family conversion blocks the cut before module publication. |
+| `DreamModule::metadata` | `ModuleMetadata::{attributes, compile}` are optional `OffHeapTerm` graphs | Convert complete graphs to module-owned immutable literal Fragments or an exact metadata owner. `module_info` heap-copies the selected root into the caller through its builder. No metadata return may clone an old owner into a process. |
+| `DreamModule::records` | Every `RecordFieldDef::default` is an optional `OffHeapTerm` copied when `put_record` creates a value | Convert complete defaults to exact literal roots owned with the defining module. Record construction projects and copies them through the destination builder. Missing family coverage blocks the 5b switch. |
+| `Arc<DreamModule>` and code-server current, old, and pending generations | The module transitively owns operands, select tables, metadata, and record defaults; current code binding is only the `Arc` and surrounding tables | Slice 5b moves every transitive arbitrary-term value to exact Fragment or named module ownership. The later code-lifetime vertical makes the code server's generation lifecycle and exact module/literal owner explicit, while a service `CodeBinding` leases that owner and compatible text. Staging, on-load, reload, purge, stale-frame, and shutdown proofs retain no old term owner. |
 | Non-native constructors | `Term::cons`, tuple constructors, list helpers, literals, and interpreter/BIF helpers create owning terms, often through ambient arena state | Build flat process words or a unique Fragment through the explicit destination. No migrated constructor returns an owning `Term`. |
 | Projectors and matchers | `ReprView`, tuple/list accessors, pattern helpers, receive matching, and binary or record helpers borrow through `Term` | Project through `TermRef` and exact owner origin. Traversal is iterative where depth is unbounded and cannot cache a raw process address across allocation or collection. |
 | Equality, ordering, hashing, and formatting | Generic implementations recursively or iteratively inspect owning `Term`, including nested list and tuple children | Operate on scoped resident, Fragment, or literal projections with BEAM ordering and hash semantics unchanged. They allocate no compatibility owner and never infer provenance from address bits. |
-| Copy and installation | `Term::copy_into` and family clone paths rebuild or share graph-shaped owners through ambient `Arena` state | Replace reached list and tuple paths with explicit Fragment build or heap-copy installation. Preserve order, sharing, identity reclassification, manifests, and failure rollback without `Term`, `OffHeapTerm`, or a second heap authority. |
+| Copy and installation | `Term::copy_into` and family clone paths rebuild or share graph-shaped owners through ambient `Arena` state | Replace every family path with explicit Fragment build or heap-copy installation. Preserve order, sharing, identity reclassification, manifests, and failure rollback without `Term`, `OffHeapTerm`, or a second heap authority. |
 
 ## ETF and VM transfer closure
 
@@ -285,61 +278,55 @@ constructs `Term`; ETF conversion and encoding inspect `Term`. Those are owner
 boundaries, not leaf utilities that can remain unchanged after list and tuple
 storage moves.
 
-During 5b, ETF decode and cross-VM conversion of a reached list or tuple must
-build a unique Fragment under the destination factory or heap-copy directly
+During 5b, ETF decode and cross-VM conversion of every valid compound graph
+build a canonical Fragment under the destination factory or heap-copy directly
 under an explicit receiver or call scope. Encoding and `dream_to_etf`-style
 conversion borrow a `TermRef` or owned Fragment root with its exact projection
 origin. Same-VM transfer may move an eligible unique Fragment; cross-VM
 transfer reclassifies local pid, port, ref, fun-creator, magic, resource, and
 manifest leases and never reinterprets source backing as destination backing.
 
-The general `transfer_off_heap_term_to_vm` bridge remains only for C2-owned
-families that cannot contain a reached migrated child. A graph containing a
-migrated list or tuple either converts the entire required Fragment and
-manifests or fails before destination admission, queue insertion, module
-publication, or ETF-visible handoff. Returning an `OffHeapTerm` wrapper around
-the new graph, partially rebuilding into old nodes, and converting after
-publication are all forbidden.
+Slice 5b deletes the general `transfer_off_heap_term_to_vm` bridge. Every graph
+converts its complete Fragment and manifest before destination admission, queue
+insertion, module publication, or ETF-visible handoff. Returning an
+`OffHeapTerm` wrapper around the new graph, partially rebuilding into old
+nodes, and converting after publication are all forbidden.
 
 ## Deliberate exclusions
 
-The following remain C2 or later and do not justify widening Slice 5b:
+Slice 5b excludes later authority and policy changes, not term-owner
+correctness. Spawn intents, timers, distribution, ETF, ETS, persistent terms,
+sockets, native inboxes, resources, VM configuration, scheduler I/O, public
+and host replies, operands, literals, metadata, tracing, registries, debugger,
+loader, ports, and code-server retained values all cross to canonical Fragment
+or an exact named owner in 5b.
 
-- spawn intents;
-- timer, distribution, ETS, persistent-term, socket, native-inbox,
-  resource-retained, VM-configuration, and scheduler-I/O durable stores;
-- sharing, adoption, integration, and attached mailbox policy;
-- C3 PID admission, boxed resident, queue token, transfer fence, and
-  production `RunLease` work;
-- dynamic generated statepoints, code bindings, AOT and JIT materialization,
-  and the replacement unsafe arena.
+The deferred work is:
 
-Their old owners may remain only where no migrated list or tuple reaches them.
-Every excluded C2 durable owner must reject a reached migrated graph before
-transfer, publication, queue insertion, registry or table mutation, request
-send, or externally visible success. It cannot adopt the minimum unique
-carrier, promote it to the public shared owner, or retain it under a temporary
-5b wrapper. This applies specifically to distributed-spawn tags, spawn intents,
-timer messages, distribution events, native inboxes, sockets, ETS, persistent
-term, resources, scheduler I/O, VM configuration, any code-generation path
-outside the mandatory 5b literal owner while `CodeBinding` remains deferred,
-and any ETF or cross-VM adapter that feeds those owners.
+- possible 5c selection of a measured heap-or-attached resident mailbox schema
+  after complete trace, quiescence, cleanup, retirement, reuse, and density
+  proof;
+- C2 optimization of canonical Fragment sharing, adoption, integration,
+  chunking, and placement under the already-complete holder and manifest law;
+- C3 PID admission, boxed resident, queue token, transfer fence, and production
+  `RunLease` authority; and
+- generated statepoints, service code bindings, and default-off AOT or JIT
+  activation after C1, completed C3 with production `RunLease`, and minimum C5,
+  plus later collector-algorithm changes.
 
-The rejection must precede construction of `Term` or `OffHeapTerm` and any
-mutation of the durable owner. C2 later selects and proves each subsystem's
-exact Fragment authority and reuses the V1a format rather than inventing a
-second detached graph.
+None may retain `OffHeapTerm`, an owning `Term` carrier, a generic conversion,
+or an unconverted durable boundary. Missing family or scanner support blocks
+the 5b cut rather than rejecting a valid BEAM graph.
 
 ## Atomic implementation order
 
 The coherent production packet must close these dependencies before changing
 one holder:
 
-1. Prove nonescaping owner-bound exact-domain qualification, resolve the
-   unsafe-policy posture if needed, and select compact fallible backing
-   ownership without preselecting its scope or allocation organization. Then
-   implement the already selected resident mailbox physical representation
-   without exceeding its accepted layout and indirection bounds.
+1. Implement ADR 0049's selected B5 coallocation with nonescaping owner-bound
+   exact-domain qualification, fallible layout and initialization, provenance,
+   stopped relocation, rollback, and exact teardown. Keep the 5b resident
+   mailbox heap-only; retain the old two-arm measurement as 5c evidence only.
 2. Implement every owner descriptor, external lease join, safe process
    allocator, full scanner, rewriter, and heap-copy installer needed by an
    arbitrary current term family.
@@ -351,24 +338,28 @@ one holder:
 5. Convert `BifFn`, cost inspection, every `NativeOutcome` arm, completion
    step, and corresponding `InterpError` handoff to the branded call facade.
    Delete raw argument slices and old result handoffs.
-6. Convert non-native list and tuple constructors, projection, comparison,
-   hash, format, match, copy, ETF, cross-VM transfer, operands, select tables,
-   module metadata, and record defaults. Install exact literal Fragments or
-   reject before publishing a module or C2-owned destination.
+6. Convert every family constructor, projection, comparison, hash, format,
+   match, copy, ETF, cross-VM transfer, operand, select table, module metadata,
+   record default, and code-server retained value. Install exact literal
+   Fragments or named owners for every valid graph; missing coverage blocks the
+   cut.
 7. Convert `ProcessHeap`, all interpreter and process holders, the mailbox,
-   `Rootset`, and the collector together. Delete `LegacyRootsetAdapter`, the
-   vectors, `HeapRegions`, witness, ownership Boolean, detachment procedures,
-   and raw completion constructors in that commit.
-8. Keep the old arena and every generated native entry rejected. Run exact OTP
-   differential fixtures, safe-backend parity, multi-VM isolation, stale owner
-   rejection, root category seal, ownership UI, layout, density, and accounting
-   evidence.
+   `Rootset`, collector, spawn, distribution, timers, scheduler I/O, ETS,
+   persistent terms, ports, sockets, native inboxes, resources, configuration,
+   tracing, registries, public and host replies, debugger, and loader state in
+   the same train. Delete `LegacyRootsetAdapter`, the vectors, `HeapRegions`,
+   witness, ownership Boolean, detachment procedures, generic `OffHeapTerm`
+   conversion, and raw completion constructors.
+8. Disable every generated route and remove owning-term native admission. Run
+   exact OTP differential fixtures, safe-backend parity, multi-VM isolation,
+   stale owner rejection, root category seal, ownership UI, layout, density,
+   and accounting evidence.
 
 Until that closure is reviewable and functional, inactive prerequisites may
 land only when they remove one named blocker and have no production consumer.
 They must not add a second owner, holder, mailbox arm, or manifest table.
 
-## Reproducible current layout evidence
+## Historical layout evidence
 
 On the supported 64-bit target, the current safe build reports:
 
@@ -400,10 +391,11 @@ RUSTC_BOOTSTRAP=1 cargo rustc -p dreamvm-process --lib \
 ```
 
 The current-carrier rows are requested Rust layouts, not allocator-rounded
-residency or RSS. The proof-only rows establish the accepted structural
-replacement bound below, but do not change production storage.
+residency or RSS. The proof-only 16-byte value and 32-byte entry rows are
+historical candidate observations. They establish no accepted current bound or
+schema and do not change production storage.
 
-The selected replacement bound is reproduced separately with:
+The historical 5c candidate bound is reproduced separately with:
 
 ```console
 cargo test -p dreamvm-process --no-default-features \
@@ -411,5 +403,6 @@ cargo test -p dreamvm-process --no-default-features \
   --test resident_mailbox_layout_packet -- --nocapture
 ```
 
-That packet measures actual queue capacity and requested backing at 10K, 100K,
-and one million occupied entries. It changes no production type.
+That packet measured actual queue capacity and requested backing at 10K, 100K,
+and one million occupied entries against its historical source state. It
+changes no production type and establishes no current 5b or optional 5c bound.

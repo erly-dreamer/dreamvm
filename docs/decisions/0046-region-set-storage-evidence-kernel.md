@@ -1,7 +1,13 @@
 # 0046: RegionSet storage evidence kernel
 
-Status: Accepted
+Status: Superseded by ADR 0049
 Date: 2026-08-09
+
+Superseded 2026-08-09 by ADR 0049: the evidence and safe semantic oracle in
+this decision remain historical inputs, but B5 is now the sole selected C1
+physical representation. The B4 source, tournament feature, candidate
+selector, and production-ineligible scaffolding must be deleted in the B5
+production cutover train before Slice 5b opens.
 
 Amends: ADR 0009 (unsafe performance paths), ADR 0013 (canonical tagged-word
 kernel), and ADR 0041 (execution words and separate storage ownership).

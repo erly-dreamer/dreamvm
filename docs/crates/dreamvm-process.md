@@ -2,6 +2,16 @@
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
+ADR 0049 amends the future C1 resident-message contract in this scope. Slice
+5b stores only `Heap(ExecutionWord)` and has no dormant attachment arm. Slice
+5c may later select and introduce the heap-or-attached schema after its
+independent tracing, quiescence, cleanup, retirement, reuse, and density gates.
+A valid BEAM graph cannot be rejected at a migrated or durable process
+boundary. Slice 5b also replaces every reachable process-side `OffHeapTerm`
+and owning-`Term` carrier; C2 may optimize Fragment policy but cannot retain an
+unconverted correctness boundary. Any conflicting 5b enum-arm,
+later-holder-conversion, or rejection description below is superseded.
+
 ## Purpose
 
 `dreamvm-process` owns DREAM's process lifecycle state and the operations that
@@ -28,8 +38,8 @@ map.
 A `Process` owns:
 
 - its canonical pid and lifecycle status;
-- its process heap, including the selected process-local `RegionSetOwner`, and
-  unified inbox;
+- its current process heap, including young and old `Vec<Term>` storage, the
+  current cons regions and binary-vheap policy, and its unified inbox;
 - process flags, priority, group leader, and reduction total;
 - native mailbox-await, trap, fiber, and deferred mailbox construction state;
 - receive-timer metadata;
@@ -376,17 +386,14 @@ cancellation, process exit, replacement, failed resume installation, or drop
 releases its owned roots exactly once.
 
 For cross-owner staging, the stable `InboxProducer` retains the queued V1a
-carrier until drain or retirement. Drain uses the receiver's `TermBuilder` to
-produce the closed resident form
-`Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. The heap arm
-is an exact mutable `RootInventory` slot; the attached arm is immutable and
-retained by the receiver's `RegionSetOwner`. There is no ownership Boolean or
-parallel Fragment queue. Runtime and public 5b installation always copies into
-the heap arm and cannot mint or use `AttachedFragment`. Slice 5c supplies the
-complete major or explicit full trace, typed quiescence, receiver-exit cleanup,
-retirement and reuse, and density evidence before it opens public and inbox
-zero-copy attachment. V1a completes only at the end of 5c. Sharing,
-integration, adoption, and placement remain later C2 policy.
+carrier until drain or retirement. Slice 5b drain uses the receiver's
+`TermBuilder` to produce exactly `Heap(ExecutionWord)`, an exact mutable
+`RootInventory` slot. There is no dormant attached arm, ownership Boolean, or
+parallel Fragment queue. Slice 5c may later select a heap-or-attached schema
+only after complete major or explicit full trace, typed quiescence,
+receiver-exit cleanup, retirement, reuse, current-main layout, and density
+evidence. Slice 5b completes durable-holder correctness; sharing, integration,
+adoption, attachment, and placement remain later policy only.
 ADR 0043 does not require unrelated owner-local arrivals to enter or drain one
 global staged stream; it requires per-sender-target FIFO and a causal transfer
 fence when a path changes.
@@ -399,27 +406,28 @@ identity and starting loci without embedding the owner in `ProcessHeap` or
 converting a process holder. Those physical changes remain atomic in 5b; no
 same-pid process convergence or mailbox schema change is pulled into 5a.
 
-The attachment prerequisite is an internal focused append-only slice. A cold
-`TermPublicationGuard` spans admission and selects a fresh nonzero slot
-attachment generation while the slot is closed. It atomically publishes that
-generation, owner kind, bounds, backing, manifest, and one move-only
-`RootGroup`, then mints the handle. Earlier slices cannot mint
-`AttachedUnique`. The focused slice has no inbox or public constructor,
-retirement, or reuse. The
+The historical attachment proof is an internal focused append-only Slice 4,
+not a 5b prerequisite. Its cold `TermPublicationGuard` spans admission and
+selects a fresh nonzero proof generation while the slot is closed. It
+atomically publishes that generation, owner kind, bounds, backing, manifest,
+and one move-only `RootGroup`, then mints the private proof handle. Earlier
+slices cannot mint `AttachedUnique`. The focused slice has no inbox or public
+constructor, retirement, or reuse. The
 [resident-mailbox layout packet](../perf/experiments/term-resident-mailbox-layout.md)
-selects a direct 16-byte closed value with 8-byte alignment. The exact
-nonowning attached locator is one external `ExecutionWord` plus one nonzero
-slot attachment generation; its owner comes from the resident scope. The
-complete common entry is bounded at 32 bytes with 8-byte alignment, and both
-arms have zero queue-entry indirections and placement allocations. These are
-pinned-toolchain implementation measurements, not a portable ABI promise.
-Production mailboxes remain unchanged, and the proof-only attached locator has
-no constructor or projection.
+is historical 5c evidence for a direct 16-byte candidate with 8-byte
+alignment. Its proof-only attached locator is one external `ExecutionWord`
+plus one nonzero proof slot generation; the complete historical common
+entry measured 32 bytes with 8-byte alignment. ADR 0049 carries none of those
+figures or the two-arm shape forward as a selection. Production mailboxes
+remain unchanged, and Slice 5c must remeasure current main before choosing a
+schema. A selected attachment must extend the neutral
+`DescriptorSlotGeneration` law rather than carrying this proof generation
+forward as a second clock.
 
-Before that integration, the same packet measures the empty owner, one attached
-root, tiny cons and tuple backings, first attachment-page allocation, backing
-retained bytes, and pointer indirections. A favorable large-fragment result
-cannot hide a per-message tiny-backing density cliff.
+Before any selected integration, the same packet measures the empty owner, one
+attached root, tiny cons and tuple backings, first attachment-page allocation,
+backing retained bytes, and pointer indirections. A favorable large-fragment
+result cannot hide a per-message tiny-backing density cliff.
 
 `RegionSetOwner` lives only inside `ProcessHeap`. It atomically replaces the
 safe young and old vectors and old `HeapRegions` in C1 slice 5b. It is never an
@@ -428,12 +436,13 @@ or a PID-indexed table. `ProcessRareState` continues to hold the term-bearing
 cold process fields enumerated by `RootInventory`, but never heap ownership.
 During VM teardown, the owning scheduler drops each process and its
 `ProcessHeap` while that scheduler's term-domain lease remains live.
-`TermDomainState` coordinates closure and guard accounting but never owns,
-discovers, or projects this process RegionSet. Under the temporary
-`term-heap-kernel-migration` selection, that lease is now a real move-only
-scheduler field. The VM-wide environment seal stops new admission, while a
-sibling's local drain and drop release only that sibling's lease and cannot
-close a still-live scheduler set.
+`TermDomainState` coordinates closure but never owns, discovers, or projects
+this process RegionSet. Its current proof-only guard accounting is historical
+5c candidate evidence; production 5b carries no publication guard or guard
+accounting. Under the temporary `term-heap-kernel-migration` selection, that
+lease is now a real move-only scheduler field. The VM-wide environment seal
+stops new admission, while a sibling's local drain and drop release only that
+sibling's lease and cannot close a still-live scheduler set.
 
 The process stores a `TrapFuture` only under the selected owned-completion
 contract. The `Send` future returns a complete `OwnedTerm` or `OwnedException`,
@@ -458,12 +467,12 @@ invoke the recipe and drop it as unconsumed ownership.
 Yielding BIF and deferred-message continuations remain process-owned and
 non-`Send`. Their term-bearing state becomes exact resident execution-word
 slots with an immutable declared count and one complete mutable enumeration.
-They are not fragmented, hidden behind an opaque proof, or rejected. Spawn,
-distribution, timers, sockets, native inboxes, ETS, persistent terms,
-resource-retained state, VM settings, and other durable inventory owners retain
-their C2 ownership. C2 reuses the already-complete V1a process carrier; it does
-not defer messages, signals, cross-scheduler records, traps, native completion,
-or the named fiber fields.
+They are not fragmented, hidden behind an opaque proof, or rejected. Slice 5b
+also converts spawn, distribution, timers, sockets, native inboxes, ETS,
+persistent terms, resource-retained state, VM settings, and every other
+durable inventory owner to canonical Fragment or an exact named owner. C2
+reuses those already-correct carriers only to optimize sharing, integration,
+adoption, chunking, and placement; it converts no remaining holder.
 
 ### Cross-scheduler delivery
 

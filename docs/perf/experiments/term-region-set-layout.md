@@ -1,8 +1,16 @@
 # Term RegionSet contract and layout proof
 
-Status: selected C1 contract and private Slice 4 proof implemented, compact
-storage tournament narrowed to B4 and B5 without production selection, no
-process storage change
+Status: selected C1 contract and private Slice 4 proof implemented; historical
+B4 and B5 evidence retained; B5 selected by ADR 0049; no process storage change
+
+ADR 0049 now selects coallocated B5 as the sole production RegionSet. This
+packet remains the historical safe layout and semantic evidence; its
+nonselection, later-ADR, B4-retention, and historical process-density claims no
+longer govern production. The B5 implementation reruns current-main density
+before the direct heap-only 5b switch, and 5c may select attachment separately.
+Production 5b uses owner generation, scope epoch, and neutral nonwrapping
+`DescriptorSlotGeneration`. Every attachment clock, receipt, guard, and
+`RegionAttachment` layout below is historical 5c candidate evidence only.
 
 ## Outcome
 
@@ -12,8 +20,9 @@ the current young and old snapshot vectors and the feature-gated
 eight-byte sidecar, a field in `ProcessRareState`, or state recovered through a
 scheduler or PID-indexed table.
 
-The semantic layout has fixed hot process-space authority and lazily allocated,
-paged cold attachment and descriptor slots. Whether the owner itself is a lazy
+The production semantic layout has fixed hot process-space authority and
+lazily allocated, paged cold descriptor slots. Attachment slots remain a 5c
+candidate. Whether the owner itself is a lazy
 move-stable allocation before C3 or an inline field after the resident becomes
 boxed is a private measured choice. The 48-byte and 64-byte inline candidates
 below are arithmetic controls, not frozen Rust layouts or universal size
@@ -22,11 +31,11 @@ limits.
 The contract packet itself changed no constructor, heap, collector, or mailbox
 path. The ordered Slice 2 implementation consumes a structural proof into
 compact Fragment backing and private root identity. Slice 4 adds a private
-term-only owner core, transactional append-only attachment, borrowed
-projection, and immediate tuple-and-cons scan without embedding the owner in
-`ProcessHeap`. It is the first slice that can mint an internal
-`AttachedUnique`, but that capability remains nonowning, thread-bound, and
-unavailable to production consumers.
+term-only owner core and historical transactional append-only attachment
+candidate, borrowed projection, and immediate tuple-and-cons scan without
+embedding the owner in `ProcessHeap`. Its internal `AttachedUnique`, receipt,
+and guard are unavailable to production consumers and select no 5b or 5c
+schema.
 
 ## Reproducible current and candidate layout
 
@@ -81,20 +90,21 @@ lookup. The linked placement packet records the exact layouts, depths,
 allocation counts, first-use amplification, and 10,000 and 100,000 process
 totals.
 
-The 32-byte `ProcessHeap` and 744-byte inline process target therefore still
-requires one thin eight-byte handle whose placement requests at most 40 empty
-bytes. The follow-on
+The 32-byte `ProcessHeap` and 744-byte inline process target therefore required
+one thin eight-byte handle whose placement requested at most 40 empty bytes.
+The follow-on
 [compact storage-kernel tournament](term-region-set-storage-kernel.md) retains
 the current full exact-domain marker through its higher-ranked owner callback.
-It narrows backing to B4, a 32-byte core plus separate unified backing control,
-and B5, a 32-byte header coallocated with all sections as the leading
-hypothesis. Both request 40 empty bytes including the handle, but both require
-a custom audited allocation kernel. ADR 0046 authorizes only a default-off,
-production-unreachable B4 and B5 evidence tournament in one audited module. It
-does not select B5, create a production owner, or authorize Slice 5b. Slice 4
-proves semantics and accounting; the safe tournament proves checked layouts
-and a failure-conserving relocation oracle, but neither selects owner placement,
-direct-index encoding, page geometry, or a production constructor.
+It narrowed backing to B4, a 32-byte core plus separate unified backing
+control, and B5, a 32-byte header coallocated with all sections as the leading
+hypothesis. Both requested 40 empty bytes including the handle, but both
+required a custom audited allocation kernel. ADR 0046 authorized only a
+default-off, production-unreachable B4 and B5 evidence tournament in one
+audited module. It did not select B5, create a production owner, or authorize
+Slice 5b. ADR 0049 subsequently selected B5. Slice 4 proved semantics and
+accounting; the safe tournament proved checked layouts and a
+failure-conserving relocation oracle, but selected neither owner placement,
+direct-index encoding, page geometry, nor a production constructor.
 
 The owner report is a structural ledger of requested live owner backing. An
 empty owner reports zero direct or cold backing bytes and zero live backing
@@ -167,10 +177,12 @@ zero empty backing bytes for 10,000 owners. At 100,000 owners it records
 12,800,000 inline bytes and zero empty backing bytes. These checked linear
 totals are evidence about the present prototype, not a placement selection.
 
-The expanded placement tournament rejects every safe composition, including a
-fixed-backing shape that passes the numeric envelope. The joined tournament
-retains B4 and B5 but writes no unsafe code. Physical selection remains stopped
-until one scalable candidate proves all of these:
+The expanded placement tournament rejected every safe composition, including
+a fixed-backing shape that passed the numeric envelope. At that point the
+joined tournament retained B4 and B5 but wrote no unsafe code, so physical
+selection was stopped pending the evidence below. ADR 0049 subsequently
+selected coallocated B5 as the sole 64-bit production representation. The
+selected B5 production kernel must now prove all of these:
 
 - zero empty direct and cold backing allocations;
 - at most one owner-placement allocation;
@@ -233,7 +245,7 @@ to the exact protocol domain and Fragment generation. It does not prove that
 dense indexing is best for tiny fragments. Sparse, paged, and hybrid
 replacements remain later measured choices.
 
-## Frozen authority and publication contract
+## Frozen 5b qualification and historical attachment proof
 
 Three nonzero, nonwrapping clocks have different jobs:
 
@@ -241,35 +253,35 @@ Three nonzero, nonwrapping clocks have different jobs:
 | --- | --- | --- |
 | Owner generation | One `RegionSetOwner` lifetime | Terminalize that owner rather than reuse its identity |
 | Scope epoch | One projection, collection, or publication scope | Refuse a new scope rather than revive an old authority |
-| Attachment generation | One attachment slot, advanced only on reuse | Retire the slot rather than wrap into an old handle |
+| `DescriptorSlotGeneration` | One cold descriptor slot, advanced only on reuse | Retire the slot rather than wrap into an old reference |
 
-No clock substitutes for another. A `TermPublicationGuard` is acquired only
-while the VM term domain is open and while the exact destination owner
-generation and scope epoch are live. The cold guard spans candidate admission
-and publication. All fallible preparation precedes publication. The
-transaction selects a nonzero attachment generation on a copied clock, builds
-one closed Fragment payload, installs one complete occupied slot, and only
-then commits its slot cursor and mints `AttachedUnique`. Rejection retires the
-candidate once and commits no clock. The guard remains live through
-linearization. Its release path cannot unwind after publication: normal state
-keeps exact conservation, while impossible underflow, overflow, corrupt
-telemetry, or control-lock poison makes guard accounting sticky inconclusive.
-Inconclusive telemetry cannot narrow publication authority and cannot support
-an exact accounting claim. Direct process projection acquires no guard and
-does zero attachment-page, domain, lock, reference-count, allocation, atomic,
-or observation work.
+No clock substitutes for another. In 5b exclusive owner or collection
+authority installs one complete descriptor payload while its slot is
+unreachable, assigns or advances `DescriptorSlotGeneration`, and only then
+permits a qualified reference. Projection revalidates all three clocks plus
+payload kind, bounds, exact object start, and shape. The reference carries no
+receipt or ownership.
 
-`TermDomainState` coordinates generations, publication-guard accounting, and
-terminal state, but never owns, discovers, or projects process RegionSets. VM
-teardown nonblockingly seals new publication admission first. Every guard
-borrows its scheduler lease, so each scheduler drops its guards,
-scheduler-owned `ProcessHeap` values, their `RegionSetOwner` values, and other
-local term stores before releasing that lease. The final lease terminalizes
-the term domain exactly once. Only afterward may the runtime identity owner
-terminalize identity state.
+The `TermPublicationGuard`, attachment generation, receipt, and
+`AttachedUnique` transaction measured below are historical Slice 4 evidence
+for a possible 5c design. They are not production clock or publication
+authority. Slice 5c must rerun current main and select its schema before it may
+extend the neutral descriptor-slot law to attachment occupancy. Direct process
+projection acquires no guard and does zero descriptor-page, domain, lock,
+reference-count, allocation, atomic, or observation work.
 
-`RootId` is meaningful only within its owning move-only `RootGroup`. Every root
-in a group shares one backing slot and one retirement unit. A group cannot span
+`TermDomainState` coordinates owner and scope generations and terminal state,
+but never owns, discovers, or projects process RegionSets. VM teardown
+nonblockingly seals new owner, scope, and descriptor-slot admission first. Each
+scheduler drops its `ProcessHeap` values, their `RegionSetOwner` values, and
+other local term stores before releasing its lease. If 5c selects a publication
+guard, it must borrow and drain under that same lease. The final lease
+terminalizes the term domain exactly once. Only afterward may the runtime
+identity owner terminalize identity state.
+
+In the historical Slice 4 proof, `RootId` is meaningful only within its owning
+move-only `RootGroup`. Every root in a group shares one backing slot and one
+retirement unit. A group cannot span
 backings or split retirement. Slice 4 is the first slice to consume a
 `UniqueAttachmentCandidate` and mint an internal `AttachedUnique`. Projection
 revalidates the nonowning target receipt, occupied slot, attachment generation,
@@ -281,12 +293,13 @@ lookup. A focused 10,000-deep tuple chain demonstrates iterative caller
 traversal without native recursion. The scan is not the typed complete
 semantic adapter assigned to 5a.
 
-Retirement and slot reuse remain closed until a major or explicit full trace
-proves all root categories, reachable process interiors, descriptor children,
-attached handles, manifests, and native statepoints complete, followed by typed
-quiescence. This packet supplies no such proof.
+This historical packet supplies neither production 5b descriptor retirement
+and reuse nor a 5c attachment proof. The B5 cut must prove complete 5b roots,
+interiors, descriptor children, native statepoints, and stale
+`DescriptorSlotGeneration` rejection. A later 5c selection additionally needs
+attached handles, manifests, typed quiescence, cleanup, retirement, and reuse.
 
-## Ordered C1 slices
+## Historical ordered Slice 4 evidence
 
 1. `Contracts and layout proof` freezes these laws and measurements. It does
    not implement or mint `AttachedUnique`.
@@ -303,16 +316,16 @@ quiescence. This packet supplies no such proof.
    then rechecks exact start and shape without allocation, locks, registry
    lookup, atomics, counters, or a weak upgrade. A stale ID retains neither the
    domain nor backing.
-3. `VM domain and publication ownership` adds the shared term-domain state,
-   scheduler term leases, and `TermPublicationGuard`. It still does not
-   implement or mint `AttachedUnique`.
+3. `VM domain and publication ownership` adds the shared term-domain state and
+   scheduler term leases. Its proof-only `TermPublicationGuard` is 5c candidate
+   evidence. It still does not implement or mint `AttachedUnique`.
 4. `Term-only owner core, append-only attach, projection, and read scan` is
-   complete. One move-only owner contains two fixed prototype process spaces,
-   a publication marker, and lazy paged cold slots. Its private guarded path
-   consumes a candidate, publishes one boxed sole-owner Fragment payload, and
-   only then mints a move-only nonowning `AttachedUnique`. Borrowed projection
-   and immediate tuple-and-cons scan preserve local graph order and sharing.
-   The slice adds no process-heap embedding, public constructor, mailbox
+   complete historical 5c candidate evidence. One move-only proof owner
+   contains two fixed prototype process spaces, a publication marker, and lazy
+   paged cold slots. Its private guarded transaction and `AttachedUnique` mint
+   select no production clock, receipt, or occupancy. Borrowed projection and
+   immediate tuple-and-cons scan preserve local graph order and sharing. The
+   slice adds no process-heap embedding, public constructor, mailbox
    integration, retirement, reuse, or sharing policy.
 5. `Production scan and reuse convergence` is split into three reviewable
    joins:
@@ -322,14 +335,15 @@ quiescence. This packet supplies no such proof.
       owner-bound `ExecutionWord` adapter adds weak scan identity, shallow
       exact-owner admission, and a non-escaping higher-ranked scan authority.
    2. 5b atomically replaces `LegacyRootsetAdapter`, the young and old vectors,
-      `HeapRegions`, and any parallel manifest table for every V1a holder and
-      interior, including the closed resident-mailbox schema. Runtime and
-      public installation use heap copy throughout 5b. They cannot mint or use
-      `AttachedFragment`.
-   3. 5c adds the complete major or explicit full trace, typed quiescence,
-      receiver-exit cleanup, retirement and reuse, and density evidence. Only
-      after those proofs pass does it open public and inbox zero-copy
-      attachment. V1a completes only at the end of 5c.
+      `HeapRegions`, and any parallel manifest table for every reachable holder
+      and interior. The resident mailbox stores only `Heap(ExecutionWord)`;
+      runtime and public installation use heap copy throughout 5b, with no
+      dormant attached arm. The complete major or explicit full trace closes
+      descriptor retirement and reuse in the same slice.
+   3. If 5c selects attachment, it extends that trace with typed quiescence,
+      receiver-exit cleanup, attachment retirement and reuse, current-main
+      layout, and density evidence before opening public and inbox zero-copy
+      attachment. Holder correctness is already complete in 5b.
 
 This order deliberately separates proof of the backing, VM publication
 authority, focused attachment, production holder conversion, and eventual

@@ -1,7 +1,23 @@
 # 0009: Feature-gated unsafe performance paths
 
-Status: Accepted (amended by ADRs 0013, 0024, and 0046)
+Status: Accepted (amended by ADRs 0013, 0024, 0046, and 0049)
 Date: 2026-05-26
+
+## ADR 0049 amendment
+
+ADR 0049 selects coallocated B5 as the sole physical `RegionSetOwner` and
+supersedes ADR 0046's evidence-only tournament. B5 is a canonical foundation
+representation with no conforming safe physical peer, not a swappable
+algorithm. Its production unsafe code may therefore use one audited private
+module without a runtime or Cargo representation selector after Miri,
+property, fault, provenance, allocator, density, and pinned-OTP evidence close.
+
+This exception does not apply to collectors, arenas, growth heuristics,
+dispatch, mailbox algorithms, or any other replaceable algorithm. Those paths
+still require the ordinary safe peer, specifically named per-crate feature,
+representative measurement threshold, equivalent behavior, and CI matrix in
+this decision. ADR 0049 transfers no evidence from the B4 control, legacy
+arena, or canonical tagged word.
 
 ## ADR 0046 amendment
 

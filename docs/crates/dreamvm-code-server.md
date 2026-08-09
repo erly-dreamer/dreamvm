@@ -65,11 +65,14 @@ result contract.
 
 The candidate generation is staging authority, not the durable committed
 generation selected by ADR 0042. Raw BEAM identity is source provenance and
-cannot become either identity. The future durable seal is minted by the
-scheduler transaction only after code-server commit and NIF bookkeeping,
-dispatch registration, the VM module-generation increment, and the code-cache
-epoch bump all complete. This crate cannot mint a native `BindingOpen` from a
-pending token or module name.
+cannot become either identity. The future durable post-commit capability is
+owned by the code server and becomes mintable only after the coordinated load
+transaction has completed code-server commit, NIF bookkeeping, dispatch
+registration, the VM module-generation increment, and the code-cache epoch
+bump. A pending token or module name cannot mint it. The code server does not
+mint a native `BindingOpen`; the VM-local `NativeCodeService` mints and
+consumes that one-shot open from the exact post-commit capability when it
+publishes its binding entry.
 
 The executable module, `LoadedModuleInfo`, and loaded filename move between
 generations together. A linked module-keyed Rustler registration is generation
@@ -88,11 +91,13 @@ candidate check used by higher-level reload coordination.
 
 Under the selected native execution contract, current and old generations
 receive separate VM-local `CodeBinding` objects even when their raw source
-bytes and compatible `TextArtifact` are identical. The scheduler-side
-code-lifetime owner requests a non-cloneable, one-shot binding open late from a
-fully sealed callable generation and revalidates lifecycle when it consumes
-the open. These binding capabilities are C4 work and are not registry state
-implemented by this crate today.
+bytes and compatible `TextArtifact` are identical. The code server owns each
+generation's lifecycle, exact module and literal owner, and post-commit
+capability. The VM-local `NativeCodeService` uses that capability to mint and
+consume a non-cloneable, one-shot `BindingOpen`, revalidates lifecycle, and
+publishes its exact binding entry. Every activation and continuation owns its
+outstanding `CodeBindingLease`. These binding capabilities are C4 work and are
+not registry state implemented by this crate today.
 
 A registry entry exists only while the module has a current, old, or pending
 generation. Aborting a first load, rejecting an immediately committed first

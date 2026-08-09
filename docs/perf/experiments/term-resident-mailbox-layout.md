@@ -1,11 +1,15 @@
 # Term resident mailbox layout tournament
 
-Status: direct closed enum selected for the inactive Slice 5b schema,
+Status: historical Slice 5c layout evidence; no attached schema selected;
 production storage unchanged
 
 ## Outcome
 
-The safe direct representation is the size and access-depth winner:
+ADR 0049 supersedes this packet's former Slice 5b selection claim. Slice 5b is
+exactly heap-only `Heap(ExecutionWord)` and carries no dormant attached arm,
+locator, tag, or size cost. The safe direct two-arm representation below was
+the historical size and access-depth winner among candidates for a later Slice
+5c schema:
 
 ```text
 ResidentMailboxValue
@@ -21,7 +25,7 @@ Both arms are inline, require zero per-message allocations and `Arc`
 operations, and have zero pointer indirections from the queue entry to the
 usable `ExecutionWord` or opaque attached root.
 
-The accepted resident-mailbox bounds are therefore:
+The historical candidate bounds are:
 
 - exactly 16 bytes and 8-byte alignment for the closed resident value;
 - at most 32 bytes and 8-byte alignment for the complete common entry,
@@ -29,19 +33,19 @@ The accepted resident-mailbox bounds are therefore:
 - zero pointer indirections from the queue entry to either usable arm; and
 - zero per-message placement allocations and `Arc` operations.
 
-This is a physical schema selection, not a production cutover. The candidate
-types exist only in a migration-feature integration test. Production
-`InboxEntry`, mailbox behavior, GC roots, Fragment authority, and public APIs
-are unchanged. The attached handle has no constructor or projection, and
-Slice 5b remains heap-copy-only. Only Slice 5c may open attachment after its
-complete trace, quiescence, receiver-exit, retirement, reuse, and density
-proofs pass.
+This is 5c layout evidence, not a selected physical schema or production
+cutover. The candidate types exist only in a migration-feature integration
+test. Production `InboxEntry`, mailbox behavior, GC roots, Fragment authority,
+and public APIs are unchanged. The attached handle has no constructor or
+projection. Only Slice 5c may select and open attachment after its complete
+trace, quiescence, receiver-exit, retirement, reuse, current-main layout, and
+density proofs pass.
 
 ## Exact nonowning attached-root locator
 
-The proof-only `AttachedFragmentRoot` is the exact resident nonowning locator,
-not a placeholder that omits authority expected in a future entry. It contains
-two actual Rust fields:
+The proof-only `AttachedFragmentRoot` is the historical candidate's exact
+resident nonowning locator, not authority carried by Slice 5b. It contains two
+actual Rust fields:
 
 ```text
 ExecutionWord                         8 bytes
@@ -53,14 +57,14 @@ exact root word offset, and object kind. Resolution compares the locator's
 distinct nonwrapping generation with the current generation of that slot before
 it interprets the word. A reused slot therefore rejects an old locator. The
 resident scope already supplies the exact receiver `RegionSetOwner`, and the
-selected slot retains the Fragment identity, root group, manifest, and backing.
+candidate slot retains the Fragment identity, root group, manifest, and backing.
 Owner generation, Fragment identity, and owning capabilities belong to those
 authorities and are intentionally not duplicated in every mailbox entry.
 
 This model grants no authority. It cannot mint an external word, select a
 generation, resolve a root, retain a Fragment, or retire a slot. The existing
 56-byte `AttachedUnique` and 24-byte `RootId` remain proof authorities with
-different jobs and are not stored in the selected mailbox layout.
+different jobs and are not stored in the candidate mailbox layout.
 
 Rust uses the invalid zero value of the attached generation as a safe enum
 niche. Consequently the ordinary direct enum remains 16 bytes rather than
@@ -147,14 +151,17 @@ The 48-byte empty manifest is not added again to the physical total. Its
 separation prevents a favorable 32-byte queue result from hiding attachment
 table, backing, or manifest cost.
 
-## Selection and rejection
+## Historical 5c candidate disposition
 
-Select the direct nested closed enum for the future Slice 5b schema. It keeps
-the ownership distinction typed, preserves a reusable resident value at
-message, root, and receive handoff seams, matches the current 32-byte control,
-and reaches each usable arm without allocation or indirection.
+The packet preferred the direct nested closed enum over its contemporary 5c
+candidates. It keeps the ownership distinction typed, preserves a reusable
+resident value at message, root, and receive handoff seams, matches the old
+32-byte control, and reaches each usable arm without allocation or
+indirection. ADR 0049 does not carry that preference forward as a selection:
+5c must remeasure current main and accept its complete lifecycle and density
+packet before choosing a schema.
 
-Reject the alternatives for this role:
+The packet rejected the alternatives for this role:
 
 - flattening gives identical layout and depth while coupling the value to the
   current outer entry variants;
@@ -165,7 +172,7 @@ Reject the alternatives for this role:
 - `Arc` adds a stronger and costlier ownership law than a resident root needs.
 
 A Boolean, side bitmap, parallel Fragment queue, manual union, raw pointer,
-and tagged-pointer scheme are not candidates. They either reconstruct the
+and tagged-pointer scheme were not candidates. They either reconstruct the
 ownership distinction procedurally or violate the safe-Rust boundary.
 
 ## Reproduction
@@ -189,7 +196,8 @@ cargo test -p dreamvm-term --no-default-features \
 ```
 
 Both packets are load-independent structural measurements. A Rust or target
-change that cannot reproduce the accepted 16-byte value, 32-byte entry, and
-zero-indirection bounds blocks the production cut and requires a fresh layout
-decision. Production adoption still belongs to the atomic Slice 5b holder and
-heap replacement. Attachment construction remains blocked until Slice 5c.
+change that cannot reproduce the historical 16-byte value, 32-byte entry, and
+zero-indirection bounds invalidates this evidence. Slice 5b does not depend on
+the two-arm result. Attachment construction and schema selection remain
+blocked until Slice 5c reruns current-main layout and closes its lifecycle and
+density gates.

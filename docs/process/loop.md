@@ -11,6 +11,10 @@ guard against lost findings, not a reporting ritual.
 - Choose the smallest slice that produces a useful, testable result. Make
   reasonable reversible decisions without waiting for routine confirmation.
 - Prefer a failing regression or external compile proof before fixing a bug.
+- Treat a focused failure that reproduces on its exact command as an
+  actionable bug and fix it in the owning slice. Record a nonreproducing
+  failure or one proved unrelated with its exact command and result; do not
+  widen that evidence into broad-suite hunting or an early preflight.
 - Keep unrelated changes intact. Record nearby problems instead of widening a
   focused change into a risky refactor.
 - Classify the documentation effect before editing: public behavior, public
@@ -20,6 +24,10 @@ guard against lost findings, not a reporting ritual.
   change.
 - Run focused checks while iterating, `just gate` before each commit, and
   `just preflight` at integration or release checkpoints.
+- For the ADR 0048 direct-cutover arc, run workspace nextest after each
+  production authority switch and one serialized `just preflight` after the
+  integrated switch and deletion series. Do not use preflight as the
+  iteration loop for its inactive precursors.
 - Review the final diff for accidental API growth, stale comments, missing
   error context, and claims unsupported by tests.
 - Commit the coherent slice and continue while safe in-scope work remains.
