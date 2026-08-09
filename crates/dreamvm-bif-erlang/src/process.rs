@@ -5755,10 +5755,24 @@ fn bif_process_info(
         // OTP: `{binary, [{Ptr, Size, RefCount}]}` -- list of off-heap binaries
         // referenced by this process.  OTP source: `erl_bif_info.c:2135`
         // `ERTS_PI_IX_BINARY` -- walks `MSO(rp)` and `rp->wrt_bins`.
-        // DREAM does not have a separate off-heap binary allocator; all binaries
-        // are stored inline in `Repr::Binary`.  Return `[]`: a process with no
-        // off-heap binary references is a valid state.
-        // Stub: callers (observer, crashdump) treat this as opaque list metadata.
+        // Returns `[]`, which is a GAP rather than a design consequence.
+        //
+        // The previous note here said DREAM has no separate off-heap allocator
+        // and stores every binary inline, so `[]` was always right. That is not
+        // true: a large binary is an `Arc<[u8]>`, which is exactly the shared,
+        // reference-counted object OTP reports -- `{Ptr, Size, RefCount}` has a
+        // faithful analogue.
+        //
+        // What is missing is the traversal. Answering this key means walking a
+        // process's live terms -- heap, mailbox, dictionary, registers -- to
+        // collect the Arc-backed binaries it references, and DREAM exposes no
+        // such walk today (`term_roots_mut` covers continuations, not a whole
+        // process). Building one lands in the process/heap-residency contracts
+        // the runtime architecture program is re-plumbing, so it waits on those
+        // rather than racing them.
+        //
+        // Observed by bs_construct_SUITE:bs_append_offheap, which asserts that a
+        // 128-byte binary and its append both appear here.
         Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "sequential_trace_token") {
         // OTP: `{sequential_trace_token, [] | {Flags, Label, Serial, From, LastCnt}}`

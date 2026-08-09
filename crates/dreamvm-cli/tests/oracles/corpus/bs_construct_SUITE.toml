@@ -61,7 +61,7 @@ name = "bs_construct_SUITE"
 
 [suite.dream]
 "append_empty_is_same" = "ok"
-"bad_append" = "failed"
+"bad_append" = "ok"
 "badarg" = "ok"
 "bjorn" = "ok"
 "bs_append_offheap" = "failed"
@@ -90,21 +90,12 @@ name = "bs_construct_SUITE"
 "test3" = "ok"
 "test4" = "ok"
 "test5" = "ok"
-"testf" = "failed"
+"testf" = "ok"
 "zero_init" = "ok"
 "zero_width" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "bad_append"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-An invalid bit-syntax append must raise; DREAM returned <<0,0:1>>.
-"""
 
 [[suite.divergence]]
 case = "bs_append_offheap"
@@ -131,13 +122,4 @@ dream = "failed"
 classification = "ADDRESS"
 note = """
 if_clause: the case asserts bit-syntax construction charges reductions in proportion to size, and DREAM's accounting lands in no expected branch.
-"""
-
-[[suite.divergence]]
-case = "testf"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-did_not_fail_in_compiled_code: a bit-syntax construction that must raise in compiled code succeeds on DREAM. The case exists to check the compiled path enforces the same errors the interpreter does.
 """

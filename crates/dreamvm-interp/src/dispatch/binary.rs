@@ -1598,8 +1598,16 @@ fn apply_segment<P: SchedulingPolicy>(
             // accumulator raises `badarg`; `<<Acc/bitstring, ...>>` lowers to
             // unit 1, accepting any length; `<<Acc/binary-unit:4, ...>>` (the
             // decode_hex nibble builder) lowers to unit 4, accepting a 4-bit
-            // accumulator. A `Repr::Binary` source is byte-aligned and divides
-            // every supported unit (1/4/8), so only the BitBinary arm checks.
+            // accumulator.
+            //
+            // BOTH arms check, including the whole-byte one. Byte alignment
+            // implies divisibility only for a unit that divides 8, and a unit
+            // may be anything up to 256: `<<Bin/binary-unit:16, 0:1>>` with a
+            // one-byte `Bin` is 8 bits against unit 16 and must raise `badarg`.
+            // Assuming only units 1/4/8 let that through while correctly
+            // rejecting 15 and 17 bits, because those are not byte-aligned
+            // either -- so the bug hid behind the cases the alignment check
+            // happened to catch.
             //
             // Fast path (`private_append` + register operand): the compiler
             // proved no other binding aliases this register, so TAKE the Vec
@@ -1619,6 +1627,13 @@ fn apply_segment<P: SchedulingPolicy>(
                 // non-binary source is `type`.
                 let fail = match taken.view() {
                     ReprView::BitBinary(bb) if !bitstring_fits_unit(bb.bit_len(), *unit) => {
+                        ValueFail::Unit
+                    }
+                    // A whole-byte source still has to divide the unit. Byte
+                    // alignment only implies that for a unit that divides 8.
+                    ReprView::Binary(bytes)
+                        if !bitstring_fits_unit((bytes.len() as u64) * 8, *unit) =>
+                    {
                         ValueFail::Unit
                     }
                     ReprView::Binary(_) | ReprView::BitBinary(_) => {
@@ -1641,10 +1656,15 @@ fn apply_segment<P: SchedulingPolicy>(
             }
             let value = eval_operand(value, process)?;
             match value.view() {
-                ReprView::Binary(bytes) => {
+                ReprView::Binary(bytes) if bitstring_fits_unit((bytes.len() as u64) * 8, *unit) => {
                     *builder = BinaryBuilder::from_prefix(bytes);
                     Ok(())
                 }
+                ReprView::Binary(_) => Err(SegmentFail::from_value_fail(
+                    ValueFail::Unit,
+                    type_atom,
+                    value,
+                )),
                 ReprView::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), *unit) => {
                     *builder = BinaryBuilder::from_bitstring(bb);
                     Ok(())

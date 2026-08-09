@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-30 suites, 642 cases, 598 agreeing with C BEAM. 17 suites match completely.
+30 suites, 642 cases, 600 agreeing with C BEAM. 17 suites match completely.
 
 **Coverage: 30 of 263 suites in the fetched corpus have a baseline; 233 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -18,7 +18,7 @@ not DREAM's and is not listed.
 | `argparse_SUITE` | 35 | 35 | 0 |
 | `base64_SUITE` | 23 | 23 | 0 |
 | `bif_SUITE` | 18 | 10 | 8 |
-| `bs_construct_SUITE` | 33 | 28 | 5 |
+| `bs_construct_SUITE` | 33 | 30 | 3 |
 | `calendar_SUITE` | 19 | 19 | 0 |
 | `dict_SUITE` | 11 | 11 | 0 |
 | `erl_anno_SUITE` | 16 | 16 | 0 |
@@ -66,11 +66,9 @@ still needs proof either way.
 
 ### `bs_construct_SUITE`
 
-- **`bad_append`** — ADDRESS. An invalid bit-syntax append must raise; DREAM returned <<0,0:1>>.
 - **`bs_append_offheap`** — ADDRESS. Raises the internal message "missing binary in erts_bs_private_append" as a BEAM error, so an off-heap append path is reached in a state it does not expect.
 - **`error_info`** — ADDRESS. Part of the 33 BIF error_info mismatches already in the register; this suite covers the bit-syntax BIFs' share.
 - **`reductions`** — ADDRESS. if_clause: the case asserts bit-syntax construction charges reductions in proportion to size, and DREAM's accounting lands in no expected branch.
-- **`testf`** — ADDRESS. did_not_fail_in_compiled_code: a bit-syntax construction that must raise in compiled code succeeds on DREAM. The case exists to check the compiled path enforces the same errors the interpreter does.
 
 ### `erts_debug_SUITE`
 
