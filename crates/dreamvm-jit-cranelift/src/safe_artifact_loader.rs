@@ -1,27 +1,20 @@
 //! Inactive safe loader for one closed static artifact.
 //!
-//! ADR 0044 P1 owns this private seam. It validates one complete relocatable
+//! ADR 0044 P1 owns the loader, and the first P2 precursor owns its private
+//! caller-scoped accounting. The loader validates one complete relocatable
 //! object before allocating anonymous maps, copies and relocates only the
 //! admitted local x86_64 subset, seals text RX and material bytes R, and moves
-//! both maps by value into an unpublished draft. Nothing in this module can
-//! publish, invoke, bind, or store the resulting text.
+//! both maps by value into an unpublished draft. Accounting observes physical
+//! owners, distinguishes physical draft construction from successful return,
+//! and is not artifact content identity. No P2 `TextArtifact` seal exists, and
+//! nothing here can publish, invoke, bind, or store the text.
 
 use std::collections::TryReserveError;
 use std::fmt;
 use std::mem::size_of;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-
-#[cfg(test)]
-use std::alloc::Layout;
-#[cfg(test)]
-use std::mem::align_of;
-#[cfg(test)]
-use std::num::NonZeroU64;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use dreamvm_native_code::{
     ArtifactDefinitionLinkage, ArtifactFunctionSymbol, ArtifactManifest, ArtifactManifestError,
@@ -415,9 +408,6 @@ enum SafeArtifactLoadError {
     PipelineSynchronization {
         failure: PipelineSynchronizationFailure,
     },
-    #[cfg(test)]
-    #[error("test artifact mapping provenance identifiers are exhausted")]
-    ProvenanceExhausted,
     #[error("artifact loader injected a test failure at {stage}")]
     InjectedFailure { stage: LoadStage },
 }
@@ -642,6 +632,7 @@ struct ArtifactLoadFacts {
 }
 
 struct BuildPlan {
+    accounting: ArtifactAccountingScope,
     sections: Vec<SectionPlan>,
     definitions: Vec<DefinitionPlan>,
     materials: Vec<MaterialPlan>,
@@ -652,19 +643,18 @@ struct BuildPlan {
     scratch_peak_bytes: usize,
 }
 
-#[cfg(test)]
 impl Drop for BuildPlan {
     fn drop(&mut self) {
-        with_loader_counters(|counters| exact_increment(&mut counters.scratch_retirements, 1));
+        self.accounting.record_scratch_retirement();
     }
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LoaderCounterState {
+struct ArtifactAccountingSnapshot {
     load_attempts: u64,
     build_failures: u64,
-    sealed_drafts: u64,
+    successful_loads: u64,
+    drafts_constructed: u64,
     object_bytes_received: u64,
     object_bytes_retired: u64,
     scratch_retirements: u64,
@@ -677,88 +667,241 @@ struct LoaderCounterState {
     unconfirmed_map_reclaims: u64,
     unconfirmed_mapped_bytes: u64,
     contained_dependency_unwinds: u64,
+    saturated: bool,
 }
 
-#[cfg(test)]
-static LOADER_COUNTERS: Mutex<LoaderCounterState> = Mutex::new(LoaderCounterState {
-    load_attempts: 0,
-    build_failures: 0,
-    sealed_drafts: 0,
-    object_bytes_received: 0,
-    object_bytes_retired: 0,
-    scratch_retirements: 0,
-    maps_created: 0,
-    mapped_bytes_created: 0,
-    relocation_writes: 0,
-    final_owner_drops: 0,
-    proven_map_drop_completions: 0,
-    proven_mapped_bytes_retired: 0,
-    unconfirmed_map_reclaims: 0,
-    unconfirmed_mapped_bytes: 0,
-    contained_dependency_unwinds: 0,
-});
+impl ArtifactAccountingSnapshot {
+    fn load_terminals_conserve(self) -> bool {
+        if self.saturated {
+            return false;
+        }
+        self.build_failures
+            .checked_add(self.successful_loads)
+            .is_some_and(|terminals| self.load_attempts == terminals)
+    }
 
-#[cfg(test)]
-fn loader_counters() -> MutexGuard<'static, LoaderCounterState> {
-    LOADER_COUNTERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn draft_terminals_conserve(self, live_drafts: u64) -> bool {
+        if self.saturated {
+            return false;
+        }
+        self.final_owner_drops
+            .checked_add(live_drafts)
+            .is_some_and(|terminals| self.drafts_constructed == terminals)
+    }
+
+    fn map_terminals_conserve(self, live_maps: u64, live_mapped_bytes: u64) -> bool {
+        if self.saturated {
+            return false;
+        }
+        let Some(map_terminals) = self
+            .proven_map_drop_completions
+            .checked_add(self.unconfirmed_map_reclaims)
+            .and_then(|terminals| terminals.checked_add(live_maps))
+        else {
+            return false;
+        };
+        let Some(byte_terminals) = self
+            .proven_mapped_bytes_retired
+            .checked_add(self.unconfirmed_mapped_bytes)
+            .and_then(|terminals| terminals.checked_add(live_mapped_bytes))
+        else {
+            return false;
+        };
+        self.maps_created == map_terminals
+            && self.mapped_bytes_created == byte_terminals
+            && self.contained_dependency_unwinds == self.unconfirmed_map_reclaims
+    }
 }
 
-#[cfg(test)]
-fn with_loader_counters(operation: impl FnOnce(&mut LoaderCounterState)) {
-    operation(&mut loader_counters());
+#[derive(Clone, Default)]
+struct ArtifactAccountingScope {
+    snapshot: Arc<Mutex<ArtifactAccountingSnapshot>>,
 }
 
-#[cfg(test)]
-fn exact_increment(value: &mut u64, amount: u64) {
+impl fmt::Debug for ArtifactAccountingScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("ArtifactAccountingScope")
+            .field(&self.snapshot())
+            .finish()
+    }
+}
+
+impl ArtifactAccountingScope {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn snapshot(&self) -> ArtifactAccountingSnapshot {
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn update(&self, operation: impl FnOnce(&mut ArtifactAccountingSnapshot)) {
+        operation(
+            &mut self
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
+    fn record_load_attempt(&self, object_bytes: usize) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.load_attempts, 1);
+            increment_counter(
+                snapshot,
+                |state| &mut state.object_bytes_received,
+                object_bytes,
+            );
+        });
+    }
+
+    fn record_build_failure(&self) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.build_failures, 1);
+        });
+    }
+
+    fn record_successful_load(&self) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.successful_loads, 1);
+        });
+    }
+
+    fn record_draft_construction(&self) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.drafts_constructed, 1);
+        });
+    }
+
+    fn record_object_retirement(&self, object_bytes: usize) {
+        self.update(|snapshot| {
+            increment_counter(
+                snapshot,
+                |state| &mut state.object_bytes_retired,
+                object_bytes,
+            );
+        });
+    }
+
+    fn record_scratch_retirement(&self) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.scratch_retirements, 1);
+        });
+    }
+
+    fn record_map_creation(&self, mapped_bytes: usize) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.maps_created, 1);
+            increment_counter(
+                snapshot,
+                |state| &mut state.mapped_bytes_created,
+                mapped_bytes,
+            );
+        });
+    }
+
+    fn record_relocation_write(&self) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.relocation_writes, 1);
+        });
+    }
+
+    fn record_final_owner_drop(&self) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.final_owner_drops, 1);
+        });
+    }
+
+    fn record_proven_map_drop(&self, mapped_bytes: usize) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.proven_map_drop_completions, 1);
+            increment_counter(
+                snapshot,
+                |state| &mut state.proven_mapped_bytes_retired,
+                mapped_bytes,
+            );
+        });
+    }
+
+    fn record_unconfirmed_map_reclaim(&self, mapped_bytes: usize) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.unconfirmed_map_reclaims, 1);
+            increment_counter(
+                snapshot,
+                |state| &mut state.unconfirmed_mapped_bytes,
+                mapped_bytes,
+            );
+            increment_counter(snapshot, |state| &mut state.contained_dependency_unwinds, 1);
+        });
+    }
+}
+
+fn increment_counter(
+    snapshot: &mut ArtifactAccountingSnapshot,
+    counter: for<'a> fn(&'a mut ArtifactAccountingSnapshot) -> &'a mut u64,
+    amount: usize,
+) {
+    let saturated = saturating_increment(counter(snapshot), amount);
+    snapshot.saturated |= saturated;
+}
+
+fn saturating_increment(value: &mut u64, amount: usize) -> bool {
+    let Ok(amount) = u64::try_from(amount) else {
+        *value = u64::MAX;
+        return true;
+    };
     let Some(next) = value.checked_add(amount) else {
-        std::process::abort();
+        *value = u64::MAX;
+        return true;
     };
     *value = next;
+    false
 }
 
-#[cfg(test)]
 struct LoadAttempt {
+    accounting: ArtifactAccountingScope,
     succeeded: bool,
 }
 
-#[cfg(test)]
 impl LoadAttempt {
-    fn begin(object_bytes: usize) -> Self {
-        with_loader_counters(|counters| {
-            exact_increment(&mut counters.load_attempts, 1);
-            exact_increment(
-                &mut counters.object_bytes_received,
-                u64::try_from(object_bytes).unwrap_or_else(|_| std::process::abort()),
-            );
-        });
-        Self { succeeded: false }
+    fn begin(accounting: ArtifactAccountingScope, object_bytes: usize) -> Self {
+        accounting.record_load_attempt(object_bytes);
+        Self {
+            accounting,
+            succeeded: false,
+        }
     }
 
-    fn succeed(&mut self) {
+    fn succeed(&mut self, facts: &ArtifactLoadFacts) {
+        debug_assert_eq!(
+            facts.map_count,
+            usize::from(facts.material.logical_bytes != 0) + 1
+        );
+        self.accounting.record_successful_load();
         self.succeeded = true;
     }
 }
 
-#[cfg(test)]
 impl Drop for LoadAttempt {
     fn drop(&mut self) {
         if !self.succeeded {
-            with_loader_counters(|counters| {
-                exact_increment(&mut counters.build_failures, 1);
-            });
+            self.accounting.record_build_failure();
         }
     }
 }
 
 struct TemporaryObject {
+    accounting: ArtifactAccountingScope,
     bytes: Vec<u8>,
 }
 
 impl TemporaryObject {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+    fn new(accounting: ArtifactAccountingScope, bytes: Vec<u8>) -> Self {
+        Self { accounting, bytes }
     }
 }
 
@@ -770,33 +913,29 @@ impl Deref for TemporaryObject {
     }
 }
 
-#[cfg(test)]
 impl Drop for TemporaryObject {
     fn drop(&mut self) {
-        let len = u64::try_from(self.bytes.len()).unwrap_or_else(|_| std::process::abort());
-        with_loader_counters(|counters| {
-            exact_increment(&mut counters.object_bytes_retired, len);
-        });
+        self.accounting.record_object_retirement(self.bytes.len());
     }
 }
 
 struct TrackedMap<T> {
+    accounting: ArtifactAccountingScope,
     map: Option<T>,
     kind: ArtifactMapKind,
     mapped_bytes: usize,
 }
 
 impl<T> TrackedMap<T> {
-    fn new(map: T, kind: ArtifactMapKind, mapped_bytes: usize) -> Self {
-        #[cfg(test)]
-        with_loader_counters(|counters| {
-            exact_increment(&mut counters.maps_created, 1);
-            exact_increment(
-                &mut counters.mapped_bytes_created,
-                u64::try_from(mapped_bytes).unwrap_or_else(|_| std::process::abort()),
-            );
-        });
+    fn new(
+        accounting: ArtifactAccountingScope,
+        map: T,
+        kind: ArtifactMapKind,
+        mapped_bytes: usize,
+    ) -> Self {
+        accounting.record_map_creation(mapped_bytes);
         Self {
+            accounting,
             map: Some(map),
             kind,
             mapped_bytes,
@@ -846,28 +985,25 @@ fn transition_map(
     mut tracked: TrackedMap<MmapMut>,
     transition: impl FnOnce(MmapMut) -> std::io::Result<Mmap>,
 ) -> Result<TrackedMap<Mmap>, SafeArtifactLoadError> {
+    let accounting = tracked.accounting.clone();
     let map = tracked.map.take().expect("tracked map remains present");
     let kind = tracked.kind;
     let mapped_bytes = tracked.mapped_bytes;
     match catch_unwind(AssertUnwindSafe(|| transition(map))) {
         Ok(Ok(map)) => Ok(TrackedMap {
+            accounting,
             map: Some(map),
             kind,
             mapped_bytes,
         }),
         Ok(Err(source)) => {
-            #[cfg(test)]
-            record_proven_map_drop(mapped_bytes);
+            accounting.record_proven_map_drop(mapped_bytes);
             Err(SafeArtifactLoadError::Protection { map: kind, source })
         }
         Err(_) => {
             // The catch boundary proves only that the dependency unwound. It
             // cannot prove where the dependency panicked relative to munmap.
-            #[cfg(test)]
-            {
-                record_unconfirmed_map_reclaim(mapped_bytes);
-                record_contained_dependency_unwind();
-            }
+            accounting.record_unconfirmed_map_reclaim(mapped_bytes);
             Err(SafeArtifactLoadError::DependencyUnwind { map: kind })
         }
     }
@@ -879,72 +1015,15 @@ impl<T> Drop for TrackedMap<T> {
             return;
         };
         if catch_unwind(AssertUnwindSafe(|| drop(map))).is_ok() {
-            #[cfg(test)]
-            record_proven_map_drop(self.mapped_bytes);
+            self.accounting.record_proven_map_drop(self.mapped_bytes);
         } else {
-            #[cfg(test)]
-            {
-                record_unconfirmed_map_reclaim(self.mapped_bytes);
-                record_contained_dependency_unwind();
-            }
+            self.accounting
+                .record_unconfirmed_map_reclaim(self.mapped_bytes);
         }
     }
 }
 
-#[cfg(test)]
-fn record_proven_map_drop(mapped_bytes: usize) {
-    with_loader_counters(|counters| {
-        exact_increment(&mut counters.proven_map_drop_completions, 1);
-        exact_increment(
-            &mut counters.proven_mapped_bytes_retired,
-            u64::try_from(mapped_bytes).unwrap_or_else(|_| std::process::abort()),
-        );
-    });
-}
-
-#[cfg(test)]
-fn record_unconfirmed_map_reclaim(mapped_bytes: usize) {
-    with_loader_counters(|counters| {
-        exact_increment(&mut counters.unconfirmed_map_reclaims, 1);
-        exact_increment(
-            &mut counters.unconfirmed_mapped_bytes,
-            u64::try_from(mapped_bytes).unwrap_or_else(|_| std::process::abort()),
-        );
-    });
-}
-
-#[cfg(test)]
-fn record_contained_dependency_unwind() {
-    with_loader_counters(|counters| {
-        exact_increment(&mut counters.contained_dependency_unwinds, 1);
-    });
-}
-
-#[cfg(test)]
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct MappingProvenance(NonZeroU64);
-
-#[cfg(test)]
-static NEXT_MAPPING_PROVENANCE: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(test)]
-impl MappingProvenance {
-    fn fresh() -> Result<Self, SafeArtifactLoadError> {
-        let value = NEXT_MAPPING_PROVENANCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| SafeArtifactLoadError::ProvenanceExhausted)?;
-        NonZeroU64::new(value)
-            .map(Self)
-            .ok_or(SafeArtifactLoadError::ProvenanceExhausted)
-    }
-}
-
 struct UnpublishedArtifactDraft {
-    #[cfg(test)]
-    provenance: MappingProvenance,
     manifest: ArtifactManifest,
     facts: ArtifactLoadFacts,
     text: TrackedMap<Mmap>,
@@ -953,20 +1032,17 @@ struct UnpublishedArtifactDraft {
 
 impl fmt::Debug for UnpublishedArtifactDraft {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut draft = formatter.debug_struct("UnpublishedArtifactDraft");
-        #[cfg(test)]
-        draft.field("test_provenance", &self.provenance);
-        draft
+        formatter
+            .debug_struct("UnpublishedArtifactDraft")
             .field("artifact", &self.manifest.artifact())
             .field("facts", &self.facts)
             .finish_non_exhaustive()
     }
 }
 
-#[cfg(test)]
 impl Drop for UnpublishedArtifactDraft {
     fn drop(&mut self) {
-        with_loader_counters(|counters| exact_increment(&mut counters.final_owner_drops, 1));
+        self.text.accounting.record_final_owner_drop();
     }
 }
 
@@ -1033,6 +1109,8 @@ fn synchronize_production_pipeline() -> Result<(), SafeArtifactLoadError> {
 }
 
 trait LoaderHooks {
+    fn accounting_scope(&self) -> &ArtifactAccountingScope;
+
     fn target_page_size(&self) -> usize;
 
     fn actual_alignments_validated(
@@ -1076,13 +1154,19 @@ trait LoaderHooks {
         kind: ArtifactMapKind,
         layout: MapLayout,
     ) -> Result<TrackedMap<MmapMut>, SafeArtifactLoadError> {
-        create_map(kind, layout)
+        create_map(self.accounting_scope(), kind, layout)
     }
 }
 
-struct ProductionHooks;
+struct ProductionHooks<'a> {
+    accounting: &'a ArtifactAccountingScope,
+}
 
-impl LoaderHooks for ProductionHooks {
+impl LoaderHooks for ProductionHooks<'_> {
+    fn accounting_scope(&self) -> &ArtifactAccountingScope {
+        self.accounting
+    }
+
     fn target_page_size(&self) -> usize {
         page_size::get()
     }
@@ -2380,6 +2464,7 @@ fn validate_raw_elf64(
 
 #[allow(clippy::too_many_lines)]
 fn build_plan(
+    accounting: ArtifactAccountingScope,
     object_bytes: &[u8],
     manifest: &ArtifactManifest,
     target_page_size: impl FnOnce() -> usize,
@@ -2422,6 +2507,7 @@ fn build_plan(
     })?;
 
     let mut plan = BuildPlan {
+        accounting,
         sections: Vec::new(),
         definitions: Vec::new(),
         materials: Vec::new(),
@@ -2977,12 +3063,18 @@ fn validate_actual_alignments(
 }
 
 fn create_map(
+    accounting: &ArtifactAccountingScope,
     kind: ArtifactMapKind,
     layout: MapLayout,
 ) -> Result<TrackedMap<MmapMut>, SafeArtifactLoadError> {
     let map = MmapMut::map_anon(layout.logical_bytes)
         .map_err(|source| SafeArtifactLoadError::MapAllocation { map: kind, source })?;
-    Ok(TrackedMap::new(map, kind, layout.mapped_bytes))
+    Ok(TrackedMap::new(
+        accounting.clone(),
+        map,
+        kind,
+        layout.mapped_bytes,
+    ))
 }
 
 fn copy_sections(
@@ -3045,10 +3137,7 @@ fn apply_relocations(
             },
         )?;
         field.copy_from_slice(&patch.bytes);
-        #[cfg(test)]
-        with_loader_counters(|counters| {
-            exact_increment(&mut counters.relocation_writes, 1);
-        });
+        hooks.accounting_scope().record_relocation_write();
         hooks.checkpoint(
             LoadStage::RelocationApplied(ordinal),
             writable_observation(Some(text), material),
@@ -3148,32 +3237,12 @@ fn draft_facts(
     })
 }
 
-#[cfg(test)]
-fn record_sealed_draft(facts: &ArtifactLoadFacts) {
-    with_loader_counters(|counters| {
-        exact_increment(&mut counters.sealed_drafts, 1);
-        debug_assert_eq!(
-            facts.map_count,
-            usize::from(facts.material.logical_bytes != 0) + 1
-        );
-    });
-}
-
-#[cfg(test)]
-static TEST_SERIAL: Mutex<()> = Mutex::new(());
-
-#[cfg(test)]
-fn serial_test() -> MutexGuard<'static, ()> {
-    TEST_SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn load_static_module_artifact(
     artifact: StaticModuleArtifact,
+    accounting: &ArtifactAccountingScope,
 ) -> Result<UnpublishedArtifactDraft, SafeArtifactLoadError> {
     let (object, manifest) = artifact.into_parts();
-    load_parts_with_hooks(object, manifest, &ProductionHooks)
+    load_parts_with_hooks(object, manifest, &ProductionHooks { accounting })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3182,10 +3251,10 @@ fn load_parts_with_hooks(
     manifest: ArtifactManifest,
     hooks: &impl LoaderHooks,
 ) -> Result<UnpublishedArtifactDraft, SafeArtifactLoadError> {
-    #[cfg(test)]
-    let mut attempt = LoadAttempt::begin(object.len());
+    let accounting = hooks.accounting_scope().clone();
+    let mut attempt = LoadAttempt::begin(accounting.clone(), object.len());
     let object_len = object.len();
-    let object = TemporaryObject::new(object);
+    let object = TemporaryObject::new(accounting.clone(), object);
 
     manifest.validate_object(&object)?;
     if manifest.key().dimensions().product != NativeExecutionProduct::LegacyOwningAbi12 {
@@ -3198,7 +3267,9 @@ fn load_parts_with_hooks(
     }
     ensure_supported_host()?;
 
-    let (mut plan, page_size) = build_plan(&object, &manifest, || hooks.target_page_size())?;
+    let (mut plan, page_size) = build_plan(accounting.clone(), &object, &manifest, || {
+        hooks.target_page_size()
+    })?;
     let mut text = hooks.create_map(ArtifactMapKind::Text, plan.text)?;
     hooks.checkpoint(
         LoadStage::TextMapCreated,
@@ -3282,22 +3353,20 @@ fn load_parts_with_hooks(
     )?;
 
     let draft = UnpublishedArtifactDraft {
-        #[cfg(test)]
-        provenance: MappingProvenance::fresh()?,
         manifest,
         facts,
         text,
         material,
     };
+    // Physical draft construction is distinct from successful load return.
+    // Record it before the fallible checkpoint so an injected terminal still
+    // conserves one constructed draft into one final-owner drop.
+    accounting.record_draft_construction();
     hooks.checkpoint(
         LoadStage::DraftConstructed,
         sealed_observation(&draft.text, draft.material.as_ref()),
     )?;
-    #[cfg(test)]
-    {
-        record_sealed_draft(&draft.facts);
-        attempt.succeed();
-    }
+    attempt.succeed(&draft.facts);
     Ok(draft)
 }
 
@@ -3306,8 +3375,8 @@ pub(super) fn load_test_artifact_roles(
     artifact: StaticModuleArtifact,
     fixture: &str,
 ) -> Vec<dreamvm_native_code::NativeFunctionRole> {
-    let _serial = serial_test();
-    let draft = load_static_module_artifact(artifact).unwrap_or_else(|error| {
+    let accounting = ArtifactAccountingScope::new();
+    let draft = load_static_module_artifact(artifact, &accounting).unwrap_or_else(|error| {
         panic!(
             "canonical ObjectModule role fixture {fixture} must pass the private loader: {error:?}"
         )
@@ -3321,17 +3390,10 @@ pub(super) fn load_test_artifact_roles(
 }
 
 #[cfg(test)]
-const _: () = {
-    assert!(size_of::<MappingProvenance>() == size_of::<u64>());
-    assert!(align_of::<MappingProvenance>() == align_of::<u64>());
-    assert!(Layout::new::<MappingProvenance>().size() == size_of::<u64>());
-};
-
-#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use dreamvm_atom_table::AtomTable;
@@ -3425,6 +3487,7 @@ mod tests {
 
     #[derive(Debug)]
     struct TestHooks {
+        accounting: ArtifactAccountingScope,
         page_size: usize,
         page_requests: AtomicUsize,
         fail_stage: Option<LoadStage>,
@@ -3437,6 +3500,7 @@ mod tests {
     impl TestHooks {
         fn recording() -> Self {
             Self {
+                accounting: ArtifactAccountingScope::new(),
                 page_size: page_size::get(),
                 page_requests: AtomicUsize::new(0),
                 fail_stage: None,
@@ -3471,9 +3535,17 @@ mod tests {
         fn page_requests(&self) -> usize {
             self.page_requests.load(Ordering::Relaxed)
         }
+
+        fn accounting_snapshot(&self) -> ArtifactAccountingSnapshot {
+            self.accounting.snapshot()
+        }
     }
 
     impl LoaderHooks for TestHooks {
+        fn accounting_scope(&self) -> &ArtifactAccountingScope {
+            &self.accounting
+        }
+
         fn target_page_size(&self) -> usize {
             self.page_requests.fetch_add(1, Ordering::Relaxed);
             self.page_size
@@ -3540,19 +3612,21 @@ mod tests {
                     source: io::Error::other("injected map allocation failure"),
                 });
             }
-            create_map(kind, layout)
+            create_map(&self.accounting, kind, layout)
         }
     }
 
-    fn counters() -> LoaderCounterState {
-        *loader_counters()
-    }
-
-    fn counter_delta(before: LoaderCounterState, after: LoaderCounterState) -> LoaderCounterState {
-        LoaderCounterState {
+    fn counter_delta(
+        before: ArtifactAccountingSnapshot,
+        after: ArtifactAccountingSnapshot,
+    ) -> ArtifactAccountingSnapshot {
+        assert!(!before.saturated, "baseline snapshot must remain exact");
+        assert!(!after.saturated, "final snapshot must remain exact");
+        ArtifactAccountingSnapshot {
             load_attempts: after.load_attempts - before.load_attempts,
             build_failures: after.build_failures - before.build_failures,
-            sealed_drafts: after.sealed_drafts - before.sealed_drafts,
+            successful_loads: after.successful_loads - before.successful_loads,
+            drafts_constructed: after.drafts_constructed - before.drafts_constructed,
             object_bytes_received: after.object_bytes_received - before.object_bytes_received,
             object_bytes_retired: after.object_bytes_retired - before.object_bytes_retired,
             scratch_retirements: after.scratch_retirements - before.scratch_retirements,
@@ -3570,35 +3644,32 @@ mod tests {
                 - before.unconfirmed_mapped_bytes,
             contained_dependency_unwinds: after.contained_dependency_unwinds
                 - before.contained_dependency_unwinds,
+            saturated: false,
         }
     }
 
     fn assert_map_terminal_conservation(
-        delta: LoaderCounterState,
+        delta: ArtifactAccountingSnapshot,
         live_maps: u64,
         live_mapped_bytes: u64,
     ) {
-        assert_eq!(
-            delta.maps_created,
-            delta
-                .proven_map_drop_completions
-                .checked_add(delta.unconfirmed_map_reclaims)
-                .and_then(|terminal| terminal.checked_add(live_maps))
-                .expect("map terminal sum fits"),
-            "every created map has one terminal or one live owner"
+        assert!(
+            delta.map_terminals_conserve(live_maps, live_mapped_bytes),
+            "every created map and mapped byte has one terminal or one live owner: {delta:?}"
         );
-        assert_eq!(
-            delta.mapped_bytes_created,
-            delta
-                .proven_mapped_bytes_retired
-                .checked_add(delta.unconfirmed_mapped_bytes)
-                .and_then(|terminal| terminal.checked_add(live_mapped_bytes))
-                .expect("mapped-byte terminal sum fits"),
-            "every created mapped byte has one terminal or one live owner"
+    }
+
+    fn assert_load_terminal_conservation(delta: ArtifactAccountingSnapshot) {
+        assert!(
+            delta.load_terminals_conserve(),
+            "every load attempt has one failure or successful-return terminal: {delta:?}"
         );
-        assert_eq!(
-            delta.contained_dependency_unwinds, delta.unconfirmed_map_reclaims,
-            "each contained map unwind has one unconfirmed terminal"
+    }
+
+    fn assert_draft_terminal_conservation(delta: ArtifactAccountingSnapshot, live_drafts: u64) {
+        assert!(
+            delta.draft_terminals_conserve(live_drafts),
+            "every constructed draft has one final-owner drop or one live owner: {delta:?}"
         );
     }
 
@@ -3626,11 +3697,10 @@ mod tests {
 
     #[test]
     fn mixed_fixture_loads_into_exact_separate_sealed_maps() {
-        let _serial = serial_test();
         let artifact = mixed_fixture();
         assert_eq!(artifact.object().len(), 6_856);
-        let before = counters();
         let hooks = TestHooks::recording();
+        let before = hooks.accounting_snapshot();
         let (object, manifest) = artifact.into_parts();
         let draft = load_parts_with_hooks(object, manifest, &hooks).expect("safe fixture load");
 
@@ -3834,15 +3904,18 @@ mod tests {
                     .is_none_or(|map| map.protection == ObservedProtection::Writable)
         }));
 
-        let loaded = counters();
+        let loaded = hooks.accounting_snapshot();
         let loaded_delta = counter_delta(before, loaded);
+        assert_load_terminal_conservation(loaded_delta);
+        assert_draft_terminal_conservation(loaded_delta, 1);
         assert_map_terminal_conservation(loaded_delta, 2, 8_192);
         assert_eq!(
             loaded_delta,
-            LoaderCounterState {
+            ArtifactAccountingSnapshot {
                 load_attempts: 1,
                 build_failures: 0,
-                sealed_drafts: 1,
+                successful_loads: 1,
+                drafts_constructed: 1,
                 object_bytes_received: 6_856,
                 object_bytes_retired: 6_856,
                 scratch_retirements: 1,
@@ -3855,26 +3928,30 @@ mod tests {
                 unconfirmed_map_reclaims: 0,
                 unconfirmed_mapped_bytes: 0,
                 contained_dependency_unwinds: 0,
+                saturated: false,
             }
         );
         drop(draft);
-        let retired = counters();
-        assert_map_terminal_conservation(counter_delta(before, retired), 0, 0);
+        let retired = hooks.accounting_snapshot();
+        let retired_delta = counter_delta(before, retired);
+        assert_load_terminal_conservation(retired_delta);
+        assert_draft_terminal_conservation(retired_delta, 0);
+        assert_map_terminal_conservation(retired_delta, 0, 0);
         assert_eq!(
             counter_delta(loaded, retired),
-            LoaderCounterState {
+            ArtifactAccountingSnapshot {
                 final_owner_drops: 1,
                 proven_map_drop_completions: 2,
                 proven_mapped_bytes_retired: 8_192,
-                ..LoaderCounterState::default()
+                ..ArtifactAccountingSnapshot::default()
             }
         );
     }
 
     #[test]
     fn material_free_fixture_owns_only_one_rx_map() {
-        let _serial = serial_test();
-        let draft = load_static_module_artifact(material_free_fixture())
+        let accounting = ArtifactAccountingScope::new();
+        let draft = load_static_module_artifact(material_free_fixture(), &accounting)
             .expect("material-free fixture loads");
         assert_eq!(draft.facts.map_count, 1);
         assert_eq!(draft.facts.material, MapLayout::absent());
@@ -3884,42 +3961,59 @@ mod tests {
     }
 
     #[test]
-    fn sealed_owner_and_provenance_keep_vm_neutral_by_value_layout() {
-        assert_send_sync::<MappingProvenance>();
+    fn equal_drafts_keep_owner_local_accounting_out_of_vm_neutral_content() {
+        assert_send_sync::<ArtifactAccountingScope>();
         assert_send_sync::<TrackedMap<Mmap>>();
         assert_send_sync::<UnpublishedArtifactDraft>();
         assert!(std::mem::needs_drop::<UnpublishedArtifactDraft>());
-        assert_eq!(size_of::<MappingProvenance>(), size_of::<u64>());
-        assert_eq!(align_of::<MappingProvenance>(), align_of::<u64>());
         assert_eq!(
             size_of::<Option<TrackedMap<Mmap>>>(),
             size_of::<TrackedMap<Mmap>>()
         );
         assert_eq!(
             size_of::<UnpublishedArtifactDraft>(),
-            size_of::<MappingProvenance>()
-                + size_of::<ArtifactManifest>()
+            size_of::<ArtifactManifest>()
                 + size_of::<ArtifactLoadFacts>()
                 + size_of::<TrackedMap<Mmap>>()
                 + size_of::<Option<TrackedMap<Mmap>>>()
         );
 
-        let _serial = serial_test();
-        let first = load_static_module_artifact(mixed_fixture()).expect("first exact load");
-        let second = load_static_module_artifact(mixed_fixture()).expect("second exact load");
-        assert_ne!(first.provenance, second.provenance);
+        let first_accounting = ArtifactAccountingScope::new();
+        let second_accounting = ArtifactAccountingScope::new();
+        let first = load_static_module_artifact(mixed_fixture(), &first_accounting)
+            .expect("first exact load");
+        let second = load_static_module_artifact(mixed_fixture(), &second_accounting)
+            .expect("second exact load");
         assert_eq!(first.manifest, second.manifest);
+        assert_eq!(first.facts, second.facts);
+        assert_ne!(first.text.base(), second.text.base());
+        assert_eq!(first_accounting.snapshot(), second_accounting.snapshot());
         let debug = format!("{first:?}");
+        assert!(!debug.contains("ArtifactAccounting"));
         assert!(!debug.contains(&first.text.base().to_string()));
         assert!(!debug.contains(&format!("0x{:x}", first.text.base())));
 
+        let second_loaded = second_accounting.snapshot();
         let outer = Arc::new(first);
         let retained = Arc::clone(&outer);
         assert_eq!(Arc::strong_count(&outer), 2);
         drop(outer);
         assert_eq!(Arc::strong_count(&retained), 1);
         drop(retained);
+        let first_retired = first_accounting.snapshot();
+        assert_load_terminal_conservation(first_retired);
+        assert_draft_terminal_conservation(first_retired, 0);
+        assert_map_terminal_conservation(first_retired, 0, 0);
+        assert_eq!(first_retired.final_owner_drops, 1);
+        assert_eq!(first_retired.proven_map_drop_completions, 2);
+        assert_eq!(second_accounting.snapshot(), second_loaded);
         drop(second);
+        let second_retired = second_accounting.snapshot();
+        assert_load_terminal_conservation(second_retired);
+        assert_draft_terminal_conservation(second_retired, 0);
+        assert_map_terminal_conservation(second_retired, 0, 0);
+        assert_eq!(second_retired.final_owner_drops, 1);
+        assert_eq!(second_retired.proven_map_drop_completions, 2);
     }
 
     #[test]
@@ -4144,6 +4238,7 @@ mod tests {
         ));
 
         let mut plan = BuildPlan {
+            accounting: ArtifactAccountingScope::new(),
             sections: vec![test_section(1, 1, 8)],
             definitions: Vec::new(),
             materials: Vec::new(),
@@ -4253,10 +4348,15 @@ mod tests {
 
     #[test]
     fn tracked_owner_contains_dependency_drop_unwinds() {
-        let _serial = serial_test();
-        let before = counters();
-        drop(TrackedMap::new(PanicOnDrop, ArtifactMapKind::Text, 1));
-        let delta = counter_delta(before, counters());
+        let accounting = ArtifactAccountingScope::new();
+        let before = accounting.snapshot();
+        drop(TrackedMap::new(
+            accounting.clone(),
+            PanicOnDrop,
+            ArtifactMapKind::Text,
+            1,
+        ));
+        let delta = counter_delta(before, accounting.snapshot());
         assert_eq!(delta.maps_created, 1);
         assert_eq!(delta.contained_dependency_unwinds, 1);
         assert_eq!(delta.proven_map_drop_completions, 0);
@@ -4267,16 +4367,39 @@ mod tests {
     }
 
     #[test]
+    fn draft_construction_and_successful_load_have_distinct_terminals() {
+        let hooks = TestHooks::failing_at(LoadStage::DraftConstructed);
+        let before = hooks.accounting_snapshot();
+        let (object, manifest) = mixed_fixture().into_parts();
+
+        assert!(matches!(
+            load_parts_with_hooks(object, manifest, &hooks),
+            Err(SafeArtifactLoadError::InjectedFailure {
+                stage: LoadStage::DraftConstructed,
+            })
+        ));
+
+        let delta = counter_delta(before, hooks.accounting_snapshot());
+        assert_load_terminal_conservation(delta);
+        assert_draft_terminal_conservation(delta, 0);
+        assert_map_terminal_conservation(delta, 0, 0);
+        assert_eq!(delta.load_attempts, 1);
+        assert_eq!(delta.build_failures, 1);
+        assert_eq!(delta.successful_loads, 0);
+        assert_eq!(delta.drafts_constructed, 1);
+        assert_eq!(delta.final_owner_drops, 1);
+    }
+
+    #[test]
     fn protection_transition_records_unconfirmed_reclaim_after_dependency_unwind() {
-        let _serial = serial_test();
-        let before = counters();
+        let accounting = ArtifactAccountingScope::new();
+        let before = accounting.snapshot();
         let map = TrackedMap::new(
+            accounting.clone(),
             MmapMut::map_anon(1).expect("test anonymous map"),
             ArtifactMapKind::Text,
             page_size::get(),
         );
-        #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-        let base = map.base();
         let result = transition_map(map, |_| -> io::Result<Mmap> {
             panic!("injected protection transition unwind")
         });
@@ -4286,28 +4409,27 @@ mod tests {
                 map: ArtifactMapKind::Text,
             })
         ));
-        let delta = counter_delta(before, counters());
+        let delta = counter_delta(before, accounting.snapshot());
         assert_map_terminal_conservation(delta, 0, 0);
         assert_eq!(
             delta,
-            LoaderCounterState {
+            ArtifactAccountingSnapshot {
                 maps_created: 1,
                 mapped_bytes_created: 4_096,
                 unconfirmed_map_reclaims: 1,
                 unconfirmed_mapped_bytes: 4_096,
                 contained_dependency_unwinds: 1,
-                ..LoaderCounterState::default()
+                ..ArtifactAccountingSnapshot::default()
             }
         );
-        #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-        assert!(proc_map_at(base).is_none());
     }
 
     #[test]
     fn protection_transition_error_records_proven_drop_completion() {
-        let _serial = serial_test();
-        let before = counters();
+        let accounting = ArtifactAccountingScope::new();
+        let before = accounting.snapshot();
         let map = TrackedMap::new(
+            accounting.clone(),
             MmapMut::map_anon(1).expect("test anonymous map"),
             ArtifactMapKind::Text,
             page_size::get(),
@@ -4322,7 +4444,7 @@ mod tests {
                 ..
             })
         ));
-        let delta = counter_delta(before, counters());
+        let delta = counter_delta(before, accounting.snapshot());
         assert_map_terminal_conservation(delta, 0, 0);
         assert_eq!(delta.maps_created, 1);
         assert_eq!(delta.mapped_bytes_created, 4_096);
@@ -4330,6 +4452,30 @@ mod tests {
         assert_eq!(delta.proven_mapped_bytes_retired, 4_096);
         assert_eq!(delta.unconfirmed_map_reclaims, 0);
         assert_eq!(delta.contained_dependency_unwinds, 0);
+    }
+
+    #[test]
+    fn accounting_saturates_consistently_and_rejects_conservation_claims() {
+        let accounting = ArtifactAccountingScope::new();
+        accounting.update(|snapshot| {
+            snapshot.maps_created = u64::MAX;
+            snapshot.mapped_bytes_created = u64::MAX - 1;
+        });
+
+        accounting.record_map_creation(1);
+        let saturated = accounting.snapshot();
+        assert_eq!(saturated.maps_created, u64::MAX);
+        assert_eq!(saturated.mapped_bytes_created, u64::MAX);
+        assert!(saturated.saturated);
+        assert!(!saturated.load_terminals_conserve());
+        assert!(!saturated.draft_terminals_conserve(0));
+        assert!(!saturated.map_terminals_conserve(0, 0));
+
+        accounting.record_map_creation(1);
+        let still_saturated = accounting.snapshot();
+        assert_eq!(still_saturated.maps_created, u64::MAX);
+        assert_eq!(still_saturated.mapped_bytes_created, u64::MAX);
+        assert!(still_saturated.saturated);
     }
 
     fn read_u16(bytes: &[u8], offset: usize) -> u16 {
@@ -4496,9 +4642,9 @@ mod tests {
 
     fn raw_mutated_error(mutate: impl FnOnce(&mut Vec<u8>)) -> SafeArtifactLoadError {
         let hooks = TestHooks::recording();
-        let before = counters();
+        let before = hooks.accounting_snapshot();
         let error = mutated_error(mutate, &hooks);
-        let delta = counter_delta(before, counters());
+        let delta = counter_delta(before, hooks.accounting_snapshot());
         assert_eq!(delta.maps_created, 0, "raw closure must precede mapping");
         assert_eq!(
             delta.mapped_bytes_created, 0,
@@ -4514,7 +4660,6 @@ mod tests {
 
     #[test]
     fn raw_header_and_file_envelope_mutations_fail_before_maps() {
-        let _serial = serial_test();
         type Mutation = Box<dyn FnOnce(&mut Vec<u8>)>;
         let cases: Vec<(Mutation, RawElfHeaderProblem)> = vec![
             (
@@ -4570,7 +4715,6 @@ mod tests {
 
     #[test]
     fn raw_section_type_table_and_string_mutations_fail_before_maps() {
-        let _serial = serial_test();
         for section_type in [
             object::elf::SHT_DYNSYM,
             object::elf::SHT_DYNAMIC,
@@ -4722,7 +4866,6 @@ mod tests {
 
     #[test]
     fn raw_symbol_mutations_fail_before_maps() {
-        let _serial = serial_test();
         type Mutation = Box<dyn FnOnce(&mut Vec<u8>)>;
         let cases: Vec<(Mutation, RawElfSymbolProblem)> = vec![
             (
@@ -4855,7 +4998,6 @@ mod tests {
 
     #[test]
     fn raw_rela_link_source_name_and_cardinality_mutations_fail_before_maps() {
-        let _serial = serial_test();
         assert!(matches!(
             raw_mutated_error(|object| {
                 let rela = object::File::parse(object.as_slice())
@@ -4947,22 +5089,22 @@ mod tests {
 
     #[test]
     fn identity_parse_and_target_validation_precede_allocation() {
-        let _serial = serial_test();
-
         let (mut object, manifest) = mixed_fixture().into_parts();
         let last = object.len() - 1;
         object[last] ^= 1;
-        let before = counters();
+        let hooks = TestHooks::recording();
+        let before = hooks.accounting_snapshot();
         assert!(matches!(
-            load_parts_with_hooks(object, manifest, &TestHooks::recording()),
+            load_parts_with_hooks(object, manifest, &hooks),
             Err(SafeArtifactLoadError::Manifest(
                 ArtifactManifestError::ObjectDigestMismatch { .. }
             ))
         ));
-        let delta = counter_delta(before, counters());
+        let delta = counter_delta(before, hooks.accounting_snapshot());
         assert_eq!(delta.load_attempts, 1);
         assert_eq!(delta.build_failures, 1);
-        assert_eq!(delta.sealed_drafts, 0);
+        assert_eq!(delta.successful_loads, 0);
+        assert_eq!(delta.drafts_constructed, 0);
         assert_eq!(delta.maps_created, 0);
         assert_eq!(delta.scratch_retirements, 0);
         assert_eq!(delta.object_bytes_received, 6_856);
@@ -4971,14 +5113,18 @@ mod tests {
         let (mut object, manifest) = mixed_fixture().into_parts();
         object.truncate(16);
         let manifest = rebind_manifest(&object, &manifest);
-        let before = counters();
+        let hooks = TestHooks::recording();
+        let before = hooks.accounting_snapshot();
         assert!(matches!(
-            load_parts_with_hooks(object, manifest, &TestHooks::recording()),
+            load_parts_with_hooks(object, manifest, &hooks),
             Err(SafeArtifactLoadError::RawElfHeader {
                 problem: RawElfHeaderProblem::Identification,
             })
         ));
-        assert_eq!(counter_delta(before, counters()).maps_created, 0);
+        assert_eq!(
+            counter_delta(before, hooks.accounting_snapshot()).maps_created,
+            0
+        );
 
         let error = mutated_error(
             |object| write_u16(object, 18, object::elf::EM_386),
@@ -5016,8 +5162,6 @@ mod tests {
 
     #[test]
     fn target_page_and_section_alignment_mutations_fail_before_maps() {
-        let _serial = serial_test();
-
         let hooks = TestHooks::with_page_size(0);
         let error = mutated_error(
             |object| {
@@ -5046,18 +5190,20 @@ mod tests {
         for page_size in [0, 3] {
             let (object, manifest) = mixed_fixture().into_parts();
             let hooks = TestHooks::with_page_size(page_size);
-            let before = counters();
+            let before = hooks.accounting_snapshot();
             assert!(matches!(
                 load_parts_with_hooks(object, manifest, &hooks),
                 Err(SafeArtifactLoadError::InvalidTargetPageSize { page_size: actual })
                     if actual == page_size
             ));
             assert_eq!(hooks.page_requests(), 1);
-            assert_eq!(counter_delta(before, counters()).maps_created, 0);
+            assert_eq!(
+                counter_delta(before, hooks.accounting_snapshot()).maps_created,
+                0
+            );
         }
 
         for alignment in [0, 3] {
-            let before = counters();
             let error = raw_mutated_error(|object| {
                 let section = section_index(object, ".rodata");
                 set_section_alignment(object, section, alignment);
@@ -5069,11 +5215,10 @@ mod tests {
                     ..
                 }
             ));
-            assert_eq!(counter_delta(before, counters()).maps_created, 0);
         }
 
         let hooks = TestHooks::with_page_size(32);
-        let before = counters();
+        let before = hooks.accounting_snapshot();
         let error = mutated_error(
             |object| {
                 let section = section_index(object, ".rodata");
@@ -5090,12 +5235,14 @@ mod tests {
             }
         ));
         assert_eq!(hooks.page_requests(), 1);
-        assert_eq!(counter_delta(before, counters()).maps_created, 0);
+        assert_eq!(
+            counter_delta(before, hooks.accounting_snapshot()).maps_created,
+            0
+        );
     }
 
     #[test]
     fn complete_allocated_section_inventory_rejects_every_excluded_family() {
-        let _serial = serial_test();
         let alloc = u64::from(object::elf::SHF_ALLOC);
 
         type ObjectMutation = Box<dyn FnOnce(&mut Vec<u8>)>;
@@ -5249,10 +5396,8 @@ mod tests {
         ];
 
         for (mutate, accepts) in cases {
-            let before = counters();
             let error = raw_mutated_error(mutate);
             assert!(accepts(&error), "unexpected inventory error: {error:?}");
-            assert_eq!(counter_delta(before, counters()).maps_created, 0);
         }
     }
 
@@ -5332,7 +5477,6 @@ mod tests {
 
     #[test]
     fn named_undefined_and_unexpected_allocated_symbols_fail_closed() {
-        let _serial = serial_test();
         let error = raw_mutated_error(|object| mutate_file_symbol_digest(object));
         assert!(matches!(
             error,
@@ -5403,8 +5547,6 @@ mod tests {
 
     #[test]
     fn object_relocation_mutations_reject_shape_target_bounds_and_inventory() {
-        let _serial = serial_test();
-
         for relocation_type in [object::elf::R_X86_64_64, object::elf::R_X86_64_PC32] {
             let error = raw_mutated_error(|object| {
                 let manifest = mixed_fixture().manifest().clone();
@@ -5524,7 +5666,7 @@ mod tests {
         let (object, manifest) = mixed_fixture().into_parts();
         let manifest = replace_relocations(&object, &manifest, Vec::new());
         let hooks = TestHooks::recording();
-        let before = counters();
+        let before = hooks.accounting_snapshot();
         assert!(matches!(
             load_parts_with_hooks(object, manifest, &hooks),
             Err(SafeArtifactLoadError::RawElfRelocation {
@@ -5532,7 +5674,7 @@ mod tests {
                 ..
             })
         ));
-        let delta = counter_delta(before, counters());
+        let delta = counter_delta(before, hooks.accounting_snapshot());
         assert_eq!(delta.maps_created, 0);
         assert_eq!(delta.mapped_bytes_created, 0);
         assert_eq!(hooks.page_requests(), 0);
@@ -5619,6 +5761,7 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[derive(Debug)]
     struct OsHooks {
+        accounting: ArtifactAccountingScope,
         fault: Option<OsFault>,
         alignment_checks: AtomicUsize,
         observations: Mutex<Vec<LoadObservation>>,
@@ -5628,6 +5771,7 @@ mod tests {
     impl OsHooks {
         fn new(fault: Option<OsFault>) -> Self {
             Self {
+                accounting: ArtifactAccountingScope::new(),
                 fault,
                 alignment_checks: AtomicUsize::new(0),
                 observations: Mutex::new(Vec::new()),
@@ -5653,10 +5797,18 @@ mod tests {
                 );
             }
         }
+
+        fn accounting_snapshot(&self) -> ArtifactAccountingSnapshot {
+            self.accounting.snapshot()
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     impl LoaderHooks for OsHooks {
+        fn accounting_scope(&self) -> &ArtifactAccountingScope {
+            &self.accounting
+        }
+
         fn target_page_size(&self) -> usize {
             page_size::get()
         }
@@ -5727,7 +5879,7 @@ mod tests {
                     source: io::Error::other("injected allocation failure"),
                 });
             }
-            create_map(kind, layout)
+            create_map(&self.accounting, kind, layout)
         }
 
         fn seal_material(
@@ -5759,9 +5911,8 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     fn run_os_mapping_evidence_child() {
-        let _serial = serial_test();
         let hooks = OsHooks::new(None);
-        let before = counters();
+        let before = hooks.accounting_snapshot();
         let (object, manifest) = mixed_fixture().into_parts();
         let draft = load_parts_with_hooks(object, manifest, &hooks).expect("OS evidence load");
         assert_eq!(hooks.alignment_checks.load(Ordering::Relaxed), 1);
@@ -5782,7 +5933,7 @@ mod tests {
         drop(final_lease);
         assert!(proc_map_at(text.base).is_none());
         assert!(proc_map_at(material.base).is_none());
-        let success = counter_delta(before, counters());
+        let success = counter_delta(before, hooks.accounting_snapshot());
         assert_map_terminal_conservation(success, 0, 0);
         assert_eq!(success.final_owner_drops, 1);
         assert_eq!(success.proven_map_drop_completions, 2);
@@ -5811,42 +5962,54 @@ mod tests {
         for stage in fault_stages {
             let hooks = OsHooks::new(Some(OsFault::Stage(stage)));
             let (object, manifest) = mixed_fixture().into_parts();
-            let before = counters();
+            let before = hooks.accounting_snapshot();
             assert!(matches!(
                 load_parts_with_hooks(object, manifest, &hooks),
                 Err(SafeArtifactLoadError::InjectedFailure { stage: actual })
                     if actual == stage
             ));
             hooks.assert_all_observed_absent();
-            assert_map_terminal_conservation(counter_delta(before, counters()), 0, 0);
+            assert_map_terminal_conservation(
+                counter_delta(before, hooks.accounting_snapshot()),
+                0,
+                0,
+            );
         }
 
         for kind in [ArtifactMapKind::Text, ArtifactMapKind::Material] {
             let hooks = OsHooks::new(Some(OsFault::Allocation(kind)));
             let (object, manifest) = mixed_fixture().into_parts();
-            let before = counters();
+            let before = hooks.accounting_snapshot();
             assert!(matches!(
                 load_parts_with_hooks(object, manifest, &hooks),
                 Err(SafeArtifactLoadError::MapAllocation { map, .. }) if map == kind
             ));
             hooks.assert_all_observed_absent();
-            assert_map_terminal_conservation(counter_delta(before, counters()), 0, 0);
+            assert_map_terminal_conservation(
+                counter_delta(before, hooks.accounting_snapshot()),
+                0,
+                0,
+            );
         }
         for kind in [ArtifactMapKind::Material, ArtifactMapKind::Text] {
             let hooks = OsHooks::new(Some(OsFault::Protection(kind)));
             let (object, manifest) = mixed_fixture().into_parts();
-            let before = counters();
+            let before = hooks.accounting_snapshot();
             assert!(matches!(
                 load_parts_with_hooks(object, manifest, &hooks),
                 Err(SafeArtifactLoadError::Protection { map, .. }) if map == kind
             ));
             hooks.assert_all_observed_absent();
-            assert_map_terminal_conservation(counter_delta(before, counters()), 0, 0);
+            assert_map_terminal_conservation(
+                counter_delta(before, hooks.accounting_snapshot()),
+                0,
+                0,
+            );
         }
 
         let hooks = OsHooks::new(Some(OsFault::Pipeline));
         let (object, manifest) = mixed_fixture().into_parts();
-        let before = counters();
+        let before = hooks.accounting_snapshot();
         assert!(matches!(
             load_parts_with_hooks(object, manifest, &hooks),
             Err(SafeArtifactLoadError::PipelineSynchronization {
@@ -5854,7 +6017,7 @@ mod tests {
             })
         ));
         hooks.assert_all_observed_absent();
-        assert_map_terminal_conservation(counter_delta(before, counters()), 0, 0);
+        assert_map_terminal_conservation(counter_delta(before, hooks.accounting_snapshot()), 0, 0);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

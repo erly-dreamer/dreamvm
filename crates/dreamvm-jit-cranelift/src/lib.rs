@@ -116,8 +116,9 @@ mod dispatch;
 mod frame;
 #[cfg(feature = "register-storage-tournament")]
 mod register_storage_tournament;
-// ADR 0044 P1 is an inactive ownership seam. No runtime route can reach it
-// until the later artifact seal, VM-local store, and binding packets exist.
+// ADR 0044 P1 and its first owner-local accounting precursor remain an
+// inactive ownership seam. No runtime route can reach it until the later
+// artifact seal, VM-local store, and binding packets exist.
 #[allow(dead_code)]
 mod safe_artifact_loader;
 mod shims;

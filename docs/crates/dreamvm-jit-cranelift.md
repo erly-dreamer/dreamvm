@@ -16,8 +16,9 @@ text owner or implement the P2 artifact seal, generation seal, or binding open.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
 the safe closed-object loader, by-value `TextArtifact` maps, bounded VM-local
 store, and P1 through P4 ordering for that continuation. The private P1
-loader and reclaim evidence are implemented but unreachable from every runtime
-route. P2 through P4 remain unimplemented.
+loader, reclaim evidence, and first P2 owner-local accounting precursor are
+implemented but unreachable from every runtime route. The P2 artifact seal and
+P3 through P4 remain unimplemented.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -415,19 +416,38 @@ isolated-child OS query that also validates each actual map base against the
 target page alignment and every checked `base + section_offset` address against
 its section alignment before the first copy or write of any kind. It retains
 only stale numeric coordinates after final drop and never dereferences them.
-Counters alone are insufficient.
+No same-process stale-address query upgrades an unconfirmed reclaim terminal
+to proven absence. Counters alone are insufficient.
 
-The aggregate counters and mapping-provenance identifiers used by the focused
-P1 evidence exist only under `cfg(test)`. The production-shaped private loader
-contains no host-global evidence mutex or atomic and no provenance field in its
-unpublished draft. Before this loader gains any runtime reachability, P2 must
-replace those hooks with the exact owner-local and VM-local artifact ledger.
-The test-only aggregate must then be deleted or promoted into those scoped
-owners, never inherited as production authority.
+The first P2 precursor replaces P1's aggregate evidence with one private
+caller-owned accounting scope. Temporary object and plan owners, each map, and
+the unpublished draft retain the scope as physical-owner observation metadata.
+Related lifecycle fields update under one lock, a snapshot observes them
+consistently, checked increments saturate at `u64::MAX`, and a sticky
+`saturated` bit rejects later conservation claims. Normal dependency return
+still records a proven map-drop completion; a contained dependency unwind
+records an unconfirmed terminal and never claims `munmap` success. The old
+process-global counter mutex, test serial lock, atomic scalar provenance,
+provenance type, and exhaustion error are deleted.
 
-P3 roots one bounded non-evicting concrete store behind a lower-layer opaque
-owner in each scheduler `Environment`. All hooks for that VM share it. No
-process-global or host-wide store is selected. Safe compilation and the
+Load and draft ownership use separate equations. Each attempt terminates as a
+build failure or successful load. Physical draft construction records before
+the fallible `DraftConstructed` checkpoint, and each constructed draft has
+either one final-owner drop or one live owner. A checkpoint failure therefore
+drops a counted draft without being mislabeled as a successful load.
+
+The observer scope is absent from manifest and load-fact equality and carries
+no VM identity. Equal artifacts may have independent scopes and physical
+mappings. P3 may root one scope per VM, while a future host-shared store may
+replace that observer policy without changing the VM-neutral P2 content
+schema. This precursor is not the P2 seal: no closed `TextArtifact`, exact
+retained ledger, store insertion, publication handle, or invocation capability
+exists.
+
+P3 roots one bounded non-evicting concrete store and one accounting scope
+behind a lower-layer opaque owner in each scheduler `Environment`. All hooks
+for that VM share them. No process-global or host-wide store is selected. Safe
+compilation and the
 interpreter remain available when `unsafe-jit` is off. Mapping construction
 may proceed without invocation. Production publication and invocation wait
 for P4, a later activation decision, and fresh ADR 0009 evidence for the unsafe
@@ -1333,8 +1353,11 @@ Fallback is expected rather than exceptional. Important limits include:
 - machine-code lifetime tied to the hook and its Cranelift module rather than
   immediate reclamation at each logical invalidation;
 - a private safe closed-object loader, by-value text and material draft maps,
-  and test-only OS reclaim proof now exist, but there is no P2-sealed mapping
-  ledger, VM-local shared text store, or production reachability from ADR 0044;
+  caller-owned physical-owner accounting scopes, and test-only OS reclaim
+  proof now exist. The scopes use one consistent saturating snapshot, carry no
+  VM or scalar provenance identity, and do not participate in artifact content
+  equality. There is still no P2-sealed `TextArtifact` ledger, VM-local shared
+  text store, or production reachability from ADR 0044;
 - no production producer or consumer for the shared static statepoint
   schema, and therefore no statepoint-based generated admission; and
 - all allocating and folded UTF commands in `bs_match` remain typed unresolved,
@@ -1368,6 +1391,9 @@ ran. The principal tests are:
   `BackendDataflow`, compiler-created term roots, compact action and effect
   inventories, storage bounds, synchronization attribution, policy identity,
   and mutation-driven fail-closed rejection;
+- the focused private safe-loader suite for closed raw objects, independently
+  scoped accounting conservation and saturation, two-scope isolation, every
+  post-map failure terminal, and isolated-child OS reclaim;
 - the focused bit-syntax, Y-tuple, and error-tail equivalence suites;
 - workspace JIT reload, native-activation, trapping-BIF, and stack-headroom
   regressions using real `.beam` fixtures where bytecode execution is involved.

@@ -570,23 +570,41 @@ source-definition `code_size`, source-section extent, and mapping-relative
 text-map bounds for every relocation field, each relocation write, both
 protection transitions, cache-disposition selection, pipeline synchronization,
 artifact drafting, and scratch retirement. Every post-map failure must produce
-the same final OS absence. Final map destruction uses RAII. Because `Drop`
-cannot return an error, evidence records final-owner drops, proven map and
-mapped-byte drop completions, and separate unconfirmed map and mapped-byte
-terminals after a contained dependency unwind. A caught panic never counts as
-proof that `munmap` succeeded.
+the same final OS absence in the isolated child. Final map destruction uses
+RAII. Because `Drop` cannot return an error, evidence records final-owner
+drops, proven map and mapped-byte drop completions, and separate unconfirmed
+map and mapped-byte terminals after a contained dependency unwind. A caught
+panic never counts as proof that `munmap` succeeded, and no same-process
+stale-address query promotes that terminal to proven absence.
 
-Those aggregate counters and mapping-provenance identifiers are `cfg(test)`
-evidence only. The production-shaped private loader has no host-global
-evidence mutex or atomic and carries no test provenance in its unpublished
-draft.
+The first P2 precursor deletes P1's process-global test counter mutex, serial
+test lock, scalar mapping-provenance identifier, provenance atomic, and
+exhaustion error. Each private loader hook now supplies one caller-owned
+physical-owner accounting scope. Temporary object and plan owners, maps, and
+the unpublished draft retain that scope only as observation metadata. Related
+fields update under one lock, snapshots are consistent, arithmetic saturates
+at `u64::MAX`, and a sticky `saturated` bit prevents an exact conservation
+claim after precision is lost. Normal map-drop return and contained dependency
+unwind remain distinct terminals. Equal artifact manifests and load facts can
+use separate scopes and physical mappings; the scope carries no VM identity,
+has no scalar provenance value, and is not artifact content identity or
+equality.
+
+The scope records physical draft construction before the injectable
+`DraftConstructed` checkpoint. Attempt terminals remain failure or successful
+load, while constructed-draft terminals remain final-owner drop or live draft.
+An injected construction terminal therefore conserves the physical draft and
+its maps without claiming a successful load.
 
 ### P2: sealed graph and exact ledger
 
-P2 first replaces the test-only P1 aggregate with exact owner-local and
-VM-local ledger records. This replacement must land before the loader gains
-any runtime reachability. The test-global hooks are deleted or promoted into
-those scoped owners at that gate; they cannot become production authority.
+P2's accounting precursor is implemented before any runtime reachability. It
+is a private observer policy, not the sealed artifact ledger: tests construct
+isolated scopes, while P3 can root one scope per VM when a concrete store and
+runtime route exist. A later host-shared store may replace that observer policy
+without changing the VM-neutral content schema. The remaining P2 seal must
+still convert the unpublished draft into one closed `TextArtifact` and validate
+the exact ledger described below.
 
 The P2 fixture checks all definition, text, material, target-page, requested
 and verified alignment, protection, logical, page-rounded, padding,
@@ -645,17 +663,21 @@ cannot satisfy P1 or P2.
 
 ### Load-agnostic accounting and later activation evidence
 
-P1 and P2 use safe APIs and need no new unsafe feature. P1's `cfg(test)`
-aggregate evidence, followed by P2's exact scoped ledger, reports temporary
-object and layout-scratch peak bytes; text and material content,
+P1 and P2 use safe APIs and need no new unsafe feature. The owner-local
+accounting precursor reports temporary object retirement, layout-plan
+retirement, build outcomes, relocation writes, and physical map lifecycle.
+The existing draft facts report temporary object and layout-scratch peak
+bytes; text and material content,
 aligned logical, page-rounded mapped, internal-padding, and tail-padding
 bytes; target page size plus requested and verified section alignments; map,
 definition, material, and relocation counts; final protection, cache, pipeline,
-and unwind dispositions; and build failures, sealed artifacts, final-owner
-drops, proven map and mapped-byte drop completions, unconfirmed reclaim
-terminals, and contained dependency unwinds. RSS, page-table cost, allocator
-metadata, and unavailable kernel costs remain explicitly unavailable. The
-measurements are load-agnostic and do not require a quiet host.
+and unwind dispositions. Scoped snapshots report build failures, successful
+loads, physical draft constructions, final-owner drops, proven map and
+mapped-byte drop completions, unconfirmed reclaim terminals, and contained
+dependency unwinds. RSS, page-table cost, allocator metadata, and unavailable
+kernel costs remain explicitly unavailable. The measurements are load-agnostic
+and do not require a quiet host. The closed P2 `TextArtifact` schema and its
+exact retained ledger are still absent.
 
 The safe loader still cannot inherit ADR 0024's default-on execution
 measurements. Before P4 production activation, a later ADR reruns a named real
@@ -666,9 +688,10 @@ cross-scheduler duplicate work. It also includes safe-versus-native semantic
 and pinned-OTP differentials, the applicable feature matrix, sanitizer or
 equivalent coverage, lifecycle races, and the OS reclaim proof.
 
-The loader requires no Cargo feature. P1 claims only inactive private
-implementation and evidence, with no production admission, invocation,
-publication, or default change.
+The loader requires no Cargo feature. P1 and the accounting precursor claim
+only inactive private implementation and evidence, with no sealed
+`TextArtifact`, production admission, invocation, publication, or default
+change.
 
 ## Production promotion gates
 
@@ -686,8 +709,10 @@ Production work may begin only when all of these gates are met:
    page-rounded mapped bytes, padding, protection, build-scratch, descriptor,
    source-map, relocation, and unwind accounting. The current arena and linked
    process-image text are not relabeled as independently reclaimable.
-   Test-global counters and provenance have been deleted or promoted into the
-   exact owner-local and VM-local ledger before any runtime reachability.
+   Test-global counters and scalar provenance have been deleted. The private
+   physical-owner observer is caller-scoped before any runtime reachability;
+   P3 must root one scope per VM without putting VM identity into the P2
+   content ledger.
 3. A retaining binding lease replaces the raw Copy handle as the provenance on
    every native entry, local inheritance, external and dynamic dispatch,
    resume, deoptimization, error, yield, and typed-exit path.

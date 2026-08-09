@@ -2,10 +2,11 @@
 
 ## Status and outcome
 
-Status: Selected contract for C0. The owning work is the
+Status: Selected contract for C0. The inactive P1 loader and its private
+caller-scoped accounting precursor are implemented. The P2 `TextArtifact`
+seal, store, binding, and production adoption remain absent. The owning work is the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
-Production adoption belongs to C4 and C5. This page describes no new current
-implementation.
+Production adoption belongs to C4 and C5.
 
 [ADR 0042](../../decisions/0042-native-execution-products-and-generation-bindings.md)
 closes the compatibility and lifetime rules that native producers, artifact
@@ -51,6 +52,15 @@ distinct stores, mapping provenance, generations, and bindings. One VM may
 load identical bytes twice, move the first generation to old, and give current
 and old separate bindings that lease the same artifact.
 
+The private accounting precursor is physical-owner observation metadata. It
+has no scalar provenance or VM identity and never participates in manifest,
+load-fact, or future `TextArtifact` content equality. P3 may root one observer
+scope per VM. A future host-shared store may change that observer policy
+without changing the VM-neutral P2 content schema. It records physical draft
+construction before the fallible construction checkpoint, separately from a
+successful load. Exact snapshots conserve attempts into failure or success and
+constructed drafts into final-owner drops or live drafts.
+
 ## Frozen C4 text-ownership packets
 
 The remaining C4 text work crosses four boundaries in order:
@@ -61,6 +71,11 @@ The remaining C4 text work crosses four boundaries in order:
 | P2 | Unpublished VM-neutral sealed `TextArtifact` | Exact product, definition, text, material, target-page, requested and verified alignment, logical, mapped-page, padding, protection, relocation, descriptor, source-map, scratch-peak, cache, pipeline, and platform-unwind ledger with every admitted local text edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
 | P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, close, lease, one-VM, two-VM, and memory conservation pass | Host-wide sharing, eviction, or native publication |
 | P4 | Exact-generation `CodeBinding` published through one consumed `BindingOpen` | Complete committed-generation seal, late revalidation, atomic publication, stale-result rejection, and active and suspended lease conservation | Publication by compile request, source or artifact digest, address, or current-code lookup |
+
+The completed accounting precursor changes no row in this table. It removes
+process-global test evidence before runtime reachability, but the P2 output
+authority does not exist until the unpublished draft is validated into the
+closed `TextArtifact` and exact ledger.
 
 P1 owns each map exactly once by value. The loader inventories every allocated
 section, requires the exact 64-bit little-endian x86_64 ELF target, accepts
