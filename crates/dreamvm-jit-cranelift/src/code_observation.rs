@@ -205,10 +205,6 @@ pub enum JitNativeFrameField {
     ProcessResumeIp,
     /// Process-aware scheduler step tag.
     ProcessStepTag,
-    /// Process-aware timeout instruction pointer.
-    ProcessTimeoutIp,
-    /// Process-aware timeout duration.
-    ProcessTimeoutMs,
     /// Heap-owned unwind buffer reached through the frame.
     UnwindBuffer,
 }
@@ -766,14 +762,6 @@ fn frame_field_for_offset(offset: i32) -> Option<JitNativeFrameField> {
         (
             std::mem::offset_of!(crate::frame::JitFrame, process_step_tag),
             JitNativeFrameField::ProcessStepTag,
-        ),
-        (
-            std::mem::offset_of!(crate::frame::JitFrame, process_timeout_ip),
-            JitNativeFrameField::ProcessTimeoutIp,
-        ),
-        (
-            std::mem::offset_of!(crate::frame::JitFrame, process_timeout_ms),
-            JitNativeFrameField::ProcessTimeoutMs,
         ),
     ];
     fields

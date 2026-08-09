@@ -807,8 +807,11 @@ Generated helper calls load one of 69 explicitly ordered bindings from
 version, length, ordinal, signature, and non-null address once; no helper
 bounds or signature check occurs in the generated hot path. Private shim names
 and Rust function addresses no longer enter Cranelift imports or reusable text.
-The unused process-exit timeout shim remains private and is deliberately absent
-from the catalog.
+The unselectable process-exit timeout shim, step tag, and decoder are deleted.
+The two 64-bit words they formerly occupied remain zeroed, inert ABI-reserved
+padding so `LegacyOwningAbi12` keeps its exact 272-byte frame and every later
+field offset until that product is deleted. The reserved words are absent from
+the helper catalog and native observation vocabulary.
 
 Local native declarations now have a backend-neutral identity: the complete
 artifact-key digest namespaces a BEAM entry label plus typed definition role,

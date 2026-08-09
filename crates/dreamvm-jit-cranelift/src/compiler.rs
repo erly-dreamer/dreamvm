@@ -185,7 +185,6 @@ use crate::frame::{
 #[cfg(feature = "unsafe-jit")]
 use crate::frame::{
     JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_CONTINUE, JITFRAME_PROCESS_STEP_WAIT,
-    JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
 };
 // These imports are only used in the unsafe-jit execution path.
 #[cfg(feature = "unsafe-jit")]
@@ -16570,8 +16569,6 @@ fn emit_helper_call(
                     frame_fields: vec![
                         JitNativeFrameField::ProcessResumeIp,
                         JitNativeFrameField::ProcessStepTag,
-                        JitNativeFrameField::ProcessTimeoutIp,
-                        JitNativeFrameField::ProcessTimeoutMs,
                         JitNativeFrameField::YLen,
                         JitNativeFrameField::StackWords,
                         JitNativeFrameField::UnwindBuffer,
@@ -21367,8 +21364,8 @@ fn execute_jit_in_epoch(
         native_resume_ip: 0,
         process_resume_ip: 0,
         process_step_tag: 0,
-        process_timeout_ip: 0,
-        process_timeout_ms: 0,
+        legacy_abi12_reserved_0: 0,
+        legacy_abi12_reserved_1: 0,
         append_nil_cache_src: 0,
         append_nil_cache_word: 0,
         append_nil_cache_raw_cost: 0,
@@ -21485,11 +21482,6 @@ fn execute_jit_in_epoch(
                     JITFRAME_PROCESS_STEP_CONTINUE => DispatchStep::Continue,
                     JITFRAME_PROCESS_STEP_WAIT => DispatchStep::Wait {
                         resume_ip: frame.process_resume_ip,
-                    },
-                    JITFRAME_PROCESS_STEP_WAIT_TIMEOUT => DispatchStep::WaitTimeout {
-                        resume_ip: frame.process_resume_ip,
-                        timeout_ip: frame.process_timeout_ip,
-                        timeout_ms: frame.process_timeout_ms,
                     },
                     _ => DispatchStep::Continue,
                 })
@@ -26136,6 +26128,9 @@ mod tests {
                 observations |= 4;
             }
         }
+        if frame.legacy_abi12_reserved_0 == 0 && frame.legacy_abi12_reserved_1 == 0 {
+            observations |= 8;
+        }
         ABI_ENTRY_OBSERVATIONS.store(observations, Ordering::Relaxed);
         u64::from(JITFRAME_OK)
     }
@@ -26182,8 +26177,8 @@ mod tests {
         }
         assert_eq!(
             ABI_ENTRY_OBSERVATIONS.load(Ordering::Relaxed),
-            0b111,
-            "entry must receive direct checked frame/code layouts and reconstructed resume scratch"
+            0b1111,
+            "entry must receive checked layouts, zero reserved words, and resume scratch"
         );
     }
 

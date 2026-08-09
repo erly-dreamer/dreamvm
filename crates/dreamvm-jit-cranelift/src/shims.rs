@@ -50,8 +50,7 @@ mod shims_impl {
 
     use crate::frame::{
         JITFRAME_DEOPT, JITFRAME_EXCEPTION, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_CONTINUE,
-        JITFRAME_PROCESS_STEP_WAIT, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT, JITFRAME_UNWIND, JitFrame,
-        X_REG_COUNT,
+        JITFRAME_PROCESS_STEP_WAIT, JITFRAME_UNWIND, JitFrame, X_REG_COUNT,
     };
 
     // -----------------------------------------------------------------------
@@ -692,21 +691,13 @@ mod shims_impl {
         u64::from(JITFRAME_UNWIND)
     }
 
-    unsafe fn spill_process_exit(
-        frame: *mut JitFrame,
-        packed: u64,
-        step_tag: u32,
-        timeout_ip: usize,
-        timeout_ms: u64,
-    ) {
+    unsafe fn spill_process_exit(frame: *mut JitFrame, packed: u64, step_tag: u32) {
         let resume_ip = (packed >> 32) as usize;
         let y_len = (packed & 0xffff_ffff) as usize;
         // SAFETY: frame is valid by the shim ABI.
         unsafe {
             (*frame).process_resume_ip = resume_ip;
             (*frame).process_step_tag = step_tag;
-            (*frame).process_timeout_ip = timeout_ip;
-            (*frame).process_timeout_ms = timeout_ms;
             spill_frame_to_unwind(frame, resume_ip, y_len);
         }
     }
@@ -723,7 +714,7 @@ mod shims_impl {
     ) -> u64 {
         // SAFETY: frame is valid by the shim ABI.
         unsafe {
-            spill_process_exit(frame, packed, JITFRAME_PROCESS_STEP_CONTINUE, 0, 0);
+            spill_process_exit(frame, packed, JITFRAME_PROCESS_STEP_CONTINUE);
         }
         u64::from(JITFRAME_PROCESS_EXIT)
     }
@@ -740,35 +731,7 @@ mod shims_impl {
     ) -> u64 {
         // SAFETY: frame is valid by the shim ABI.
         unsafe {
-            spill_process_exit(frame, packed, JITFRAME_PROCESS_STEP_WAIT, 0, 0);
-        }
-        u64::from(JITFRAME_PROCESS_EXIT)
-    }
-
-    /// Spill the current activation and park on receive with a finite timeout.
-    ///
-    /// `packed` stores `(resume_ip << 32) | y_len`; `timeout_ip` is the
-    /// module-level timeout instruction and `timeout_ms` is relative.
-    // This implementation is retained for the interpreted process-exit shape,
-    // but no generated instruction can select it yet; the helper-catalog audit
-    // proves that it stays outside the native ABI.
-    #[allow(dead_code)]
-    pub extern "C" fn shim_process_exit_wait_timeout(
-        frame: *mut JitFrame,
-        _code_ctx: u64,
-        packed: u64,
-        timeout_ip: u64,
-        timeout_ms: u64,
-    ) -> u64 {
-        // SAFETY: frame is valid by the shim ABI.
-        unsafe {
-            spill_process_exit(
-                frame,
-                packed,
-                JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
-                timeout_ip as usize,
-                timeout_ms,
-            );
+            spill_process_exit(frame, packed, JITFRAME_PROCESS_STEP_WAIT);
         }
         u64::from(JITFRAME_PROCESS_EXIT)
     }
@@ -3056,7 +3019,6 @@ mod shims_impl {
     pub use shim_move_y_x as shim_move_y_x_impl;
     pub use shim_process_exit_continue as shim_process_exit_continue_impl;
     pub use shim_process_exit_wait as shim_process_exit_wait_impl;
-    pub use shim_process_exit_wait_timeout as shim_process_exit_wait_timeout_impl;
     pub use shim_process_loop_rec_end as shim_process_loop_rec_end_impl;
     pub use shim_process_loop_rec_peek as shim_process_loop_rec_peek_impl;
     pub use shim_process_remove_message as shim_process_remove_message_impl;
@@ -3177,7 +3139,6 @@ mod shims_safe {
     safe_stub!(shim_process_loop_rec_end_impl);
     safe_stub!(shim_process_exit_continue_impl);
     safe_stub!(shim_process_exit_wait_impl);
-    safe_stub!(shim_process_exit_wait_timeout_impl);
     safe_stub!(shim_process_send_impl);
     safe_stub!(shim_process_remove_message_impl);
     safe_stub!(shim_process_wait_drain_impl);
@@ -3223,7 +3184,6 @@ pub use shims_impl::{
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
     shim_process_exit_continue_impl as shim_process_exit_continue,
     shim_process_exit_wait_impl as shim_process_exit_wait,
-    shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
     shim_process_loop_rec_end_impl as shim_process_loop_rec_end,
     shim_process_loop_rec_peek_impl as shim_process_loop_rec_peek,
     shim_process_remove_message_impl as shim_process_remove_message,
@@ -3272,7 +3232,6 @@ pub use shims_safe::{
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
     shim_process_exit_continue_impl as shim_process_exit_continue,
     shim_process_exit_wait_impl as shim_process_exit_wait,
-    shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
     shim_process_loop_rec_end_impl as shim_process_loop_rec_end,
     shim_process_loop_rec_peek_impl as shim_process_loop_rec_peek,
     shim_process_remove_message_impl as shim_process_remove_message,
@@ -3402,23 +3361,16 @@ mod tests {
     use dreamvm_term::{Term, fixnum::FIXNUM_MAX};
 
     use crate::frame::{
-        JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
-        JitFrame, X_REG_COUNT,
+        JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_WAIT, JitFrame,
+        X_REG_COUNT,
     };
 
     #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]
     use super::shim_bs_match;
     use super::{
-        runtime_helper_bindings, shim_bif1, shim_bs_get_binary2, shim_counters_add_call_ext,
-        shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_bool, shim_store_int,
+        shim_bif1, shim_bs_get_binary2, shim_counters_add_call_ext, shim_filter_rem_ne_zero,
+        shim_process_exit_wait, shim_store_bool, shim_store_int,
     };
-
-    #[test]
-    fn runtime_catalog_excludes_the_unused_wait_timeout_shim() {
-        assert!(runtime_helper_bindings().iter().all(|binding| {
-            binding.address() != shim_process_exit_wait_timeout as *const () as usize
-        }));
-    }
 
     fn dispatch_test_bif(
         bif_table: &dreamvm_bif_erlang::BifTable,
@@ -3462,8 +3414,8 @@ mod tests {
             native_resume_ip: 0,
             process_resume_ip: 0,
             process_step_tag: 0,
-            process_timeout_ip: 0,
-            process_timeout_ms: 0,
+            legacy_abi12_reserved_0: 0,
+            legacy_abi12_reserved_1: 0,
             append_nil_cache_src: 0,
             append_nil_cache_word: 0,
             append_nil_cache_raw_cost: 0,
@@ -3825,20 +3777,22 @@ mod tests {
     }
 
     #[test]
-    fn process_exit_wait_timeout_spills_frame_and_sets_step() {
+    fn process_exit_wait_does_not_address_legacy_reserved_words() {
         let mut x = vec![Term::nil(); X_REG_COUNT];
         let mut frame = frame_for(&mut x);
         let mut unwind = Vec::new();
         frame.unwind = &mut unwind;
+        frame.legacy_abi12_reserved_0 = 0x1122_3344_5566_7788;
+        frame.legacy_abi12_reserved_1 = 0x8877_6655_4433_2211;
 
         let packed = 123_u64 << 32;
-        let status = shim_process_exit_wait_timeout(&mut frame, 0, packed, 456, 789);
+        let status = shim_process_exit_wait(&mut frame, 0, packed, 0, 0);
 
         assert_eq!(status, u64::from(JITFRAME_PROCESS_EXIT));
         assert_eq!(frame.process_resume_ip, 123);
-        assert_eq!(frame.process_step_tag, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT);
-        assert_eq!(frame.process_timeout_ip, 456);
-        assert_eq!(frame.process_timeout_ms, 789);
+        assert_eq!(frame.process_step_tag, JITFRAME_PROCESS_STEP_WAIT);
+        assert_eq!(frame.legacy_abi12_reserved_0, 0x1122_3344_5566_7788);
+        assert_eq!(frame.legacy_abi12_reserved_1, 0x8877_6655_4433_2211);
         assert_eq!(unwind.len(), 1);
         assert_eq!(unwind[0].resume_ip, 123);
         assert!(unwind[0].y_frame.is_empty());

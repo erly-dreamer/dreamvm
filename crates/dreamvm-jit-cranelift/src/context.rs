@@ -741,6 +741,28 @@ mod tests {
         assert!(std::mem::offset_of!(JitFrame, process_ctx) > header_end);
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn legacy_native_frame_keeps_reserved_words_and_tail_offsets() {
+        assert_eq!(std::mem::size_of::<JitFrame>(), 272);
+        assert_eq!(std::mem::align_of::<JitFrame>(), 8);
+        assert_eq!(std::mem::offset_of!(JitFrame, process_resume_ip), 200);
+        assert_eq!(std::mem::offset_of!(JitFrame, process_step_tag), 208);
+        assert_eq!(std::mem::offset_of!(JitFrame, legacy_abi12_reserved_0), 216);
+        assert_eq!(std::mem::offset_of!(JitFrame, legacy_abi12_reserved_1), 224);
+        assert_eq!(std::mem::offset_of!(JitFrame, append_nil_cache_src), 232);
+        assert_eq!(std::mem::offset_of!(JitFrame, append_nil_cache_word), 240);
+        assert_eq!(
+            std::mem::offset_of!(JitFrame, append_nil_cache_raw_cost),
+            248
+        );
+        assert_eq!(std::mem::offset_of!(JitFrame, append_nil_cache_valid), 252);
+        assert_eq!(std::mem::offset_of!(JitFrame, fcalls), 256);
+        assert_eq!(std::mem::offset_of!(JitFrame, status), 260);
+        assert_eq!(std::mem::offset_of!(JitFrame, exception_ptr), 264);
+        assert_eq!(JitFrame::abi_header().layout(), AbiLayout::new(272, 8));
+    }
+
     #[test]
     fn binding_is_the_retention_owner_for_epoch_and_slots() {
         let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());

@@ -374,7 +374,10 @@ The address-removal audit for step 3 is now exact:
   code loads the prevalidated address by ordinal and calls indirectly. Private
   shim symbols and helper addresses do not enter Cranelift imports or text;
   structural tests audit every catalog operation and reject a symbol-import
-  route. The unused process-exit timeout shim is explicitly excluded;
+  route. The unselectable process-exit timeout shim, step tag, and decoder are
+  deleted. Its two former 64-bit frame words remain zeroed ABI-reserved padding
+  until `LegacyOwningAbi12` is deleted, preserving the exact 272-byte frame and
+  every later field offset without exposing timeout authority;
 - the private `JitFrame`, `JitCodeCtx`, and `JitRuntimeCtx` layouts are
   ABI-headed; binding construction validates reusable contexts and invocation
   uses the opaque `NativeFrame`/`CodeCtx` entry pair directly. Call-scoped BIF,

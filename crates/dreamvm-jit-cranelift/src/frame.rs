@@ -108,10 +108,16 @@ pub struct JitFrame {
     pub process_resume_ip: usize,
     /// Process-aware dispatch step tag.
     pub process_step_tag: u32,
-    /// Module-level timeout ip for a process-aware wait-timeout exit.
-    pub process_timeout_ip: usize,
-    /// Relative timeout in milliseconds for a process-aware wait-timeout exit.
-    pub process_timeout_ms: u64,
+    /// First inert word retained at its legacy ABI 1.2 frame offset.
+    ///
+    /// The deleted timeout-exit shape formerly occupied this word. It is not
+    /// runtime state and must remain zero until `LegacyOwningAbi12` is deleted.
+    pub(crate) legacy_abi12_reserved_0: u64,
+    /// Second inert word retained at its legacy ABI 1.2 frame offset.
+    ///
+    /// The deleted timeout-exit shape formerly occupied this word. It is not
+    /// runtime state and must remain zero until `LegacyOwningAbi12` is deleted.
+    pub(crate) legacy_abi12_reserved_1: u64,
     /// Source X register for the nil-RHS append validation cache.
     pub append_nil_cache_src: usize,
     /// Raw `Term` word validated for the nil-RHS append cache.
@@ -201,9 +207,6 @@ pub const JITFRAME_PROCESS_STEP_CONTINUE: u32 = 0;
 /// Process exit step: park on receive.
 #[cfg(feature = "unsafe-jit")]
 pub const JITFRAME_PROCESS_STEP_WAIT: u32 = 1;
-/// Process exit step: park on receive with a finite timeout.
-#[cfg(feature = "unsafe-jit")]
-pub const JITFRAME_PROCESS_STEP_WAIT_TIMEOUT: u32 = 2;
 
 /// Number of X-register slots in the JIT register file.
 #[cfg(any(feature = "unsafe-jit", feature = "test-observability"))]
