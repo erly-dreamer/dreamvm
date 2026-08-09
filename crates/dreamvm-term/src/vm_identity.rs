@@ -797,6 +797,24 @@ struct VmIdentityRuntimeOwnerGroupState {
 #[derive(Clone)]
 pub struct VmIdentityDomain(Arc<VmIdentityState>);
 
+/// Test-only weak probe for one VM identity allocation.
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[derive(Clone)]
+pub(crate) struct VmIdentityWeakLivenessProbe(Weak<VmIdentityState>);
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+impl VmIdentityWeakLivenessProbe {
+    /// Count live strong owners without upgrading the probe.
+    pub(crate) fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
+
+    /// Whether the VM identity allocation still has a live strong owner.
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.upgrade().is_some()
+    }
+}
+
 impl Default for VmIdentityDomain {
     fn default() -> Self {
         Self::new()
@@ -1611,6 +1629,12 @@ impl VmIdentityRuntimeOwner {
         Self {
             _state: Arc::new(VmIdentityRuntimeOwnerState { group, domain }),
         }
+    }
+
+    /// Capture a test-only weak VM-identity allocation probe.
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    pub(crate) fn weak_identity_liveness_probe(&self) -> VmIdentityWeakLivenessProbe {
+        VmIdentityWeakLivenessProbe(Arc::downgrade(&self._state.domain.0))
     }
 
     /// Claim the sole term-domain owner bound to this VM runtime lifetime.

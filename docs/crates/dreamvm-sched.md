@@ -21,6 +21,14 @@ The nondefault `balancing-tournament`, `pid-layout-tournament`, and
 synthetic current-record ownership. They are not additional runtime shapes and
 change no production scheduling, directory, PID, inbox, or migration behavior.
 
+Scheduler dev-dependencies consume `dreamvm-test` and
+`dreamvm-test-harness` with their defaults disabled. Their standalone defaults
+still select the production arena, but the term-heap matrix can compile the
+focused scheduler unit tests under the mutually exclusive
+`term-heap-kernel-migration` feature. The matrix asserts both sides of that
+feature graph before running the tests, so a future dev-dependency cannot
+silently restore `unsafe-arena` or `legacy-owning-term-abi`.
+
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
 tables, host ingress, native hosts, timers, resource-owner capabilities, and
 VM-scoped reply identity. It adds the interpreter pool and BEAM runtime services
@@ -978,16 +986,40 @@ declared count disagrees. Immediate X and Y words are excluded by the shared
 admission rule in the arena build, while their full examined extents remain
 diagnostic metadata.
 
-The first Slice 5a packet routes that one mutable enumeration through a generic
-category seal. It reserves one flat allocation, places mutable roots into
-category-major ranges, and exposes the allocation only after exact counts,
-complete filling, and every typed zero disposition agree with the plan.
-Interleaved process dictionary key and value providers are normalized without a
-second traversal.
-The current `Term`-specific `LegacyRootsetAdapter` consumes the verified seal
-and keeps production holder behavior unchanged. The retained zero bundle stays
-beside the mutable slots through collection; native-owner absence is therefore
-a live borrow, not an earlier Boolean observation.
+Slice 5a routes that one mutable enumeration through a generic category seal.
+It reserves one flat allocation, places mutable roots into category-major
+ranges, and exposes the allocation only after exact counts, complete filling,
+and every typed zero disposition agree with the plan. Interleaved process
+dictionary key and value providers are normalized without a second traversal.
+
+The second packet adds a migration-only owner-bound instantiation. Only the
+scheduler's exclusive process, task, and heap split can enter the HRTB scan
+mint. The resulting invariant `CompatibilityRootScanGrant` is move-only,
+`!Send`, and `!Sync`. `RegionRootAdmission` simultaneously holds the exclusive
+borrow of the exact RegionSet owner and shallow-validates every
+`ExecutionWord` against its term domain, owner generation, unchanged lexical
+scope epoch, and exact starting locus. The one-shot
+`VerifiedRootInventoryV1` retains both authorities and the typed zero bundle
+through its final slot visit. It cannot escape, trace interiors, or grant
+quiescence.
+
+Native statepoints reserve three explicit internal subkinds:
+`ActiveStatepoint`, `SuspendedActivation`, and
+`ParkedParentContinuation`. The first two consume the current owner-minted
+zero proof. The parked-parent arm consumes a separate interpreter-minted proof
+that the current `NativeRecursionContinuation` contains no process-heap term
+words even though it retains module and site `Arc`s and a `Vec<usize>`
+continuation stack. The separate transient `UnwoundFrame` path owns rooted
+`Vec<Term>` Y frames and is not covered by that zero proof. The dynamic arm is
+unconstructible in production and is rejected explicitly. A future dynamic
+parked parent may expose only an exact compact process-owned `ExecutionWord`
+spill, never a Rust stack, future, TLS, raw native frame, or opaque scanner.
+
+The current `Term`-specific `LegacyRootsetAdapter` still consumes the verified
+seal and keeps production holder behavior unchanged. The retained zero bundle
+stays beside the mutable slots through collection; native-owner absence is
+therefore a live borrow, not an earlier Boolean observation. Slice 5b owns the
+atomic holder and heap replacement.
 
 The inbox maintains an exact O(1) count of on-heap message and sequence-token
 slots in the same packed word as its message count. Arena collections reserve

@@ -645,8 +645,8 @@ The RegionSet work crosses review boundaries in this exact order:
    replacement stays in 5b.
 5. `Production scan and reuse convergence` has three separately reviewed
    joins. Slice 5a first installs the representation-neutral category seal,
-   then binds it to owner-qualified `ExecutionWord` slots. The first packet is
-   complete and the authority-bound packet remains open. Slice 5b atomically
+   then binds it to owner-qualified `ExecutionWord` slots. Both packets are
+   complete. Slice 5b atomically
    converts every V1a holder and interior and replaces
    `LegacyRootsetAdapter`, safe young and old vectors, `HeapRegions`, parallel
    manifest storage, and the resident mailbox schema. Runtime and public
@@ -656,8 +656,8 @@ The RegionSet work crosses review boundaries in this exact order:
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 through 4 are
-implemented under `term-heap-kernel-migration`. Primary
+Slices 1 through 4 and both Slice 5a proof packets are implemented under
+`term-heap-kernel-migration`. Primary
 assembly consumes the VM runtime-owner group's one-shot term-domain claim,
 moves the unique owner into shared `Environment`, and retains the atomically
 returned first scheduler lease. Every successfully constructed sibling
@@ -750,13 +750,29 @@ The typed zero bundle, including temporal native-owner absence, remains alive
 through collection. A failed count, missing zero proof, extra slot, or reserved
 hole rejects the seal before movement.
 
-Production holders remain `Term`. `LegacyRootsetAdapter` is now only the
-`Term`-specific consumer of a verified seal, and `Rootset` reuses the seal's
-allocation without copying its slot list. The remaining Slice 5a packet binds
-the seal to the exclusive collection authority and instantiates its mutable
-side with `ExecutionWord`. It does not add dynamic native roots, graph tracing,
-quiescence, retirement, reuse, or `RegionSetOwner` placement; those remain with
-their named later slices.
+Production holders remain `Term`. `LegacyRootsetAdapter` is still the
+`Term`-specific production consumer of a verified seal, and `Rootset` reuses
+the seal's allocation without copying its slot list. The second Slice 5a
+packet now binds the same seal to a fresh invariant
+`CompatibilityRootScanGrant<'scan>` and owner-qualified `ExecutionWord` slots.
+Only the scheduler's existing exclusive process, task, and heap split can mint
+the grant inside an HRTB callback. A paired
+`RegionRootAdmission<'owner, 'scan>` exclusively borrows the exact owner and
+shallow-validates domain, owner generation, unchanged lexical scope epoch,
+word class, and exact direct or external starting locus. The one-shot verified
+view cannot escape, cross a thread, trace interiors, or establish collection
+completion or quiescence.
+
+Version 1 now names `ActiveStatepoint`, `SuspendedActivation`, and
+`ParkedParentContinuation` as explicit native-statepoint subkinds. The current
+active and suspended authority and a separate owner-minted parked-parent
+authority prove all three zero-root. Production cannot construct `Dynamic`,
+and verification rejects it explicitly. A future parked parent may publish
+only an exact compact process-owned execution-word spill, never a Rust stack,
+future, TLS, raw native frame, or opaque scanner. This packet does not add
+dynamic native roots, graph tracing, quiescence, retirement, reuse,
+`RegionSetOwner` placement, or holder conversion; those remain with their named
+later slices.
 
 ### `fragment-v1`
 

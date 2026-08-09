@@ -106,15 +106,24 @@ yields a safe-by-type `Send` core. This is a dependency on C3, not a claim that
 C3 integration exists here. The current `LegacyRootsetAdapter` is deleted
 rather than retained as a second owning-root path.
 
-The first Slice 5a packet makes the scheduler's classification seal
-representation-neutral while preserving those production holders. It fills one
-exact `Vec<Option<&mut Term>>`, rejects any unfilled reservation, and hands the
-same allocation to `Rootset` after completeness verification. No second slot
-list or slot-reference copy is introduced. The ordinary `Rootset::push` and
-`extend` APIs remain for existing collector callers, while
-`LegacyRootsetAdapter` is the only consumer of the sealed complete-slot seam.
-The next Slice 5a packet binds the generic seal to owner-qualified
-`ExecutionWord` slots; Slice 5b still owns physical `ProcessHeap` replacement.
+Slice 5a now supplies both the representation-neutral seal and its
+migration-only owner-bound `ExecutionWord` instantiation while preserving
+production holders. The generic seal fills one exact category-major
+allocation and rejects any unfilled reservation. A fresh invariant scheduler
+grant retains the exclusive process, task, and heap split; the paired
+`RegionRootAdmission` exclusively borrows the exact RegionSet owner and
+shallow-validates each word's domain, owner generation, lexical scope epoch,
+and exact immediate, direct, or external starting locus. Scan admission does
+not advance `TermScopeEpoch`, mutate a word, project fields, or establish a
+complete trace.
+
+The one-shot verified V1 inventory cannot escape its HRTB callback, cross a
+thread, or yield quiescence, retirement, or reuse authority. Production still
+hands the same verified `Term` allocation to `Rootset` without a second slot
+list or slot-reference copy. The ordinary `Rootset::push` and `extend` APIs
+remain for existing callers, and `LegacyRootsetAdapter` remains the sole
+production consumer until Slice 5b atomically replaces `ProcessHeap` and every
+holder.
 
 Minor, major, full, hibernate, poison, and later native-statepoint paths use
 that same adapter. Version 1 fixes `RootCategory::NativeStatepoint` as

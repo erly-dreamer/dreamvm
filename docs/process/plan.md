@@ -144,18 +144,25 @@ adoption, scheduler consumption of owner grants, runtime consumption of
 compiler and statepoint schemas, and scheduler-shared text and code-lifetime
 integration remain shadow or unfinished.
 
-The current C1 term checkpoint has completed Slice 4. A feature-gated term-only
-`RegionSetOwner` owns the publication marker, two stable prototype direct
-spaces, and a lazy cold directory as one move-only lifetime. Its private
-guarded transaction consumes one unique candidate into a boxed sole-owner
-Fragment payload, publishes the complete slot, then mints a move-only
-nonowning capability. Borrowed projection and its allocation-free immediate
-tuple-and-cons scan revalidate every owner, receipt, generation, identity,
-packed-bound, exact-start, and shape boundary. It remains outside
-`ProcessHeap`, has no public or mailbox consumer, and supplies no retirement,
-reuse, or sharing policy. The next packet is 5a typed full scan. The live
-`ProcessHeap` changes only in the atomic 5b replacement, never through a
-temporary optional or parallel owner.
+The current C1 term checkpoint has completed Slice 4 and both Slice 5a proof
+packets. A feature-gated term-only `RegionSetOwner` owns the publication
+marker, two stable prototype direct spaces, and a lazy cold directory as one
+move-only lifetime. Its private guarded transaction consumes one unique
+candidate into a boxed sole-owner Fragment payload, publishes the complete
+slot, then mints a move-only nonowning capability. Borrowed projection and its
+allocation-free immediate tuple-and-cons scan revalidate every owner, receipt,
+generation, identity, packed-bound, exact-start, and shape boundary.
+
+The representation-neutral category seal and its owner-bound `ExecutionWord`
+adapter are also complete under the migration feature. A higher-ranked
+callback lends one empty proof owner, and a weak-only root-scan stamp supplies
+shallow domain, generation, epoch, and exact-start validation without
+retaining VM, term-domain, RegionSet, or backing ownership. The seam grants no
+projection, trace, completion, quiescence, retirement, or reuse authority. The
+owner remains outside `ProcessHeap`, has no production or mailbox consumer,
+and supplies no retirement, reuse, or sharing policy. The next packet is the
+atomic 5b holder and heap replacement, never a temporary optional or parallel
+owner.
 
 The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
 owns the dependency waves, evidence and deletion matrix, and exact checkpoint.

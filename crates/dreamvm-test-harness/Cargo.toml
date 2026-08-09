@@ -6,8 +6,14 @@ publish.workspace = true
 license.workspace = true
 description = "Differential testing, fixture loading, and assertions for DREAM"
 
+[features]
+# Preserve the standalone harness's historical production-arena default while
+# letting feature-matrix consumers disable it explicitly.
+default = ["unsafe-arena"]
+unsafe-arena = ["dreamvm/unsafe-arena"]
+
 [dependencies]
-dreamvm = { path = "../dreamvm" }
+dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-term = { path = "../dreamvm-term" }

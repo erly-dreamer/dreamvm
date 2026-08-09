@@ -288,10 +288,14 @@ full semantic scan assigned to 5a.
 
 The capability and projection types are doc-hidden opaque proof surfaces. The
 capability is move-only, thread-bound, and nonowning. The projection cannot
-escape its owner borrow. Slice 4 exposes no public constructor or runtime
-consumer and does not change `ProcessHeap`, the mailbox, retirement, reuse, or
-sharing. `ProcessHeap` receives the owner only in the atomic 5b replacement;
-it never carries a temporary optional or parallel RegionSet sidecar. The
+escape its owner borrow. There is no independent or production owner
+constructor. The completed Slice 5a proof seam can lend one empty owner only
+inside a higher-ranked callback, then expose a weak-only scan identity and
+shallow exact-locus validation. It grants no projection, mutation, trace,
+completion, or ownership authority. The seam has no runtime consumer and does
+not change `ProcessHeap`, the mailbox, retirement, reuse, or sharing.
+`ProcessHeap` receives the owner only in the atomic 5b replacement; it never
+carries a temporary optional or parallel RegionSet sidecar. The
 Fragment path is universal BEAM-semantic storage and adds no language-specific
 queue or ownership distinction, preserving the one-PID, one-ordered-mailbox
 model for later runtime integration.
@@ -461,8 +465,8 @@ attachment opens only at 5c, and V1a completes only at its end. Empty,
 single-root, and tiny backing measurements must pass before that mailbox
 integration.
 
-Slices 1 through 4 are
-implemented under `term-heap-kernel-migration`. One
+Slices 1 through 4 and both Slice 5a proof packets are implemented under
+`term-heap-kernel-migration`. One
 private `TermDomainOwner` starts with the first non-cloneable
 `SchedulerTermLease` through a one-shot claim in the VM identity runtime-owner
 group. Primary assembly moves that owner into shared `Environment` and retains
@@ -479,12 +483,23 @@ final lease closes and terminalizes the domain exactly once. The private owner
 core retains that target marker, two direct spaces, and an empty cold directory
 with zero requested backing as one `Send + !Sync` lifetime. Its guarded
 append-only transaction now owns the first focused internal attachment and
-`AttachedUnique` mint. The first 5a packet is now present in `dreamvm-sched`: a
-representation-neutral category seal performs one exact mutable enumeration,
-retains typed zero proofs, and gives the current `Term`-only collector adapter
-the same completed allocation. The remaining 5a packet binds that seal to the
-exclusive collection authority and owner-qualified `ExecutionWord` slots.
-`ProcessHeap` embedding and production holder conversion remain in 5b.
+`AttachedUnique` mint. Both 5a packets are now present in the migration
+vertical. The representation-neutral category seal performs one exact mutable
+enumeration, retains typed zero proofs, and gives the current `Term`-only
+collector adapter the same completed allocation. The owner-bound packet adds a
+non-authoritative root-scan identity carrying only a weak term-domain stamp,
+`RegionOwnerGeneration`, and lexical `TermScopeEpoch`. It retains no VM
+identity, term domain, RegionSet backing, or projection authority. Capturing
+that identity does not advance the epoch. An exclusive `RegionRootAdmission`
+performs only shallow word and starting-locus validation against the exact
+owner. It cannot project fields, trace a graph, or grant completion or
+quiescence.
+
+The scheduler retains that identity in a fresh invariant HRTB grant beside the
+exclusive process, task, and heap split. Its one-shot verified inventory cannot
+escape the callback or cross a thread. Production holders and
+`LegacyRootsetAdapter` remain `Term`; `ProcessHeap` embedding and holder
+conversion remain the atomic 5b boundary.
 
 `TermPublicationGuard` borrows both a scheduler lease and a private exclusive
 publication-target witness and remains `!Send + !Sync`. Admission validates
@@ -1110,23 +1125,39 @@ facade.
 Run the crate tests in each ownership configuration:
 
 ```bash
+bash scripts/check-term-heap-kernel-matrix.sh
 cargo test -p dreamvm-term
 cargo test -p dreamvm-term --features safe-cons-box
 cargo test -p dreamvm-term --features unsafe-arena
-cargo test -p dreamvm-term --features term-heap-kernel-migration \
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration \
   --lib execution_word
-cargo test -p dreamvm-term --features term-heap-kernel-migration \
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration \
   --test execution_word_ui
-cargo test -p dreamvm-term --features term-heap-kernel-migration \
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration \
+  --test root_scan_identity_ui
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration \
   --lib fragment_lifecycle
-cargo test -p dreamvm-term --features term-heap-kernel-migration \
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration \
   --test fragment_lifecycle_ui
-cargo test -p dreamvm-term --features term-heap-kernel-migration \
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration \
   --lib term_domain::tests
-cargo test -p dreamvm-term --features term-heap-kernel-migration \
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration \
   --test term_domain_ui
 cargo test -p dreamvm-term --doc
 ```
+
+The canonical matrix also runs the scheduler's focused owner-bound inventory,
+exact-locus rejection, and dynamic-native rejection tests under the same
+migration-only feature graph. It asserts that both reusable test facades retain
+their ordinary arena defaults while their scheduler dev-dependency edges keep
+those defaults disabled for this composition.
 
 The ordering differential lives in `tests/term_ordering_differential.rs`; the
 representation oracle lives in `tests/golden_vectors.rs`; property tests cover

@@ -161,6 +161,19 @@ contract and bridge-deletion ledger live in the
 the product and binding order lives in the
 [native execution contract](../design/native/native-execution-contract.md).
 
+ADR 0041's Slice 5a compatibility adapter now reserves three internal native
+root subkinds: active statepoint, suspended activation, and parked parent
+continuation. All are zero-root today. The parked-parent proof is separate
+from the current active and suspended proof and is justified by the exhaustive
+proof that `NativeRecursionContinuation` contains no process-heap term words.
+Its module and site `Arc`s and `Vec<usize>` continuation stack remain ordinary
+detached reconstruction state. The separate transient `UnwoundFrame` path
+owns rooted `Vec<Term>` Y frames and is not covered by the parked-parent zero
+proof. Production cannot construct the adapter's dynamic arm, and verification
+rejects it explicitly. A later dynamic parked parent may contribute only an
+exact compact process-owned `ExecutionWord` spill. Rust stacks, futures, TLS,
+raw native frames, and opaque host scanners are not statepoint root providers.
+
 ## Invariants
 
 - `CompilerExecutionIr` is the only source of reachability, structural state,

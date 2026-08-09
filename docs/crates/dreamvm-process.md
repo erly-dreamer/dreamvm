@@ -391,6 +391,14 @@ ADR 0043 does not require unrelated owner-local arrivals to enter or drain one
 global staged stream; it requires per-sender-target FIFO and a causal transfer
 fence when a path changes.
 
+Slice 5a now proves the root side without changing this storage. Its
+migration-only HRTB grant starts at the scheduler's existing exclusive
+process, task, and heap split, then retains that split through one verified
+execution-word visit. The paired RegionSet admission checks exact owner
+identity and starting loci without embedding the owner in `ProcessHeap` or
+converting a process holder. Those physical changes remain atomic in 5b; no
+same-pid process convergence or mailbox schema change is pulled into 5a.
+
 The attachment prerequisite is an internal focused append-only slice. A cold
 `TermPublicationGuard` spans admission and selects a fresh nonzero slot
 attachment generation while the slot is closed. It atomically publishes that

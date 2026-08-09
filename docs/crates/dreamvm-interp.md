@@ -466,7 +466,16 @@ process.
 The scheduler feeds both continuations and the ordinary running lifecycle into
 one `RootInventory`. `ProcessImpl::gc_root_authorities` exhaustively
 destructures the complete interpreter record, including optional JIT fields,
-before minting sealed public-call and native-statepoint zero authorities. The
+before minting sealed public-call, current-native, and parked-parent zero
+authorities. `NativeRecursionContinuation` is the only current parked parent.
+Its exhaustive detached-root assertion permits raw fixnums, code identity, and
+reconstruction metadata, including module and site `Arc`s and a `Vec<usize>`
+continuation stack, but no process-heap term word, Rust stack, future, TLS, raw
+native frame, or opaque scanner. The separate transient `UnwoundFrame` path is
+term-bearing: its `Vec<Term>` stays rooted until interpreter reconstruction
+consumes it. A future term-bearing parent must publish an exact compact
+process-owned `ExecutionWord` spill through the versioned scheduler statepoint
+segment instead. The
 running scope admits its selected X and Y extents, dictionary, caught trace,
 exception, pending exception events, pending apply state, and yielding BIF.
 `hibernate/0` admits X0, the full retained Y stack, dictionary, caught trace,
@@ -474,14 +483,15 @@ and pending apply state. `hibernate/3` admits only its arity-sized replacement
 X prefix, dictionary, and caught trace; executable assertions reject exception,
 yielding, pending-apply, and old-stack state at that boundary.
 
-The first Slice 5a packet sends these providers through one
-representation-neutral category seal. Interleaved dictionary keys and values
-land in distinct exact ranges while preserving order, and each mutable provider
-is enumerated once. The public-call and native-statepoint zero authorities,
-together with the scheduler task and native-owner absence proofs, remain in a
-typed bundle until collection ends. This packet does not convert interpreter
-storage from `Term` to `ExecutionWord` or open the dynamic native-statepoint
-arm.
+Slice 5a sends these providers through one representation-neutral category
+seal and supplies a migration-only owner-bound `ExecutionWord` admission.
+Interleaved dictionary keys and values land in distinct exact ranges while
+preserving order, and each mutable provider is enumerated once. The
+public-call, current-native, and parked-parent zero authorities, together with
+the scheduler task and native-owner absence proofs, remain in a typed bundle
+until collection ends. Production interpreter storage remains `Term`, and the
+dynamic native-statepoint arm remains explicitly rejected until a later
+generated vertical supplies its compact spill contract.
 
 ## Exceptions and stack traces
 

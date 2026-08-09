@@ -3,9 +3,11 @@
 //! This module is deliberately narrower than a usable heap backend. It owns
 //! two stable direct-address spaces, a publication-target marker, and a lazy
 //! cold attachment directory as one move-only value. Its only inhabited cold
-//! payload is the guarded append-only unique Fragment proof. It exposes no
-//! callable operation outside `dreamvm-term` and does not participate in
-//! process storage, collection, retirement, or slot reuse.
+//! payload is the guarded append-only unique Fragment proof. The only
+//! cross-crate operations expose a non-authoritative scan identity and shallow
+//! root-locus validation to the scheduler's migration adapter. The owner does
+//! not participate in production process storage, collection, retirement, or
+//! slot reuse.
 //!
 //! The direct-start index and cold page geometry are prototype inputs rather
 //! than selected policy. In particular, the implementation does not choose a
@@ -13,7 +15,7 @@
 
 #![allow(
     dead_code,
-    reason = "slice 4 remains private until the atomic production embedding"
+    reason = "the owner remains migration-only until the atomic production embedding"
 )]
 
 use core::marker::PhantomData;
@@ -37,14 +39,122 @@ use super::term_domain::{
 };
 use super::{
     DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
-    ExecutionWordError, ExternalKind, FragmentStorageWord, FragmentStorageWordError,
-    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, ObjectStorageControl, ObjectStorageWord,
+    ExecutionWordError, ExecutionWordProof, ExternalKind, ExternalReference, FragmentStorageWord,
+    FragmentStorageWordError, MAX_EXECUTION_EXTERNAL_OWNER_SLOT, ObjectStorageControl,
+    ObjectStorageWord, RegionOwnerGeneration, TermScopeEpoch,
 };
+
+/// Non-authoritative identity of one RegionSet root-scan admission.
+///
+/// The value carries only a weak term-domain stamp plus the exact owner
+/// generation and lexical scope epoch. It retains no VM identity, term domain,
+/// RegionSet owner, or backing. It grants neither projection nor mutation. The
+/// scheduler retains it inside its non-escaping compatibility scan grant.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RegionRootScanIdentity {
+    stamp: PublicationTargetReceipt,
+}
+
+impl RegionRootScanIdentity {
+    /// Exact owner generation named by this identity.
+    #[must_use]
+    pub const fn owner_generation(&self) -> RegionOwnerGeneration {
+        self.stamp.generation()
+    }
+
+    /// Exact lexical scope epoch named by this identity.
+    #[must_use]
+    pub const fn scope_epoch(&self) -> TermScopeEpoch {
+        self.stamp.epoch()
+    }
+
+    #[cfg(test)]
+    fn domain_strong_count_for_test(&self) -> usize {
+        self.stamp.domain_strong_count()
+    }
+
+    #[cfg(test)]
+    fn domain_is_live_for_test(&self) -> bool {
+        self.stamp.domain_is_live()
+    }
+}
+
+impl core::fmt::Debug for RegionRootScanIdentity {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RegionRootScanIdentity")
+            .field("owner_generation", &self.owner_generation())
+            .field("scope_epoch", &self.scope_epoch())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Shallow owner-qualified class of one admitted execution root.
+///
+/// This is starting-locus evidence only. It does not trace an object, prove a
+/// complete graph walk, or authorize collection completion or quiescence.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionRootLocus {
+    /// An immediate execution value with no owner-relative locus.
+    Immediate,
+    /// An exact object start in one of the owner's direct spaces.
+    Direct,
+    /// An exact object start in one currently occupied external owner slot.
+    External,
+}
+
+/// Why an execution root was not admitted by its exact RegionSet owner.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionRootValidationRejection {
+    /// The scan identity names another VM term domain.
+    DomainMismatch,
+    /// The scan identity names another RegionSet-owner generation.
+    OwnerGenerationMismatch {
+        /// Live owner generation.
+        owner: RegionOwnerGeneration,
+        /// Generation carried by the scan identity.
+        admitted: RegionOwnerGeneration,
+    },
+    /// The scan identity names another lexical term-scope epoch.
+    ScopeEpochMismatch {
+        /// Live owner scope epoch.
+        owner: TermScopeEpoch,
+        /// Epoch carried by the scan identity.
+        admitted: TermScopeEpoch,
+    },
+    /// The execution word is structurally malformed or heap-private.
+    Word(ExecutionWordError),
+    /// A direct address lies outside both direct spaces.
+    DirectOutsideOwner,
+    /// A direct address is inside an owner space but not at an object start.
+    DirectNotObjectStart,
+    /// A direct word's encoded kind disagrees with the indexed object start.
+    DirectShapeMismatch,
+    /// An external word names no allocated owner slot.
+    ExternalSlotMissing,
+    /// An external word names an allocated but unpublished owner slot.
+    ExternalSlotVacant,
+    /// An external coordinate lies outside the retained Fragment backing.
+    ExternalCoordinateOutsideBacking,
+    /// An external coordinate is not an exact object start.
+    ExternalNotObjectStart,
+    /// An external word's encoded kind disagrees with its exact object start.
+    ExternalShapeMismatch,
+    /// The external backing's retained start metadata is internally malformed.
+    ExternalMalformedObject,
+}
 
 /// Move-only term-only owner core for the selected RegionSet contract.
 ///
-/// This proof type has no public constructor or projection surface. It is not
-/// embedded in `ProcessHeap`, and its private layout is not a stable contract.
+/// This proof type has no independently callable constructor or field
+/// projection surface. [`ExecutionWordProof::with_empty_region_set_owner`]
+/// lends one empty owner only inside a higher-ranked proof callback. Its public
+/// cross-crate scan operations grant only non-authoritative shallow root
+/// validation. The owner is not embedded in `ProcessHeap`, and its private
+/// layout is not a stable contract.
 #[doc(hidden)]
 pub struct RegionSetOwner {
     marker: PublicationTargetMarker,
@@ -89,6 +199,72 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
     ) -> Result<PublicationTargetClaim, TermDomainClockRejection> {
         self.marker.claim(lease)
+    }
+
+    /// Capture the exact non-authoritative identity for one lexical root scan.
+    ///
+    /// This does not advance the term-scope epoch. The compatibility scheduler
+    /// grant retains the returned identity only for its higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TermDomainClockRejection::DomainMismatch`] when `lease` belongs
+    /// to another term domain.
+    #[doc(hidden)]
+    pub fn root_scan_identity(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<RegionRootScanIdentity, TermDomainClockRejection> {
+        self.marker
+            .root_scan_stamp(lease)
+            .map(|stamp| RegionRootScanIdentity { stamp })
+    }
+
+    /// Shallow-validate one execution word against this exact owner identity.
+    ///
+    /// Validation checks term domain, owner generation, scope epoch, structural
+    /// word class, and exact direct or external starting locus. It never
+    /// dereferences a term field, traces an object, mutates a word, or grants
+    /// collection completion, quiescence, retirement, or reuse authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first exact identity, structure, or starting-locus mismatch.
+    #[doc(hidden)]
+    pub fn shallow_validate_root_word(
+        &self,
+        identity: &RegionRootScanIdentity,
+        word: ExecutionWord,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        if !self.marker.same_domain(&identity.stamp) {
+            return Err(RegionRootValidationRejection::DomainMismatch);
+        }
+        if self.marker.generation() != identity.stamp.generation() {
+            return Err(RegionRootValidationRejection::OwnerGenerationMismatch {
+                owner: self.marker.generation(),
+                admitted: identity.stamp.generation(),
+            });
+        }
+        if self.marker.epoch() != identity.stamp.epoch() {
+            return Err(RegionRootValidationRejection::ScopeEpochMismatch {
+                owner: self.marker.epoch(),
+                admitted: identity.stamp.epoch(),
+            });
+        }
+
+        match word.decode().map_err(RegionRootValidationRejection::Word)? {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
+            DecodedExecutionWord::Direct(reference) => self
+                .validate_direct(reference)
+                .map(|_| RegionRootLocus::Direct)
+                .map_err(map_direct_root_rejection),
+            DecodedExecutionWord::External(reference) => self
+                .validate_external_root(reference)
+                .map(|()| RegionRootLocus::External),
+        }
     }
 
     fn attach_unique(
@@ -208,6 +384,34 @@ impl RegionSetOwner {
         }
     }
 
+    fn validate_external_root(
+        &self,
+        reference: ExternalReference,
+    ) -> Result<(), RegionRootValidationRejection> {
+        let slot = AttachmentSlot(
+            NonZeroU32::new(reference.owner_slot())
+                .expect("structural decoding rejects external owner slot zero"),
+        );
+        let state = self
+            .cold
+            .slot(slot)
+            .ok_or(RegionRootValidationRejection::ExternalSlotMissing)?;
+        let AttachmentSlotState::Occupied(occupied) = state else {
+            return Err(RegionRootValidationRejection::ExternalSlotVacant);
+        };
+        let RegionAttachment::Fragment(payload) = &occupied.payload;
+        let shape = match reference.kind() {
+            ExternalKind::Boxed => FragmentObjectShape::Tuple,
+            ExternalKind::Cons => FragmentObjectShape::Cons,
+        };
+        payload
+            .backing
+            .compact_backing()
+            .resolve_packed_coordinate(reference.word_offset(), shape)
+            .map(|_| ())
+            .map_err(map_external_root_rejection)
+    }
+
     fn allocation_report(
         &self,
     ) -> Result<RegionSetOwnerAllocationReport, RegionSetAccountingOverflow> {
@@ -244,6 +448,76 @@ impl RegionSetOwner {
             requested_bytes,
             requested_allocations,
         })
+    }
+}
+
+fn map_direct_root_rejection(
+    rejection: DirectProjectionRejection,
+) -> RegionRootValidationRejection {
+    match rejection {
+        DirectProjectionRejection::OutsideDirectSpaces => {
+            RegionRootValidationRejection::DirectOutsideOwner
+        }
+        DirectProjectionRejection::NotObjectStart { .. } => {
+            RegionRootValidationRejection::DirectNotObjectStart
+        }
+        DirectProjectionRejection::ShapeMismatch { .. } => {
+            RegionRootValidationRejection::DirectShapeMismatch
+        }
+    }
+}
+
+fn map_external_root_rejection(
+    rejection: CompactTupleConsProjectionRejection,
+) -> RegionRootValidationRejection {
+    match rejection {
+        CompactTupleConsProjectionRejection::CoordinateOutsideBacking => {
+            RegionRootValidationRejection::ExternalCoordinateOutsideBacking
+        }
+        CompactTupleConsProjectionRejection::NotObjectStart => {
+            RegionRootValidationRejection::ExternalNotObjectStart
+        }
+        CompactTupleConsProjectionRejection::ShapeMismatch => {
+            RegionRootValidationRejection::ExternalShapeMismatch
+        }
+        CompactTupleConsProjectionRejection::MalformedObject => {
+            RegionRootValidationRejection::ExternalMalformedObject
+        }
+    }
+}
+
+impl ExecutionWordProof {
+    /// Run a migration proof with one empty RegionSet owner.
+    ///
+    /// The owner exists only inside the higher-ranked callback, cannot escape,
+    /// and is never installed in [`crate::Term`] or `dreamvm_gc::ProcessHeap`.
+    /// Its marker issues one initial lexical scope epoch. Root-scan identity
+    /// capture does not advance that epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a term-domain clock rejection when the lease can no longer mint
+    /// the private owner marker.
+    #[doc(hidden)]
+    pub fn with_empty_region_set_owner<R>(
+        &self,
+        lease: &SchedulerTermLease,
+        run: impl for<'owner> FnOnce(&'owner mut RegionSetOwner) -> R,
+    ) -> Result<R, TermDomainClockRejection> {
+        let geometry = RegionSetPrototypeGeometry::new(
+            NonZeroUsize::MIN,
+            DirectStartIndexPrototype::DenseBytePerWord,
+        )
+        .expect("one attachment slot has valid geometry");
+        let mut owner =
+            RegionSetOwner::empty(lease, geometry).map_err(|rejection| match rejection {
+                RegionSetOwnerBuildRejection::TermDomain(rejection) => rejection,
+                RegionSetOwnerBuildRejection::DirectSpace(_)
+                | RegionSetOwnerBuildRejection::AttachmentGeometry(_) => {
+                    unreachable!("the fixed empty proof geometry is valid")
+                }
+            })?;
+        Ok(run(&mut owner))
     }
 }
 
@@ -1195,6 +1469,8 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Weak};
 
+    use proptest::prelude::*;
+
     use super::*;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
@@ -1420,6 +1696,194 @@ mod tests {
             vec![DirectStartShape::Cons, DirectStartShape::None],
         );
         RegionSetOwner::from_prototypes(lease, geometry(3), young, old).unwrap()
+    }
+
+    #[test]
+    fn root_scan_identity_rejects_domain_owner_and_scope_staleness_exactly() {
+        let proof = execution_word_proof();
+        let (_runtime_owner, _domain_owner, lease) = domain();
+        let mut first = RegionSetOwner::empty(&lease, geometry(1)).unwrap();
+        let second = RegionSetOwner::empty(&lease, geometry(1)).unwrap();
+        let identity = first.root_scan_identity(&lease).unwrap();
+
+        assert_eq!(
+            second.shallow_validate_root_word(&identity, proof.nil()),
+            Err(RegionRootValidationRejection::OwnerGenerationMismatch {
+                owner: second.marker.generation(),
+                admitted: identity.owner_generation(),
+            })
+        );
+
+        first.marker.advance_scope_epoch(&lease).unwrap();
+        assert_eq!(
+            first.shallow_validate_root_word(&identity, proof.nil()),
+            Err(RegionRootValidationRejection::ScopeEpochMismatch {
+                owner: first.marker.epoch(),
+                admitted: identity.scope_epoch(),
+            })
+        );
+
+        let (_foreign_runtime, _foreign_domain, foreign_lease) = domain();
+        let foreign = RegionSetOwner::empty(&foreign_lease, geometry(1)).unwrap();
+        assert_eq!(
+            foreign.shallow_validate_root_word(&identity, proof.nil()),
+            Err(RegionRootValidationRejection::DomainMismatch)
+        );
+    }
+
+    #[test]
+    fn root_scan_identity_capture_keeps_the_initial_scope_epoch_lexical() {
+        let (_runtime_owner, _domain_owner, lease) = domain();
+        let owner = RegionSetOwner::empty(&lease, geometry(1)).unwrap();
+        let before = lease.lifecycle_snapshot();
+        let identity = owner.root_scan_identity(&lease).unwrap();
+        let after = lease.lifecycle_snapshot();
+
+        assert_eq!(identity.scope_epoch(), owner.marker.epoch());
+        assert_eq!(
+            after.term_scope_epochs_issued,
+            before.term_scope_epochs_issued
+        );
+        assert_eq!(
+            after.region_owner_generations_issued,
+            before.region_owner_generations_issued
+        );
+    }
+
+    #[test]
+    fn escaped_root_scan_identity_retains_no_domain_owner_or_backing() {
+        let proof = execution_word_proof();
+        let (identity, vm_probe, backing_probe) = {
+            let context = AttachmentContext::new();
+            let vm_probe = context._runtime_owner.weak_identity_liveness_probe();
+            let (identity, backing_probe) = proof
+                .with_empty_region_set_owner(&context.lease, |owner| {
+                    let (candidate, backing_probe) = context.simple_candidate(owner);
+                    let _attached = owner
+                        .attach_unique(&context.lease, candidate)
+                        .expect("the focused backing attaches to its exact owner");
+                    let identity = owner
+                        .root_scan_identity(&context.lease)
+                        .expect("the owner and lease share one term domain");
+                    assert!(backing_probe.upgrade().is_some());
+                    (identity, backing_probe)
+                })
+                .expect("the proof callback mints one exact owner");
+
+            assert!(identity.domain_is_live_for_test());
+            assert!(identity.domain_strong_count_for_test() > 0);
+            assert!(vm_probe.is_live());
+            assert!(vm_probe.strong_count() > 0);
+            assert!(backing_probe.upgrade().is_none());
+            (identity, vm_probe, backing_probe)
+        };
+
+        assert!(!identity.domain_is_live_for_test());
+        assert_eq!(identity.domain_strong_count_for_test(), 0);
+        assert!(!vm_probe.is_live());
+        assert_eq!(vm_probe.strong_count(), 0);
+        assert!(backing_probe.upgrade().is_none());
+
+        let (_fresh_runtime, _fresh_domain_owner, fresh_lease) = domain();
+        let fresh_owner = RegionSetOwner::empty(&fresh_lease, geometry(1)).unwrap();
+        assert_eq!(
+            fresh_owner.shallow_validate_root_word(&identity, proof.nil()),
+            Err(RegionRootValidationRejection::DomainMismatch)
+        );
+    }
+
+    #[test]
+    fn root_admission_requires_exact_direct_and_external_starting_loci() {
+        let proof = execution_word_proof();
+        let (_runtime_owner, _domain_owner, lease) = domain();
+        let owner = populated_owner(&lease);
+        let identity = owner.root_scan_identity(&lease).unwrap();
+        let direct = proof
+            .direct(NonNull::from(&owner.young.words[0]), DirectKind::Boxed)
+            .unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, direct),
+            Ok(RegionRootLocus::Direct)
+        );
+
+        let interior = proof
+            .direct(NonNull::from(&owner.young.words[1]), DirectKind::Boxed)
+            .unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, interior),
+            Err(RegionRootValidationRejection::DirectNotObjectStart)
+        );
+        let wrong_direct_shape = proof
+            .direct(NonNull::from(&owner.young.words[0]), DirectKind::Cons)
+            .unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, wrong_direct_shape),
+            Err(RegionRootValidationRejection::DirectShapeMismatch)
+        );
+
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let (candidate, _backing_probe) = context.graph_candidate(&owner);
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        let identity = owner.root_scan_identity(&context.lease).unwrap();
+        let root = owner.root_id(&attached, 0).unwrap();
+        let external = owner.project_root_word(&attached, &root).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, external),
+            Ok(RegionRootLocus::External)
+        );
+
+        let interior = proof.external(ExternalKind::Boxed, 1, 1).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, interior),
+            Err(RegionRootValidationRejection::ExternalNotObjectStart)
+        );
+        let wrong_external_shape = proof.external(ExternalKind::Cons, 1, 0).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, wrong_external_shape),
+            Err(RegionRootValidationRejection::ExternalShapeMismatch)
+        );
+        let vacant = proof.external(ExternalKind::Boxed, 2, 0).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, vacant),
+            Err(RegionRootValidationRejection::ExternalSlotVacant)
+        );
+        let missing = proof.external(ExternalKind::Boxed, 3, 0).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, missing),
+            Err(RegionRootValidationRejection::ExternalSlotMissing)
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn every_minted_immediate_is_owner_neutral_and_epoch_stable(
+            values in proptest::collection::vec(any::<i32>(), 0..128),
+        ) {
+            let proof = execution_word_proof();
+            let (_runtime_owner, _domain_owner, lease) = domain();
+            let owner = RegionSetOwner::empty(&lease, geometry(1)).unwrap();
+            let before = lease.lifecycle_snapshot();
+            let identity = owner.root_scan_identity(&lease).unwrap();
+
+            for value in values {
+                let word = proof.small(i64::from(value)).unwrap();
+                prop_assert_eq!(
+                    owner.shallow_validate_root_word(&identity, word),
+                    Ok(RegionRootLocus::Immediate)
+                );
+            }
+            prop_assert_eq!(
+                owner.shallow_validate_root_word(&identity, proof.nil()),
+                Ok(RegionRootLocus::Immediate)
+            );
+            prop_assert_eq!(
+                owner.shallow_validate_root_word(&identity, proof.non_value()),
+                Ok(RegionRootLocus::Immediate)
+            );
+            let after = lease.lifecycle_snapshot();
+            prop_assert_eq!(after.term_scope_epochs_issued, before.term_scope_epochs_issued);
+        }
     }
 
     #[test]

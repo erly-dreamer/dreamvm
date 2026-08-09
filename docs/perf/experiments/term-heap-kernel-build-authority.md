@@ -1,8 +1,9 @@
 # Term-heap kernel build authority
 
 Status: temporary V0 production scaffolding plus the private term-only Slice 4
-owner and attachment proof. No term constructor, process storage,
-execution-word clone, drop, or trace behavior changes in this packet.
+owner and both Slice 5a root-adapter proof packets. No production term
+constructor, process storage, execution-word clone, drop, or trace behavior
+changes in this packet.
 
 ## Decision
 
@@ -25,12 +26,15 @@ Safe Cranelift lowering, AOT object emission, and object inspection do not
 transfer control to generated text and therefore do not request the legacy ABI
 witness. They remain available in the migration build.
 
-The feature also compiles the private Slice 4 `RegionSetOwner` core. That core
-has no public constructor or runtime consumer. Its guarded append-only
-installer, nonowning capability, borrowed projection, and immediate
-tuple-and-cons scan are term-only proofs. It is not stored in `ProcessHeap`;
-physical replacement of legacy process storage occurs atomically in 5b with no
-sidecar.
+The feature also compiles the private Slice 4 `RegionSetOwner` core. It has no
+independent or production constructor. A doc-hidden higher-ranked callback can
+lend one empty owner to the completed Slice 5a scheduler proof, whose weak-only
+scan stamp grants shallow exact-locus validation but no projection, mutation,
+or ownership authority. The guarded append-only installer, nonowning
+capability, borrowed projection, immediate tuple-and-cons scan, and root
+adapter remain proof-only and have no runtime consumer. The owner is not stored
+in `ProcessHeap`; physical replacement of legacy process storage occurs
+atomically in 5b with no sidecar.
 
 ## Heap authority
 

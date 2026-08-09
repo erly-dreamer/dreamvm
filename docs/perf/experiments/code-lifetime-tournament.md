@@ -59,8 +59,11 @@ catalog, process layout, or interpreter/JIT entry path.
 - Active native call: a Copy raw `NativeCodeHandle` contains text and context
   pointers. The retaining `Arc<PublishedNativeTarget>` is not carried across
   the machine call.
-- Parked native recursion: pointer-free module and interpreter state is
-  retained. Resume re-resolves, with no exact binding or text lease.
+- Parked native recursion: scalar interpreter state, a `Vec<usize>`
+  continuation stack, and module and site `Arc`s are retained, but no
+  process-heap term words. Resume re-resolves, with no exact binding or text
+  lease. The separate transient `UnwoundFrame` path carries rooted `Vec<Term>`
+  Y frames until interpreter reconstruction consumes them.
 
 The raw Copy handle is an explicit production blocker. The current ownership
 shape depends on hook affinity, epoch synchronization, cache and slot

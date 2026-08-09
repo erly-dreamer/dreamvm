@@ -154,12 +154,13 @@ root identity, VM domain state, and publication authority without minting
 `AttachedUnique`. Completed Slice 4 adds the term-local private owner core and
 the first internal guarded append-only installation allowed to mint it. The
 capability is nonowning and thread-bound; projection and immediate scan borrow
-the owner. Slice 4 adds no process-heap embedding, public constructor, mailbox
-integration, retirement, reuse, or sharing policy. Slice 5a supplies the typed
-full-scan adapter. Slice 5b atomically replaces all legacy heap and
-holder authority and the resident mailbox schema, while runtime and public
-installation use heap copy and cannot mint or use `AttachedFragment`. Slice 5c
-supplies the complete major or explicit full trace, typed quiescence,
+the owner. Slice 4 adds no process-heap embedding, production constructor,
+mailbox integration, retirement, reuse, or sharing policy. Both Slice 5a proof
+packets now supply the typed full-scan seal and its non-authoritative,
+owner-bound shallow word adapter. Slice 5b atomically replaces all legacy heap
+and holder authority and the resident mailbox schema, while runtime and public
+installation use heap copy and cannot mint or use `AttachedFragment`. Slice
+5c supplies the complete major or explicit full trace, typed quiescence,
 receiver-exit cleanup, retirement and reuse, and density evidence. Only then
 does it open public and inbox zero-copy attachment. V1a completes only at the
 end of 5c.

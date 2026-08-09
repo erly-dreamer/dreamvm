@@ -2687,8 +2687,8 @@ impl PublicCallRootAuthority {
     pub fn retain(&self) {}
 }
 
-/// Owner-minted proof that current suspended native statepoints contain no
-/// process-heap terms.
+/// Owner-minted proof that current active and suspended native statepoints
+/// contain no process-heap terms outside the ordinary interpreter banks.
 #[doc(hidden)]
 pub struct NativeStatepointRootAuthority {
     _private: (),
@@ -2700,18 +2700,46 @@ impl NativeStatepointRootAuthority {
     pub fn retain(&self) {}
 }
 
+/// Owner-minted proof that the current parked parent continuation contains no
+/// process-heap term words.
+///
+/// [`NativeRecursionContinuation`] is the only current parked-parent shape. Its
+/// exhaustive detached-root assertion permits raw fixnums, code identity, and
+/// reconstruction metadata, including its `Arc` fields and `Vec<usize>` stack,
+/// but no process-heap term words, Rust stack, future, TLS, raw native frame,
+/// opaque host scan, or term-bearing spill. A future term-bearing parent must
+/// instead expose an exact compact process-owned `ExecutionWord` spill through
+/// the scheduler's versioned native-statepoint root segment.
+#[doc(hidden)]
+pub struct ParkedParentContinuationRootAuthority {
+    _private: (),
+}
+
+impl ParkedParentContinuationRootAuthority {
+    /// Retain the owner-minted proof through the root-inventory boundary.
+    #[doc(hidden)]
+    pub fn retain(&self) {}
+}
+
 /// Zero-root authorities owned by one interpreter process.
 #[doc(hidden)]
 pub struct InterpreterRootAuthorities {
     public_call: PublicCallRootAuthority,
     native_statepoint: NativeStatepointRootAuthority,
+    parked_parent: ParkedParentContinuationRootAuthority,
 }
 
 impl InterpreterRootAuthorities {
     /// Separate the sealed authorities for semantic inventory classification.
     #[doc(hidden)]
-    pub fn into_parts(self) -> (PublicCallRootAuthority, NativeStatepointRootAuthority) {
-        (self.public_call, self.native_statepoint)
+    pub fn into_parts(
+        self,
+    ) -> (
+        PublicCallRootAuthority,
+        NativeStatepointRootAuthority,
+        ParkedParentContinuationRootAuthority,
+    ) {
+        (self.public_call, self.native_statepoint, self.parked_parent)
     }
 }
 
@@ -8714,9 +8742,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Mint the interpreter-owned zero-root segment authorities.
     ///
     /// The public-call segment has no storage apart from roots already present
-    /// in X registers. The current native continuation stores only raw fixnums,
-    /// code identity, and reconstruction metadata; the linked exhaustive proof
-    /// fails to compile if that record later acquires an unclassified field.
+    /// in X registers. The current native continuation stores only explicitly
+    /// typed scalars, `Arc` code metadata, and `Vec<usize>` reconstruction
+    /// words. The linked exhaustive proof fails to compile if a field is added
+    /// or if an approved field changes type, including a change to `Vec<Term>`.
     /// The exhaustive `ProcessImpl` pattern is the outer owner tripwire: a new
     /// interpreter field cannot sit beside the known registers and silently
     /// bypass the scheduler inventory.
@@ -8773,9 +8802,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let _ = _policy;
         let _: fn(&NativeRecursionContinuation) =
             NativeRecursionContinuation::assert_detached_root_contract;
+        #[cfg(feature = "unsafe-jit")]
+        if let Some(continuation) = _native_recursion.as_ref() {
+            continuation.assert_detached_root_contract();
+        }
         InterpreterRootAuthorities {
             public_call: PublicCallRootAuthority { _private: () },
             native_statepoint: NativeStatepointRootAuthority { _private: () },
+            parked_parent: ParkedParentContinuationRootAuthority { _private: () },
         }
     }
 
@@ -12659,19 +12693,22 @@ pub struct NativeRecursionContinuation {
 impl NativeRecursionSite {
     fn assert_detached_root_contract(&self) {
         let Self {
-            id: _id,
-            resume_ip: _resume_ip,
-            y_len: _y_len,
+            id,
+            resume_ip,
+            y_len,
         } = self;
+        let _: &usize = id;
+        let _: &usize = resume_ip;
+        let _: &usize = y_len;
     }
 }
 
 impl NativeRecursionEntry {
     fn assert_detached_root_contract(&self) {
         match self {
-            Self::Call {
-                return_ip: _return_ip,
-            } => {}
+            Self::Call { return_ip } => {
+                let _: &usize = return_ip;
+            }
             Self::TailCall => {}
         }
     }
@@ -12680,27 +12717,40 @@ impl NativeRecursionEntry {
 impl NativeRecursionYieldState {
     fn assert_detached_root_contract(&self) {
         let Self {
-            function: _function,
-            arity: _arity,
-            target_label: _target_label,
-            pending_cont_id: _pending_cont_id,
-            current_x0: _current_x0,
-            current_y0: _current_y0,
-            current_y_len: _current_y_len,
-            current_resume_ip: _current_resume_ip,
-            cont_stack: _cont_stack,
+            function,
+            arity,
+            target_label,
+            pending_cont_id,
+            current_x0,
+            current_y0,
+            current_y_len,
+            current_resume_ip,
+            cont_stack,
         } = self;
+        let _: &AtomIndex = function;
+        let _: &u32 = arity;
+        let _: &u32 = target_label;
+        let _: &usize = pending_cont_id;
+        let _: &i64 = current_x0;
+        let _: &i64 = current_y0;
+        let _: &usize = current_y_len;
+        let _: &usize = current_resume_ip;
+        let _: &Vec<usize> = cont_stack;
     }
 }
 
 impl NativeRecursionContinuation {
     fn assert_detached_root_contract(&self) {
         let Self {
-            module: _module,
+            module,
             entry,
             state,
-            sites: _sites,
+            sites,
         } = self;
+        let _: &Arc<DreamModule> = module;
+        let _: &NativeRecursionEntry = entry;
+        let _: &NativeRecursionYieldState = state;
+        let _: &Arc<[NativeRecursionSite]> = sites;
         entry.assert_detached_root_contract();
         state.assert_detached_root_contract();
         let _: fn(&NativeRecursionSite) = NativeRecursionSite::assert_detached_root_contract;

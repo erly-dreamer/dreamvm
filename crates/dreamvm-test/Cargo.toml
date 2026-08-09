@@ -6,8 +6,17 @@ publish.workspace = true
 license.workspace = true
 description = "Test BEAM modules and native services inside an embedded DREAM VM"
 
+[features]
+# Preserve the standalone facade's historical production-arena default while
+# letting feature-matrix consumers disable it explicitly.
+default = ["unsafe-arena"]
+unsafe-arena = [
+    "dreamvm/unsafe-arena",
+    "dreamvm-test-harness/unsafe-arena",
+]
+
 [dependencies]
-dreamvm = { path = "../dreamvm" }
+dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 # The production codec. Re-exporting its traits lets a test use the same term
 # boundary without adding the component crate separately.
@@ -17,7 +26,7 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 # The `#[dreamvm_test::test]` attribute (re-exported as `dreamvm_test::test`).
 dreamvm-test-macro = { path = "../dreamvm-test-macro" }
 # Owns the committed-oracle format, term parser, and assertion behavior.
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 # Shared OTP discovery is a leaf so low-level crates can use the same rule
 # without depending back on this facade.
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

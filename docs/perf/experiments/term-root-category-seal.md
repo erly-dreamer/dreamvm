@@ -64,6 +64,7 @@ The packet carries:
 This packet does not convert a production holder to `ExecutionWord`, embed
 `RegionSetOwner` in `ProcessHeap`, add dynamic native-statepoint roots, trace
 reachable graph interiors, or grant collection completion, quiescence,
-retirement, or reuse authority. The second 5a packet supplies the exclusive
-owner-qualified word adapter. Slice 5b owns atomic holder and heap conversion,
-and Slice 5c owns complete trace and reuse convergence.
+retirement, or reuse authority. A separate completed second 5a packet supplies
+the exclusive owner-qualified word adapter without changing those limits.
+Slice 5b owns atomic holder and heap conversion, and Slice 5c owns complete
+trace and reuse convergence.

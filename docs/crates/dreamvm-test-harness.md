@@ -12,6 +12,16 @@ oracle files.
 This is a test-only crate. Production crates do not use it to start or operate
 an embedded VM.
 
+## Collector feature selection
+
+The facade's explicit default `unsafe-arena` feature preserves its historical
+standalone and workspace test composition by forwarding to
+`dreamvm/unsafe-arena`. The underlying `dreamvm` dependency has implicit
+defaults disabled so a feature-matrix consumer can depend on the harness with
+`default-features = false` without silently restoring the legacy heap
+authority. This is test composition only; the harness does not select a
+collector at runtime.
+
 ## VM harness
 
 `Harness::new` creates a fresh VM and preloads the embedded `otp/lists` and

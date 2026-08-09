@@ -2,10 +2,10 @@
 //! `fragment-word-v1`, and `object-header-v1`.
 //!
 //! This module is available only under `term-heap-kernel-migration`. It fixes
-//! one representation contract and contains the private term-only slice 4
-//! RegionSet owner, guarded append, and projection core without changing
-//! current [`crate::Term`] constructors, production ownership, or collector
-//! paths. All minting and raw
+//! one representation contract and contains the private term-only RegionSet
+//! owner, guarded append, projection core, and Slice 5a shallow root-admission
+//! identity without changing current [`crate::Term`] constructors, production
+//! ownership, or collector paths. All minting and raw
 //! classification stays behind [`ExecutionWordProof`]. Decoding a direct word
 //! yields an address candidate only. A heap owner must validate that candidate
 //! against its live allocation and recover provenance from the allocation's
@@ -34,7 +34,10 @@ pub use fragment_storage::{
     FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
 };
-pub use region_set::{AttachedProjection, AttachedUnique, RegionSetOwner};
+pub use region_set::{
+    AttachedProjection, AttachedUnique, RegionRootLocus, RegionRootScanIdentity,
+    RegionRootValidationRejection, RegionSetOwner,
+};
 pub use structural_fragment::{
     CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,
     FragmentObjectStart, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
@@ -447,11 +450,11 @@ impl ExecutionWord {
 /// Explicit authority for the feature-gated execution-word proof.
 ///
 /// This zero-sized facade is the only exported minting and raw-classification
-/// surface. It exists so `dreamvm-gc` can exercise owner validation without
-/// making raw constructors methods on [`ExecutionWord`],
-/// [`FragmentStorageWord`], or [`ObjectStorageWord`]. The migration feature
-/// cannot coexist with the current process arena or owning native ABI, and no
-/// production holder accepts any proof word.
+/// surface. It exists so migration proofs in `dreamvm-gc` and `dreamvm-sched`
+/// can exercise owner validation without making raw constructors methods on
+/// [`ExecutionWord`], [`FragmentStorageWord`], or [`ObjectStorageWord`]. The
+/// migration feature cannot coexist with the current process arena or owning
+/// native ABI, and no production holder accepts any proof word.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ExecutionWordProof {

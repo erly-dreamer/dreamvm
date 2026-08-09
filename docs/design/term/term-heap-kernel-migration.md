@@ -1207,8 +1207,8 @@ prepared, but it cannot claim authority before its predecessors land.
    reuse, or sharing policy. Atomic `ProcessHeap` replacement stays in 5b.
 5. `Production scan and reuse convergence` is split again at review. Slice 5a
    first installs the representation-neutral category seal, then binds it to
-   owner-qualified `ExecutionWord` slots. The first packet is complete and the
-   authority-bound packet remains open. Slice 5b atomically replaces
+   owner-qualified `ExecutionWord` slots. Both packets are complete. Slice 5b
+   atomically replaces
    `LegacyRootsetAdapter`, safe young and old vectors, old `HeapRegions`,
    parallel manifest storage, every V1a holder and interior, and the resident
    mailbox schema. Runtime and public installation use heap copy throughout
@@ -1488,8 +1488,8 @@ cross a thread, or coexist with another mutator. C3 deletes that mint and makes
 the production `RunLease` the sole source of the same adapter authority, with
 no root-schema change.
 
-Slice 5a is split at the authority boundary. Its first packet is implemented:
-the generic `RootCategorySeal<Word>` reserves one flat category-major slot
+Slice 5a is split at the authority boundary, and both packets are implemented.
+The generic `RootCategorySeal<Word>` reserves one flat category-major slot
 allocation from the immutable plan, consumes one mutable enumeration, retains
 one typed bundle for all zero categories, and seals only after every exact
 disposition and slot is verified. Process dictionary pairs are demultiplexed
@@ -1498,17 +1498,37 @@ aggregate O(1) declaration, fill from opposite ends, and preserve category
 order with one final label-range reversal. The current `Term` adapter consumes
 that same allocation without copying the slot list.
 
-The second 5a packet remains open. It must bind the generic seal to the
-non-cloneable collection authority and owner-qualified `ExecutionWord` slots,
-then delete the `Term`-only adapter at the 5b conversion boundary. The first
-packet does not embed `RegionSetOwner`, add graph tracing, open dynamic native
-roots, or grant collection completion, quiescence, retirement, or reuse
-authority.
+The second 5a packet is implemented under the migration feature. The current
+scheduler's exclusive process, task, and heap split mints one fresh invariant
+`CompatibilityRootScanGrant<'scan>` only inside an HRTB callback. It is
+move-only, `!Send`, and `!Sync`. Its paired
+`RegionRootAdmission<'owner, 'scan>` exclusively borrows the exact
+`RegionSetOwner` and accepts an `ExecutionWord` only after shallow validation
+of the term domain, owner generation, unchanged lexical scope epoch, word
+class, and exact direct or external object start. Identity capture does not
+advance `TermScopeEpoch`, and admission neither mutates the word nor projects
+an interior.
 
-`RootCategory::NativeStatepoint` is already versioned as the closed choice
-`Zero(NativeStatepointRootAuthority)` or
-`Dynamic(ExecutionWord slots)`. V1a can construct only `Zero` and rejects
-`Dynamic` while generated execution is disabled. The post-term native slice
+The one-shot `VerifiedRootInventoryV1` owns the verified generic seal, both
+authorities, the heap split, and every typed zero proof through the final root
+visit. The fresh scan brand prevents escape or lifetime widening. It exposes no
+graph trace, completion, quiescence, retirement, or reuse operation. The
+production `Term` consumer and `LegacyRootsetAdapter` remain unchanged until
+5b atomically converts the heap and holders.
+
+`RootCategory::NativeStatepoint` is versioned with three internal subkinds:
+`ActiveStatepoint`, `SuspendedActivation`, and
+`ParkedParentContinuation`. Current active and suspended statepoints consume
+the existing owner-minted zero proof. A separate interpreter-minted proof
+establishes that the current `NativeRecursionContinuation` parked parent
+contains no process-heap term words; its module and site `Arc`s and
+`Vec<usize>` continuation stack remain detached reconstruction state. The
+separate transient `UnwoundFrame` path carries rooted `Vec<Term>` Y frames and
+is not covered by the parked-parent zero proof.
+V1a cannot construct `Dynamic` in production and rejects it explicitly. A
+future term-bearing parked parent may expose only an exact compact
+process-owned `ExecutionWord` spill, never a Rust stack, future, TLS, raw native
+frame, arbitrary callback, or opaque host scanner. The post-term native slice
 opens `Dynamic` through this same adapter under the production `RunLease`, with
 the descriptor-selected exact count and one mutable enumeration. Native roots
 therefore do not appear by silently changing version 1.
@@ -1580,10 +1600,10 @@ from the back; one label-range reversal preserves order without a second inbox
 scan. Neither path clones term owners merely to describe roots. Typed zero
 authorities remain alive beside the slots through collection.
 
-C1 slice 5a's first packet establishes the representation-neutral full-scan
-seal and closed category dispositions. Its owner-bound `ExecutionWord` packet
-remains open, and neither packet claims a complete runtime trace or retirement
-authority. Slice 5b consumes the completed adapter for heap-only collection and
+C1 slice 5a establishes the representation-neutral full-scan seal, closed
+category dispositions, and its owner-bound `ExecutionWord` admission. Neither
+packet claims a complete runtime trace or retirement authority. Slice 5b
+consumes the completed adapter for heap-only collection and
 holder conversion but cannot attach, retire, or reuse a slot. Slice 5c wires
 the complete major or explicit full trace over
 every declared root, every reachable direct interior, all resident descriptor

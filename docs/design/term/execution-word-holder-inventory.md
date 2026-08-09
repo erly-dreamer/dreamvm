@@ -62,10 +62,15 @@ contains the private term-only owner core, its publication marker, two stable
 prototype direct spaces, lazy cold directory, guarded append-only attachment,
 borrowed projection, and immediate tuple-and-cons scan. It can mint only a
 private move-only nonowning `AttachedUnique` after publishing one complete
-sole-owner Fragment payload. It is not embedded in `ProcessHeap` and has no
-public or mailbox consumer, retirement, reuse, or sharing authority. Slice 5b
-atomically replaces the legacy heap authorities with this owner; no optional
-or parallel sidecar is allowed.
+sole-owner Fragment payload. Both Slice 5a packets are also complete: the
+representation-neutral category seal has exact ranges and retained typed
+zeros, while its owner-bound adapter shallow-validates `ExecutionWord` roots
+through one weak-only scan stamp and a non-escaping higher-ranked authority.
+Neither packet traces graph interiors or grants collection completion,
+quiescence, retirement, or reuse. The owner is not embedded in `ProcessHeap`
+and has no production or mailbox consumer. Slice 5b atomically replaces the
+legacy heap authorities with this owner; no optional or parallel sidecar is
+allowed.
 Resident descriptors use `ResidentChildren` execution-word slots. Immutable
 descriptors use `ImmutableChildren::Fragment` or
 `ImmutableChildren::Literal`; Fragment ranges contain
@@ -267,7 +272,7 @@ spills, and side exits can carry any family.
 
 | Bridge | Current value | Owner | Delete or replace when |
 | --- | --- | --- | --- |
-| Private `ExecutionWord`, safe proof backend, and term-only owner core | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, complete-scan reuse premise, inert-word `Send + Sync`, safe-owner `Send + !Sync`, and thread-bound projection and mutation authority without a production mint. Slice 4 additionally joins the marker, two prototype direct spaces, lazy cold directory, guarded sole-owner Fragment attachment, nonowning capability, borrowed projection, and immediate scan in one private move-only owner. The first 5a packet adds the representation-neutral category seal, exact ranges, and retained typed zeros while keeping Term holders. | `dreamvm-term`, `dreamvm-gc`, and `dreamvm-sched` | Complete 5a by binding the seal to exclusive owner-qualified `ExecutionWord` slots, then bind the words and owner through the atomic 5b `ProcessHeap` replacement, convert every holder, and keep every proof-only constructor unreachable from production. |
+| Private `ExecutionWord`, safe proof backend, and term-only owner core | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, complete-scan reuse premise, inert-word `Send + Sync`, safe-owner `Send + !Sync`, and thread-bound projection and mutation authority without a production mint. Slice 4 joins the marker, two prototype direct spaces, lazy cold directory, guarded sole-owner Fragment attachment, nonowning capability, borrowed projection, and immediate scan in one private move-only owner. Both 5a packets are complete: the category seal supplies exact ranges and retained typed zeros, and the owner-bound adapter supplies weak scan identity plus shallow exact-owner word admission while keeping `Term` holders. | `dreamvm-term`, `dreamvm-gc`, and `dreamvm-sched` | Bind the completed adapter, words, and owner through the atomic 5b `ProcessHeap` replacement, convert every holder, and keep every proof-only constructor unreachable from production. |
 | `legacy_family_bridge` | Exhaustively classifies families and their trace or manifest obligations. | `dreamvm-term` | Retain the classifier, but replace owning per-object payloads with the closed descriptor child forms and persistent-root HAMT store before V1a. Delete each family arm after its migration. |
 | `LegacyProcessTerm` and `LegacyDetachedTerm` | Move-only wrappers around current `Term` and `OffHeapTerm`. | `dreamvm-gc` | Replace, rather than embed, them with closed RegionSet or immutable-range descriptors and typed manifest leases before a production word constructor. |
 | Zero-sized migration witness in `ProcessHeap` | Proves feature composition without changing layout or production storage. | `dreamvm-gc` | C1 slice 5b replaces it, the young and old vectors, and `HeapRegions` with one real `RegionSetOwner`. No additive sidecar survives. |
@@ -306,10 +311,10 @@ spills, and side exits can carry any family.
    process-heap embedding, mailbox or public constructor, typed full scan,
    retirement, reuse, or sharing policy. Physical `ProcessHeap` replacement
    stays in 5b with no sidecar.
-5. `Production scan and reuse convergence` has three review steps. Slice 5a's
-   representation-neutral category seal is complete; its owner-bound
-   `ExecutionWord` adapter remains open. Slice 5b performs the atomic holder,
-   heap, and resident-mailbox schema replacement, but runtime and public
+5. `Production scan and reuse convergence` has three review steps. Both Slice
+   5a packets are complete: the representation-neutral category seal and its
+   exclusive owner-bound `ExecutionWord` adapter. Slice 5b performs the atomic
+   holder, heap, and resident-mailbox schema replacement, but runtime and public
    installation use heap copy and cannot mint or use `AttachedFragment`. Slice
    5c supplies the complete major or explicit full trace, typed quiescence,
    receiver-exit cleanup, retirement and reuse, and density evidence. Only

@@ -296,10 +296,11 @@ quiescence. This packet supplies no such proof.
    integration, retirement, reuse, or sharing policy.
 5. `Production scan and reuse convergence` is split into three reviewable
    joins:
-   1. 5a adds the typed full-scan adapter. Its first packet now provides the
-      representation-neutral category seal and counter evidence described in
-      [term-root-category-seal.md](term-root-category-seal.md). The owner-bound
-      `ExecutionWord` adapter remains open.
+   1. Both 5a packets are complete. The representation-neutral category seal
+      and counter evidence are described in
+      [term-root-category-seal.md](term-root-category-seal.md). Its completed
+      owner-bound `ExecutionWord` adapter adds weak scan identity, shallow
+      exact-owner admission, and a non-escaping higher-ranked scan authority.
    2. 5b atomically replaces `LegacyRootsetAdapter`, the young and old vectors,
       `HeapRegions`, and any parallel manifest table for every V1a holder and
       interior, including the closed resident-mailbox schema. Runtime and

@@ -242,11 +242,15 @@ epoch bump. Current and old generations receive separate VM-local bindings
 even when they share source bytes and immutable text. Native publication uses
 the later one-shot binding-open protocol selected by ADR 0042.
 
-Parked native continuations remain pointer-free: they retain logical state and
-the exact `Arc<DreamModule>`, not a native entry or `CodeCtx`. After
-invalidation they can bind the exact artifact again or materialize interpreter
-state. Any future design that stores a native pointer in parked state must also
-retain its binding arena and extend purge scanning before it can land.
+Parked `NativeRecursionContinuation` values contain no process-heap term words.
+They retain scalar logical state, a `Vec<usize>` continuation stack, and exact
+module and site `Arc`s, but not a native entry or `CodeCtx`. `UnwoundFrame` is a
+separate term-bearing reconstruction carrier whose `Vec<Term>` must remain
+rooted until it moves back into interpreter storage. After invalidation a
+parked continuation can bind the exact artifact again or materialize
+interpreter state. Any future design that stores a native pointer in parked
+state must also retain its binding arena and extend purge scanning before it
+can land.
 
 ### Crate and unsafe boundary
 

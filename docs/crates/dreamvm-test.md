@@ -10,6 +10,13 @@ replay committed compatibility oracles inside DREAM.
 The crate uses the production VM, scheduler, mailbox, registration, messaging,
 and codec paths. It does not provide a mock VM or a second protocol format.
 
+Its explicit default `unsafe-arena` feature preserves the historical
+standalone and workspace test composition by forwarding through `dreamvm` and
+`dreamvm-test-harness`. Both dependency edges disable implicit defaults, so a
+feature-matrix consumer can use `default-features = false` without silently
+restoring the legacy heap authority. This changes only test composition and
+does not create a runtime collector switch.
+
 For a self-contained module, the smallest test loads committed bytecode and
 calls one exported function:
 

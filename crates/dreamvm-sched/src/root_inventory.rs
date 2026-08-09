@@ -7,10 +7,19 @@
 //! `Term` slots through [`dreamvm_gc::Rootset`]; the poison diagnostic reuses the
 //! same provider schema. No caller maintains a parallel field list.
 
+#![cfg_attr(
+    feature = "term-heap-kernel-migration",
+    allow(
+        dead_code,
+        reason = "the owner-bound adapter is a migration proof until slice 5b converts holders"
+    )
+)]
+
 use dreamvm_gc::{ProcessHeap, Rootset};
 use dreamvm_interp::{
     HibernateContinuation, InterpreterRootAuthorities, LatencyPolicy,
-    NativeStatepointRootAuthority, Process as InterpreterProcess, PublicCallRootAuthority,
+    NativeStatepointRootAuthority, ParkedParentContinuationRootAuthority,
+    Process as InterpreterProcess, PublicCallRootAuthority,
 };
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
@@ -18,6 +27,11 @@ use dreamvm_process::{
     ProcessRareState, ProcessTableRootAuthorities, SeqTraceToken, TableDetachedRootAuthority,
 };
 use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    ExecutionWord, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
+    RegionSetOwner, SchedulerTermLease, TermDomainClockRejection,
+};
 use dreamvm_timer::TimerRootAuthority;
 
 #[cfg(test)]
@@ -402,9 +416,52 @@ struct TableZeroRoots {
 
 struct InterpreterZeroRoots<'roots> {
     public_call: PublicCallRootAuthority,
-    native_statepoint: NativeStatepointRootAuthority,
+    native_statepoint: NativeStatepointZeroReservation,
     task: &'roots TaskDetachedRootAuthority,
     native_owner: TaskNativeOwnerAuthority<'roots>,
+}
+
+/// Internal V1 subdivision of the native-statepoint root category.
+///
+/// The current runtime reserves each subkind explicitly even though every arm
+/// is zero-root. A later dynamic arm must therefore open one named subkind
+/// rather than silently changing the category's meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeStatepointSubkind {
+    /// A generated activation currently executing at a statepoint.
+    ActiveStatepoint,
+    /// A generated activation suspended in process-owned state.
+    SuspendedActivation,
+    /// The interpreted or generated parent parked around a child activation.
+    ParkedParentContinuation,
+}
+
+impl NativeStatepointSubkind {
+    const ALL: [Self; 3] = [
+        Self::ActiveStatepoint,
+        Self::SuspendedActivation,
+        Self::ParkedParentContinuation,
+    ];
+}
+
+/// Complete zero reservation for all current native-statepoint subkinds.
+struct NativeStatepointZeroReservation {
+    current: NativeStatepointRootAuthority,
+    parked_parent: ParkedParentContinuationRootAuthority,
+}
+
+impl NativeStatepointZeroReservation {
+    fn retain(&self) {
+        for subkind in NativeStatepointSubkind::ALL {
+            match subkind {
+                NativeStatepointSubkind::ActiveStatepoint
+                | NativeStatepointSubkind::SuspendedActivation => self.current.retain(),
+                NativeStatepointSubkind::ParkedParentContinuation => {
+                    self.parked_parent.retain();
+                }
+            }
+        }
+    }
 }
 
 impl From<ProcessTableRootAuthorities> for TableZeroRoots {
@@ -424,10 +481,13 @@ impl<'roots> InterpreterZeroRoots<'roots> {
         task: &'roots TaskDetachedRootAuthority,
         native_owner: TaskNativeOwnerAuthority<'roots>,
     ) -> Self {
-        let (public_call, native_statepoint) = authorities.into_parts();
+        let (public_call, native_statepoint, parked_parent) = authorities.into_parts();
         Self {
             public_call,
-            native_statepoint,
+            native_statepoint: NativeStatepointZeroReservation {
+                current: native_statepoint,
+                parked_parent,
+            },
             task,
             native_owner,
         }
@@ -521,7 +581,7 @@ impl RetainedZeroRoots<'_> {
                     native_owner,
                 } = zero;
                 let _: &PublicCallRootAuthority = public_call;
-                let _: &NativeStatepointRootAuthority = native_statepoint;
+                let _: &NativeStatepointZeroReservation = native_statepoint;
                 let _: &&TaskDetachedRootAuthority = task;
                 let _: &TaskNativeOwnerAuthority<'_> = native_owner;
                 public_call.retain();
@@ -1360,6 +1420,357 @@ impl<'roots> RootInventory<'roots> {
     }
 }
 
+/// Temporary scheduler authority for one owner-bound execution-word scan.
+///
+/// The grant is minted only by [`RootScope::with_compatibility_root_scan`]
+/// after the scheduler has split the exact process, task, and heap under
+/// exclusive mutable ownership. Its invariant brand and thread-bound marker
+/// make it non-cloneable, `!Send`, and `!Sync`. The higher-ranked callback
+/// prevents it from escaping the stopped scan interval.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct CompatibilityRootScanGrant<'scan> {
+    identity: RegionRootScanIdentity,
+    _invariant: core::marker::PhantomData<fn(&'scan mut ()) -> &'scan mut ()>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[allow(
+    dead_code,
+    reason = "the body is a compile-time negative auto-trait and clone proof"
+)]
+fn assert_compatibility_grant_is_move_only_and_thread_bound() {
+    struct InvalidClone;
+    trait AmbiguousIfClone<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
+    let _ = <CompatibilityRootScanGrant<'static> as AmbiguousIfClone<_>>::check;
+
+    struct InvalidSend;
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
+    let _ = <CompatibilityRootScanGrant<'static> as AmbiguousIfSend<_>>::check;
+
+    struct InvalidSync;
+    trait AmbiguousIfSync<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
+    let _ = <CompatibilityRootScanGrant<'static> as AmbiguousIfSync<_>>::check;
+}
+
+/// Exact RegionSet admission retained for one compatibility root scan.
+///
+/// This value exclusively borrows the RegionSet owner and carries the same
+/// invariant scan brand as [`CompatibilityRootScanGrant`]. It can only
+/// shallow-validate root starting loci. It cannot project fields, trace a
+/// graph, or grant collection completion, quiescence, retirement, or reuse.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct RegionRootAdmission<'owner, 'scan> {
+    owner: &'owner mut RegionSetOwner,
+    identity: RegionRootScanIdentity,
+    admitted: usize,
+    _owner_invariant: core::marker::PhantomData<fn(&'owner mut ()) -> &'owner mut ()>,
+    _scan_invariant: core::marker::PhantomData<fn(&'scan mut ()) -> &'scan mut ()>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RegionRootAdmission<'_, '_> {
+    fn admit(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        let locus = self
+            .owner
+            .shallow_validate_root_word(&self.identity, word)?;
+        self.admitted = self
+            .admitted
+            .checked_add(1)
+            .expect("execution-word root admission count overflow");
+        Ok(locus)
+    }
+}
+
+/// One verified owner-bound V1 root view.
+///
+/// The view owns the landed representation-neutral seal together with the
+/// exact compatibility grant, exclusive RegionSet admission, scheduler heap
+/// split, and typed-zero authorities. It exists only inside the higher-ranked
+/// callback. Its only internal consumer is a one-shot root-slot visitor; it
+/// exposes no graph trace or quiescence operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct VerifiedRootInventoryV1<'roots, 'owner, 'scan> {
+    seal: VerifiedRootCategorySeal<'roots, ExecutionWord>,
+    split: CompatibilityExclusiveSplit<'roots>,
+    grant: CompatibilityRootScanGrant<'scan>,
+    admission: RegionRootAdmission<'owner, 'scan>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl VerifiedRootInventoryV1<'_, '_, '_> {
+    fn visit_roots_once(
+        self,
+        mut visit: impl FnMut(RootCategory, usize, &mut ExecutionWord),
+    ) -> RootReport {
+        let Self {
+            seal,
+            split,
+            grant,
+            admission,
+        } = self;
+        let VerifiedRootCategorySeal {
+            mut slots,
+            ranges,
+            report,
+        } = seal;
+
+        for category in RootCategory::ALL {
+            let range = ranges.ranges[category.index()];
+            for ordinal in 0..range.len {
+                let index = range
+                    .start
+                    .checked_add(ordinal)
+                    .expect("verified root range index overflow");
+                let slot = slots[index]
+                    .take()
+                    .expect("a verified root inventory contains no holes");
+                visit(category, ordinal, slot);
+            }
+        }
+
+        // Keep every authority borrowed through the final root visit. None of
+        // these values exposes a completion or quiescence conversion.
+        let _ = (split, grant, admission);
+        report
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CompatibilityExclusiveSplit<'roots> {
+    _heap: &'roots mut ProcessHeap,
+    zero_roots: RetainedZeroRoots<'roots>,
+    lifecycle: RootLifecycle,
+    x_extent: usize,
+    y_extent: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CompatibilityRootScanSession<'roots, 'owner, 'scan> {
+    split: CompatibilityExclusiveSplit<'roots>,
+    grant: CompatibilityRootScanGrant<'scan>,
+    admission: RegionRootAdmission<'owner, 'scan>,
+}
+
+/// V1 declaration of the native-statepoint category during term migration.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum NativeStatepointRootDeclarationV1<'roots> {
+    Zero,
+    Dynamic(DynamicNativeStatepointRoots<'roots>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl NativeStatepointRootDeclarationV1<'_> {
+    const fn zero() -> Self {
+        Self::Zero
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+mod dynamic_native_statepoint {
+    use super::{ExecutionWord, NativeStatepointSubkind};
+
+    /// Future dynamic payload shape, deliberately without a production mint.
+    ///
+    /// The private fields live in this child module, so the parent adapter can
+    /// reject and inspect a supplied value but cannot construct one. The only
+    /// representable payload is an exact mutable slice of compact,
+    /// process-owned execution-word spill slots. No Rust stack, future, TLS,
+    /// raw frame, arbitrary callback, or opaque host scanner can inhabit this
+    /// type.
+    pub(super) struct DynamicNativeStatepointRoots<'roots> {
+        subkind: NativeStatepointSubkind,
+        slots: &'roots mut [ExecutionWord],
+    }
+
+    impl DynamicNativeStatepointRoots<'_> {
+        pub(super) fn into_rejection(self) -> (NativeStatepointSubkind, usize) {
+            (self.subkind, self.slots.len())
+        }
+    }
+
+    #[cfg(test)]
+    impl<'roots> DynamicNativeStatepointRoots<'roots> {
+        pub(super) fn for_rejection_test(
+            subkind: NativeStatepointSubkind,
+            slots: &'roots mut [ExecutionWord],
+        ) -> Self {
+            Self { subkind, slots }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+use dynamic_native_statepoint::DynamicNativeStatepointRoots;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, PartialEq, Eq)]
+enum CompatibilityRootScanError {
+    DynamicNativeStatepointRejected {
+        subkind: NativeStatepointSubkind,
+        slots: usize,
+    },
+    Region {
+        category: RootCategory,
+        ordinal: usize,
+        rejection: RegionRootValidationRejection,
+    },
+    Inventory(RootInventoryError),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<RootInventoryError> for CompatibilityRootScanError {
+    fn from(error: RootInventoryError) -> Self {
+        Self::Inventory(error)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ExecutionWordAdmissionSink<'sink, 'roots, 'owner, 'scan> {
+    seal: &'sink mut RootCategorySeal<'roots, ExecutionWord>,
+    admission: &'sink mut RegionRootAdmission<'owner, 'scan>,
+    ordinals: [usize; RootCategory::COUNT],
+    error: Option<CompatibilityRootScanError>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots, 'owner, 'scan> ExecutionWordAdmissionSink<'_, 'roots, 'owner, 'scan> {
+    fn root(&mut self, category: RootCategory, slot: &'roots mut ExecutionWord) {
+        let index = category.index();
+        let ordinal = self.ordinals[index];
+        self.ordinals[index] = ordinal
+            .checked_add(1)
+            .expect("execution-word root ordinal overflow");
+        if self.error.is_some() {
+            return;
+        }
+        match self.admission.admit(*slot) {
+            Ok(_) => self.seal.root(category, slot),
+            Err(rejection) => {
+                self.error = Some(CompatibilityRootScanError::Region {
+                    category,
+                    ordinal,
+                    rejection,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots, 'owner, 'scan> CompatibilityRootScanSession<'roots, 'owner, 'scan> {
+    fn verify(
+        mut self,
+        plan: RootCountPlan,
+        native_statepoint: NativeStatepointRootDeclarationV1<'roots>,
+        enumerate: impl FnOnce(&mut ExecutionWordAdmissionSink<'_, 'roots, 'owner, 'scan>),
+    ) -> Result<VerifiedRootInventoryV1<'roots, 'owner, 'scan>, CompatibilityRootScanError> {
+        if let NativeStatepointRootDeclarationV1::Dynamic(dynamic) = native_statepoint {
+            let (subkind, slots) = dynamic.into_rejection();
+            return Err(
+                CompatibilityRootScanError::DynamicNativeStatepointRejected {
+                    subkind,
+                    slots,
+                },
+            );
+        }
+
+        let mut seal = RootCategorySeal::new(plan);
+        let mut sink = ExecutionWordAdmissionSink {
+            seal: &mut seal,
+            admission: &mut self.admission,
+            ordinals: [0; RootCategory::COUNT],
+            error: None,
+        };
+        enumerate(&mut sink);
+        if let Some(error) = sink.error {
+            return Err(error);
+        }
+        let zero_categories = self.split.zero_roots.categories();
+        let seal = seal.finish(
+            self.split.lifecycle,
+            self.split.x_extent,
+            self.split.y_extent,
+            zero_categories,
+        )?;
+        debug_assert_eq!(self.admission.admitted, seal.report.counts.total());
+        Ok(VerifiedRootInventoryV1 {
+            seal,
+            split: self.split,
+            grant: self.grant,
+            admission: self.admission,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CompatibilityLegacyClassificationSink;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> RootSink<'roots, Term> for CompatibilityLegacyClassificationSink {
+    fn root(&mut self, _category: RootCategory, _slot: &'roots mut Term) {}
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> RootScope<'roots> {
+    /// Mint one owner-bound compatibility scan only inside a fresh HRTB brand.
+    fn with_compatibility_root_scan<'owner, R>(
+        self,
+        heap: &'roots mut ProcessHeap,
+        owner: &'owner mut RegionSetOwner,
+        lease: &SchedulerTermLease,
+        run: impl for<'scan> FnOnce(CompatibilityRootScanSession<'roots, 'owner, 'scan>) -> R,
+    ) -> Result<R, TermDomainClockRejection> {
+        let (lifecycle, x_extent, y_extent) = self.metadata();
+        let identity = owner.root_scan_identity(lease)?;
+        let mut legacy = CompatibilityLegacyClassificationSink;
+        let zero_roots = visit_scope::<false>(self, &mut legacy);
+        let grant = CompatibilityRootScanGrant {
+            identity: identity.clone(),
+            _invariant: core::marker::PhantomData,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let admission = RegionRootAdmission {
+            owner,
+            identity,
+            admitted: 0,
+            _owner_invariant: core::marker::PhantomData,
+            _scan_invariant: core::marker::PhantomData,
+            _thread_bound: core::marker::PhantomData,
+        };
+        Ok(run(CompatibilityRootScanSession {
+            split: CompatibilityExclusiveSplit {
+                _heap: heap,
+                zero_roots,
+                lifecycle,
+                x_extent,
+                y_extent,
+            },
+            grant,
+            admission,
+        }))
+    }
+}
+
 fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     scope: RootScope<'roots>,
     sink: &mut impl RootSink<'roots, Term>,
@@ -1578,6 +1989,10 @@ mod tests {
     use dreamvm_ir::{DreamModule, Instruction, Label, LabelOffsets};
     use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnOpts};
     use dreamvm_term::{Pid, Term};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_term::{
+        ExternalKind, VmIdentityDomain, VmIdentityRuntimeOwner, execution_word_proof,
+    };
     use proptest::prelude::*;
 
     use super::*;
@@ -1792,6 +2207,35 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    macro_rules! with_running_root_scope {
+        ($harness:expr, |$heap:ident, $scope:ident| $body:block) => {{
+            let harness = &mut *$harness;
+            let TaskGcOwnerParts {
+                table,
+                table_authorities,
+                native_owner,
+            } = harness
+                .kernel
+                .split_task_gc_owner(&harness.pid)
+                .expect("interpreter task is the exclusive execution owner");
+            let mut task = harness
+                .pool
+                .split_task_gc_roots(&harness.pid)
+                .expect("resident task");
+            let process = table.get_mut(&harness.pid).expect("resident process");
+            let ($heap, $scope) = RootScope::split_running(
+                process,
+                &mut task,
+                native_owner,
+                0,
+                0,
+                table_authorities,
+            );
+            $body
+        }};
+    }
+
     fn heap_term(value: i64) -> Term {
         Term::cons(Term::int(value), Term::nil())
     }
@@ -1875,6 +2319,162 @@ mod tests {
         }
 
         assert!(seen.into_iter().all(|present| present));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owner_bound_inventory_validates_then_visits_once_in_category_order() {
+        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("fresh VM can claim one term domain");
+        let proof = execution_word_proof();
+        let mut first_x = proof.small(11).expect("small immediate");
+        let mut only_y = proof.small(21).expect("small immediate");
+        let mut second_x = proof.small(12).expect("small immediate");
+        let originals = [first_x, second_x, only_y];
+        let replacement = proof.small(99).expect("small immediate");
+        let before = lease.lifecycle_snapshot();
+        let mut harness = Harness::new();
+
+        let report = proof
+            .with_empty_region_set_owner(&lease, |owner| {
+                with_running_root_scope!(&mut harness, |heap, scope| {
+                    scope
+                        .with_compatibility_root_scan(heap, owner, &lease, |session| {
+                            let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
+                            plan.counts.set_slot_count(RootCategory::XRegister, 2);
+                            plan.counts.set_slot_count(RootCategory::YStack, 1);
+                            let verified = session
+                                .verify(
+                                    plan,
+                                    NativeStatepointRootDeclarationV1::zero(),
+                                    |sink| {
+                                        sink.root(RootCategory::XRegister, &mut first_x);
+                                        sink.root(RootCategory::YStack, &mut only_y);
+                                        sink.root(RootCategory::XRegister, &mut second_x);
+                                    },
+                                )
+                                .expect("exact owner and declarations admit every root");
+                            let mut seen = Vec::new();
+                            let report = verified.visit_roots_once(|category, ordinal, slot| {
+                                seen.push((category, ordinal, *slot));
+                                *slot = replacement;
+                            });
+                            assert_eq!(
+                                seen,
+                                [
+                                    (RootCategory::XRegister, 0, originals[0]),
+                                    (RootCategory::XRegister, 1, originals[1]),
+                                    (RootCategory::YStack, 0, originals[2]),
+                                ]
+                            );
+                            report
+                        })
+                        .expect("the owner and scheduler lease share one domain")
+                })
+            })
+            .expect("the fixed proof owner can be minted");
+
+        assert_eq!([first_x, second_x, only_y], [replacement; 3]);
+        assert_eq!(report.seal().enumerations(), 1);
+        assert_eq!(report.seal().placed_slots(), 3);
+        assert_eq!(report.counts().total(), 3);
+        let after = lease.lifecycle_snapshot();
+        assert_eq!(after.term_scope_epochs_issued, before.term_scope_epochs_issued + 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn dynamic_native_roots_reject_before_enumeration_or_mutation() {
+        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("fresh VM can claim one term domain");
+        let proof = execution_word_proof();
+        let mut words = [proof.small(1).unwrap(), proof.small(2).unwrap()];
+        let originals = words;
+        let mut enumerated = false;
+        let mut harness = Harness::new();
+
+        let rejection = proof
+            .with_empty_region_set_owner(&lease, |owner| {
+                with_running_root_scope!(&mut harness, |heap, scope| {
+                    scope
+                        .with_compatibility_root_scan(heap, owner, &lease, |session| {
+                            let dynamic = DynamicNativeStatepointRoots::for_rejection_test(
+                                NativeStatepointSubkind::ParkedParentContinuation,
+                                &mut words,
+                            );
+                            session
+                                .verify(
+                                    RootCountPlan::new(RootLifecycle::Running, 0, 0),
+                                    NativeStatepointRootDeclarationV1::Dynamic(dynamic),
+                                    |_| enumerated = true,
+                                )
+                                .err()
+                                .expect("V1a rejects every dynamic declaration")
+                        })
+                        .expect("the owner and scheduler lease share one domain")
+                })
+            })
+            .expect("the fixed proof owner can be minted");
+
+        assert_eq!(
+            rejection,
+            CompatibilityRootScanError::DynamicNativeStatepointRejected {
+                subkind: NativeStatepointSubkind::ParkedParentContinuation,
+                slots: 2,
+            }
+        );
+        assert!(!enumerated);
+        assert_eq!(words, originals);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owner_bound_inventory_reports_the_exact_rejected_locus() {
+        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("fresh VM can claim one term domain");
+        let proof = execution_word_proof();
+        let mut word = proof
+            .external(ExternalKind::Boxed, 1, 0)
+            .expect("structurally valid external word");
+        let original = word;
+        let mut harness = Harness::new();
+
+        let rejection = proof
+            .with_empty_region_set_owner(&lease, |owner| {
+                with_running_root_scope!(&mut harness, |heap, scope| {
+                    scope
+                        .with_compatibility_root_scan(heap, owner, &lease, |session| {
+                            let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
+                            plan.counts.set_slot_count(RootCategory::IoOption, 1);
+                            session
+                                .verify(
+                                    plan,
+                                    NativeStatepointRootDeclarationV1::zero(),
+                                    |sink| sink.root(RootCategory::IoOption, &mut word),
+                                )
+                                .err()
+                                .expect("an empty owner has no external slot one")
+                        })
+                        .expect("the owner and scheduler lease share one domain")
+                })
+            })
+            .expect("the fixed proof owner can be minted");
+
+        assert_eq!(
+            rejection,
+            CompatibilityRootScanError::Region {
+                category: RootCategory::IoOption,
+                ordinal: 0,
+                rejection: RegionRootValidationRejection::ExternalSlotMissing,
+            }
+        );
+        assert_eq!(word, original);
     }
 
     #[test]

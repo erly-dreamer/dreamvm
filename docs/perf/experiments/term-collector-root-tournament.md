@@ -57,14 +57,20 @@ The lifecycle unit fixtures instantiate both compile-time admission policies,
 so the exact safe and arena totals remain covered even though workspace test
 dependencies enable the production arena by default.
 
-The first Slice 5a packet now performs that enumeration through the
-representation-neutral category seal documented in
+Both Slice 5a proof packets are now complete. The first performs that
+enumeration through the representation-neutral category seal documented in
 [term-root-category-seal.md](term-root-category-seal.md). It reserves one flat
 category-major allocation, normalizes interleaved dictionary and inbox
 providers, and retains typed zero authorities through collection. The
 `Term`-specific legacy adapter reuses the verified allocation without copying
 the slot list. Feature-gated counters make its enumeration, placement,
 zero-proof, and inbox split work observable without a quiet host.
+
+The second packet binds the same seal to one exact `RegionSetOwner` inside a
+higher-ranked scheduler scan. Its weak-only identity and exclusive admission
+perform shallow domain, generation, epoch, and exact-start checks without
+granting projection, graph tracing, collection completion, or quiescence.
+Production holders remain `Term` until the atomic Slice 5b conversion.
 
 The arena tests also perform real moving collections and dereference every
 mutable category afterward. The matrix covers running state, both hibernation

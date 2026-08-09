@@ -766,14 +766,35 @@ impl PublicationTargetClaim {
     }
 }
 
-/// Nonowning identity left after one guarded target publication.
+/// Nonowning identity stamp for one target receipt or root scan.
 ///
 /// The weak domain stamp keeps neither the term domain nor its RegionSet
 /// owner alive. Comparing it requires no upgrade or reference-count update.
+#[derive(Clone)]
 pub(super) struct PublicationTargetReceipt {
     domain: Weak<TermDomainState>,
     generation: RegionOwnerGeneration,
     epoch: TermScopeEpoch,
+}
+
+impl PublicationTargetReceipt {
+    pub(super) const fn generation(&self) -> RegionOwnerGeneration {
+        self.generation
+    }
+
+    pub(super) const fn epoch(&self) -> TermScopeEpoch {
+        self.epoch
+    }
+
+    #[cfg(test)]
+    pub(super) fn domain_strong_count(&self) -> usize {
+        self.domain.strong_count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn domain_is_live(&self) -> bool {
+        self.domain.upgrade().is_some()
+    }
 }
 
 /// Identity field owned by the private term-only `RegionSetOwner` core.
@@ -808,6 +829,21 @@ impl PublicationTargetMarker {
         }
         Ok(PublicationTargetClaim {
             vm: lease.state.vm.clone(),
+            domain: self.domain.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+        })
+    }
+
+    pub(super) fn root_scan_stamp(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<PublicationTargetReceipt, TermDomainClockRejection> {
+        let own_domain = Arc::downgrade(&lease.state);
+        if !Weak::ptr_eq(&self.domain, &own_domain) {
+            return Err(TermDomainClockRejection::DomainMismatch);
+        }
+        Ok(PublicationTargetReceipt {
             domain: self.domain.clone(),
             generation: self.generation,
             epoch: self.epoch,
@@ -865,6 +901,18 @@ impl PublicationTargetMarker {
         Weak::ptr_eq(&self.domain, &receipt.domain)
             && self.generation == receipt.generation
             && self.epoch == receipt.epoch
+    }
+
+    pub(super) fn same_domain(&self, stamp: &PublicationTargetReceipt) -> bool {
+        Weak::ptr_eq(&self.domain, &stamp.domain)
+    }
+
+    pub(super) const fn generation(&self) -> RegionOwnerGeneration {
+        self.generation
+    }
+
+    pub(super) const fn epoch(&self) -> TermScopeEpoch {
+        self.epoch
     }
 }
 
