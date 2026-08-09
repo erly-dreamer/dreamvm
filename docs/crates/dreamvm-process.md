@@ -405,11 +405,16 @@ attachment generation while the slot is closed. It atomically publishes that
 generation, owner kind, bounds, backing, manifest, and one move-only
 `RootGroup`, then mints the handle. Earlier slices cannot mint
 `AttachedUnique`. The focused slice has no inbox or public constructor,
-retirement, or reuse. The physical mailbox entry is not selected until
-measurement records and accepts an explicit size, alignment, and
-maximum-indirection bound for both arms. C0 has no evidence-backed numeric
-value; an unset bound blocks selection rather than permitting unbounded entry
-growth.
+retirement, or reuse. The
+[resident-mailbox layout packet](../perf/experiments/term-resident-mailbox-layout.md)
+selects a direct 16-byte closed value with 8-byte alignment. The exact
+nonowning attached locator is one external `ExecutionWord` plus one nonzero
+slot attachment generation; its owner comes from the resident scope. The
+complete common entry is bounded at 32 bytes with 8-byte alignment, and both
+arms have zero queue-entry indirections and placement allocations. These are
+pinned-toolchain implementation measurements, not a portable ABI promise.
+Production mailboxes remain unchanged, and the proof-only attached locator has
+no constructor or projection.
 
 Before that integration, the same packet measures the empty owner, one attached
 root, tiny cons and tuple backings, first attachment-page allocation, backing

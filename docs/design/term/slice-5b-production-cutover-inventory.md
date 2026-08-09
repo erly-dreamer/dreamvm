@@ -16,7 +16,8 @@ It supplements the broader
 [term and heap migration design](term-heap-kernel-migration.md). It does not
 authorize a sidecar, a mixed holder process, or an attached mailbox path.
 
-Two physical choices still block the cut:
+One physical choice still blocks the cut. The independent resident-mailbox
+tournament is now closed:
 
 - The current 128-byte `RegionSetOwner` is a semantic prototype. The first
   concrete [placement tournament](../../perf/experiments/term-region-set-placement-candidates.md)
@@ -27,13 +28,25 @@ Two physical choices still block the cut:
   no more than 40 requested empty out-of-line bytes, zero empty direct or cold
   backing, no more than one placement allocation, direct and cold access depths
   no greater than two and three, and zero direct-path `Arc` operations.
-- The resident mailbox has no selected physical representation. Its logical
-  form is `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`, but
-  `AttachedFragmentRoot` does not exist and no measured size or maximum
-  indirection bound has been accepted. Slice 5b must keep the attached arm
-  unconstructible. A separate layout tournament owns this choice.
+- The resident mailbox layout tournament selects the direct nested closed enum
+  for `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. Its
+  proof-only attached root is the exact resident nonowning locator rather than
+  a placeholder for later authority. It stores one external word and one
+  nonzero attachment generation. The word carries the attachment slot, root
+  offset, and kind; the generation closes stale-slot validation before word
+  interpretation, and the resident scope supplies the owner. The value is 16
+  bytes, the complete common entry including the current token and outer
+  variant is 32 bytes, alignment is 8 bytes, and both arms have zero
+  queue-entry-to-value pointer indirections and zero placement allocations.
+  This matches the current 32-byte `InboxEntry` control at 10K, 100K, and
+  one-million-entry backlogs. The
+  [resident mailbox layout packet](../../perf/experiments/term-resident-mailbox-layout.md)
+  owns the accepted numeric bound and rejected controls. Safe enum niche use is
+  measured pinned-toolchain evidence rather than a portable ABI promise. The
+  attached handle remains test-only and unconstructible; Slice 5b still
+  constructs only the heap arm.
 
-The production cut remains closed until both choices and the implementation
+The production cut remains closed until the owner placement and implementation
 closure below are complete in one functional packet.
 
 ## Exact heap and root replacement
@@ -303,8 +316,9 @@ second detached graph.
 The coherent production packet must close these dependencies before changing
 one holder:
 
-1. Select and implement the owner placement and resident mailbox physical
-   representation with accepted layout and indirection evidence.
+1. Select and implement the owner placement, then implement the already
+   selected resident mailbox physical representation without exceeding its
+   accepted layout and indirection bounds.
 2. Implement every owner descriptor, external lease join, safe process
    allocator, full scanner, rewriter, and heap-copy installer needed by an
    arbitrary current term family.
@@ -346,6 +360,9 @@ On the supported 64-bit target, the current safe build reports:
 | `StagedEntry` | 32 |
 | `StagedSignal` | 104 |
 | `MsgToken` and `StagedMsgToken` | 16 |
+| Proof-only `AttachedFragmentRoot` layout | 16 |
+| Proof-only direct resident value | 16 |
+| Proof-only complete common resident entry | 32 |
 | `MailboxAwaitState` | 200 |
 | `FiberPark` | 160 |
 | `FiberDeliver` | 40 |
@@ -361,5 +378,17 @@ RUSTC_BOOTSTRAP=1 cargo rustc -p dreamvm-process --lib \
   rg 'InboxEntry|StagedEntry|StagedSignal|MailboxAwaitState|FiberPark|FiberDeliver'
 ```
 
-These are requested Rust layouts, not allocator-rounded residency, RSS, or an
-accepted replacement-mailbox bound.
+The current-carrier rows are requested Rust layouts, not allocator-rounded
+residency or RSS. The proof-only rows establish the accepted structural
+replacement bound below, but do not change production storage.
+
+The selected replacement bound is reproduced separately with:
+
+```console
+cargo test -p dreamvm-process --no-default-features \
+  --features term-heap-kernel-migration \
+  --test resident_mailbox_layout_packet -- --nocapture
+```
+
+That packet measures actual queue capacity and requested backing at 10K, 100K,
+and one million occupied entries. It changes no production type.

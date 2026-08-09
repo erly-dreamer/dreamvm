@@ -1778,14 +1778,25 @@ bytes, builder acquisitions, transfers, rollbacks, releases, and terminal
 consume or drop outcomes. Deep-backlog tests drain, cancel, and kill owners so
 retained memory and outstanding leases return to the expected floor.
 
-Before selecting the physical resident mailbox enum, the packet records its
-measured size, alignment, and maximum pointer indirections from a queue entry to
-the usable word or Fragment root for both `Heap(ExecutionWord)` and
-`AttachedFragment(AttachedFragmentRoot)`. It then records an explicit accepted
-bound against the current control and process-density objective. C0 has no
-evidence-backed numeric value, so the bound is deliberately unset and the
-representation cannot be selected until measurement supplies and justifies
-one. An unset bound is not an unbounded allowance.
+The physical resident mailbox packet records its measured size, alignment, and
+maximum pointer indirections from a queue entry to the usable word or Fragment
+root for both `Heap(ExecutionWord)` and
+`AttachedFragment(AttachedFragmentRoot)`. The selected direct closed enum is
+16 bytes with 8-byte alignment. Its complete common entry is 32 bytes with
+8-byte alignment, including the current token and outer message-or-signal
+variant, and both arms are inline at zero pointer indirections and zero
+placement allocations. Actual `VecDeque` capacity at 10K, 100K, and one
+million entries requests the same 32 bytes per slot as the current
+`InboxEntry` control. The accepted bounds are therefore 16 bytes for the
+resident value, 32 bytes for the complete common entry, and zero indirections
+for both arms. The proof-only attached handle is the exact resident nonowning
+locator, not a placeholder for later authority fields. It stores one external
+word and one nonzero attachment generation. The word carries slot, root offset,
+and kind; resolution checks the generation against the current slot before
+interpreting that word, while the resident scope supplies the exact owner. The
+handle remains unconstructible in production. Rust's safe enum niche is
+measured pinned-toolchain evidence rather than a portable ABI promise. See the
+[resident mailbox layout packet](../../perf/experiments/term-resident-mailbox-layout.md).
 
 The same packet forces major and explicit full collections after low survival,
 high survival, attachment retention, and a transient peak. It reports live and
@@ -1875,7 +1886,7 @@ real `.beam` fixtures.
 | Area | Required cases | Proof |
 | --- | --- | --- |
 | Word encoding | Every process immediate, direct address, external slot, header, forwarding state, maximum offset, stale safe process-block generation, stale surrogate table generation, stale surrogate global replacement epoch, malformed word, and every Fragment immediate, local edge, forbidden process or control state, and malformed segment | V0 layout assertions; `Copy`, no-drop, inert-word `Send + Sync`, movable proof-owner `Send + !Sync`, and proof scope `!Send + !Sync` checks; property round trips; invalid-word rejection; cross-type compile rejection; and Miri where applicable |
-| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; lazy replacement; 48-byte and 64-byte inline controls; empty, single-root, and tiny tuple or cons backing; attachment and descriptor pages; independently stale owner generation, scope epoch, and slot attachment generation; independent owner, scope, and slot exhaustion | Slice 4 provides reproducible replacement arithmetic, separate clocks and exhaustion, zero empty backing, direct-path isolation, guarded failure conservation, stale receipt and slot rejection, inhabited Fragment attachment sizes, and checked linear 10K and 100K prototype density. The 128-byte owner remains a nonselected semantic prototype and fails the stricter empty-density gate. Its 24-byte occupied slot points to one 128-byte sole-owner payload; the 56-byte capability is nonowning and the 40-byte projection is borrowed. A two-slot-page one-root fixture requests 265 cold bytes across seven physical allocations, including the Fragment's four retained allocations exactly once. The lifecycle snapshot observes that same Fragment row and is not additive. Guard release is nonpanicking after publication and marks telemetry precision sticky inconclusive on detected corruption or control-lock poison. Descriptor and resident-mailbox sizes, selected access depth, and at-most-one placement allocation remain open. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed; physical `ProcessHeap` replacement stays atomic in 5b. |
+| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; lazy replacement; 48-byte and 64-byte inline controls; empty, single-root, and tiny tuple or cons backing; attachment and descriptor pages; independently stale owner generation, scope epoch, and slot attachment generation; independent owner, scope, and slot exhaustion | Slice 4 provides reproducible replacement arithmetic, separate clocks and exhaustion, zero empty backing, direct-path isolation, guarded failure conservation, stale receipt and slot rejection, inhabited Fragment attachment sizes, and checked linear 10K and 100K prototype density. The 128-byte owner remains a nonselected semantic prototype and fails the stricter empty-density gate. Its 24-byte occupied slot points to one 128-byte sole-owner payload; the 56-byte capability is nonowning and the 40-byte projection is borrowed. A two-slot-page one-root fixture requests 265 cold bytes across seven physical allocations, including the Fragment's four retained allocations exactly once. The lifecycle snapshot observes that same Fragment row and is not additive. Guard release is nonpanicking after publication and marks telemetry precision sticky inconclusive on detected corruption or control-lock poison. The resident-mailbox packet selects a 16-byte direct closed value and a 32-byte complete common entry with zero indirections and allocations for both arms, matching the current entry control through a one-million-entry backlog. Descriptor sizes, selected RegionSet access depth, and at-most-one placement allocation remain open. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed; physical `ProcessHeap` replacement stays atomic in 5b. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
 | Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, nested maps and DAGs, malformed cycles, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, node/root/backing/cache/cursor bytes, `Arc` operations, structural sharing, existing-key root retention, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
@@ -1939,9 +1950,10 @@ Stop the vertical and revise the named component if any of these occurs:
   cursors, ordered materializations, attachment tables, queued detached
   carriers, or resume recipes
   retain unbounded or unaccounted capacity, or shared backing is double-counted;
-- the resident mailbox entry has no evidence-backed accepted size and
-  indirection bound, or deep signal/mailbox backlogs and large nested HAMTs do
-  not return to their measured retention floor after drain or owner death;
+- the resident mailbox value exceeds its accepted 16-byte bound, the complete
+  common entry exceeds 32 bytes, either arm gains a pointer indirection or
+  placement allocation, or deep signal/mailbox backlogs and large nested HAMTs
+  do not return to their measured retention floor after drain or owner death;
 - cross-VM transfer can reinterpret local identities or storage under the wrong
   context;
 - the temporary bridge grows beyond its scheduled family or becomes a general
@@ -2087,12 +2099,14 @@ smallest alternative that can satisfy it.
 
 - ADR 0041 now amends ADR 0013 and narrows ADR 0028. ADR 0009's algorithmic
   measurement gate has not yet been cleared by the replacement `unsafe-arena`.
-- The required 10K and 100K density packet has not yet compared the old
+- The required 10K and 100K process-density packet has not yet compared the old
   control, safe new-word backend, new arena backend, and pinned OTP.
 - Descriptor, persistent HAMT, Fragment backing, cache/cursor, `Arc`, queued
   detached carrier, attachment-table, resume-recipe, large/nested-HAMT, and
-  deep-backlog accounting is not yet complete, and no evidence-backed mailbox
-  entry size and indirection bound has been accepted.
+  complete drain and post-owner-death accounting is not yet complete. The
+  resident-mailbox subpacket has accepted its 16-byte value, 32-byte common
+  entry, and zero-indirection bounds, including 10K, 100K, and one-million
+  queue-capacity rows; it does not substitute for the remaining owner ledgers.
 - Major and full collection do not yet have accepted live, retained, reserved,
   simultaneous-space peak, and post-shrink accounting.
 - Safe-versus-arena property tests have not yet proved identical word, root,

@@ -320,7 +320,11 @@ spills, and side exits can carry any family.
    exclusive owner-bound `ExecutionWord` adapter. Slice 5b performs the atomic
    holder, heap, and resident-mailbox schema replacement, but runtime and public
    installation use heap copy and cannot mint or use `AttachedFragment`. Slice
-   5c supplies the complete major or explicit full trace, typed quiescence,
+   5b's inactive
+   [layout evidence](../../perf/experiments/term-resident-mailbox-layout.md)
+   selects a direct 16-byte resident value and a common entry bounded at 32
+   bytes, with zero indirections and placement allocations for either arm.
+   Slice 5c supplies the complete major or explicit full trace, typed quiescence,
    receiver-exit cleanup, retirement and reuse, and density evidence. Only
    then does it open public and inbox zero-copy attachment. V1a completes only
    at the end of 5c.
@@ -362,9 +366,11 @@ convert:
    each boundary reached by the vertical, with no raw or old-owner conversion.
 7. Exhaustive `DetachedTerm` conversion for signal, staging,
    cross-scheduler, token, reply-cell, and parked multi-call reply and down
-   records; exact owned fiber eval completion; plus the closed resident mailbox
-   form, with an uninhabited `AttachedFragment` arm, and one ordered producer
-   queue.
+   records; exact owned fiber eval completion; plus the selected direct closed
+   resident mailbox form, with an uninhabited `AttachedFragment` arm, and one
+   ordered producer queue. Its exact nonowning attached locator is an external
+   word plus a nonzero slot attachment generation; the resident scope supplies
+   the owner.
 8. `TrapCompletion`, `OwnedException`, `ResumeRecipe`, and
    `MailboxResumeRecipe`, with compile rejection of scoped resident access,
    repository proof that no completion accepts or projects an inert word, one

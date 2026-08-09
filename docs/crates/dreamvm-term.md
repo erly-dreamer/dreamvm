@@ -396,10 +396,15 @@ Selection evidence accounts separately for descriptor registries and child
 storage; persistent HAMT nodes, root handles, Fragment backings, caches,
 bounded cursors, ordered materializations, and `Arc` operations; queued
 detached carriers and attachment tables; and resume-recipe state under large
-nested maps and deep signal or mailbox backlogs. The resident
-heap-or-attached mailbox entry has no accepted physical representation until
-measurement records an explicit size and maximum indirection bound. No numeric
-bound is asserted before that evidence exists.
+nested maps and deep signal or mailbox backlogs. The
+[resident-mailbox layout packet](../perf/experiments/term-resident-mailbox-layout.md)
+selects the direct heap-or-attached closed value at 16 bytes and the complete
+common entry at no more than 32 bytes, with 8-byte alignment and zero pointer
+indirections or placement allocations for both arms. Its exact nonowning
+attached locator is an external `ExecutionWord` plus a nonzero slot attachment
+generation; the resident scope supplies the owner. These are pinned-toolchain
+implementation measurements, not a portable ABI promise, and no production
+mailbox or attachment authority changes in that evidence packet.
 
 This crate owns the backend-neutral `RegionSetOwner` storage and projection
 core. Each occupied attachment is one closed `RegionAttachment` payload that

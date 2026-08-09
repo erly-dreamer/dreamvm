@@ -2802,6 +2802,7 @@ mod tests {
         assert_eq!(size_of::<RegionAttachment>(), 8);
         assert_eq!(size_of::<AttachedUniquePayload>(), 128);
         assert_eq!(size_of::<SealedFragmentBacking>(), 128);
+        assert_eq!(size_of::<crate::TupleConsFragmentManifest>(), 48);
         assert_eq!(size_of::<AttachedPublicationReceipt>(), 56);
         assert_eq!(size_of::<AttachedUnique>(), 56);
         assert_eq!(size_of::<AttachedProjection<'static>>(), 40);
@@ -2832,6 +2833,18 @@ mod tests {
         assert_eq!(inhabited.cold.payload_allocations, 1);
         assert_eq!(inhabited.cold.fragment_backing_requested_allocations, 4);
         assert_eq!(inhabited.requested_allocations, 7);
+        println!(
+            "resident-mailbox-attachment-ledger-v1 directory={} page={} payload={} \
+             manifest_inline={} fragment_backing={} total={} allocations={} \
+             manifest_is_embedded=true backing_is_separate=true",
+            inhabited.cold.directory_requested_bytes,
+            inhabited.cold.page_storage_requested_bytes,
+            inhabited.cold.payload_requested_bytes,
+            size_of::<crate::TupleConsFragmentManifest>(),
+            inhabited.cold.fragment_backing_requested_bytes,
+            inhabited.cold_requested_bytes,
+            inhabited.requested_allocations,
+        );
         assert_eq!(
             inhabited.cold_requested_bytes,
             inhabited.cold.directory_requested_bytes
