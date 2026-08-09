@@ -91,6 +91,9 @@ integrity: _guard-cargo-target
     cargo xtask surface-inventory
     cargo xtask check-fixture-provenance
     cargo xtask check-trace-oracle
+    # LAST on purpose: this is expected to fail until every corpus suite has a
+    # baseline, and a failure here must not mask the checks above it.
+    cargo xtask corpus-coverage --check
 
 # The conformance corpus tier: does DREAM behave the way the upstream project's
 # own suite says it should? Compares per-case verdicts against the committed

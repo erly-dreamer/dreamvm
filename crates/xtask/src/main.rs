@@ -950,6 +950,13 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-trace-oracle"],
             None,
         ),
+        // LAST: expected to fail until every corpus suite has a baseline, and
+        // it must not mask the checks above it.
+        (
+            "corpus-coverage",
+            &["xtask", "corpus-coverage", "--check"],
+            None,
+        ),
     ];
 
     let total_start = Instant::now();
