@@ -941,23 +941,6 @@ fn drive_until_exit(
                     retry_sleep_ms_total += 1;
                     continue;
                 }
-                // A sibling scheduler may still be computing while this run
-                // queue is empty and the target waits for its result. Wait on
-                // the cross-scheduler path before considering local traps,
-                // ports, or timers; otherwise a far-future local timer could
-                // exhaust the shorter retry budget while sibling work continues.
-                if scheduler.process_table().has_cross_sched_outbox()
-                    && scheduler.process_table().get(target).is_some()
-                {
-                    if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
-                    }
-                    // `park_idle` avoids nesting an async runtime. Socket
-                    // delivery can wake it early; the poll interval covers a
-                    // sibling routing a result into this scheduler's inbox.
-                    mscheduler_wait_ms_total += park_idle(MSCHEDULER_POLL_INTERVAL_MS);
-                    continue;
-                }
                 // When the run queue is empty, check whether any processes are
                 // `TrapWaiting` (parked on a `NativeOutcome::Trap` async I/O BIF).
                 // If so, sleep briefly to let the tokio blocking thread
@@ -979,11 +962,77 @@ fn drive_until_exit(
                         .map(|p| p.status == ProcessStatus::TrapWaiting)
                         .unwrap_or(false)
                 });
+                // A sibling scheduler may still be computing while this run
+                // queue is empty and the target waits for its result. That wait
+                // gets its own, much larger budget, because a sibling may
+                // legitimately compute for minutes where a local retry loop
+                // should give up in seconds.
+                //
+                // It must not, however, decide the SLEEP LENGTH when a local
+                // trap is outstanding. `has_cross_sched_outbox` is a static
+                // capability check -- true on any multi-scheduler VM -- not
+                // evidence that a sibling is actually working, and this branch
+                // used to run first and park the full 10 ms poll interval. A
+                // trap completing on a blocking worker had no way to shorten
+                // that: `park_idle` is `thread::park_timeout`, and only the
+                // socket-delivery registry registers an `unpark` callback, so
+                // the completion waited out the interval. Every code-server
+                // round trip on an otherwise-idle VM therefore cost 10 ms, and
+                // `code:ensure_loaded/1` -- two round trips -- cost 20 ms
+                // against OTP's 5 microseconds. Elixir calls it on every
+                // `inspect/1` whose protocol is not consolidated, which is what
+                // made it visible: a `base_test` case doing it a few thousand
+                // times ran past ExUnit's 60-second timeout.
+                //
+                // So: a local trap picks the short interval and the sibling wait
+                // keeps its generous budget when both apply.
+                let sibling_may_compute = scheduler.process_table().has_cross_sched_outbox()
+                    && scheduler.process_table().get(target).is_some();
                 if has_trap_waiting {
-                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                    if sibling_may_compute {
+                        if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
+                            return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        }
+                        mscheduler_wait_ms_total += 1;
+                    } else {
+                        if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                            return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        }
+                        retry_sleep_ms_total += 1;
+                    }
+                    // `park_for_io` rather than `park_idle`: the completion of
+                    // a trap is an EVENT, and its producers already poke the
+                    // notifies this park selects on -- `sched_inbox_notify` for
+                    // a code-service reply, `socket_delivery_notify` for
+                    // `trap_io`. `park_idle` is `thread::park_timeout`, which
+                    // none of them can shorten, so it turns an event into a
+                    // poll and charges every trap the full interval. The
+                    // hosted-ingress branch above already parks this way inside
+                    // this same loop, so the "cannot nest an async runtime"
+                    // caveat on `park_idle` does not apply: `park_for_io`
+                    // checks the runtime flavor itself and falls back when
+                    // there is no multi-thread runtime to block on.
+                    //
+                    // The 1 ms cap stays as the backstop for a producer that
+                    // pokes nothing. The budget is charged 1 per trip, which is
+                    // exactly what `park_idle(1)` charged, so the accounting is
+                    // unchanged -- but the trips can now be faster than a
+                    // millisecond, which means the budget bounds fruitless
+                    // ITERATIONS rather than strictly wall time. Reaching it
+                    // still takes tens of thousands of wakes that each carried a
+                    // real producer's poke and still left the queue drained, and
+                    // a wedge report is the right answer to that.
+                    scheduler.park_for_io_public(1);
+                    continue;
+                }
+                if sibling_may_compute {
+                    if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
-                    retry_sleep_ms_total += park_idle(1);
+                    // `park_idle` avoids nesting an async runtime. Socket
+                    // delivery can wake it early; the poll interval covers a
+                    // sibling routing a result into this scheduler's inbox.
+                    mscheduler_wait_ms_total += park_idle(MSCHEDULER_POLL_INTERVAL_MS);
                     continue;
                 }
                 // When the run queue drains while a
