@@ -145,53 +145,58 @@ whole or in part.
 
 ### Ecosystem packages
 
-A separate `ecosystem-matrix.toml`, because these are a different kind of object
-from the toolchain corpora. Each entry names an **anchor** that already exists
-in-tree and that something already forces someone to bump — the Rustler shim's
-declared Cargo version, a `mix.lock` entry, a `gleam.toml` requirement — with a
-`check-ecosystem-anchors` integrity check in the shape of
-`check-version-stamps`. Where no anchor exists, create one by adding the
-dependency to an existing fixture.
+**Landed.** `ecosystem-matrix.toml` plus `crates/xtask/src/ecosystem.rs`, driven
+by `just ecosystem` — explicitly triggered, never in `gate` or `preflight`.
+Adding a package is one manifest entry when its `runner` already exists; the
+acquisition is shared with the corpus tier (`materialize_repo`) rather than
+copied.
 
-Each entry also records the package's own **claimed** support range beside what
-we **observed**. The range is not a test dimension — DREAM cannot run a second
-OTP, and the matrix tier is still deferred — but it is a cheap attribution
-prior: a package declaring OTP ≤ 27 that also fails on C BEAM 29 is skew,
-recorded once, no investigation opened.
+Each entry names an `anchor`: the in-tree file whose version its tag must agree
+with. `check-ecosystem-anchors` runs in the integrity tier and fails loudly when
+they drift, naming both sides — verified by bumping the shim's version and
+watching it fail, then restoring it. That is what keeps a pin from being an
+orphan literal nobody is ever prompted to bump.
 
-- [ ] **`rusterlium/rustler` → `rustler_tests/`, first and not close.** 25
-      `_test.exs` driving `native/rustler_test`, every case crossing the
-      Rust↔BEAM boundary DREAM wholly owns — a surface **no OTP suite reaches at
-      any point**. No new runner (ExUnit and mix are both already driven).
-      Anchor already exists: `crates/dreamvm-rustler-shim/Cargo.toml` declares
-      `version = "0.37.4"` and upstream tags `rustler-0.37.4`. And it *reduces*
-      maintenance: `examples/ported-nif` is ~4,400 lines of hand-written corpus
-      that is the in-house twin of this suite. Keep the hand-written one — it
-      also covers the DREAM-native leg upstream has no concept of.
+- [x] **Rustler first.** `rustler_tests`, anchored to
+      `crates/dreamvm-rustler-shim/Cargo.toml`'s `package.version` through
+      `rustler-{version}`, so a shim bump moves the corpus with it.
+
+      The first run produced a result worth more than a pass would have been.
+      Both engines fail identically:
+
+      ```text
+      error: the package 'rustler_test' does not contain this feature:
+             nif_version_2_18
+      ```
+
+      OTP 29 raised the NIF version to 2.18 and rustler 0.37.4 knows up to 2.17,
+      so the package's declared `otp = ">= 24"` is optimistic at the top end.
+      Failing symmetrically is the two-engine run doing its job: upstream
+      version skew, recorded once in `observed`, no DREAM investigation opened.
+      It resolves when the shim tracks a rustler release that knows 2.18.
+
+      Getting there also mapped what a Mix-plus-cargo package needs from the
+      sparse checkout: every top-level root the upstream *cargo workspace* lists
+      as a member, because `cargo metadata` reads the whole member list and a
+      missing sibling fails the build before any test runs.
+
 - [ ] **`gleam-lang/otp` before `gleam-lang/stdlib`.** `gleam_otp` wraps the
       BEAM's own process primitives — actors, supervisors, monitors, selective
       receive — so its tests assert *VM* behaviour rather than data-structure
       semantics. Under the "a package's suite is a good VM oracle exactly when
       the package's core function is a VM boundary" test, it clears the bar
-      that `gleam_stdlib` only partly clears. Take it first.
-- [ ] **`gleam-lang/stdlib`.** 23 test `.gleam` files. Do the backlog's
-      `examples/gleam-interop` dependency fix first: it is a prerequisite, not
-      an alternative, since a stdlib the example cannot link is a corpus that
-      will not run. The runner cost may be lower than first estimated — gleeunit
-      on the Erlang target lands on eunit, and `dream_eunit_runtime_diff.rs`
-      shows DREAM already drives eunit's engine. **Unverified**; check before
-      budgeting.
+      `gleam_stdlib` only partly clears. Needs a `gleeunit` runner.
+- [ ] **`gleam-lang/stdlib`.** Do the backlog's `examples/gleam-interop`
+      dependency fix first: a stdlib the example cannot link is a corpus that
+      will not run.
 - [ ] **Phoenix.** 73 `_test.exs`; its `test_helper.exs` starts `plug_cowboy`,
-      which drags in cowboy/ranch — an HTTP stack DREAM has **never** run, since
-      the acceptance app is Bandit/thousand_island. Strongest adoption-readiness
-      argument of any candidate.
-- [ ] **Ecto: decline the core suite, and say why plainly.** Its
-      `test_helper.exs` loads a mock adapter; 46 files of query-building and
-      changeset logic, which is Elixir term manipulation with near-zero
-      VM-discriminating power. Ecto's real VM surface is `postgrex` — a binary
-      wire protocol over `gen_tcp`/`ssl` — and covering it means `ecto_sql` +
-      `postgrex` against a live database, which is a heavier admission question
-      than this entry.
+      an HTTP stack DREAM has never run — the acceptance app is
+      Bandit/thousand_island. The strongest adoption-readiness argument of any
+      candidate.
+- [ ] **Ecto: decline the core suite.** Its `test_helper.exs` loads a mock
+      adapter; 46 files of query building and changesets, near-zero
+      VM-discriminating power. Its real VM surface is `postgrex`, which needs a
+      live database — a heavier admission question.
 
 ### Flakiness is a finding, not a filter
 

@@ -67,8 +67,9 @@ fn refresh(root: &Path, matrix: &OtpMatrix) -> Result<(), String> {
             );
             continue;
         }
-        text = replace_field(&text, &corpus.name, "tag", &corpus.tag, &tag)?;
-        text = replace_field(&text, &corpus.name, "commit", &corpus.commit, &resolved)?;
+        let header = format!("[canonical.corpus.{}]", corpus.name);
+        text = replace_field(&text, &header, "tag", &corpus.tag, &tag)?;
+        text = replace_field(&text, &header, "commit", &corpus.commit, &resolved)?;
         moved.push(format!(
             "  {}: {tag} {} -> {resolved}",
             corpus.name, corpus.commit
@@ -93,7 +94,7 @@ fn refresh(root: &Path, matrix: &OtpMatrix) -> Result<(), String> {
 /// OTP publishes annotated tags, so `refs/tags/<tag>` is a tag *object* and the
 /// commit is under `^{}`. Recording the tag object instead would make the
 /// fetch below resolve to something that is not a commit.
-fn resolve_tag_commit(repo: &str, tag: &str) -> Result<String, String> {
+pub(crate) fn resolve_tag_commit(repo: &str, tag: &str) -> Result<String, String> {
     let output = Command::new("git")
         .args(["ls-remote", repo, tag, &format!("{tag}^{{}}")])
         .output()
@@ -119,17 +120,16 @@ fn resolve_tag_commit(repo: &str, tag: &str) -> Result<String, String> {
 }
 
 /// Rewrite one recorded field of one corpus, scoped to its own table.
-fn replace_field(
+pub(crate) fn replace_field(
     text: &str,
-    corpus: &str,
+    header: &str,
     field: &str,
     old_value: &str,
     new_value: &str,
 ) -> Result<String, String> {
-    let header = format!("[canonical.corpus.{corpus}]");
     let start = text
-        .find(&header)
-        .ok_or_else(|| format!("otp-matrix.toml has no {header}"))?;
+        .find(header)
+        .ok_or_else(|| format!("manifest has no {header}"))?;
     let rest = &text[start..];
     let end = rest[header.len()..]
         .find("\n[")
@@ -145,12 +145,34 @@ fn replace_field(
 
 /// Ensure a corpus is present in the cache, fetching it when it is not.
 pub(crate) fn materialize(root: &Path, corpus: &Corpus) -> Result<PathBuf, String> {
-    let dir = cache_dir(root, corpus);
+    materialize_repo(
+        root,
+        &corpus.name,
+        &corpus.repo,
+        &corpus.commit,
+        &corpus.paths,
+    )
+}
+
+/// Ensure a sparse checkout of `repo` at `commit` is present in the cache.
+///
+/// The acquisition every upstream tier shares: `git init` + a blobless shallow
+/// fetch of one commit + a cone sparse-checkout of `paths`. A commit is
+/// content-addressed, so there is no digest to go stale and no dependence on
+/// how -- or whether -- the toolchain itself was installed.
+pub(crate) fn materialize_repo(
+    root: &Path,
+    name: &str,
+    repo: &str,
+    commit: &str,
+    paths: &[String],
+) -> Result<PathBuf, String> {
+    let dir = cache_dir_for(root, name, commit);
     let stamp = dir.join(".dream-corpus-complete");
     // The stamp records the commit *and* the sparse paths. Keying on the
     // commit alone would silently reuse a cache built from a different path
     // set, so widening `paths` in the manifest would appear to do nothing.
-    let want_stamp = format!("{}\n{}\n", corpus.commit, corpus.paths.join(","));
+    let want_stamp = format!("{}\n{}\n", commit, paths.join(","));
     if std::fs::read_to_string(&stamp).ok().as_deref() == Some(want_stamp.as_str()) {
         return Ok(dir);
     }
@@ -179,18 +201,18 @@ pub(crate) fn materialize(root: &Path, corpus: &Corpus) -> Result<PathBuf, Strin
     };
 
     git(&["init", "-q"])?;
-    git(&["remote", "add", "origin", &corpus.repo])?;
+    git(&["remote", "add", "origin", repo])?;
     git(&[
         "fetch",
         "-q",
         "--filter=blob:none",
         "--depth=1",
         "origin",
-        &corpus.commit,
+        commit,
     ])?;
     git(&["sparse-checkout", "init", "--cone"])?;
     let mut sparse = vec!["sparse-checkout", "set"];
-    sparse.extend(corpus.paths.iter().map(String::as_str));
+    sparse.extend(paths.iter().map(String::as_str));
     git(&sparse)?;
     git(&["checkout", "-q", "FETCH_HEAD"])?;
 
@@ -204,12 +226,12 @@ pub(crate) fn materialize(root: &Path, corpus: &Corpus) -> Result<PathBuf, Strin
 /// Under the Cargo target directory so per-worktree build isolation and the
 /// never-on-tmpfs rule both apply with no new mechanism. Keyed by commit, so a
 /// bump lands beside the old corpus rather than corrupting it.
-fn cache_dir(root: &Path, corpus: &Corpus) -> PathBuf {
+fn cache_dir_for(root: &Path, name: &str, commit: &str) -> PathBuf {
     let target = crate::target_dir(root);
-    let short = &corpus.commit[..corpus.commit.len().min(12)];
+    let short = &commit[..commit.len().min(12)];
     target
         .join("upstream-corpus")
-        .join(format!("{}-{short}", corpus.name))
+        .join(format!("{name}-{short}"))
 }
 
 #[cfg(test)]
@@ -229,8 +251,8 @@ commit = \"aaaa\"
 repo = \"b\"
 commit = \"aaaa\"
 ";
-        let updated =
-            replace_field(text, "otp", "commit", "aaaa", "bbbb").expect("otp table rewritten");
+        let updated = replace_field(text, "[canonical.corpus.otp]", "commit", "aaaa", "bbbb")
+            .expect("otp table rewritten");
         assert!(updated.contains("repo = \"a\"\ncommit = \"bbbb\""));
         assert!(
             updated.contains("repo = \"b\"\ncommit = \"aaaa\""),
@@ -241,6 +263,6 @@ commit = \"aaaa\"
     #[test]
     fn rewriting_an_absent_commit_is_an_error_not_a_silent_noop() {
         let text = "[canonical.corpus.otp]\ncommit = \"aaaa\"\n";
-        assert!(replace_field(text, "otp", "commit", "cccc", "bbbb").is_err());
+        assert!(replace_field(text, "[canonical.corpus.otp]", "commit", "cccc", "bbbb").is_err());
     }
 }

@@ -651,7 +651,7 @@ fn engine_label(engine: Engine) -> &'static str {
     }
 }
 
-fn dream_binary(root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn dream_binary(root: &Path) -> Result<PathBuf, String> {
     let target = crate::target_dir(root);
     for profile in ["release", "debug"] {
         let candidate = target.join(profile).join("dreamvm");

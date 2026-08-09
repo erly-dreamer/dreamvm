@@ -1,0 +1,91 @@
+# Ecosystem conformance corpora: the test suites of the packages people
+# actually deploy.
+#
+# Deliberately NOT part of `otp-matrix.toml`. That file pins the *toolchain*,
+# and the corpora it carries are the toolchain's own suites -- OTP-29.0.5's
+# tests test OTP 29.0.5, so their tags derive from the pin because they are the
+# same artifact. The packages here are a different kind of object: they are
+# expected to run unchanged across a RANGE of OTP, Elixir and Gleam releases.
+# That range is the package's published contract, not drift to be eliminated,
+# and filing one under `[canonical]` would assert it belongs to OTP 29.0.5,
+# which is false.
+#
+# Run these with `just ecosystem`. They are never part of `just gate` or
+# `just preflight`: they are explicitly triggered when someone wants this kind
+# of confirmation.
+#
+# ## Adding a package
+#
+# Add one `[package.<name>]` entry. The runner is table-driven, so no code
+# changes are needed for a package whose `runner` already exists.
+#
+#   repo    upstream git remote
+#   tag     the release to fetch; written by `upstream-corpus refresh`
+#   commit  `tag` dereferenced, recorded so acquisition is immutable
+#   paths   cone sparse-checkout roots -- only these are fetched
+#   runner  which harness drives it (`exunit-mix` | `gleeunit` | `rebar3-ct`)
+#   anchor  the in-tree file whose version this tag must agree with
+#   claims  the package's OWN declared support range
+#   tier    `recipe` (run and read by a human) | `baselined` (per-case diff)
+#
+# ## Why `anchor` is required
+#
+# The invariant this manifest keeps is not "one version axis" -- it is *no
+# orphan version literal that nothing prompts anyone to bump*. A tag that
+# tracks something already in the tree gets bumped when that thing does;
+# a tag that tracks nothing rots silently. `check-ecosystem-anchors` fails when
+# an entry and its anchor disagree.
+#
+# This is not a new mechanism: three committed `mix.lock` files already pin 17
+# Hex packages by exact version and content hash, `scripts/seed-hex-fixtures.sh`
+# seeds them offline, and a preflight prerequisite fails when one is absent.
+# Where a candidate has no anchor, create one by adding the dependency to an
+# existing fixture rather than inventing a literal here.
+#
+# ## Why `claims` is recorded but not tested
+#
+# It is an attribution prior, not a test dimension. A package declaring OTP <= 27
+# that also fails on C BEAM 29 is version skew, recorded once, no investigation
+# opened. Running the matrix of releases a package supports needs DREAM to run
+# as a second OTP, which is the deferred matrix tier in `otp-matrix.toml`.
+
+[package.rustler]
+# Every case crosses the Rust<->BEAM boundary DREAM implements entirely itself
+# -- the one surface no OTP suite reaches at any point. It also REDUCES
+# maintenance: `examples/ported-nif` carries ~4,400 lines of hand-written
+# corpus that is the in-house twin of this suite. Keep that example; it covers
+# the DREAM-native leg upstream has no concept of.
+repo = "https://github.com/rusterlium/rustler"
+tag = "rustler-0.37.4"
+commit = "0370e411a1fd2f69d9a95b54e56aadc29d241dac"
+# `rustler_tests` depends on `../rustler_mix` by path, so both roots are
+# needed; the sparse checkout must contain every path the project resolves.
+# Every top-level root the upstream cargo workspace lists as a member. The
+# test NIFs build against `rustler` and `rustler_codegen`, and `cargo metadata`
+# reads the WHOLE member list, so a missing sibling fails the build before any
+# test runs -- `rustler_benchmarks` is here for that reason alone.
+# `rustler_mix` is the Elixir path dependency `rustler_tests/mix.exs` names.
+paths = [
+    "rustler_tests",
+    "rustler_mix",
+    "rustler",
+    "rustler_codegen",
+    "rustler_benchmarks",
+]
+runner = "exunit-mix"
+anchor = { file = "crates/dreamvm-rustler-shim/Cargo.toml", field = "package.version", rule = "rustler-{version}" }
+claims = { otp = ">= 24", elixir = ">= 1.14" }
+# What we actually saw, which is not what the package claims. Against the
+# pinned OTP 29 the NIF crates fail to build on BOTH engines:
+#
+#   error: the package 'rustler_test' does not contain this feature:
+#          nif_version_2_18
+#
+# OTP 29 raised the NIF version to 2.18 and rustler 0.37.4 knows up to 2.17, so
+# `>= 24` is optimistic at the top end. Failing identically on C BEAM and DREAM
+# is the two-engine run doing its job: this is upstream version skew, recorded
+# once, with no DREAM investigation opened. It resolves when the shim tracks a
+# rustler release that knows 2.18 -- and because `tag` is anchored to the
+# shim's version, that bump moves this entry automatically.
+observed = { otp = "29.0.5", elixir = "1.20.3", result = "does not build: nif_version_2_18" }
+tier = "recipe"

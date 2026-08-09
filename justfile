@@ -79,6 +79,7 @@ _agent-pool-cache-test:
 integrity: _guard-cargo-target
     cargo xtask check-layers
     cargo xtask check-version-stamps
+    cargo xtask check-ecosystem-anchors
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
     cargo xtask check-process-exit-callers
@@ -93,6 +94,18 @@ integrity: _guard-cargo-target
 # The conformance corpus tier: does DREAM behave the way the upstream project's
 # own suite says it should? Compares per-case verdicts against the committed
 # baseline; `just corpus-regen SUITE` re-records one deliberately.
+# Run an ecosystem package's own test suite on both engines.
+#
+# Explicitly triggered: never part of `gate` or `preflight`. These suites are
+# heavier than the corpus tier and several bind ports, so they run on their own
+# cadence. With no PKG, runs every package in `ecosystem-matrix.toml`.
+ecosystem PKG="": _guard-cargo-target
+    cargo xtask ecosystem run {{PKG}}
+
+# List the ecosystem packages and where they come from.
+ecosystem-list:
+    cargo xtask ecosystem list
+
 corpus SUITE="lists_SUITE": _guard-cargo-target
     cargo xtask corpus run {{SUITE}}
 

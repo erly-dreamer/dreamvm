@@ -260,6 +260,7 @@ mod check_process_exit_callers;
 mod check_shim_callers;
 mod check_toolchain_resolution;
 mod corpus;
+mod ecosystem;
 mod fixtures;
 mod inspect_native_code;
 mod install;
@@ -375,6 +376,12 @@ fn main() {
         Some("check-toolchain-resolution") => {
             exit_on_err(check_toolchain_resolution::cmd_check_toolchain_resolution())
         }
+        Some("ecosystem") => {
+            let action = args.next();
+            let name = args.next();
+            exit_on_err(ecosystem::cmd_ecosystem(action.as_deref(), name.as_deref()))
+        }
+        Some("check-ecosystem-anchors") => exit_on_err(ecosystem::check_anchors()),
         Some("corpus") => {
             let action = args.next();
             let suite = args.next();
@@ -526,6 +533,8 @@ fn usage() {
         "  upstream-corpus <refresh|path NAME> fetch upstream conformance suites by pinned commit"
     );
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
+    eprintln!("  ecosystem <run|list|refresh> [pkg]  run an ecosystem package's own suite");
+    eprintln!("  check-ecosystem-anchors  ecosystem tags agree with the versions they track");
     eprintln!(
         "  check-compat-matrix   cross-check docs/reference/beam-compat-matrix.md against the BIF \
          inventory; reports missing/stale rows and status mismatches; fast-fail gate"
@@ -867,6 +876,11 @@ fn cmd_preflight() -> Result<(), String> {
     // made a broken doc link or a stale version stamp a 36-minute discovery
     // instead of a 4-second one.
     let integrity: &[(&str, &[&str], Option<&str>)] = &[
+        (
+            "check-ecosystem-anchors",
+            &["xtask", "check-ecosystem-anchors"],
+            None,
+        ),
         // The full integrity-gate set that `just gate` runs (justfile gate
         // recipe). preflight is documented as the full local CI sweep and
         // prints "all required gates green", so it must run every gate `just
