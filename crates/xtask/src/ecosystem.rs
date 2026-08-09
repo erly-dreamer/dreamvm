@@ -66,6 +66,15 @@ impl Anchor {
         let path = root.join(&self.file);
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        // A `mix.lock` is Elixir source, not TOML, and it is the anchor this
+        // repository already has for every Hex package it pins -- three of them
+        // holding 17 packages by exact version and content hash. `field` names
+        // the package.
+        if path.file_name().and_then(|f| f.to_str()) == Some("mix.lock") {
+            let version = mix_lock_version(&text, &self.field)
+                .ok_or_else(|| format!("{}: no {} entry", path.display(), self.field))?;
+            return Ok(self.rule.replace("{version}", &version));
+        }
         let parsed: toml::Value = toml::from_str(&text)
             .map_err(|error| format!("parsing {}: {error}", path.display()))?;
         let mut cursor = &parsed;
@@ -79,6 +88,24 @@ impl Anchor {
             .ok_or_else(|| format!("{}: {} is not a string", path.display(), self.field))?;
         Ok(self.rule.replace("{version}", version))
     }
+}
+
+/// The version `mix.lock` records for `package`.
+///
+/// Entries look like:
+///
+/// ```text
+///   "phoenix": {:hex, :phoenix, "1.8.9", "a63ed09...", [:mix], [...], "hexpm", "3477e2d..."},
+/// ```
+///
+/// The version is the third element -- the first quoted string AFTER the two
+/// atoms -- so a plain "first quoted value on the line" read would return the
+/// package name instead.
+fn mix_lock_version(text: &str, package: &str) -> Option<String> {
+    let needle = format!("\"{package}\": {{:hex, :{package}, \"");
+    let rest = text.split_once(&needle)?.1;
+    let (version, _) = rest.split_once('"')?;
+    Some(version.to_owned())
 }
 
 pub(crate) fn manifest_path(root: &Path) -> std::path::PathBuf {
@@ -520,4 +547,23 @@ fn run_exunit_mix(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mix_lock_version;
+
+    /// The version is the THIRD element of the tuple, after the two atoms. A
+    /// naive "first quoted string" read returns the package name.
+    #[test]
+    fn mix_lock_version_reads_the_version_not_the_name() {
+        let lock = r#"%{
+  "phoenix": {:hex, :phoenix, "1.8.9", "a63ed09", [:mix], [], "hexpm", "3477e2d"},
+  "plug": {:hex, :plug, "1.20.3", "deadbeef", [:mix], [], "hexpm", "cafe"},
+}
+"#;
+        assert_eq!(mix_lock_version(lock, "phoenix").as_deref(), Some("1.8.9"));
+        assert_eq!(mix_lock_version(lock, "plug").as_deref(), Some("1.20.3"));
+        assert_eq!(mix_lock_version(lock, "absent"), None);
+    }
 }

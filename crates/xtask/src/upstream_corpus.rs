@@ -210,10 +210,20 @@ pub(crate) fn materialize_repo(
         "origin",
         commit,
     ])?;
-    git(&["sparse-checkout", "init", "--cone"])?;
-    let mut sparse = vec!["sparse-checkout", "set"];
-    sparse.extend(paths.iter().map(String::as_str));
-    git(&sparse)?;
+    // `["."]` means the whole repository, and it has to skip sparse-checkout
+    // entirely rather than pass "." as a cone. Cone mode treats "." as the root
+    // DIRECTORY, so it checks out root-level files and no subdirectories at
+    // all -- Phoenix arrived without `installer/` or `priv/`, and its build
+    // failed copying templates between two directories neither of which
+    // existed. A package whose project lives at the repository root needs
+    // everything.
+    let whole_repo = paths.is_empty() || paths == ["."];
+    if !whole_repo {
+        git(&["sparse-checkout", "init", "--cone"])?;
+        let mut sparse = vec!["sparse-checkout", "set"];
+        sparse.extend(paths.iter().map(String::as_str));
+        git(&sparse)?;
+    }
     git(&["checkout", "-q", "FETCH_HEAD"])?;
 
     std::fs::write(&stamp, &want_stamp)

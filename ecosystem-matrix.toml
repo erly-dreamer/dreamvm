@@ -113,3 +113,38 @@ tier = "recipe"
 # this repo are seeded offline by `scripts/seed-hex-fixtures.sh` under
 # HEX_OFFLINE=1, so the dependency has to join that mechanism rather than
 # reaching for the network mid-stage.
+
+[package.phoenix]
+# The strongest adoption-readiness argument of any candidate, and the weakest
+# per-case VM signal -- which is exactly what `recipe` tier is for. Its
+# `test/test_helper.exs` starts `plug_cowboy`, so it drags in cowboy and ranch:
+# an HTTP stack DREAM has never run, because the acceptance app is
+# Bandit/thousand_island.
+repo = "https://github.com/phoenixframework/phoenix"
+tag = "v1.8.9"
+commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+paths = ["."]
+runner = "exunit-mix"
+# `acceptance/phoenix_app/mix.lock` already pins Phoenix by exact version and
+# content hash, and something already forces that to be bumped -- which is the
+# whole property an anchor needs. `mix.lock` is Elixir rather than TOML, so the
+# anchor reader takes `field` as the package name there.
+anchor = { file = "acceptance/phoenix_app/mix.lock", field = "phoenix", rule = "v{version}" }
+claims = { otp = ">= 24", elixir = ">= 1.15" }
+# First run, and the tier's first genuinely asymmetric ecosystem result:
+#
+#   cbeam: Result: 1059 passed (11 doctests, 1048 tests), 33 excluded
+#   dream: ** (ArgumentError) could not register #PID<0.37.0> with name
+#          :standard_error because it is not alive, the name is already taken,
+#          or it has already been given another name
+#
+# ExUnit's capture machinery swaps :standard_error to a capture device and then
+# restores the original process; the restore fails on DREAM. Plain
+# register/unregister/re-register semantics were checked against OTP first and
+# match exactly, including the badarg for renaming an already-named process --
+# so the difference is not register/2 itself and is not yet isolated.
+#
+# 1059 of 1059 on C BEAM is what makes this attributable: the suite is not
+# flaky, and the asymmetry is DREAM's.
+observed = { otp = "29.0.5", elixir = "1.20.3", result = "cbeam 1059 passed; dream fails restoring :standard_error after ExUnit capture" }
+tier = "recipe"
