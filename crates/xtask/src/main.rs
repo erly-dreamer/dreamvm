@@ -402,18 +402,27 @@ fn main() {
         Some("corpus-regen-all") => {
             let mut jobs = None;
             let mut only = None;
+            let mut rerecord = false;
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()),
                     "--only" => only = args.next(),
+                    "--rerecord" => rerecord = true,
                     _ => {}
                 }
             }
-            exit_on_err(corpus::cmd_corpus_regen_all(jobs, only.as_deref()))
+            exit_on_err(corpus::cmd_corpus_regen_all(
+                jobs,
+                only.as_deref(),
+                rerecord,
+            ))
         }
         Some("corpus-coverage") => {
             let check = args.next().as_deref() == Some("--check");
             exit_on_err(corpus::cmd_corpus_coverage(check))
+        }
+        Some("check-corpus-classification") => {
+            exit_on_err(corpus::cmd_check_corpus_classification())
         }
         Some("corpus-status") => {
             let check = args.next().as_deref() == Some("--check");
@@ -573,7 +582,11 @@ fn usage() {
     eprintln!("  corpus-status [--check]  regenerate the per-language status pages");
     eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
     eprintln!(
-        "  corpus-regen-all [--jobs N] [--only PAT]  baseline every suite that has none, in parallel"
+        "  check-corpus-classification  no recorded corpus divergence is still UNCLASSIFIED"
+    );
+    eprintln!(
+        "  corpus-regen-all [--jobs N] [--only PAT] [--rerecord]  baseline every suite that has \
+         none, in parallel; --rerecord also re-records the ones that do"
     );
     eprintln!(
         "  corpus-run-all [--jobs N] [--only PAT]  verify every committed baseline, in parallel"

@@ -778,12 +778,29 @@ pub(crate) fn write_baseline(
          # project and the in-project path to know which suite this is.\n\n\
          corpus = \"{}\"\nsuite_path = \"{}\"\ncorpus_repo = \"{corpus_repo}\"\n\
          corpus_tag = \"{corpus_tag}\"\ncorpus_commit = \"{corpus_commit}\"\n\
-         otp_version = \"{}\"\nbudget_secs = {}\n\n",
+         otp_version = \"{}\"\nbudget_secs = {}\n",
         suite.corpus,
         suite.path,
         matrix.erlang,
         budget.as_secs()
     ));
+
+    // A suite-level classification survives a re-record. It is a structural
+    // judgement about the suite -- this whole file is off-target, and here is
+    // the boundary that makes it so -- not an observation about a particular
+    // run, so regenerating verdicts must not silently drop it and hand the
+    // whole suite back to per-case review.
+    let path = suite.baseline_path(root);
+    let previous = std::fs::read_to_string(&path).ok();
+    if let Some((classification, note)) = previous.as_deref().and_then(suite_classification) {
+        body.push_str(&format!(
+            "\n# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one\n\
+             # structural reason, so its divergences are not reviewed case by case.\n\
+             suite_classification = \"{classification}\"\n\
+             suite_classification_note = \"\"\"\n{note}\n\"\"\"\n"
+        ));
+    }
+    body.push('\n');
     body.push_str(&format!("[[suite]]\nname = \"{}\"\n\n", suite.name()));
 
     body.push_str("[suite.otp]\n");
@@ -811,15 +828,14 @@ pub(crate) fn write_baseline(
         .into_iter()
         .filter(|case| otp.get(*case) != dream.get(*case))
         .collect();
-    let path = suite.baseline_path(root);
     // Carry forward the classification and note for any case that is still
     // divergent. Verdicts are regenerated from the engines, but the taxonomy
     // and the reasoning are the human contribution to this file -- discarding
     // them on every re-record would make the classification discipline
     // unenforceable in practice.
-    let retained = std::fs::read_to_string(&path)
-        .ok()
-        .map(|text| retained_classifications(&text))
+    let retained = previous
+        .as_deref()
+        .map(retained_classifications)
         .unwrap_or_default();
 
     if !divergent.is_empty() {
@@ -1042,6 +1058,10 @@ fn sorted_erl_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// `test_server:start_peer` injects `-setcookie erlang:get_cookie()`, so the
 /// origin's cookie has to be a real value both sides agree on.
 ///
+/// It arrives in `ERL_FLAGS`, and `main/1` clears that variable before running
+/// anything, so the value reaches this node once and no child node twice. See
+/// the comment there: two `-setcookie` flags are worth less than one.
+///
 /// Distribution failing is NOT fatal: a suite that never starts a peer still
 /// runs, and reporting the whole suite as an error would lose that coverage.
 const DRIVER: &str = r#"#!/usr/bin/env escript
@@ -1049,6 +1069,17 @@ const DRIVER: &str = r#"#!/usr/bin/env escript
 main([Dir, Suite, LogDir, NodeName, Cookie]) ->
     code:add_patha(Dir),
     ok = filelib:ensure_dir(filename:join(LogDir, "x")),
+    %% The emulator has already consumed ERL_FLAGS by the time main/1 runs, so
+    %% clearing it costs this node nothing and keeps CHILD nodes from
+    %% inheriting a second `-setcookie`. `peer` puts one in the child's argv;
+    %% the inherited environment supplied another, and OTP's
+    %% auth:init_setcookie/3 treats any two arity-1 occurrences as none at all
+    %% and falls back to $HOME/.erlang.cookie. Every ?CT_PEER() peer therefore
+    %% authenticated with the developer's home cookie against an origin using
+    %% the corpus cookie, and the connection was rejected -- which made
+    %% suites like ref_SUITE:external_size fail on the ORACLE side, for a
+    %% harness reason, and turned the comparison upside down.
+    os:unsetenv("ERL_FLAGS"),
     start_distribution(NodeName, Cookie),
     R = ct:run_test([{suite, filename:join(Dir, Suite)},
                      {logdir, LogDir}, {auto_compile, false}]),
@@ -1544,6 +1575,147 @@ fn collect_matching(
     Ok(())
 }
 
+/// The classifications a recorded divergence may carry, drawn verbatim from
+/// the parity register's taxonomy in `docs/reference/otp-parity-gaps.md`.
+///
+/// A closed set rather than free text: the whole point of classifying is that
+/// the register and the baselines can be read together, and a baseline that
+/// invents its own vocabulary is back to free-form prose that nothing can
+/// audit. `UNCLASSIFIED` is deliberately absent -- it is the placeholder a
+/// re-record writes for a divergence nobody has looked at yet, and the check
+/// below exists to make that state loud rather than durable.
+const TAXONOMY: [&str; 6] = [
+    "ADDRESS",
+    "VERIFY",
+    "FEATURE-FLAG",
+    "DEFERRED",
+    "OUT-OF-DOMAIN",
+    "Intentional deviation",
+];
+
+/// The suite-level classification a baseline may carry, with its reason.
+///
+/// Read from the two top-level keys rather than from inside `[[suite]]`, so it
+/// sits with the provenance a reader already sees in the first screen of the
+/// file, and so `write_baseline` carries it forward with the same read that
+/// carries the per-case notes.
+fn suite_classification(text: &str) -> Option<(String, String)> {
+    let value = toml::from_str::<toml::Value>(text).ok()?;
+    let classification = value.get("suite_classification")?.as_str()?.to_owned();
+    let note = value
+        .get("suite_classification_note")
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    Some((classification, note))
+}
+
+/// `cargo xtask check-corpus-classification` -- no recorded divergence is
+/// still `UNCLASSIFIED`.
+///
+/// Nothing else enforces the discipline the baseline format was designed
+/// around. A re-record stamps `UNCLASSIFIED` on every divergence nobody has
+/// classified yet, which is the right default -- it is honest about what is
+/// known -- but only if something eventually reads it. Without this check the
+/// baselines become exactly what the module doc says they must not be: the
+/// place parity bugs retire.
+///
+/// ## Why suite-level classification exists
+///
+/// Per-case classification is reviewable at four divergences and unenforceable
+/// at two thousand, and the realistic failure under that pressure is
+/// bulk-stamping `OUT-OF-DOMAIN` across a suite to unblock the gate -- which
+/// destroys the taxonomy's meaning far more thoroughly than leaving it
+/// unclassified would. A whole suite that is off-target for a structural
+/// reason (`driver_SUITE` against ADR 0025's C-NIF boundary) is therefore one
+/// human decision recorded once, and per-case classification is demanded only
+/// inside suites that are genuinely on target.
+///
+/// The suite-level escape is deliberately coarse: it takes the WHOLE suite out
+/// of per-case review, so using it on a suite that is mostly on-target hides
+/// real gaps in the same breath. That trade is the reason it carries a
+/// mandatory note.
+pub(crate) fn cmd_check_corpus_classification() -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut unclassified: Vec<(String, String)> = Vec::new();
+    let mut off_taxonomy: Vec<(String, String, String)> = Vec::new();
+    let mut suite_wide = 0usize;
+    let mut classified = 0usize;
+
+    for suite in baselined_suites(&root)? {
+        let path = suite.baseline_path(&root);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some((classification, note)) = suite_classification(&text) {
+            if !TAXONOMY.contains(&classification.as_str()) {
+                off_taxonomy.push((suite.qualified(), "<suite>".to_owned(), classification));
+                continue;
+            }
+            // A suite-level classification silences per-case review for the
+            // whole suite, so it must say why in the file itself. A bare
+            // `OUT-OF-DOMAIN` with no reason is the bulk-stamp this design
+            // exists to prevent.
+            if note.is_empty() {
+                return Err(format!(
+                    "{}: suite_classification = \"{classification}\" with no \
+                     `suite_classification_note`. A suite-level classification takes the whole \
+                     suite out of per-case review, so it has to record the structural reason \
+                     (which boundary, which ADR).",
+                    suite.qualified()
+                ));
+            }
+            suite_wide += 1;
+            continue;
+        }
+        for (case, (classification, _)) in retained_classifications(&text) {
+            if classification == "UNCLASSIFIED" {
+                unclassified.push((suite.qualified(), case));
+            } else if !TAXONOMY.contains(&classification.as_str()) {
+                off_taxonomy.push((suite.qualified(), case, classification));
+            } else {
+                classified += 1;
+            }
+        }
+    }
+
+    eprintln!(
+        "corpus classification: {classified} case(s) classified, {suite_wide} suite(s) \
+         classified whole, {} unclassified, {} off-taxonomy",
+        unclassified.len(),
+        off_taxonomy.len()
+    );
+    if !off_taxonomy.is_empty() {
+        for (suite, case, classification) in off_taxonomy.iter().take(20) {
+            eprintln!("  off-taxonomy: {suite} :: {case} = \"{classification}\"");
+        }
+        return Err(format!(
+            "{} recorded classification(s) are not in the parity register's taxonomy ({}). The \
+             baselines and the register are read together; a private vocabulary in one of them \
+             cannot be audited against the other.",
+            off_taxonomy.len(),
+            TAXONOMY.join(", ")
+        ));
+    }
+    if !unclassified.is_empty() {
+        for (suite, case) in unclassified.iter().take(20) {
+            eprintln!("  unclassified: {suite} :: {case}");
+        }
+        if unclassified.len() > 20 {
+            eprintln!("  ... and {} more", unclassified.len() - 20);
+        }
+        return Err(format!(
+            "{} recorded divergence(s) are still UNCLASSIFIED. Classify each one in its baseline \
+             with a taxonomy entry and a note saying what DREAM does differently, or -- when a \
+             whole suite is off-target for one structural reason -- set `suite_classification` \
+             and `suite_classification_note` at the top of that baseline.",
+            unclassified.len()
+        ));
+    }
+    Ok(())
+}
+
 /// `cargo xtask corpus-coverage [--check]` -- every candidate suite has a
 /// baseline.
 ///
@@ -1602,8 +1774,15 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `cargo xtask corpus-regen-all [--jobs N] [--only PATTERN]` -- record a
-/// baseline for every corpus suite that has none, several at a time.
+/// `cargo xtask corpus-regen-all [--jobs N] [--only PATTERN] [--rerecord]` --
+/// record a baseline for every corpus suite that has none, several at a time.
+///
+/// `--rerecord` widens the queue to suites that already have a baseline. The
+/// default is deliberately the narrow one: a re-record rewrites verdicts that
+/// review has already looked at, so it has to be asked for. It IS asked for
+/// after a change that moves the ORACLE rather than DREAM -- a harness repair,
+/// an OTP pin bump -- because `corpus run` compares only DREAM's side against
+/// the recorded one and cannot see that the C BEAM column moved underneath it.
 ///
 /// A single suite run leaves the host almost idle: measured at load ~1.5 on 24
 /// cores, because it is one BEAM process per engine run back to back. Four
@@ -1623,7 +1802,11 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
 /// suite run back to back rather than simultaneously -- so wildly varying load
 /// makes them see different conditions and turns a real comparison into a
 /// coin flip. The default leaves headroom rather than filling the machine.
-pub(crate) fn cmd_corpus_regen_all(jobs: Option<usize>, only: Option<&str>) -> Result<(), String> {
+pub(crate) fn cmd_corpus_regen_all(
+    jobs: Option<usize>,
+    only: Option<&str>,
+    rerecord: bool,
+) -> Result<(), String> {
     let root = workspace_root()?;
     let baselined: BTreeSet<SuiteId> = baselined_suites(&root)?.into_iter().collect();
     let candidates = candidate_suites(&root)?;
@@ -1631,7 +1814,7 @@ pub(crate) fn cmd_corpus_regen_all(jobs: Option<usize>, only: Option<&str>) -> R
     let mut queue: Vec<SuiteId> = candidates
         .values()
         .flatten()
-        .filter(|id| !baselined.contains(*id))
+        .filter(|id| rerecord || !baselined.contains(*id))
         .filter(|id| only.is_none_or(|pattern| id.qualified().contains(pattern)))
         .cloned()
         .collect();

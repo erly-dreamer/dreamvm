@@ -127,6 +127,12 @@ corpus-all JOBS="" ONLY="": _guard-cargo-target
 corpus-harvest JOBS="" ONLY="": _guard-cargo-target
     cargo xtask corpus-regen-all {{ if JOBS != "" { "--jobs " + JOBS } else { "" } }} {{ if ONLY != "" { "--only " + ONLY } else { "" } }}
 
+# Re-record EVERY baseline, not only the missing ones. For a change that moves
+# the oracle rather than DREAM -- a harness repair, an OTP pin bump -- where
+# `corpus-all` compares only DREAM's column and cannot see C BEAM's move.
+corpus-rerecord JOBS="" ONLY="": _guard-cargo-target
+    cargo xtask corpus-regen-all --rerecord {{ if JOBS != "" { "--jobs " + JOBS } else { "" } }} {{ if ONLY != "" { "--only " + ONLY } else { "" } }}
+
 corpus SUITE="lists_SUITE": _guard-cargo-target
     cargo xtask corpus run {{SUITE}}
 
