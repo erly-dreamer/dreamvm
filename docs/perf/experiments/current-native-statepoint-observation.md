@@ -76,7 +76,7 @@ for the pinned fixtures and current lowering.
 | Canonical execution instructions | 10 | 12 | 17 |
 | Reachable execution instructions | 10 | 12 | 17 |
 | Semantic statepoints | 5 | 5 | 4 |
-| Unresolved semantic outcomes | 0 | 0 | 0 |
+| Unresolved semantic outcomes | 3 | 0 | 0 |
 | Emitted entry definitions | 1 | 1 | 1 |
 | CLIF blocks | 22 | 32 | 22 |
 | CLIF instructions | 175 | 204 | 232 |
@@ -127,7 +127,15 @@ every return.
 Its source-resolved checks are one emitted type guard at offset 4, emitted
 bounds and shape guards at offset 5, and emitted small-integer guards at
 offsets 7 and 8. Its semantic exits are three deopts, one yield, and one
-return.
+return. The allocating integer command at offset 5, subsite 1 retains three
+typed unresolved prerequisites: match-context type, whole-frame Y
+initialization, and initialization of the live X prefix through X1. The
+current helper remains semantically executable because it flushes the legacy
+register homes, delegates command behavior to the interpreter's shared core,
+commits extracted values only after complete success, and deopts an invalid
+context. Those implementation facts do not satisfy the future statepoint
+admission contract, so the diagnostic packet preserves the gaps rather than
+silently resolving them.
 
 `lattice_loop:run/2` emits four `StoreInt` helper callsites. Two distinct
 backedge paths each emit one one-word X-home synchronization at BEAM offset 14.

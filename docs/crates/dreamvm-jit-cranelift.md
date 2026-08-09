@@ -1055,7 +1055,11 @@ overhead remain unavailable.
 
 The real `jit_bitmatch:sum32/2` test conserves semantic statepoints, emitted
 instructions, helper callsites, returns, machine bytes, and compiler/code-binding
-lifetime in one capture. `lattice_loop:run/2` separately proves that the packet
+lifetime in one capture. Its execution overlay retains the exact three
+unresolved prerequisites for the allocating `bs_match` command instead of
+mistaking legacy helper execution for future statepoint admission. The legacy
+helper still shares command semantics with the interpreter and fails or deopts
+without partial writes. `lattice_loop:run/2` separately proves that the packet
 counts the two emitted one-word X-home synchronization sites rather than
 mistaking the four static `StoreInt` helper callsites for dynamic invocations.
 The `subsys_counters:add_loop/2` runtime probe compiles a static packet for the

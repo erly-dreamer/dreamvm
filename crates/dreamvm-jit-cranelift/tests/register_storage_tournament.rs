@@ -181,7 +181,12 @@ fn control_packets_preserve_canonical_facts_and_current_native_provenance() {
             observed.current.semantic_statepoints
         );
         assert_eq!(observed.packet.identity, observed.current.identity);
-        assert_eq!(observed.packet.unresolved_outcomes, 0);
+        let expected_unresolved = if name == "jit_bitmatch" { 3 } else { 0 };
+        assert_eq!(
+            observed.execution.unresolved_outcomes().len() as u64,
+            expected_unresolved
+        );
+        assert_eq!(observed.packet.unresolved_outcomes, expected_unresolved);
         assert_eq!(observed.packet.current.process_x_home_words, 1_024);
         assert_eq!(observed.packet.current.process_x_home_bytes, 8_192);
         assert_eq!(observed.packet.current.interpreter_initial_x_words, 16);

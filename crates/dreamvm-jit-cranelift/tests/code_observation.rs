@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, DreamModule, FunctionIr, Instruction, InstructionSubsite, Label, LabelOffsets,
-    StatepointReason, StatepointRoots, lower,
+    AtomLowerer, BsMatchProofGap, BsMatchRemainingProof, DreamModule, FunctionIr, Instruction,
+    InstructionOffset, InstructionSubsite, InternalSiteProofGap, Label, LabelOffsets,
+    StatepointReason, StatepointRoots, UnresolvedOutcomeProof, lower,
 };
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_jit_cranelift::leaf_jit_factory;
@@ -224,7 +225,32 @@ fn real_bitmatch_packet_conserves_semantic_and_emitted_work_with_code_lifetime()
                 && statepoint.reason == StatepointReason::Call
                 && statepoint.roots == StatepointRoots::BackendDataflow
     ));
-    assert_eq!(packet.unresolved_outcomes, 0);
+    let unresolved = [
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            instruction: InstructionOffset::new(5),
+            command: 1,
+            remaining: BsMatchRemainingProof::Ensured(32),
+            gap: BsMatchProofGap::SitePrerequisite {
+                gap: InternalSiteProofGap::MatchContextTypeUnavailable,
+            },
+        },
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            instruction: InstructionOffset::new(5),
+            command: 1,
+            remaining: BsMatchRemainingProof::Ensured(32),
+            gap: BsMatchProofGap::SitePrerequisite {
+                gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+            },
+        },
+        UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+            instruction: InstructionOffset::new(5),
+            command: 1,
+            remaining: BsMatchRemainingProof::Ensured(32),
+            gap: BsMatchProofGap::LivePrefixInitializationUnproven { live: 2 },
+        },
+    ];
+    assert_eq!(execution.unresolved_outcomes(), &unresolved);
+    assert_eq!(packet.unresolved_outcomes, unresolved.len() as u64);
     assert_eq!(packet.definitions.len(), 1);
     let definition = &packet.definitions[0];
     assert_eq!(definition.definition, selected);
