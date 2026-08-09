@@ -277,10 +277,23 @@ fn off_heap(t: Term) -> dreamvm_term::OffHeapTerm {
 /// map. Replaces an existing key, inserts a new one. O(log n) -- no whole-map
 /// sort/rebuild. The caller has already validated `map` is a map.
 ///
-/// OTP source: `erl_map.c` `maps_put_3` (line 1898).
+/// A put that would store a value already stored under that key -- the SAME
+/// term, not merely an equal one -- returns the source map itself, so
+/// `erts_debug:same(maps:put(K, V, M), M)` is `true` and no heap is spent.
+/// OTP does this at `erl_map.c`'s `found_key` label: `if (*vs == value) {
+/// HRelease(...); return map; }`, a raw Eterm word comparison, which is the
+/// same relation [`Term::has_same_tagged_word`] implements.
+///
+/// OTP source: `erl_map.c` `maps_put_3` (line 1898), `erts_maps_put`
+/// (line 2105).
 pub fn map_put_persistent(map: &Term, key: Term, value: Term) -> Term {
     match map.view() {
         ReprView::Map(sm) => {
+            if let Some((_, stored)) = sm.as_slice().iter().find(|(k, _)| *k == key)
+                && stored.has_same_tagged_word(&value)
+            {
+                return map.clone();
+            }
             // Small map (<=32): clone, bounded equality scan, and preserve the
             // existing enumeration order. It may be lifecycle-stale.
             let merged = map_put(sm.as_slice().to_vec(), key, value);
@@ -401,7 +414,26 @@ pub fn map_merge(left: &[(Term, Term)], right: &[(Term, Term)]) -> Vec<(Term, Te
 /// entries: large-map interiors are already detached and structurally shared;
 /// small-map entries are detached before entering the shared representation.
 /// Values from `right` win for duplicate keys.
+///
+/// A degenerate merge returns one of its ARGUMENTS rather than an equal copy,
+/// so `erts_debug:same(maps:merge(#{}, M), M)` is `true` and the merge costs
+/// no heap. OTP does the same in `erl_map.c`'s `flatmap_merge`: `if (n1 == 0)
+/// return map2; if (n2 == 0) return map1;`, and its all-keys-from-one-side
+/// paths likewise `return map2`. Merging a map with itself is the same case --
+/// every key of `left` is in `right` with the identical value -- which is why
+/// the identity check covers it directly.
 pub fn map_merge_persistent(left: &Term, right: &Term) -> Term {
+    // Cheap, and it subsumes `merge(M, M)`.
+    if left.has_same_tagged_word(right) {
+        return right.clone();
+    }
+    let left_len = map_repr(left).map_or(0, |repr| map_repr_len(&repr));
+    if left_len == 0 {
+        return right.clone();
+    }
+    if map_repr(right).map_or(0, |repr| map_repr_len(&repr)) == 0 {
+        return left.clone();
+    }
     match (left.view(), right.view()) {
         (ReprView::Map(left), ReprView::Map(right)) => {
             make_map_sorted(map_merge(left.as_slice(), right.as_slice()))

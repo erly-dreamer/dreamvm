@@ -1607,8 +1607,17 @@ impl Term {
         ))))
     }
 
-    /// Borrow or begin building the immutable representation-order snapshot
-    /// used by large-map iteration.
+    /// Borrow or begin building the immutable iteration-order snapshot used by
+    /// large-map iteration.
+    ///
+    /// The snapshot is ordered by ascending key term order, the SAME order
+    /// `maps:keys/1`, `maps:values/1`, and `maps:to_list/1` produce (they sort
+    /// the HAMT's pairs). BEAM leaves a map's iteration order unspecified but
+    /// requires it to be *consistent*: `maps_SUITE:t_order_consistency`
+    /// asserts that `keys/1`, `values/1`, `to_list/1`, `maps:iterator/1`, and
+    /// a `K := V <- Map` comprehension all agree. Walking the HAMT's own
+    /// traversal order here instead would make the iterator and the
+    /// comprehension disagree with the other three.
     ///
     /// Returns `None` for a non-HAMT term. Every builder starts exclusively
     /// from the HAMT's detached interior; callers cannot publish arbitrary
@@ -1622,10 +1631,15 @@ impl Term {
 
         let map = storage.map.clone();
         let remaining = map.len();
+        // Sorted eagerly rather than per chunk: a chunk boundary must not be
+        // able to emit a key that a later chunk would also have to place, so
+        // the order has to be total before the first slice is published.
+        let mut entries: Vec<(Term, Term)> = map.into_iter().collect();
+        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         Some(HamtIterationSnapshot::Building(
             HamtIterationSnapshotBuilder {
                 storage: storage.clone(),
-                entries: Box::new(map.into_iter()),
+                entries: Box::new(entries.into_iter()),
                 chunks: imbl::Vector::new(),
                 chunk_size: None,
                 total: remaining,
