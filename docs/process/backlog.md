@@ -587,6 +587,14 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
+- **`dreamvm-sched`'s lib tests do not compile in release mode.** Two tests in
+  `run_loop/mod.rs` call `Pool::is_in_queue`, which is `#[cfg(debug_assertions)]`,
+  so `cargo test --release -p dreamvm-sched --lib` fails to build. Preflight runs
+  nextest in debug, which is why this has never gated: it is invisible until
+  someone runs the workspace tests in release. Either the helper or the tests
+  need to stop being conditional. Cheap to fix; held only so it does not collide
+  with the in-flight scheduler rearchitecture in the same file.
+
 - **Cross-crate inventory pins live outside the crate that moves them.** The
   facade registry census (`crates/dreamvm/tests/bif_cost_metadata.rs`) and the
   BIF module allowlist (`crates/dreamvm-bif-erlang/tests/dispatch_table.rs`)
