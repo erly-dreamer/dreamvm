@@ -211,6 +211,11 @@ orders the ADDRESS rows by impact — silent wrong behaviour ahead of
 loudly-missing capability — and records which items are held against the runtime
 architecture program's pending register-storage and call-convention decisions.
 
+The generated status pages — [OTP](corpus-status-otp.md) and
+[Elixir](corpus-status-elixir.md) — render the same baselines as a per-suite
+view, so "how far along is DREAM" has an answer that regenerates rather than
+being remembered.
+
 The upstream conformance corpus is now a second source of rows. Its per-case
 baselines under `crates/dreamvm-cli/tests/oracles/corpus/` classify every
 recorded divergence with this register's taxonomy, and a case that stops

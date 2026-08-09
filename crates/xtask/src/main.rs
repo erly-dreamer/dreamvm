@@ -382,6 +382,10 @@ fn main() {
             exit_on_err(ecosystem::cmd_ecosystem(action.as_deref(), name.as_deref()))
         }
         Some("check-ecosystem-anchors") => exit_on_err(ecosystem::check_anchors()),
+        Some("corpus-status") => {
+            let check = args.next().as_deref() == Some("--check");
+            exit_on_err(corpus::cmd_corpus_status(check))
+        }
         Some("corpus") => {
             let action = args.next();
             let suite = args.next();
@@ -533,6 +537,7 @@ fn usage() {
         "  upstream-corpus <refresh|path NAME> fetch upstream conformance suites by pinned commit"
     );
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
+    eprintln!("  corpus-status [--check]  regenerate the per-language status pages");
     eprintln!("  ecosystem <run|list|refresh> [pkg]  run an ecosystem package's own suite");
     eprintln!("  check-ecosystem-anchors  ecosystem tags agree with the versions they track");
     eprintln!(
@@ -876,6 +881,11 @@ fn cmd_preflight() -> Result<(), String> {
     // made a broken doc link or a stale version stamp a 36-minute discovery
     // instead of a 4-second one.
     let integrity: &[(&str, &[&str], Option<&str>)] = &[
+        (
+            "corpus-status",
+            &["xtask", "corpus-status", "--check"],
+            None,
+        ),
         (
             "check-ecosystem-anchors",
             &["xtask", "check-ecosystem-anchors"],

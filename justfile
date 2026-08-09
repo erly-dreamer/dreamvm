@@ -80,6 +80,7 @@ integrity: _guard-cargo-target
     cargo xtask check-layers
     cargo xtask check-version-stamps
     cargo xtask check-ecosystem-anchors
+    cargo xtask corpus-status --check
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
     cargo xtask check-process-exit-callers
