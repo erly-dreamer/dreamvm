@@ -3,9 +3,10 @@
 Status: the first sections describe the implemented split-record migration.
 ADR 0043 selects its C3 replacement contract. C3-D1 has adopted the fresh-PID,
 `+P`, private directory generation, stable-cell publication, and migration-
-generation retention prefix. No production boxed-resident, route-epoch,
-ordering-frontier, wake, reclamation, or owner-granted transfer adoption is
-claimed here.
+generation retention prefix. C3-D2 commit 1 adds the process-layer route-epoch
+and `Active -> Moving -> Active` capability precursor, but this scheduler has
+not adopted it. No production boxed-resident, ordering-frontier, wake,
+reclamation, or owner-granted transfer adoption is claimed here.
 
 ## Selected C3 boundary
 
@@ -97,7 +98,13 @@ for a pre-wiring resident only once, with its exact PID and directory generation
 Once a process moves, that cell's validated stable-producer route changes home,
 but the separate `MigrationOverride` also records the actual scheduler for the
 current resolver. Both are scrubbed when the process exits. A later migration
-updates both current authorities; the route has no independent epoch yet.
+still updates both split scheduler authorities. The process-layer cell now
+also owns a nonwrapping route epoch and an exact
+`Active -> Moving -> Active` capability, but this scheduler handoff does not
+consume that capability. Its `prepare_route_home_update` compatibility adapter
+pins the exact cell while the destination seats, then advances the route epoch
+with the home update. `MigrationOverride` remains a separate scheduler routing
+authority.
 
 The override is published before the handoff is sent. That creates a short
 period in which routing names the destination but the records have not arrived.
@@ -149,9 +156,10 @@ numeric-home `SubstrateQuery::process_target` and
 
 ### Current-record Loom boundary
 
-`loom_current_routing_wake.rs` models the pre-C3-D1 routing and wake records. It
-does not model the production generation-stamped cell precursor or the complete
-target `ArrivalCell` protocol:
+`loom_current_routing_wake.rs` is retained as a historical model of the
+pre-C3-D1 routing and wake records. It does not model the production
+generation-stamped cell precursor, the later process-layer route-epoch
+capability, or the complete target `ArrivalCell` protocol:
 
 - the stable producer's mutex-protected staged buffer, acquire/release empty
   fast path, and close bit;
@@ -202,13 +210,15 @@ shadow-only RA-4 tournament selects the segmented stable-ingress plus local
 boxed-resident endpoint for the bounded owner/run-transfer proof below.
 Production C3-D1 now supplies a smaller hash-map precursor with a nonwrapping
 fresh PID, directory generation, stable cell, and migration-generation lease.
-Its pending-spawn tail pins the exact generation, seats Task plus `Runnable`
-state privately, changes the cell to `Active`, and only then publishes
-membership plus the Chase-Lev token. A deterministic cloned-stealer test finds
-no child at either pre-queue boundary. Scheduler-wired file devices additionally
-hold their synchronous PID result behind a scheduler publication
-acknowledgement, including when the eventual reply routes to another scheduler.
-It does not adopt the selected segmentation, route generation, complete
+The first C3-D2 process-layer precursor adds a nonwrapping route epoch and an
+exact `Active -> Moving -> Active` capability to that same cell. Its
+pending-spawn tail pins the exact generation, seats Task plus `Runnable` state
+privately, changes the cell to `Active`, and only then publishes membership
+plus the Chase-Lev token. A deterministic cloned-stealer test finds no child at
+either pre-queue boundary. Scheduler-wired file devices additionally hold
+their synchronous PID result behind a scheduler publication acknowledgement,
+including when the eventual reply routes to another scheduler. The scheduler
+does not adopt the new movement capability, selected segmentation, complete
 lifecycle, boxed resident, run lease, reclamation, or transfer protocol.
 
 The selected candidate allocates 1,024-slot directory segments lazily across
@@ -249,8 +259,10 @@ Loom-backed cross-scheduler channel. It proves close versus lookup and
 admission, queued-arrival cleanup, reservation retention during movement,
 dead-to-vacant reuse, stale-route rejection, move versus close, and terminal
 directory, route, and serial generation behavior. Production fresh-PID
-allocation now terminalizes before wrap, but route epochs, reuse, pins, and
-reclamation must still adopt the target protocol.
+allocation and directory generation now terminalize before wrap, and the
+process-layer movement capability declines before route-epoch wrap. Scheduler
+movement adoption, reuse, pins, and reclamation must still adopt the target
+protocol.
 
 The local no-shared-line path also depends on an explicit ordering edge. The
 destination must consume the transfer fence for causally prior control and

@@ -78,9 +78,12 @@ conditional pending-limit capacity plus a private `Created` process while the
 scheduler prepares execution ownership. `reserve_existing` remains a bounded
 bridge for already-minted local runtime-helper identities, and the substrate's
 `local_pid` plus unbound test adapters remain identity-only seams. The current
-cells do not yet own moving, closing, persistent dead state, PID reuse, route
-epochs, lookup pins, arrival queues, wake frontiers, reclamation, a boxed
-resident, or `RunLease`, so this is not the complete C3 lifecycle.
+process-layer cells now own nonwrapping route epochs and one exact
+`Active -> Moving -> Active` capability. The scheduler handoff has not adopted
+that capability and still uses the compatibility adapter described below. The
+cells do not yet own `Closing`, persistent dead state, PID reuse, lookup pins,
+arrival queues, wake frontiers, reclamation, a boxed resident, or `RunLease`,
+so this is not the complete C3 lifecycle.
 
 Scheduler-wired file-device births carry the same fresh reservation in their
 move-only lifecycle event. The host-side synchronous spawn result waits on a
@@ -451,12 +454,50 @@ complete published cell. Separate lookups remain observations rather than
 lifecycle leases and must tolerate a racing exit.
 
 Exit marks the cell dead, clears its route, and removes the record under its
-exact shard. Migration retains the published directory generation, validates
-the migration-stable producer, holds the exact shard while the destination seats
-the process, and then changes its home before unlocking. A stale generation,
-stale producer, or missing route is an invariant failure rather than permission
-to replace another arrival path. This packet has not yet added a `Moving` phase
-or route epoch.
+exact shard. The first C3-D2 precursor adds a nonwrapping `RouteEpoch` and
+semantic `Active` and `Moving` route states inside the same cell. An
+observational `RouteSnapshot` carries no pin, admission, producer, or resident
+authority. `begin_migration` revalidates its exact VM, PID, directory
+generation, epoch, source, destination, and stable producer before changing
+`Active(e)` to `Moving(e + 1)`. Exact activation publishes
+`Active(e + 1)` at the destination; abandoning the move terminalizes only the
+matching moving generation and releases its one `+P` reservation. Exhaustion
+declines before mutation, so an old epoch cannot become current again.
+
+Every packed-state read uses one total decoder. It rejects zero epochs,
+unassigned phase tags, reserved high bits, and inconsistent route presence,
+producer, home, or moving-destination fields. Read-only facades fail closed on
+an invalid cell, while authority-bearing route and activation methods return a
+typed corrupt-state decline. No packed input reaches a partial phase decode or
+panic path.
+
+With `test-observability`, VM-shared movement counters distinguish terminal
+capability outcomes from cleanup ownership. Every successful begin contributes
+exactly one activation or abandonment outcome even when exit already removed
+the moving cell or installed a newer generation. Cleanup-won,
+already-terminal, and inconclusive observations remain separate, so an old
+capability cannot release the newer generation's `+P` reservation. Counter
+overflow never wraps or silently clamps: a sticky saturation bit makes the
+snapshot inconclusive, and conservation queries return no result.
+
+The bounded process-layer route-epoch race model is reproduced with:
+
+```console
+RUSTFLAGS="--cfg loom" cargo test -p dreamvm-process \
+  --test loom_pid_route_epoch
+```
+
+This model proves exact activation or abandonment outcome accounting and an
+old movement capability racing a newer PID generation. It does not claim that
+the scheduler handoff consumes the capability.
+
+The scheduler has not adopted that capability yet. Its current split-record
+handoff still uses the named `prepare_route_home_update` compatibility adapter,
+which validates the retained generation and stable producer, pins the shard
+while the destination seats, and advances the route epoch with the home update.
+This precursor does not move pending spawns, replace `MigrationOverride`, join
+resident or run-lease ownership, forward arrivals, assign wake ownership, or
+add `Closing`, persistent `Dead`, reuse, and reclamation.
 
 The inbox creates its producer lazily when a route is required, and the handle
 then remains stable while the process moves between tables. The `PidDirectory`
@@ -467,14 +508,20 @@ producer is created. An allocated but empty producer avoids its staging lock.
 The separate sixteen-shard `MigrationOverride` remains allocated until the later
 C3 routing transition.
 
-The current 64-bit Linux `ArrivalCell` value is measured at 48 bytes with
-8-byte alignment. That excludes its `Arc` control block, allocation, hash-map
-bucket, and control bytes, so it is not a process-density result. The existing
+The current 64-bit Linux `ArrivalCell` value remains 48 bytes with 8-byte
+alignment. A private safe packed word holds the `u32` route epoch, checked
+`u16` home, lifecycle tag, and route-presence bit; a separate checked `u16`
+holds the destination during `Moving`. Scheduler indices through 65,535 are
+accepted. Fresh publication, route seeding, and `begin_migration` decline
+larger topology inputs before route mutation; the temporary scheduler adapter
+asserts that its already-assembled topology satisfies the same bound. The cell
+measurement excludes its `Arc` control block, allocation, hash-map bucket, and
+control bytes, so it is not a process-density result. The existing
 layout tournament measures the complete selected shadow cell at 128 bytes with
 64-byte alignment and records 10K and 100K population shapes. The production
 hash-map precursor versus segmented target, allocator overhead, and RSS slopes
-remain an explicit open density packet. C3-D1 does not redesign the cell around
-the 48-byte partial measurement.
+remain an explicit open density packet. C3-D2 commit 1 preserves rather than
+generalizes from the 48-byte partial measurement.
 
 Directory lookup synchronizes through the same pid shard as liveness. Its
 aggregate route count is a diagnostic sum across shard snapshots rather than a

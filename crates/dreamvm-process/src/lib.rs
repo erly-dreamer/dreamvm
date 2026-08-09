@@ -171,6 +171,8 @@ pub use dreamvm_bif_traits::KernelMask;
 pub use inbox::{Inbox, InboxEntry, StagedEntry, StagedMsgToken, StagedSignal, TakeMatching};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
+#[doc(hidden)]
+pub use live_set::RouteEpoch;
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 #[doc(hidden)]
@@ -179,10 +181,14 @@ pub use pending_work_limits::{
     PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit, PendingWorkLimitError,
     PendingWorkLimits,
 };
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use pid_directory::PidMigrationObservation;
 #[doc(hidden)]
 pub use pid_directory::{
-    FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory, PidReserveError,
-    PidRouteUpdateError,
+    FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory, PidMigration,
+    PidMigrationError, PidReserveError, PidRouteUpdateError, PreparedPidMigrationActivation,
+    RouteSnapshot, RouteSnapshotState,
 };
 pub use pid_gen::{PidAllocationError, PidGenerator};
 pub use process::{

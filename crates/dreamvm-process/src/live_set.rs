@@ -31,6 +31,10 @@ use crate::inbox::InboxProducer;
 const NUM_SHARDS: usize = 16;
 const SHARD_MASK: usize = NUM_SHARDS - 1;
 
+fn checked_route_home(home: usize) -> Result<u16, RouteUpdateError> {
+    u16::try_from(home).map_err(|_| RouteUpdateError::HomeOutOfRange)
+}
+
 /// Pick the shard that owns `pid`. Local pids have monotonically-increasing
 /// `id` values (the `PidGenerator` issues `id = 1, 2, 3, ...`), so the low bits
 /// spread them evenly across the shards.
@@ -46,6 +50,39 @@ pub(crate) struct LocalLivePidKey {
 
 pub(crate) type DirectoryEntry = (usize, Arc<InboxProducer>);
 
+/// First route epoch published for a fresh PID-directory generation.
+///
+/// Route epochs are observations, not admission or resident authority. They
+/// advance before a movement becomes visible and terminalize before wrapping,
+/// so an earlier observation can never become current again.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RouteEpoch(u32);
+
+impl RouteEpoch {
+    /// Epoch assigned to a fresh directory generation.
+    pub const INITIAL: Self = Self(1);
+
+    #[cfg(test)]
+    pub(crate) const MAX: Self = Self(u32::MAX);
+
+    /// Return the numeric epoch for diagnostics and protocol tests.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    fn checked_next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+
+    fn checked(value: u32) -> Result<Self, ArrivalStateError> {
+        (value != 0)
+            .then_some(Self(value))
+            .ok_or(ArrivalStateError::InvalidEpoch)
+    }
+}
+
 /// Non-reusable authority for one publication lifetime.
 ///
 /// Zero is reserved as the exhausted-generation sentinel. A directory burns a
@@ -60,17 +97,200 @@ pub(crate) enum PublicationPhase {
     Active,
 }
 
-#[derive(Debug)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArrivalPhase {
-    Reserved,
-    PendingSpawn,
-    Active,
-    Dead,
+    Reserved = 0,
+    PendingSpawn = 1,
+    Active = 2,
+    Moving = 3,
+    Dead = 4,
+}
+
+/// Private packed control word for the stable arrival cell.
+///
+/// Bits 0..=31 carry the nonwrapping route epoch, bits 32..=47 carry a
+/// checked scheduler home, bits 48..=55 carry [`ArrivalPhase`], and bit 56
+/// records whether a route is present. Keeping these orthogonal lets scheduler
+/// index `u16::MAX` remain valid while a single-scheduler cell has no route.
+#[derive(Clone, Copy)]
+struct ArrivalControl(u64);
+
+impl ArrivalControl {
+    const HOME_SHIFT: u32 = 32;
+    const PHASE_SHIFT: u32 = 48;
+    const ROUTE_PRESENT: u64 = 1 << 56;
+    const EPOCH_MASK: u64 = u32::MAX as u64;
+    const HOME_MASK: u64 = (u16::MAX as u64) << Self::HOME_SHIFT;
+    const PHASE_MASK: u64 = (u8::MAX as u64) << Self::PHASE_SHIFT;
+    const KNOWN_MASK: u64 =
+        Self::EPOCH_MASK | Self::HOME_MASK | Self::PHASE_MASK | Self::ROUTE_PRESENT;
+
+    const fn reserved() -> Self {
+        Self(RouteEpoch::INITIAL.0 as u64)
+    }
+
+    fn decode(self) -> Result<DecodedControl, ArrivalStateError> {
+        if self.0 & !Self::KNOWN_MASK != 0 {
+            return Err(ArrivalStateError::ReservedBits);
+        }
+        let epoch = RouteEpoch::checked((self.0 & Self::EPOCH_MASK) as u32)?;
+        let phase = match ((self.0 & Self::PHASE_MASK) >> Self::PHASE_SHIFT) as u8 {
+            0 => ArrivalPhase::Reserved,
+            1 => ArrivalPhase::PendingSpawn,
+            2 => ArrivalPhase::Active,
+            3 => ArrivalPhase::Moving,
+            4 => ArrivalPhase::Dead,
+            _ => return Err(ArrivalStateError::InvalidPhase),
+        };
+        let raw_home = ((self.0 & Self::HOME_MASK) >> Self::HOME_SHIFT) as u16;
+        let home = if self.0 & Self::ROUTE_PRESENT != 0 {
+            Some(raw_home)
+        } else {
+            if raw_home != 0 {
+                return Err(ArrivalStateError::HomeWithoutRoute);
+            }
+            None
+        };
+        Ok(DecodedControl { phase, epoch, home })
+    }
+
+    fn with_phase(mut self, phase: ArrivalPhase) -> Self {
+        self.0 = (self.0 & !Self::PHASE_MASK) | ((phase as u64) << Self::PHASE_SHIFT);
+        self
+    }
+
+    fn with_epoch(mut self, epoch: RouteEpoch) -> Self {
+        self.0 = (self.0 & !Self::EPOCH_MASK) | u64::from(epoch.0);
+        self
+    }
+
+    fn with_route(mut self, home: u16) -> Self {
+        self.0 = (self.0 & !Self::HOME_MASK)
+            | (u64::from(home) << Self::HOME_SHIFT)
+            | Self::ROUTE_PRESENT;
+        self
+    }
+
+    fn without_route(mut self) -> Self {
+        self.0 &= !(Self::HOME_MASK | Self::ROUTE_PRESENT);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodedControl {
+    phase: ArrivalPhase,
+    epoch: RouteEpoch,
+    home: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodedArrival {
+    phase: ArrivalPhase,
+    epoch: RouteEpoch,
+    home: Option<u16>,
+    destination: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrivalStateError {
+    ReservedBits,
+    InvalidEpoch,
+    InvalidPhase,
+    HomeWithoutRoute,
+    ProducerPresence,
+    UnexpectedRoute,
+    UnexpectedDestination,
+    MissingMovementRoute,
+    SameMovementHome,
+    InitialMovementEpoch,
 }
 
 struct ArrivalState {
-    phase: ArrivalPhase,
-    route: Option<DirectoryEntry>,
+    control: ArrivalControl,
+    producer: Option<Arc<InboxProducer>>,
+    /// Valid only while the decoded phase is `Moving`.
+    moving_destination: u16,
+}
+
+impl ArrivalState {
+    fn reserved() -> Self {
+        Self {
+            control: ArrivalControl::reserved(),
+            producer: None,
+            moving_destination: 0,
+        }
+    }
+
+    fn decode(&self) -> Result<DecodedArrival, ArrivalStateError> {
+        let control = self.control.decode()?;
+        if control.home.is_some() != self.producer.is_some() {
+            return Err(ArrivalStateError::ProducerPresence);
+        }
+        let destination = match control.phase {
+            ArrivalPhase::Moving => {
+                let source = control
+                    .home
+                    .ok_or(ArrivalStateError::MissingMovementRoute)?;
+                if source == self.moving_destination {
+                    return Err(ArrivalStateError::SameMovementHome);
+                }
+                if control.epoch == RouteEpoch::INITIAL {
+                    return Err(ArrivalStateError::InitialMovementEpoch);
+                }
+                Some(self.moving_destination)
+            }
+            ArrivalPhase::Reserved => {
+                if control.epoch != RouteEpoch::INITIAL || control.home.is_some() {
+                    return Err(ArrivalStateError::UnexpectedRoute);
+                }
+                if self.moving_destination != 0 {
+                    return Err(ArrivalStateError::UnexpectedDestination);
+                }
+                None
+            }
+            ArrivalPhase::Dead => {
+                if control.home.is_some() {
+                    return Err(ArrivalStateError::UnexpectedRoute);
+                }
+                if self.moving_destination != 0 {
+                    return Err(ArrivalStateError::UnexpectedDestination);
+                }
+                None
+            }
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active => {
+                if self.moving_destination != 0 {
+                    return Err(ArrivalStateError::UnexpectedDestination);
+                }
+                None
+            }
+        };
+        Ok(DecodedArrival {
+            phase: control.phase,
+            epoch: control.epoch,
+            home: control.home,
+            destination,
+        })
+    }
+
+    fn route(&self, decoded: DecodedArrival) -> Option<DirectoryEntry> {
+        Some((
+            usize::from(decoded.home?),
+            Arc::clone(self.producer.as_ref()?),
+        ))
+    }
+
+    fn install_route(&mut self, home: u16, producer: Arc<InboxProducer>) {
+        self.control = self.control.with_route(home);
+        self.producer = Some(producer);
+    }
+
+    fn clear_route(&mut self) {
+        self.control = self.control.without_route();
+        self.producer = None;
+        self.moving_destination = 0;
+    }
 }
 
 /// Stable cross-thread identity for one directory generation.
@@ -180,10 +400,7 @@ impl ProcessPublication {
         let generation = self.next_generation()?;
         let cell = Arc::new(ArrivalCell {
             generation,
-            state: RwLock::new(ArrivalState {
-                phase: ArrivalPhase::Reserved,
-                route: None,
-            }),
+            state: RwLock::new(ArrivalState::reserved()),
         });
         let replaced = guard.entries.insert(key, Arc::clone(&cell));
         debug_assert!(replaced.is_none());
@@ -192,6 +409,7 @@ impl ProcessPublication {
             key,
             cell,
             phase: None,
+            route: None,
             published: false,
         })
     }
@@ -216,11 +434,14 @@ impl ProcessPublication {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(state.phase, ArrivalPhase::Reserved | ArrivalPhase::Dead) {
+            let Ok(decoded) = state.decode() else {
+                return false;
+            };
+            if matches!(decoded.phase, ArrivalPhase::Reserved | ArrivalPhase::Dead) {
                 return false;
             }
-            state.phase = ArrivalPhase::Dead;
-            state.route = None;
+            state.control = state.control.with_phase(ArrivalPhase::Dead);
+            state.clear_route();
             true
         });
         if live_removed {
@@ -250,10 +471,12 @@ impl ProcessPublication {
                     .state
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                matches!(
-                    state.phase,
-                    ArrivalPhase::PendingSpawn | ArrivalPhase::Active
-                )
+                state.decode().is_ok_and(|decoded| {
+                    matches!(
+                        decoded.phase,
+                        ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
+                    )
+                })
             })
     }
 
@@ -267,11 +490,13 @@ impl ProcessPublication {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(
-            state.phase,
-            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
-        )
-        .then_some(cell.generation)
+        state.decode().ok().and_then(|decoded| {
+            matches!(
+                decoded.phase,
+                ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
+            )
+            .then_some(cell.generation)
+        })
     }
 
     fn prepare_pending_spawn_activation(
@@ -301,7 +526,10 @@ impl ProcessPublication {
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !matches!(state.phase, ArrivalPhase::PendingSpawn) {
+            let decoded = state
+                .decode()
+                .map_err(|_| PendingSpawnActivationError::CorruptState)?;
+            if !matches!(decoded.phase, ArrivalPhase::PendingSpawn) {
                 return Err(PendingSpawnActivationError::NotPendingSpawn);
             }
         }
@@ -318,12 +546,189 @@ impl ProcessPublication {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = state.decode().ok()?;
         matches!(
-            state.phase,
-            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+            decoded.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
         )
-        .then(|| state.route.clone())
+        .then(|| state.route(decoded))
         .flatten()
+    }
+
+    fn route_observation(&self, pid: &Pid) -> Result<RouteObservation, RouteMigrationError> {
+        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+        if !self.routes_enabled.load(Ordering::Acquire) {
+            return Err(RouteMigrationError::RoutesDisabled);
+        }
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .ok_or(RouteMigrationError::NotLive)?;
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = state
+            .decode()
+            .map_err(|_| RouteMigrationError::CorruptState)?;
+        let source = decoded.home.ok_or(RouteMigrationError::MissingRoute)?;
+        let phase = match decoded.phase {
+            ArrivalPhase::Active => RouteObservationPhase::Active { home: source },
+            ArrivalPhase::Moving => RouteObservationPhase::Moving {
+                source,
+                destination: decoded
+                    .destination
+                    .ok_or(RouteMigrationError::CorruptState)?,
+            },
+            ArrivalPhase::PendingSpawn => return Err(RouteMigrationError::NotActive),
+            ArrivalPhase::Reserved | ArrivalPhase::Dead => {
+                return Err(RouteMigrationError::NotLive);
+            }
+        };
+        Ok(RouteObservation {
+            generation: cell.generation,
+            epoch: decoded.epoch,
+            phase,
+        })
+    }
+
+    fn begin_route_migration(
+        &self,
+        pid: &Pid,
+        expected: RouteObservation,
+        destination: usize,
+        producer: &Arc<InboxProducer>,
+    ) -> Result<StartedRouteMigration, RouteMigrationError> {
+        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+        if !self.routes_enabled.load(Ordering::Acquire) {
+            return Err(RouteMigrationError::RoutesDisabled);
+        }
+        let destination =
+            u16::try_from(destination).map_err(|_| RouteMigrationError::HomeOutOfRange)?;
+        let RouteObservationPhase::Active { home: source } = expected.phase else {
+            return Err(RouteMigrationError::NotActive);
+        };
+        if source == destination {
+            return Err(RouteMigrationError::SameDestination);
+        }
+
+        let guard = self.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .cloned()
+            .ok_or(RouteMigrationError::NotLive)?;
+        if cell.generation != expected.generation {
+            return Err(RouteMigrationError::StaleGeneration);
+        }
+        let mut state = cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = state
+            .decode()
+            .map_err(|_| RouteMigrationError::CorruptState)?;
+        if !matches!(decoded.phase, ArrivalPhase::Active) {
+            return Err(RouteMigrationError::NotActive);
+        }
+        if decoded.epoch != expected.epoch {
+            return Err(RouteMigrationError::StaleEpoch);
+        }
+        let actual_source = decoded.home.ok_or(RouteMigrationError::MissingRoute)?;
+        if actual_source != source {
+            return Err(RouteMigrationError::StaleSource);
+        }
+        let current_producer = state
+            .producer
+            .as_ref()
+            .ok_or(RouteMigrationError::MissingRoute)?;
+        if !Arc::ptr_eq(current_producer, producer) {
+            return Err(RouteMigrationError::StaleProducer);
+        }
+        let epoch = decoded
+            .epoch
+            .checked_next()
+            .ok_or(RouteMigrationError::RouteEpochExhausted)?;
+
+        state.control = state
+            .control
+            .with_epoch(epoch)
+            .with_phase(ArrivalPhase::Moving);
+        state.moving_destination = destination;
+        drop(state);
+        drop(guard);
+        Ok(StartedRouteMigration {
+            generation: cell.generation,
+            epoch,
+            source,
+            destination,
+            producer: Arc::clone(producer),
+        })
+    }
+
+    fn prepare_route_migration_activation(
+        &self,
+        pid: &Pid,
+        migration: &StartedRouteMigration,
+    ) -> Result<PreparedRouteMigrationActivation<'_>, RouteMigrationError> {
+        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+        let guard = self.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .cloned()
+            .ok_or(RouteMigrationError::NotLive)?;
+        validate_moving_state(&cell, migration)?;
+        Ok(PreparedRouteMigrationActivation {
+            guard,
+            key,
+            cell,
+            expected: migration.clone(),
+        })
+    }
+
+    fn abandon_route_migration(
+        &self,
+        pid: &Pid,
+        migration: &StartedRouteMigration,
+    ) -> RouteMigrationCleanup {
+        let Some(key) = self.local_key(pid) else {
+            return RouteMigrationCleanup::Inconclusive;
+        };
+        let mut guard = self.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cell) = guard.entries.get(&key) else {
+            return RouteMigrationCleanup::AlreadyTerminal;
+        };
+        if cell.generation != migration.generation {
+            return RouteMigrationCleanup::AlreadyTerminal;
+        }
+        match validate_moving_state(cell, migration) {
+            Ok(()) => {
+                let mut state = cell
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.control = state.control.with_phase(ArrivalPhase::Dead);
+                state.clear_route();
+                drop(state);
+                guard.entries.remove(&key);
+            }
+            Err(_) => return RouteMigrationCleanup::Inconclusive,
+        }
+        drop(guard);
+        if let Some(domain) = self.native_resource_domain.get() {
+            domain.process_exited(pid);
+        }
+        RouteMigrationCleanup::Won
     }
 
     fn seed_initial_route(
@@ -334,6 +739,7 @@ impl ProcessPublication {
         producer: Arc<InboxProducer>,
     ) -> Result<(), RouteUpdateError> {
         let key = self.local_key(pid).ok_or(RouteUpdateError::ForeignPid)?;
+        let home = checked_route_home(home)?;
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -348,16 +754,17 @@ impl ProcessPublication {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = state.decode().map_err(|_| RouteUpdateError::CorruptState)?;
         if !matches!(
-            state.phase,
+            decoded.phase,
             ArrivalPhase::PendingSpawn | ArrivalPhase::Active
         ) {
             return Err(RouteUpdateError::NotLive);
         }
-        if state.route.is_some() {
+        if decoded.home.is_some() {
             return Err(RouteUpdateError::RouteAlreadyPresent);
         }
-        state.route = Some((home, producer));
+        state.install_route(home, producer);
         Ok(())
     }
 
@@ -382,25 +789,32 @@ impl ProcessPublication {
         if cell.generation != generation {
             return Err(RouteUpdateError::StaleGeneration);
         }
-        {
+        let next_epoch = {
             let state = cell
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !matches!(
-                state.phase,
-                ArrivalPhase::PendingSpawn | ArrivalPhase::Active
-            ) {
+            let decoded = state.decode().map_err(|_| RouteUpdateError::CorruptState)?;
+            if !matches!(decoded.phase, ArrivalPhase::Active) {
                 return Err(RouteUpdateError::NotLive);
             }
-            let Some((_, current_producer)) = state.route.as_ref() else {
+            let Some(current_producer) = state.producer.as_ref() else {
                 return Err(RouteUpdateError::MissingRoute);
             };
             if !Arc::ptr_eq(current_producer, producer) {
                 return Err(RouteUpdateError::StaleProducer);
             }
-        }
-        Ok(PreparedRouteHomeUpdate { guard, key, cell })
+            decoded
+                .epoch
+                .checked_next()
+                .ok_or(RouteUpdateError::RouteEpochExhausted)?
+        };
+        Ok(PreparedRouteHomeUpdate {
+            guard,
+            key,
+            cell,
+            next_epoch,
+        })
     }
 
     #[cfg(test)]
@@ -418,11 +832,14 @@ impl ProcessPublication {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(decoded) = state.decode() else {
+            return (false, false);
+        };
         let live = matches!(
-            state.phase,
-            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+            decoded.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
         );
-        (live, live && state.route.is_some())
+        (live, live && decoded.home.is_some())
     }
 
     fn next_generation(&self) -> Result<DirectoryGeneration, PublicationReservationError> {
@@ -449,8 +866,10 @@ impl ProcessPublication {
 pub(crate) enum PublicationReservationError {
     AlreadyLive,
     RoutesDisabled,
+    HomeOutOfRange,
     Capacity,
     GenerationExhausted,
+    CorruptState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -462,6 +881,91 @@ pub(crate) enum RouteUpdateError {
     StaleGeneration,
     StaleProducer,
     RoutesDisabled,
+    HomeOutOfRange,
+    RouteEpochExhausted,
+    CorruptState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RouteObservationPhase {
+    Active { home: u16 },
+    Moving { source: u16, destination: u16 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RouteObservation {
+    pub(crate) generation: DirectoryGeneration,
+    pub(crate) epoch: RouteEpoch,
+    pub(crate) phase: RouteObservationPhase,
+}
+
+#[derive(Clone)]
+pub(crate) struct StartedRouteMigration {
+    pub(crate) generation: DirectoryGeneration,
+    pub(crate) epoch: RouteEpoch,
+    pub(crate) source: u16,
+    pub(crate) destination: u16,
+    pub(crate) producer: Arc<InboxProducer>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RouteMigrationCleanup {
+    Won,
+    AlreadyTerminal,
+    Inconclusive,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RouteMigrationError {
+    ForeignPid,
+    RoutesDisabled,
+    NotLive,
+    MissingRoute,
+    NotActive,
+    StaleGeneration,
+    StaleEpoch,
+    StaleSource,
+    StaleProducer,
+    StaleDestination,
+    SameDestination,
+    HomeOutOfRange,
+    RouteEpochExhausted,
+    CorruptState,
+}
+
+fn validate_moving_state(
+    cell: &ArrivalCell,
+    migration: &StartedRouteMigration,
+) -> Result<(), RouteMigrationError> {
+    if cell.generation != migration.generation {
+        return Err(RouteMigrationError::StaleGeneration);
+    }
+    let state = cell
+        .state
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let decoded = state
+        .decode()
+        .map_err(|_| RouteMigrationError::CorruptState)?;
+    if !matches!(decoded.phase, ArrivalPhase::Moving) {
+        return Err(RouteMigrationError::NotActive);
+    }
+    if decoded.epoch != migration.epoch {
+        return Err(RouteMigrationError::StaleEpoch);
+    }
+    if decoded.home != Some(migration.source) {
+        return Err(RouteMigrationError::StaleSource);
+    }
+    if decoded.destination != Some(migration.destination) {
+        return Err(RouteMigrationError::StaleDestination);
+    }
+    let Some(producer) = state.producer.as_ref() else {
+        return Err(RouteMigrationError::MissingRoute);
+    };
+    if !Arc::ptr_eq(producer, &migration.producer) {
+        return Err(RouteMigrationError::StaleProducer);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -470,6 +974,7 @@ pub(crate) enum PendingSpawnActivationError {
     NotLive,
     StaleGeneration,
     NotPendingSpawn,
+    CorruptState,
 }
 
 /// A fallible fresh-process publication whose visible tail is infallible.
@@ -484,6 +989,7 @@ pub(crate) struct PreparedProcessPublication {
     key: LocalLivePidKey,
     cell: Arc<ArrivalCell>,
     phase: Option<PublicationPhase>,
+    route: Option<(u16, Arc<InboxProducer>)>,
     published: bool,
 }
 
@@ -493,6 +999,16 @@ pub(crate) struct PreparedRouteHomeUpdate<'a> {
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
     cell: Arc<ArrivalCell>,
+    next_epoch: RouteEpoch,
+}
+
+/// An exact `Moving -> Active` transition pinned under the PID shard.
+#[must_use = "a prepared migration remains Moving until published"]
+pub(crate) struct PreparedRouteMigrationActivation<'a> {
+    guard: RwLockWriteGuard<'a, PublicationShard>,
+    key: LocalLivePidKey,
+    cell: Arc<ArrivalCell>,
+    expected: StartedRouteMigration,
 }
 
 /// A generation-bound `PendingSpawn -> Active` publication.
@@ -510,6 +1026,8 @@ pub(crate) struct PreparedPendingSpawnActivation<'a> {
 
 impl PreparedRouteHomeUpdate<'_> {
     pub(crate) fn publish(self, home: usize) {
+        let home = checked_route_home(home)
+            .expect("a scheduler home passed to the route adapter must fit in u16");
         let current = self
             .guard
             .entries
@@ -521,11 +1039,28 @@ impl PreparedRouteHomeUpdate<'_> {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (current_home, _) = state
-            .route
-            .as_mut()
-            .expect("a prepared migration route remains present while locked");
-        *current_home = home;
+        state.control = state.control.with_route(home).with_epoch(self.next_epoch);
+    }
+}
+
+impl PreparedRouteMigrationActivation<'_> {
+    pub(crate) fn publish(self) {
+        let current = self
+            .guard
+            .entries
+            .get(&self.key)
+            .expect("a prepared moving route remains present while locked");
+        assert!(Arc::ptr_eq(current, &self.cell));
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.control = state
+            .control
+            .with_route(self.expected.destination)
+            .with_phase(ArrivalPhase::Active);
+        state.moving_destination = 0;
     }
 }
 
@@ -542,8 +1077,7 @@ impl PreparedPendingSpawnActivation<'_> {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(matches!(state.phase, ArrivalPhase::PendingSpawn));
-        state.phase = ArrivalPhase::Active;
+        state.control = state.control.with_phase(ArrivalPhase::Active);
     }
 }
 
@@ -564,40 +1098,66 @@ impl PreparedProcessPublication {
         if route.is_some() && !self.owner.routes_enabled.load(Ordering::Acquire) {
             return Err(PublicationReservationError::RoutesDisabled);
         }
-        let mut state = self
+        let route = route
+            .map(|(home, producer)| checked_route_home(home).map(|home| (home, producer)))
+            .transpose()
+            .map_err(|_| PublicationReservationError::HomeOutOfRange)?;
+        let state = self
             .cell
             .state
-            .write()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(matches!(state.phase, ArrivalPhase::Reserved));
-        state.route = route;
+        let decoded = state
+            .decode()
+            .map_err(|_| PublicationReservationError::CorruptState)?;
+        if !matches!(decoded.phase, ArrivalPhase::Reserved) {
+            return Err(PublicationReservationError::CorruptState);
+        }
+        drop(state);
+        self.route = route;
         self.phase = Some(phase);
         Ok(self.generation())
     }
 
+    #[cfg(test)]
     pub(crate) fn publish(mut self) {
+        let _ = self.try_publish();
+    }
+
+    pub(crate) fn try_publish(&mut self) -> bool {
         let guard = self.owner.shards[shard_of_key(self.key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = guard
-            .entries
-            .get(&self.key)
-            .expect("a prepared directory reservation remains present");
-        assert!(Arc::ptr_eq(current, &self.cell));
+        let Some(current) = guard.entries.get(&self.key) else {
+            return false;
+        };
+        if !Arc::ptr_eq(current, &self.cell) {
+            return false;
+        }
         let mut state = self
             .cell
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(matches!(state.phase, ArrivalPhase::Reserved));
-        state.phase = match self
-            .phase
-            .expect("a directory reservation is configured before publication")
-        {
+        let Ok(decoded) = state.decode() else {
+            return false;
+        };
+        if !matches!(decoded.phase, ArrivalPhase::Reserved) {
+            return false;
+        }
+        let Some(phase) = self.phase else {
+            return false;
+        };
+        let phase = match phase {
             PublicationPhase::PendingSpawn => ArrivalPhase::PendingSpawn,
             PublicationPhase::Active => ArrivalPhase::Active,
         };
+        if let Some((home, producer)) = self.route.take() {
+            state.install_route(home, producer);
+        }
+        state.control = state.control.with_phase(phase);
         self.published = true;
+        true
     }
 }
 
@@ -610,16 +1170,7 @@ impl Drop for PreparedProcessPublication {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let should_remove = guard.entries.get(&self.key).is_some_and(|current| {
-            Arc::ptr_eq(current, &self.cell)
-                && current.generation == self.cell.generation
-                && matches!(
-                    current
-                        .state
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .phase,
-                    ArrivalPhase::Reserved
-                )
+            Arc::ptr_eq(current, &self.cell) && current.generation == self.cell.generation
         });
         if should_remove {
             guard.entries.remove(&self.key);
@@ -702,6 +1253,41 @@ impl LiveSet {
         self.publication.route(pid)
     }
 
+    pub(crate) fn route_observation(
+        &self,
+        pid: &Pid,
+    ) -> Result<RouteObservation, RouteMigrationError> {
+        self.publication.route_observation(pid)
+    }
+
+    pub(crate) fn begin_route_migration(
+        &self,
+        pid: &Pid,
+        expected: RouteObservation,
+        destination: usize,
+        producer: &Arc<InboxProducer>,
+    ) -> Result<StartedRouteMigration, RouteMigrationError> {
+        self.publication
+            .begin_route_migration(pid, expected, destination, producer)
+    }
+
+    pub(crate) fn prepare_route_migration_activation(
+        &self,
+        pid: &Pid,
+        migration: &StartedRouteMigration,
+    ) -> Result<PreparedRouteMigrationActivation<'_>, RouteMigrationError> {
+        self.publication
+            .prepare_route_migration_activation(pid, migration)
+    }
+
+    pub(crate) fn abandon_route_migration(
+        &self,
+        pid: &Pid,
+        migration: &StartedRouteMigration,
+    ) -> RouteMigrationCleanup {
+        self.publication.abandon_route_migration(pid, migration)
+    }
+
     pub(crate) fn seed_initial_route(
         &self,
         pid: &Pid,
@@ -739,10 +1325,14 @@ impl LiveSet {
                             .state
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        matches!(
-                            state.phase,
-                            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
-                        ) && state.route.is_some()
+                        state.decode().is_ok_and(|decoded| {
+                            matches!(
+                                decoded.phase,
+                                ArrivalPhase::PendingSpawn
+                                    | ArrivalPhase::Active
+                                    | ArrivalPhase::Moving
+                            ) && decoded.home.is_some()
+                        })
                     })
                     .count()
             })
@@ -824,16 +1414,22 @@ impl LiveSet {
                     .state
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                matches!(
-                    state.phase,
-                    ArrivalPhase::PendingSpawn | ArrivalPhase::Active
-                )
-                .then(|| {
-                    self.publication
-                        .domain
-                        .mint_pid(key.id, key.serial)
-                        .expect("live-set entries were minted by this VM")
-                })
+                state
+                    .decode()
+                    .is_ok_and(|decoded| {
+                        matches!(
+                            decoded.phase,
+                            ArrivalPhase::PendingSpawn
+                                | ArrivalPhase::Active
+                                | ArrivalPhase::Moving
+                        )
+                    })
+                    .then(|| {
+                        self.publication
+                            .domain
+                            .mint_pid(key.id, key.serial)
+                            .expect("live-set entries were minted by this VM")
+                    })
             }));
         }
         pids.sort_by_key(|pid| (pid.id(), pid.serial()));
@@ -852,13 +1448,18 @@ impl LiveSet {
                     .entries
                     .values()
                     .filter(|cell| {
-                        matches!(
-                            cell.state
-                                .read()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .phase,
-                            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
-                        )
+                        cell.state
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .decode()
+                            .is_ok_and(|decoded| {
+                                matches!(
+                                    decoded.phase,
+                                    ArrivalPhase::PendingSpawn
+                                        | ArrivalPhase::Active
+                                        | ArrivalPhase::Moving
+                                )
+                            })
                     })
                     .count()
             })
@@ -873,13 +1474,19 @@ impl LiveSet {
                 .entries
                 .values()
                 .all(|cell| {
-                    !matches!(
-                        cell.state
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .phase,
-                        ArrivalPhase::PendingSpawn | ArrivalPhase::Active
-                    )
+                    !cell
+                        .state
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .decode()
+                        .is_ok_and(|decoded| {
+                            matches!(
+                                decoded.phase,
+                                ArrivalPhase::PendingSpawn
+                                    | ArrivalPhase::Active
+                                    | ArrivalPhase::Moving
+                            )
+                        })
                 })
         })
     }
@@ -894,6 +1501,57 @@ impl LiveSet {
         self.publication
             .fail_next_reservation
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_route_epoch(&self, pid: &Pid, epoch: RouteEpoch) {
+        let key = self
+            .publication
+            .local_key(pid)
+            .expect("an epoch test requires an exact local pid");
+        let guard = self.publication.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .expect("an epoch test requires a live pid");
+        let mut state = cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.control = state.control.with_epoch(epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arrival_cell_identity(&self, pid: &Pid) -> Option<usize> {
+        let key = self.publication.local_key(pid)?;
+        let guard = self.publication.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entries
+            .get(&key)
+            .map(|cell| Arc::as_ptr(cell) as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_arrival_control_raw(&self, pid: &Pid, raw: u64) {
+        let key = self
+            .publication
+            .local_key(pid)
+            .expect("a corruption test requires an exact local pid");
+        let guard = self.publication.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .expect("a corruption test requires a live pid");
+        cell.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control = ArrivalControl(raw);
     }
 
     #[cfg(test)]
@@ -964,6 +1622,184 @@ mod tests {
             // alone.
             assert!(bytes <= 128);
         }
+    }
+
+    fn decoded_state(
+        phase: ArrivalPhase,
+        epoch: u32,
+        route: Option<(u16, Arc<InboxProducer>)>,
+        destination: u16,
+    ) -> ArrivalState {
+        let mut state = ArrivalState::reserved();
+        state.control = state
+            .control
+            .with_phase(phase)
+            .with_epoch(RouteEpoch(epoch));
+        if let Some((home, producer)) = route {
+            state.install_route(home, producer);
+        }
+        state.moving_destination = destination;
+        state
+    }
+
+    #[test]
+    fn packed_arrival_decode_is_total_and_rejects_every_reserved_encoding() {
+        let producer = crate::inbox::Inbox::new().producer();
+        let valid = decoded_state(
+            ArrivalPhase::Active,
+            1,
+            Some((u16::MAX, Arc::clone(&producer))),
+            0,
+        );
+        assert_eq!(
+            valid.decode().unwrap(),
+            DecodedArrival {
+                phase: ArrivalPhase::Active,
+                epoch: RouteEpoch::INITIAL,
+                home: Some(u16::MAX),
+                destination: None,
+            }
+        );
+        let moving = decoded_state(ArrivalPhase::Moving, 2, Some((u16::MAX, producer)), 0);
+        assert_eq!(moving.decode().unwrap().home, Some(u16::MAX));
+        assert_eq!(moving.decode().unwrap().destination, Some(0));
+
+        for phase in 5_u64..=u64::from(u8::MAX) {
+            let mut corrupt = valid.control.0 & !ArrivalControl::PHASE_MASK;
+            corrupt |= phase << ArrivalControl::PHASE_SHIFT;
+            let state = ArrivalState {
+                control: ArrivalControl(corrupt),
+                producer: valid.producer.clone(),
+                moving_destination: 0,
+            };
+            assert_eq!(state.decode(), Err(ArrivalStateError::InvalidPhase));
+        }
+        for bit in 57..=63 {
+            let state = ArrivalState {
+                control: ArrivalControl(valid.control.0 | (1_u64 << bit)),
+                producer: valid.producer.clone(),
+                moving_destination: 0,
+            };
+            assert_eq!(state.decode(), Err(ArrivalStateError::ReservedBits));
+        }
+        let zero_epoch = ArrivalState {
+            control: ArrivalControl(valid.control.0 & !ArrivalControl::EPOCH_MASK),
+            producer: valid.producer.clone(),
+            moving_destination: 0,
+        };
+        assert_eq!(zero_epoch.decode(), Err(ArrivalStateError::InvalidEpoch));
+    }
+
+    #[test]
+    fn packed_arrival_decode_rejects_invalid_field_combinations() {
+        let producer = crate::inbox::Inbox::new().producer();
+        let valid = decoded_state(ArrivalPhase::Active, 1, Some((7, Arc::clone(&producer))), 0);
+
+        let home_without_route = ArrivalState {
+            control: ArrivalControl(valid.control.0 & !ArrivalControl::ROUTE_PRESENT),
+            producer: None,
+            moving_destination: 0,
+        };
+        assert_eq!(
+            home_without_route.decode(),
+            Err(ArrivalStateError::HomeWithoutRoute)
+        );
+        let missing_producer = ArrivalState {
+            control: valid.control,
+            producer: None,
+            moving_destination: 0,
+        };
+        assert_eq!(
+            missing_producer.decode(),
+            Err(ArrivalStateError::ProducerPresence)
+        );
+        let producer_without_route = ArrivalState {
+            control: valid.control.without_route(),
+            producer: Some(Arc::clone(&producer)),
+            moving_destination: 0,
+        };
+        assert_eq!(
+            producer_without_route.decode(),
+            Err(ArrivalStateError::ProducerPresence)
+        );
+        let unexpected_destination = ArrivalState {
+            moving_destination: 9,
+            ..valid
+        };
+        assert_eq!(
+            unexpected_destination.decode(),
+            Err(ArrivalStateError::UnexpectedDestination)
+        );
+        let missing_movement_route = decoded_state(ArrivalPhase::Moving, 2, None, 9);
+        assert_eq!(
+            missing_movement_route.decode(),
+            Err(ArrivalStateError::MissingMovementRoute)
+        );
+        let same_home = decoded_state(ArrivalPhase::Moving, 2, Some((9, Arc::clone(&producer))), 9);
+        assert_eq!(same_home.decode(), Err(ArrivalStateError::SameMovementHome));
+        let initial_moving =
+            decoded_state(ArrivalPhase::Moving, 1, Some((8, Arc::clone(&producer))), 9);
+        assert_eq!(
+            initial_moving.decode(),
+            Err(ArrivalStateError::InitialMovementEpoch)
+        );
+        let reserved_route = decoded_state(
+            ArrivalPhase::Reserved,
+            1,
+            Some((1, Arc::clone(&producer))),
+            0,
+        );
+        assert_eq!(
+            reserved_route.decode(),
+            Err(ArrivalStateError::UnexpectedRoute)
+        );
+        let dead_route = decoded_state(ArrivalPhase::Dead, 2, Some((1, producer)), 0);
+        assert_eq!(dead_route.decode(), Err(ArrivalStateError::UnexpectedRoute));
+    }
+
+    #[test]
+    fn corrupt_arrival_state_fails_closed_across_observation_and_mutation() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        set.enable_routes();
+        let target = pid(&domain, 91, 0);
+        let producer = crate::inbox::Inbox::new().producer();
+        let prepared = set
+            .prepare_publication(
+                &target,
+                Some((0, Arc::clone(&producer))),
+                PublicationPhase::Active,
+            )
+            .unwrap();
+        let generation = prepared.generation();
+        prepared.publish();
+        set.set_arrival_control_raw(&target, 0);
+
+        assert!(!set.contains(&target));
+        assert_eq!(set.generation(&target), None);
+        assert!(set.route(&target).is_none());
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.route_len(), 0);
+        assert!(set.snapshot().is_empty());
+        assert_eq!(
+            set.route_observation(&target),
+            Err(RouteMigrationError::CorruptState)
+        );
+        assert_eq!(
+            set.seed_initial_route(&target, generation, 1, Arc::clone(&producer)),
+            Err(RouteUpdateError::CorruptState)
+        );
+        assert_eq!(
+            set.prepare_route_home_update(&target, generation, &producer)
+                .err(),
+            Some(RouteUpdateError::CorruptState)
+        );
+        assert_eq!(
+            set.prepare_pending_spawn_activation(&target, generation)
+                .err(),
+            Some(PendingSpawnActivationError::CorruptState)
+        );
+        assert!(!set.remove(&target));
     }
 
     fn pid(domain: &VmIdentityDomain, id: u32, serial: u32) -> Pid {
@@ -1125,5 +1961,12 @@ mod tests {
         assert_eq!(set.publication_presence(&target), (true, false));
         assert_eq!(set.route_len(), 0);
         assert!(!set.publication.routes_enabled.load(Ordering::Acquire));
+        let key = set.publication.local_key(&target).unwrap();
+        let guard = set.publication.shards[shard_of_key(key)].read().unwrap();
+        let state = guard.entries.get(&key).unwrap().state.read().unwrap();
+        let decoded = state.decode().unwrap();
+        assert_eq!(decoded.epoch, RouteEpoch::INITIAL);
+        assert!(decoded.home.is_none());
+        assert!(state.producer.is_none());
     }
 }

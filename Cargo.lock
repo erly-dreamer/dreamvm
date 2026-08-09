@@ -2361,6 +2361,7 @@ dependencies = [
  "dreamvm-timer",
  "erly-symbols",
  "inventory",
+ "loom",
  "serde",
  "toml 0.8.23",
  "tracing",

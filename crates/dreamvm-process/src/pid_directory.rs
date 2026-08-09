@@ -14,8 +14,9 @@ use crate::inbox::InboxProducer;
 use crate::inbox_directory::InboxDirectory;
 use crate::live_set::{
     DirectoryGeneration, PendingSpawnActivationError, PreparedPendingSpawnActivation,
-    PreparedProcessPublication, PreparedRouteHomeUpdate, PublicationPhase, RouteUpdateError,
-    SharedLiveSet, new_shared,
+    PreparedProcessPublication, PreparedRouteHomeUpdate, PreparedRouteMigrationActivation,
+    PublicationPhase, RouteEpoch, RouteMigrationCleanup, RouteMigrationError, RouteObservation,
+    RouteObservationPhase, RouteUpdateError, SharedLiveSet, StartedRouteMigration, new_shared,
 };
 use crate::pid_gen::{PidAllocationError, PidGenerator};
 use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
@@ -27,6 +28,8 @@ pub struct PidDirectory {
     pid_gen: Arc<PidGenerator>,
     admission: Arc<ProcessAdmission>,
     live_set: SharedLiveSet,
+    #[cfg(feature = "test-observability")]
+    migration_counters: PidMigrationCounters,
 }
 
 impl PidDirectory {
@@ -40,6 +43,8 @@ impl PidDirectory {
             identity_domain,
             pid_gen,
             admission: Arc::new(ProcessAdmission::new(process_limit)),
+            #[cfg(feature = "test-observability")]
+            migration_counters: PidMigrationCounters::default(),
         })
     }
 
@@ -49,11 +54,15 @@ impl PidDirectory {
             pid_gen,
             admission,
             live_set,
+            #[cfg(feature = "test-observability")]
+            migration_counters,
         } = self;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Arc<PidGenerator> = pid_gen;
         let _: &Arc<ProcessAdmission> = admission;
         let _: &SharedLiveSet = live_set;
+        #[cfg(feature = "test-observability")]
+        let _: &PidMigrationCounters = migration_counters;
         let _: fn(&PidGenerator) = PidGenerator::assert_gc_field_contract;
         let _: fn(&ProcessAdmission) = ProcessAdmission::assert_gc_field_contract;
     }
@@ -170,6 +179,12 @@ impl PidDirectory {
             .map_err(Into::into)
     }
 
+    /// Temporary adapter for the current scheduler's split-record handoff.
+    ///
+    /// C3-D2 follow-up scheduler commits replace this with [`Self::begin_migration`]
+    /// and [`PidMigration::prepare_activation`]. Keeping the seam named avoids
+    /// silently claiming production adoption while still advancing epochs for
+    /// old-scheduler home changes.
     pub(crate) fn prepare_route_home_update(
         &self,
         pid: &Pid,
@@ -179,6 +194,73 @@ impl PidDirectory {
         self.live_set
             .prepare_route_home_update(pid, generation, producer)
             .map_err(Into::into)
+    }
+
+    /// Observe the semantic route state of one exact live PID.
+    ///
+    /// The snapshot is optimistic diagnostic input only. It neither pins the
+    /// cell nor grants delivery, process admission, resident access, or move
+    /// authority, and can become stale immediately after this method returns.
+    #[doc(hidden)]
+    pub fn route_snapshot(&self, pid: &Pid) -> Result<RouteSnapshot, PidMigrationError> {
+        self.live_set
+            .route_observation(pid)
+            .map(|observation| RouteSnapshot::from_observation(pid.clone(), observation))
+            .map_err(Into::into)
+    }
+
+    /// Begin one exact `Active(e) -> Moving(e + 1)` route transition.
+    ///
+    /// Every field of the observational snapshot is revalidated under the PID
+    /// shard. Success returns the only capability that can prepare activation
+    /// of this movement. Any decline leaves the cell, route, producer, and
+    /// process-admission reservation unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PidMigrationError`] for foreign or stale identity, generation,
+    /// epoch, source, producer, lifecycle, destination, topology, or exhausted
+    /// epoch input.
+    #[doc(hidden)]
+    pub fn begin_migration(
+        self: &Arc<Self>,
+        pid: &Pid,
+        snapshot: &RouteSnapshot,
+        destination: usize,
+        producer: &Arc<InboxProducer>,
+    ) -> Result<PidMigration, PidMigrationError> {
+        #[cfg(feature = "test-observability")]
+        self.migration_counters.record_attempt();
+
+        let result = if pid.local_parts(&self.identity_domain).is_none() {
+            Err(PidMigrationError::ForeignPid)
+        } else if snapshot.pid != *pid {
+            Err(PidMigrationError::StalePid)
+        } else {
+            self.live_set
+                .begin_route_migration(pid, snapshot.observation(), destination, producer)
+                .map_err(Into::into)
+                .map(|migration| PidMigration {
+                    owner: Arc::clone(self),
+                    pid: pid.clone(),
+                    migration,
+                    active: true,
+                })
+        };
+
+        #[cfg(feature = "test-observability")]
+        match &result {
+            Ok(_) => self.migration_counters.record_begin(),
+            Err(_) => self.migration_counters.record_decline(),
+        }
+        result
+    }
+
+    /// Snapshot VM-shared movement counters after movement workers stop.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn migration_observation(&self) -> PidMigrationObservation {
+        self.migration_counters.snapshot()
     }
 
     /// Return the identity-only allocator for source-erased compatibility seams.
@@ -253,6 +335,464 @@ impl PidDirectory {
     }
 }
 
+/// Semantic route state captured by an observational [`RouteSnapshot`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteSnapshotState {
+    /// The exact generation was active at one scheduler home.
+    Active { home: usize },
+    /// The exact generation was between one source and destination home.
+    Moving { source: usize, destination: usize },
+}
+
+/// An optimistic observation of one PID route.
+///
+/// This value deliberately contains no producer, admission reservation, cell
+/// pin, resident reference, or activation authority. It may become stale as
+/// soon as it is returned and is useful only when an authority-bearing method
+/// revalidates every field.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteSnapshot {
+    pid: Pid,
+    generation: DirectoryGeneration,
+    epoch: RouteEpoch,
+    state: RouteSnapshotState,
+}
+
+impl RouteSnapshot {
+    fn from_observation(pid: Pid, observation: RouteObservation) -> Self {
+        let state = match observation.phase {
+            RouteObservationPhase::Active { home } => RouteSnapshotState::Active {
+                home: usize::from(home),
+            },
+            RouteObservationPhase::Moving {
+                source,
+                destination,
+            } => RouteSnapshotState::Moving {
+                source: usize::from(source),
+                destination: usize::from(destination),
+            },
+        };
+        Self {
+            pid,
+            generation: observation.generation,
+            epoch: observation.epoch,
+            state,
+        }
+    }
+
+    fn observation(&self) -> RouteObservation {
+        let phase = match self.state {
+            RouteSnapshotState::Active { home } => RouteObservationPhase::Active {
+                home: u16::try_from(home).expect("route snapshots contain checked scheduler homes"),
+            },
+            RouteSnapshotState::Moving {
+                source,
+                destination,
+            } => RouteObservationPhase::Moving {
+                source: u16::try_from(source)
+                    .expect("route snapshots contain checked scheduler homes"),
+                destination: u16::try_from(destination)
+                    .expect("route snapshots contain checked scheduler homes"),
+            },
+        };
+        RouteObservation {
+            generation: self.generation,
+            epoch: self.epoch,
+            phase,
+        }
+    }
+
+    /// PID whose route was observed.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+
+    /// Exact publication generation observed.
+    #[must_use]
+    pub const fn generation(&self) -> DirectoryGeneration {
+        self.generation
+    }
+
+    /// Nonwrapping route epoch observed.
+    #[must_use]
+    pub const fn epoch(&self) -> RouteEpoch {
+        self.epoch
+    }
+
+    /// Semantic route state observed.
+    #[must_use]
+    pub const fn state(&self) -> RouteSnapshotState {
+        self.state
+    }
+}
+
+/// A declined route movement or activation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PidMigrationError {
+    /// The requested PID belongs to another VM.
+    ForeignPid,
+    /// The snapshot names a different PID.
+    StalePid,
+    /// Cross-scheduler routes are not enabled.
+    RoutesDisabled,
+    /// The exact PID no longer has a live publication.
+    NotLive,
+    /// The live generation has no cross-scheduler route.
+    MissingRoute,
+    /// Only an active route can begin this movement.
+    NotActive,
+    /// The directory generation changed after observation.
+    StaleGeneration,
+    /// The route epoch changed after observation.
+    StaleEpoch,
+    /// The source home changed after observation.
+    StaleSource,
+    /// The stable producer does not match the movement request.
+    StaleProducer,
+    /// The prepared movement's destination no longer matches.
+    StaleDestination,
+    /// Source and destination are the same scheduler home.
+    SameDestination,
+    /// A scheduler home cannot be represented by the checked u16 topology.
+    HomeOutOfRange,
+    /// The route epoch reached its terminal value and cannot advance.
+    RouteEpochExhausted,
+    /// The packed route state failed total validation.
+    CorruptState,
+}
+
+impl From<RouteMigrationError> for PidMigrationError {
+    fn from(value: RouteMigrationError) -> Self {
+        match value {
+            RouteMigrationError::ForeignPid => Self::ForeignPid,
+            RouteMigrationError::RoutesDisabled => Self::RoutesDisabled,
+            RouteMigrationError::NotLive => Self::NotLive,
+            RouteMigrationError::MissingRoute => Self::MissingRoute,
+            RouteMigrationError::NotActive => Self::NotActive,
+            RouteMigrationError::StaleGeneration => Self::StaleGeneration,
+            RouteMigrationError::StaleEpoch => Self::StaleEpoch,
+            RouteMigrationError::StaleSource => Self::StaleSource,
+            RouteMigrationError::StaleProducer => Self::StaleProducer,
+            RouteMigrationError::StaleDestination => Self::StaleDestination,
+            RouteMigrationError::SameDestination => Self::SameDestination,
+            RouteMigrationError::HomeOutOfRange => Self::HomeOutOfRange,
+            RouteMigrationError::RouteEpochExhausted => Self::RouteEpochExhausted,
+            RouteMigrationError::CorruptState => Self::CorruptState,
+        }
+    }
+}
+
+impl std::fmt::Display for PidMigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::ForeignPid => "the pid belongs to another VM",
+            Self::StalePid => "the route snapshot names another pid",
+            Self::RoutesDisabled => "cross-scheduler routes are disabled",
+            Self::NotLive => "the pid has no live directory generation",
+            Self::MissingRoute => "the live pid has no cross-scheduler route",
+            Self::NotActive => "the exact route is not active",
+            Self::StaleGeneration => "the observed directory generation is stale",
+            Self::StaleEpoch => "the observed route epoch is stale",
+            Self::StaleSource => "the observed source home is stale",
+            Self::StaleProducer => "the supplied inbox producer is stale",
+            Self::StaleDestination => "the movement destination is stale",
+            Self::SameDestination => "source and destination homes are identical",
+            Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
+            Self::RouteEpochExhausted => "the route epoch is exhausted",
+            Self::CorruptState => "the packed route state is invalid",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for PidMigrationError {}
+
+/// Move-only authority for one exact route movement.
+#[doc(hidden)]
+#[must_use = "a begun migration must be activated or exact-terminalized"]
+pub struct PidMigration {
+    owner: Arc<PidDirectory>,
+    pid: Pid,
+    migration: StartedRouteMigration,
+    active: bool,
+}
+
+impl PidMigration {
+    /// Exact PID being moved.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+
+    /// Exact directory generation retained by this movement.
+    #[must_use]
+    pub fn generation(&self) -> DirectoryGeneration {
+        self.migration.generation
+    }
+
+    /// Epoch published when this movement entered `Moving`.
+    #[must_use]
+    pub fn epoch(&self) -> RouteEpoch {
+        self.migration.epoch
+    }
+
+    /// Validated source scheduler home.
+    #[must_use]
+    pub fn source(&self) -> usize {
+        usize::from(self.migration.source)
+    }
+
+    /// Validated destination scheduler home.
+    #[must_use]
+    pub fn destination(&self) -> usize {
+        usize::from(self.migration.destination)
+    }
+
+    /// Prepare the exact `Moving -> Active` transition while pinning its shard.
+    ///
+    /// The destination must seat the resident privately before consuming the
+    /// returned token. Dropping the token leaves this capability active and
+    /// the route in `Moving`; dropping the capability then exact-terminalizes
+    /// that matching movement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PidMigrationError`] if another terminal transition already
+    /// removed or changed the exact movement.
+    pub fn prepare_activation(
+        &mut self,
+    ) -> Result<PreparedPidMigrationActivation<'_>, PidMigrationError> {
+        let inner = self
+            .owner
+            .live_set
+            .prepare_route_migration_activation(&self.pid, &self.migration)
+            .map_err(PidMigrationError::from)?;
+        Ok(PreparedPidMigrationActivation {
+            inner,
+            active: &mut self.active,
+            #[cfg(feature = "test-observability")]
+            counters: &self.owner.migration_counters,
+        })
+    }
+}
+
+impl std::fmt::Debug for PidMigration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PidMigration")
+            .field("pid", &self.pid)
+            .field("generation", &self.migration.generation)
+            .field("epoch", &self.migration.epoch)
+            .field("source", &self.migration.source)
+            .field("destination", &self.migration.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PidMigration {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let cleanup = self
+            .owner
+            .live_set
+            .abandon_route_migration(&self.pid, &self.migration);
+        if matches!(cleanup, RouteMigrationCleanup::Won) {
+            self.owner.admission.release();
+        }
+        #[cfg(feature = "test-observability")]
+        self.owner.migration_counters.record_abandon(cleanup);
+    }
+}
+
+/// Exact activation tail for a begun route movement.
+#[doc(hidden)]
+#[must_use = "a prepared migration remains Moving until published"]
+pub struct PreparedPidMigrationActivation<'a> {
+    inner: PreparedRouteMigrationActivation<'a>,
+    active: &'a mut bool,
+    #[cfg(feature = "test-observability")]
+    counters: &'a PidMigrationCounters,
+}
+
+impl PreparedPidMigrationActivation<'_> {
+    /// Publish the destination route and consume movement authority.
+    pub fn publish(self) {
+        self.inner.publish();
+        *self.active = false;
+        #[cfg(feature = "test-observability")]
+        self.counters.record_activation();
+    }
+}
+
+#[cfg(feature = "test-observability")]
+#[derive(Default)]
+struct PidMigrationCounters {
+    saturated: std::sync::atomic::AtomicBool,
+    attempts: std::sync::atomic::AtomicU64,
+    begins: std::sync::atomic::AtomicU64,
+    declines: std::sync::atomic::AtomicU64,
+    activations: std::sync::atomic::AtomicU64,
+    abandon_outcomes: std::sync::atomic::AtomicU64,
+    abandon_cleanup_won: std::sync::atomic::AtomicU64,
+    abandon_already_terminal: std::sync::atomic::AtomicU64,
+    abandon_cleanup_inconclusive: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "test-observability")]
+impl PidMigrationCounters {
+    fn record_attempt(&self) {
+        self.increment(&self.attempts);
+    }
+
+    fn record_begin(&self) {
+        self.increment(&self.begins);
+    }
+
+    fn record_decline(&self) {
+        self.increment(&self.declines);
+    }
+
+    fn record_activation(&self) {
+        self.increment(&self.activations);
+    }
+
+    fn record_abandon(&self, cleanup: RouteMigrationCleanup) {
+        self.increment(&self.abandon_outcomes);
+        match cleanup {
+            RouteMigrationCleanup::Won => self.increment(&self.abandon_cleanup_won),
+            RouteMigrationCleanup::AlreadyTerminal => {
+                self.increment(&self.abandon_already_terminal);
+            }
+            RouteMigrationCleanup::Inconclusive => {
+                self.increment(&self.abandon_cleanup_inconclusive);
+            }
+        }
+    }
+
+    fn increment(&self, counter: &std::sync::atomic::AtomicU64) {
+        use std::sync::atomic::Ordering;
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current == u64::MAX {
+                self.saturated.store(true, Ordering::Relaxed);
+                return;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> PidMigrationObservation {
+        use std::sync::atomic::Ordering;
+        PidMigrationObservation {
+            saturated: self.saturated.load(Ordering::Relaxed),
+            attempts: self.attempts.load(Ordering::Relaxed),
+            begins: self.begins.load(Ordering::Relaxed),
+            declines: self.declines.load(Ordering::Relaxed),
+            activations: self.activations.load(Ordering::Relaxed),
+            abandon_outcomes: self.abandon_outcomes.load(Ordering::Relaxed),
+            abandon_cleanup_won: self.abandon_cleanup_won.load(Ordering::Relaxed),
+            abandon_already_terminal: self.abandon_already_terminal.load(Ordering::Relaxed),
+            abandon_cleanup_inconclusive: self.abandon_cleanup_inconclusive.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// VM-shared route-movement counters sampled after movement workers stop.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PidMigrationObservation {
+    saturated: bool,
+    attempts: u64,
+    begins: u64,
+    declines: u64,
+    activations: u64,
+    abandon_outcomes: u64,
+    abandon_cleanup_won: u64,
+    abandon_already_terminal: u64,
+    abandon_cleanup_inconclusive: u64,
+}
+
+#[cfg(feature = "test-observability")]
+impl PidMigrationObservation {
+    pub const fn attempts(self) -> u64 {
+        self.attempts
+    }
+    pub const fn begins(self) -> u64 {
+        self.begins
+    }
+    pub const fn declines(self) -> u64 {
+        self.declines
+    }
+    pub const fn activations(self) -> u64 {
+        self.activations
+    }
+    pub const fn abandon_outcomes(self) -> u64 {
+        self.abandon_outcomes
+    }
+    pub const fn abandon_cleanup_won(self) -> u64 {
+        self.abandon_cleanup_won
+    }
+    pub const fn abandon_already_terminal(self) -> u64 {
+        self.abandon_already_terminal
+    }
+    pub const fn abandon_cleanup_inconclusive(self) -> u64 {
+        self.abandon_cleanup_inconclusive
+    }
+    pub const fn is_saturated(self) -> bool {
+        self.saturated
+    }
+    pub const fn begun_outcomes_conserve(self) -> Option<bool> {
+        if self.saturated {
+            return None;
+        }
+        match self.activations.checked_add(self.abandon_outcomes) {
+            Some(outcomes) => Some(self.begins == outcomes),
+            None => None,
+        }
+    }
+    pub const fn conservation_holds(self) -> Option<bool> {
+        if self.saturated {
+            return None;
+        }
+        let Some(attempt_outcomes) = self.begins.checked_add(self.declines) else {
+            return None;
+        };
+        let Some(move_outcomes) = self.activations.checked_add(self.abandon_outcomes) else {
+            return None;
+        };
+        let Some(cleanup_observations) = self
+            .abandon_cleanup_won
+            .checked_add(self.abandon_already_terminal)
+        else {
+            return None;
+        };
+        let Some(cleanup_observations) =
+            cleanup_observations.checked_add(self.abandon_cleanup_inconclusive)
+        else {
+            return None;
+        };
+        Some(
+            self.attempts == attempt_outcomes
+                && self.begins == move_outcomes
+                && self.abandon_outcomes == cleanup_observations,
+        )
+    }
+}
+
 /// Failure before a process-bound PID becomes published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidReserveError {
@@ -284,6 +824,12 @@ pub enum PidRouteUpdateError {
     StaleProducer,
     /// Cross-scheduler routes have not been enabled for this VM.
     RoutesDisabled,
+    /// A scheduler home cannot be represented by the checked u16 topology.
+    HomeOutOfRange,
+    /// The current route epoch is terminal and cannot advance.
+    RouteEpochExhausted,
+    /// The packed route state failed total validation.
+    CorruptState,
 }
 
 /// Failure to bind activation to one exact pending-spawn directory cell.
@@ -298,6 +844,8 @@ pub enum PidActivationError {
     StaleGeneration,
     /// The exact generation is not in `PendingSpawn`.
     NotPendingSpawn,
+    /// The packed route state failed total validation.
+    CorruptState,
 }
 
 impl From<PendingSpawnActivationError> for PidActivationError {
@@ -307,6 +855,7 @@ impl From<PendingSpawnActivationError> for PidActivationError {
             PendingSpawnActivationError::NotLive => Self::NotLive,
             PendingSpawnActivationError::StaleGeneration => Self::StaleGeneration,
             PendingSpawnActivationError::NotPendingSpawn => Self::NotPendingSpawn,
+            PendingSpawnActivationError::CorruptState => Self::CorruptState,
         }
     }
 }
@@ -336,6 +885,9 @@ impl std::fmt::Display for PidRouteUpdateError {
             Self::StaleGeneration => "the supplied directory generation is stale",
             Self::StaleProducer => "the route update supplied a stale inbox producer",
             Self::RoutesDisabled => "cross-scheduler routes are disabled",
+            Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
+            Self::RouteEpochExhausted => "the route epoch is exhausted",
+            Self::CorruptState => "the packed route state is invalid",
         };
         f.write_str(message)
     }
@@ -353,6 +905,9 @@ impl From<RouteUpdateError> for PidRouteUpdateError {
             RouteUpdateError::StaleGeneration => Self::StaleGeneration,
             RouteUpdateError::StaleProducer => Self::StaleProducer,
             RouteUpdateError::RoutesDisabled => Self::RoutesDisabled,
+            RouteUpdateError::HomeOutOfRange => Self::HomeOutOfRange,
+            RouteUpdateError::RouteEpochExhausted => Self::RouteEpochExhausted,
+            RouteUpdateError::CorruptState => Self::CorruptState,
         }
     }
 }
@@ -401,14 +956,16 @@ impl FreshPidReservation {
     /// Publish the prepared directory generation and transfer `+P` ownership
     /// to the live directory entry.
     pub(crate) fn publish(mut self) {
-        self.publication
+        let mut publication = self
+            .publication
             .take()
-            .expect("a process reservation is prepared before publication")
-            .publish();
-        self.admission
-            .take()
-            .expect("a process reservation owns +P until publication")
-            .commit();
+            .expect("a process reservation is prepared before publication");
+        if publication.try_publish() {
+            self.admission
+                .take()
+                .expect("a process reservation owns +P until publication")
+                .commit();
+        }
     }
 }
 
@@ -470,6 +1027,512 @@ mod tests {
     fn directory(limit: u32) -> Arc<PidDirectory> {
         let domain = VmIdentityDomain::new();
         PidDirectory::new(domain, Arc::new(PidGenerator::new()), limit)
+    }
+
+    fn publish_routed(
+        directory: &Arc<PidDirectory>,
+        home: usize,
+        phase: PublicationPhase,
+    ) -> (Pid, DirectoryGeneration, Arc<InboxProducer>) {
+        directory.enable_inbox_routes();
+        let mut reservation = directory.reserve_fresh().expect("fresh reservation");
+        let pid = reservation.pid().clone();
+        let producer = crate::inbox::Inbox::new().producer();
+        let generation = reservation
+            .prepare_publication(Some((home, Arc::clone(&producer))), phase)
+            .expect("routed publication");
+        reservation.publish();
+        (pid, generation, producer)
+    }
+
+    #[test]
+    fn exact_movement_advances_epoch_and_preserves_cell_route_and_admission() {
+        let directory = directory(1);
+        let routes = directory.enable_inbox_routes();
+        let (pid, generation, producer) = publish_routed(&directory, 2, PublicationPhase::Active);
+        let snapshot = directory
+            .route_snapshot(&pid)
+            .expect("active route snapshot");
+        let cell = directory.live_set.arrival_cell_identity(&pid).unwrap();
+        assert_eq!(snapshot.generation(), generation);
+        assert_eq!(snapshot.epoch(), RouteEpoch::INITIAL);
+        assert_eq!(snapshot.state(), RouteSnapshotState::Active { home: 2 });
+
+        let mut migration = directory
+            .begin_migration(&pid, &snapshot, 7, &producer)
+            .expect("exact active route begins moving");
+        assert_eq!(migration.pid(), &pid);
+        assert_eq!(migration.generation(), generation);
+        assert_eq!(migration.epoch().get(), 2);
+        assert_eq!(migration.source(), 2);
+        assert_eq!(migration.destination(), 7);
+        assert_eq!(
+            directory
+                .route_snapshot(&pid)
+                .expect("moving observation")
+                .state(),
+            RouteSnapshotState::Moving {
+                source: 2,
+                destination: 7
+            }
+        );
+        let (moving_home, moving_producer) = routes.get(&pid).expect("stable moving route");
+        assert_eq!(moving_home, 2);
+        assert!(Arc::ptr_eq(&moving_producer, &producer));
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit,
+            "movement retains the one admitted process"
+        );
+
+        migration
+            .prepare_activation()
+            .expect("exact destination activation prepares")
+            .publish();
+        drop(migration);
+        let active = directory
+            .route_snapshot(&pid)
+            .expect("destination active route");
+        assert_eq!(active.epoch().get(), 2);
+        assert_eq!(active.state(), RouteSnapshotState::Active { home: 7 });
+        assert_eq!(directory.live_set.arrival_cell_identity(&pid), Some(cell));
+        let (home, found) = routes.get(&pid).expect("destination route");
+        assert_eq!(home, 7);
+        assert!(Arc::ptr_eq(&found, &producer));
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit,
+            "activation neither releases nor duplicates +P"
+        );
+    }
+
+    #[test]
+    fn prepared_activation_revalidates_every_exact_movement_field() {
+        let directory = directory(2);
+        let (pid, _, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let snapshot = directory.route_snapshot(&pid).unwrap();
+        let mut migration = directory
+            .begin_migration(&pid, &snapshot, 1, &producer)
+            .unwrap();
+
+        let exact_pid = migration.pid.clone();
+        migration.pid = VmIdentityDomain::new().mint_pid(1, 0).unwrap();
+        assert_eq!(
+            migration.prepare_activation().err(),
+            Some(PidMigrationError::ForeignPid)
+        );
+        migration.pid = exact_pid;
+
+        let exact_generation = migration.migration.generation;
+        let (_, other_generation, _) = publish_routed(&directory, 4, PublicationPhase::Active);
+        migration.migration.generation = other_generation;
+        assert_eq!(
+            migration.prepare_activation().err(),
+            Some(PidMigrationError::StaleGeneration)
+        );
+        migration.migration.generation = exact_generation;
+
+        let exact_epoch = migration.migration.epoch;
+        migration.migration.epoch = RouteEpoch::INITIAL;
+        assert_eq!(
+            migration.prepare_activation().err(),
+            Some(PidMigrationError::StaleEpoch)
+        );
+        migration.migration.epoch = exact_epoch;
+
+        let exact_source = migration.migration.source;
+        migration.migration.source = 9;
+        assert_eq!(
+            migration.prepare_activation().err(),
+            Some(PidMigrationError::StaleSource)
+        );
+        migration.migration.source = exact_source;
+
+        let exact_destination = migration.migration.destination;
+        migration.migration.destination = 9;
+        assert_eq!(
+            migration.prepare_activation().err(),
+            Some(PidMigrationError::StaleDestination)
+        );
+        migration.migration.destination = exact_destination;
+
+        let exact_producer = Arc::clone(&migration.migration.producer);
+        migration.migration.producer = crate::inbox::Inbox::new().producer();
+        assert_eq!(
+            migration.prepare_activation().err(),
+            Some(PidMigrationError::StaleProducer)
+        );
+        migration.migration.producer = exact_producer;
+
+        migration.prepare_activation().unwrap().publish();
+        assert_eq!(
+            directory.route_snapshot(&pid).unwrap().state(),
+            RouteSnapshotState::Active { home: 1 }
+        );
+    }
+
+    #[test]
+    fn checked_topology_accepts_every_u16_home() {
+        let directory = directory(1);
+        let (pid, _, producer) =
+            publish_routed(&directory, usize::from(u16::MAX), PublicationPhase::Active);
+        let snapshot = directory.route_snapshot(&pid).unwrap();
+        assert_eq!(
+            snapshot.state(),
+            RouteSnapshotState::Active {
+                home: usize::from(u16::MAX)
+            }
+        );
+        let mut migration = directory
+            .begin_migration(&pid, &snapshot, 0, &producer)
+            .unwrap();
+        migration.prepare_activation().unwrap().publish();
+        assert_eq!(
+            directory.route_snapshot(&pid).unwrap().state(),
+            RouteSnapshotState::Active { home: 0 }
+        );
+    }
+
+    #[test]
+    fn temporary_route_home_adapter_advances_the_epoch() {
+        let directory = directory(1);
+        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let old = directory.route_snapshot(&pid).unwrap();
+        directory
+            .prepare_route_home_update(&pid, generation, &producer)
+            .unwrap()
+            .publish(1);
+        let current = directory.route_snapshot(&pid).unwrap();
+        assert_eq!(current.epoch().get(), old.epoch().get() + 1);
+        assert_eq!(current.state(), RouteSnapshotState::Active { home: 1 });
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &old, 2, &producer)
+                .unwrap_err(),
+            PidMigrationError::StaleEpoch
+        );
+    }
+
+    #[test]
+    fn movement_declines_stale_foreign_and_invalid_inputs_without_mutation() {
+        let directory = directory(2);
+        let (pid, generation, producer) = publish_routed(&directory, 3, PublicationPhase::Active);
+        let (other_pid, other_generation, _) =
+            publish_routed(&directory, 8, PublicationPhase::Active);
+        let snapshot = directory.route_snapshot(&pid).expect("active route");
+        let cell = directory.live_set.arrival_cell_identity(&pid).unwrap();
+
+        let foreign = VmIdentityDomain::new().mint_pid(1, 0).expect("foreign pid");
+        assert_eq!(
+            directory
+                .begin_migration(&foreign, &snapshot, 4, &producer)
+                .unwrap_err(),
+            PidMigrationError::ForeignPid
+        );
+
+        let mut wrong_pid = snapshot.clone();
+        wrong_pid.pid = other_pid;
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &wrong_pid, 4, &producer)
+                .unwrap_err(),
+            PidMigrationError::StalePid
+        );
+
+        let mut wrong_generation = snapshot.clone();
+        wrong_generation.generation = other_generation;
+        assert_ne!(generation, other_generation);
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &wrong_generation, 4, &producer)
+                .unwrap_err(),
+            PidMigrationError::StaleGeneration
+        );
+
+        let mut wrong_source = snapshot.clone();
+        wrong_source.state = RouteSnapshotState::Active { home: 9 };
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &wrong_source, 4, &producer)
+                .unwrap_err(),
+            PidMigrationError::StaleSource
+        );
+
+        let stale_producer = crate::inbox::Inbox::new().producer();
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &snapshot, 4, &stale_producer)
+                .unwrap_err(),
+            PidMigrationError::StaleProducer
+        );
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &snapshot, 3, &producer)
+                .unwrap_err(),
+            PidMigrationError::SameDestination
+        );
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &snapshot, usize::from(u16::MAX) + 1, &producer)
+                .unwrap_err(),
+            PidMigrationError::HomeOutOfRange
+        );
+        assert_eq!(directory.route_snapshot(&pid).unwrap(), snapshot);
+        assert_eq!(directory.live_set.arrival_cell_identity(&pid), Some(cell));
+
+        let mut migration = directory
+            .begin_migration(&pid, &snapshot, 4, &producer)
+            .expect("valid movement");
+        migration.prepare_activation().unwrap().publish();
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &snapshot, 5, &producer)
+                .unwrap_err(),
+            PidMigrationError::StaleEpoch,
+            "an old active observation cannot authorize a later movement"
+        );
+    }
+
+    #[test]
+    fn pid_directory_surfaces_corrupt_route_state_as_typed_declines() {
+        let directory = directory(1);
+        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let snapshot = directory.route_snapshot(&pid).unwrap();
+        directory.live_set.set_arrival_control_raw(&pid, 0);
+
+        assert_eq!(
+            directory.route_snapshot(&pid),
+            Err(PidMigrationError::CorruptState)
+        );
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &snapshot, 1, &producer)
+                .unwrap_err(),
+            PidMigrationError::CorruptState
+        );
+        assert_eq!(
+            directory.seed_initial_route(&pid, generation, 1, Arc::clone(&producer)),
+            Err(PidRouteUpdateError::CorruptState)
+        );
+        assert_eq!(
+            directory
+                .prepare_pending_spawn_activation(&pid, generation)
+                .err(),
+            Some(PidActivationError::CorruptState)
+        );
+        assert!(!directory.remove(&pid));
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit,
+            "a corrupt cell fails closed without releasing admission"
+        );
+    }
+
+    #[test]
+    fn corrupt_private_publication_fails_closed_and_restores_admission() {
+        let directory = directory(1);
+        let mut reservation = directory.reserve_fresh().unwrap();
+        let pid = reservation.pid().clone();
+        reservation
+            .prepare_publication(None, PublicationPhase::Active)
+            .unwrap();
+        directory.live_set.set_arrival_control_raw(&pid, 0);
+
+        reservation.publish();
+        assert!(!directory.live_set.contains(&pid));
+        assert!(
+            directory.reserve_fresh().is_ok(),
+            "failed-closed publication removes its private cell and restores +P"
+        );
+    }
+
+    #[test]
+    fn exhausted_route_epoch_declines_before_mutation_and_never_wraps() {
+        let directory = directory(1);
+        let (pid, _, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
+        directory.live_set.set_route_epoch(&pid, RouteEpoch::MAX);
+        let terminal = directory
+            .route_snapshot(&pid)
+            .expect("terminal epoch observation");
+        assert_eq!(terminal.epoch(), RouteEpoch::MAX);
+
+        assert_eq!(
+            directory
+                .begin_migration(&pid, &terminal, 1, &producer)
+                .unwrap_err(),
+            PidMigrationError::RouteEpochExhausted
+        );
+        assert_eq!(directory.route_snapshot(&pid).unwrap(), terminal);
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit,
+            "epoch exhaustion does not release the live +P reservation"
+        );
+    }
+
+    #[test]
+    fn abandoned_exact_movement_terminalizes_once_and_releases_one_slot() {
+        let directory = directory(1);
+        let (pid, _, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let snapshot = directory.route_snapshot(&pid).unwrap();
+        let migration = directory
+            .begin_migration(&pid, &snapshot, 1, &producer)
+            .expect("movement begins");
+        drop(migration);
+
+        assert!(!directory.live_set.contains(&pid));
+        assert!(
+            !directory.remove(&pid),
+            "terminalization is exact and one-shot"
+        );
+        assert!(directory.reserve_fresh().is_ok(), "one +P slot is restored");
+    }
+
+    #[test]
+    fn pending_spawn_and_same_scheduler_routes_do_not_mint_move_authority() {
+        let pending = directory(1);
+        let (pending_pid, _, _) = publish_routed(&pending, 0, PublicationPhase::PendingSpawn);
+        assert_eq!(
+            pending.route_snapshot(&pending_pid).unwrap_err(),
+            PidMigrationError::NotActive
+        );
+
+        let single = directory(1);
+        let mut reservation = single.reserve_fresh().unwrap();
+        let pid = reservation.pid().clone();
+        reservation
+            .prepare_publication(None, PublicationPhase::Active)
+            .unwrap();
+        reservation.publish();
+        assert_eq!(
+            single.route_snapshot(&pid).unwrap_err(),
+            PidMigrationError::RoutesDisabled
+        );
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn movement_counters_reconcile_begins_declines_activation_and_abandonment() {
+        let directory = directory(2);
+        let (activated_pid, _, activated_producer) =
+            publish_routed(&directory, 0, PublicationPhase::Active);
+        let activated_snapshot = directory.route_snapshot(&activated_pid).unwrap();
+        assert_eq!(
+            directory
+                .begin_migration(&activated_pid, &activated_snapshot, 0, &activated_producer)
+                .unwrap_err(),
+            PidMigrationError::SameDestination
+        );
+        let mut activated = directory
+            .begin_migration(&activated_pid, &activated_snapshot, 1, &activated_producer)
+            .unwrap();
+        activated.prepare_activation().unwrap().publish();
+
+        let (abandoned_pid, _, abandoned_producer) =
+            publish_routed(&directory, 2, PublicationPhase::Active);
+        let abandoned_snapshot = directory.route_snapshot(&abandoned_pid).unwrap();
+        drop(
+            directory
+                .begin_migration(&abandoned_pid, &abandoned_snapshot, 3, &abandoned_producer)
+                .unwrap(),
+        );
+
+        let counters = directory.migration_observation();
+        assert_eq!(counters.attempts(), 3);
+        assert_eq!(counters.begins(), 2);
+        assert_eq!(counters.declines(), 1);
+        assert_eq!(counters.activations(), 1);
+        assert_eq!(counters.abandon_outcomes(), 1);
+        assert_eq!(counters.abandon_cleanup_won(), 1);
+        assert_eq!(counters.abandon_already_terminal(), 0);
+        assert_eq!(counters.abandon_cleanup_inconclusive(), 0);
+        assert_eq!(counters.begun_outcomes_conserve(), Some(true));
+        assert_eq!(counters.conservation_holds(), Some(true));
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn old_move_outcome_cannot_clean_or_release_a_reinserted_pid_generation() {
+        let directory = directory(1);
+        let routes = directory.enable_inbox_routes();
+        let (pid, old_generation, producer) =
+            publish_routed(&directory, 0, PublicationPhase::Active);
+        let old_snapshot = directory.route_snapshot(&pid).unwrap();
+        let old_migration = directory
+            .begin_migration(&pid, &old_snapshot, 1, &producer)
+            .unwrap();
+
+        assert!(directory.remove(&pid), "exit terminalizes the moving cell");
+        let mut replacement = directory.reserve_existing(pid.clone()).unwrap();
+        let replacement_producer = crate::inbox::Inbox::new().producer();
+        let replacement_generation = replacement
+            .prepare_publication(
+                Some((7, Arc::clone(&replacement_producer))),
+                PublicationPhase::Active,
+            )
+            .unwrap();
+        assert_ne!(replacement_generation, old_generation);
+        replacement.publish();
+
+        drop(old_migration);
+        let replacement_snapshot = directory.route_snapshot(&pid).unwrap();
+        assert_eq!(replacement_snapshot.generation(), replacement_generation);
+        assert_eq!(replacement_snapshot.epoch(), RouteEpoch::INITIAL);
+        assert_eq!(
+            replacement_snapshot.state(),
+            RouteSnapshotState::Active { home: 7 }
+        );
+        let (_, found) = routes.get(&pid).expect("replacement route survives");
+        assert!(Arc::ptr_eq(&found, &replacement_producer));
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit,
+            "the old token does not release the replacement's +P slot"
+        );
+
+        let counters = directory.migration_observation();
+        assert_eq!(counters.begins(), 1);
+        assert_eq!(counters.activations(), 0);
+        assert_eq!(counters.abandon_outcomes(), 1);
+        assert_eq!(counters.abandon_cleanup_won(), 0);
+        assert_eq!(counters.abandon_already_terminal(), 1);
+        assert_eq!(counters.abandon_cleanup_inconclusive(), 0);
+        assert_eq!(counters.begun_outcomes_conserve(), Some(true));
+        assert_eq!(counters.conservation_holds(), Some(true));
+
+        assert!(directory.remove(&pid));
+        assert!(directory.reserve_fresh().is_ok());
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn saturated_movement_counters_are_sticky_and_refuse_conservation() {
+        use std::sync::atomic::Ordering;
+
+        let counters = PidMigrationCounters::default();
+        counters.begins.store(u64::MAX, Ordering::Relaxed);
+        counters.record_begin();
+        let saturated = counters.snapshot();
+        assert!(saturated.is_saturated());
+        assert_eq!(saturated.begins(), u64::MAX);
+        assert_eq!(saturated.begun_outcomes_conserve(), None);
+        assert_eq!(saturated.conservation_holds(), None);
+
+        counters.begins.store(0, Ordering::Relaxed);
+        assert!(
+            counters.snapshot().is_saturated(),
+            "once an event is unrepresentable, later values remain inconclusive"
+        );
+
+        let overflow = PidMigrationObservation {
+            saturated: false,
+            begins: u64::MAX,
+            activations: u64::MAX,
+            abandon_outcomes: 1,
+            ..PidMigrationObservation::default()
+        };
+        assert_eq!(overflow.begun_outcomes_conserve(), None);
+        assert_eq!(overflow.conservation_holds(), None);
     }
 
     #[test]
@@ -573,6 +1636,16 @@ mod tests {
         second.publish();
 
         let producer = crate::inbox::Inbox::new().producer();
+        assert_eq!(
+            directory.seed_initial_route(
+                &first_pid,
+                first_generation,
+                usize::from(u16::MAX) + 1,
+                Arc::clone(&producer),
+            ),
+            Err(PidRouteUpdateError::HomeOutOfRange)
+        );
+        assert!(routes.get(&first_pid).is_none());
         assert_eq!(
             directory.seed_initial_route(&first_pid, second_generation, 7, Arc::clone(&producer),),
             Err(PidRouteUpdateError::StaleGeneration)

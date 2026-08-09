@@ -68,13 +68,15 @@ non-PID owner remains separate.
   `FreshPidReservation`, `PendingSpawnActivation`, `MigrationPidReservation`,
   `PidDirectory::{reserve_fresh, reserve_existing, retain_migration,
   directory_generation, prepare_pending_spawn_activation,
-  seed_initial_route, remove}`, and the sibling-root
+  seed_initial_route, route_snapshot, begin_migration, remove}`, and the
+  sibling-root
   constructor path;
   `crates/dreamvm-process/src/process_limit.rs`: `ProcessLimit`,
   `ProcessAdmission`, `ProcessAdmission::{try_reserve, release}`, and
   `ProcessAdmissionReservation`;
   `crates/dreamvm-process/src/live_set.rs`:
-  `DirectoryGeneration`, `ArrivalCell`, `PreparedProcessPublication`,
+  `DirectoryGeneration`, `RouteEpoch`, `ArrivalCell`,
+  `PreparedProcessPublication`,
   `PublicationReservationError`, and the shared process-publication backing;
   `crates/dreamvm-process/src/table.rs`:
   `ReservedProcess` and
@@ -99,17 +101,22 @@ non-PID owner remains separate.
   retains exact resident-map and conditional pending-limit capacity in
   `ReservedProcess`, keeps the process private with no `SpawnIntent`, and moves
   the same directory capability into the infallible publication tail. The
-  current cell implements `Reserved`, `PendingSpawn`, `Active`, and transient
-  `Dead` projection. Pending-spawn activation validates and pins the exact
-  generation, retains pool capacity, seats task plus `Runnable` state privately,
-  flips the cell to `Active`, then publishes queue membership and the stealable
-  token last. Scheduler-wired file devices keep their reservation in a move-only
-  lifecycle event and acknowledge host-side PID return only after exact resident
-  publication, including replies routed to a sibling scheduler. Migration
-  carries an exact-generation lease instead of a free-standing admission permit.
-  It does not yet implement `Moving`,
-  `Closing`, persistent dead state, reuse, route epochs, lookup pins, arrival
-  ownership, or reclamation reservations.
+  current cell implements `Reserved`, `PendingSpawn`, `Active`, `Moving`, and
+  transient `Dead` projection. Pending-spawn activation validates and pins the
+  exact generation, retains pool capacity, seats task plus `Runnable` state
+  privately, flips the cell to `Active`, then publishes queue membership and
+  the stealable token last. Scheduler-wired file devices keep their reservation
+  in a move-only lifecycle event and acknowledge host-side PID return only
+  after exact resident publication, including replies routed to a sibling
+  scheduler. Migration carries an exact-generation lease instead of a
+  free-standing admission permit.
+  The first C3-D2 process-layer precursor adds a nonwrapping route epoch and an
+  exact `Active -> Moving -> Active` capability. Its observational snapshot
+  grants no authority, begin revalidates the complete route under the shard,
+  activation publishes the destination, and abandonment terminalizes only the
+  matching moving generation. The scheduler has not adopted this capability.
+  The cell does not yet implement `Closing`, persistent dead state, reuse,
+  lookup pins, arrival ownership, or reclamation reservations.
 - **C3 authority:** one VM-local transaction reserves the exact vacant
   directory generation and process-limit admission before publication. It
   privately constructs `Reserved`, then seats one boxed `PendingSpawn`
@@ -229,13 +236,17 @@ non-PID owner remains separate.
 
 - **Current entries:** `crates/dreamvm-process/src/live_set.rs`:
   the shared process-publication backing, `DirectoryGeneration`, `ArrivalCell`,
-  `DirectoryEntry`, `PreparedProcessPublication`,
+  `RouteEpoch`, `DirectoryEntry`, `PreparedProcessPublication`,
+  `StartedRouteMigration`, `PreparedRouteMigrationActivation`,
   `PreparedPendingSpawnActivation`, and
   `PreparedRouteHomeUpdate`;
   `crates/dreamvm-process/src/pid_directory.rs`:
+  `RouteSnapshot`, `RouteSnapshotState`, `PidMigration`,
+  `PreparedPidMigrationActivation`, `PidMigrationError`,
+  `PidMigrationObservation`,
   `PidDirectory::{enable_inbox_routes, directory_generation,
   prepare_pending_spawn_activation, seed_initial_route,
-  prepare_route_home_update, remove}`;
+  prepare_route_home_update, route_snapshot, begin_migration, remove}`;
   `crates/dreamvm-process/src/inbox_directory.rs`: the read-only
   `InboxDirectory::{get, len, is_empty}` facade;
   `crates/dreamvm-resources/src/cross_sched.rs`:
@@ -256,19 +267,25 @@ non-PID owner remains separate.
   projections of its lifecycle and optional route. Fresh reservation installs
   the private cell first; publication changes its phase and exposes liveness
   plus any producer route after local table installation. Exit clears and
-  removes the same cell. Migration retains the exact directory generation,
-  validates the stable producer, and retains the shard until destination
-  seating before changing home. At one scheduler the cell's route field remains
-  empty. Scheduler-set assembly enables routes through `PidDirectory` and uses
-  one exact PID-and-generation transition for pre-wiring residents. That
-  transition requires a live route-less cell and rejects foreign, stale, or
-  duplicate writes; `InboxDirectory` exposes no mutation. The separate
+  removes the same cell. The process layer also owns a nonwrapping route epoch
+  and exact `Active -> Moving -> Active` capability. Begin revalidates PID,
+  directory generation, epoch, source, destination, and producer before
+  publishing `Moving`; activation or abandonment consumes the exact movement
+  capability. Current scheduler migration instead retains the exact directory
+  generation, validates the stable producer, and retains the shard until
+  destination seating before changing home. That compatibility adapter
+  advances the route epoch with the home update but never publishes `Moving`.
+  At one scheduler the cell's route field remains empty. Scheduler-set
+  assembly enables routes through `PidDirectory` and uses one exact
+  PID-and-generation transition for pre-wiring residents. That transition
+  requires a live route-less cell and rejects foreign, stale, or duplicate
+  writes; `InboxDirectory` exposes no mutation. The separate
   sixteen-shard `MigrationOverride` still publishes migrated home. The boxed
   resolver supplies initial home, and per-table installation methods separately
   inject sibling senders, source activity, the read facade, and a type-erased
-  wake callback. There is no route epoch, `Moving` or `Closing` phase, lookup
-  pin, generation-aware wake frontier, persistent dead state, reuse fence, or
-  reclamation protocol.
+  wake callback. There is no scheduler adoption of the `Moving` capability,
+  `Closing` phase, lookup pin, generation-aware wake frontier, persistent dead
+  state, reuse fence, or reclamation protocol.
 - **C3 authority:** one generation-stamped directory slot and stable
   `ArrivalCell` own admission, lifecycle, exact owner, route epoch, wake
   frontier, and reclamation pinning. The scheduler-local resident index is only
@@ -279,15 +296,15 @@ non-PID owner remains separate.
   callback is never sufficient resident authority. Reclamation waits for
   lookup pins and accepted reservations. All generations terminalize before
   wrap.
-- **Bridge or deletion:** retain the generation-stamped current-key backing as
-  the bounded lifecycle precursor, then replace its hash-map placement with the
-  selected segmented slot and complete its phases, epochs, pins, wake, and
-  reclamation. Delete the one-shot pre-wiring seed by enabling topology before
-  any resident birth. Delete `MigrationOverride`, directory home tuples,
-  pure-home fallback as post-spawn authority, direct migration-by-home routing,
-  and stale-home forwarding. Replace the remaining install/set collection with
-  one VM-owned topology capability whose scheduler-control and PID-arrival
-  halves cannot be mixed.
+- **Bridge or deletion:** retain the generation-stamped current-key backing and
+  route-epoch capability as bounded lifecycle precursors, then replace the
+  hash-map placement with the selected segmented slot and complete its phases,
+  pins, wake, and reclamation. Delete the one-shot pre-wiring seed by enabling
+  topology before any resident birth. Delete `MigrationOverride`, directory
+  home tuples, pure-home fallback as post-spawn authority, direct
+  migration-by-home routing, and stale-home forwarding. Replace the remaining
+  install/set collection with one VM-owned topology capability whose
+  scheduler-control and PID-arrival halves cannot be mixed.
 - **VM and density risk:** one-scheduler VMs retain the stable lifecycle cell but
   allocate no producer route and do not construct the inbox facade.
   Multi-scheduler storage remains sparse and VM-local; segmentation, sharding,
@@ -297,6 +314,7 @@ non-PID owner remains separate.
   `scheduler_set.rs`, and their reservation-failure, stale-generation,
   duplicate-seed, stale-producer, migration, close, one-scheduler,
   multi-scheduler, and real-thread no-half-state tests; `cross_sched.rs`;
+  `crates/dreamvm-process/tests/loom_pid_route_epoch.rs`;
   `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
   `loom_pid_directory_reclamation.rs`; the selected layout packet in
   [PID-directory and resident-layout tournament](../../perf/experiments/pid-directory-resident-layout-tournament.md).

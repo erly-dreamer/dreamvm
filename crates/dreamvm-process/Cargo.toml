@@ -53,6 +53,10 @@ arc-swap = { workspace = true }
 # `dreamvm-process` but bif-ssl cannot depend on bif-erlang.
 inventory = { workspace = true }
 
+# Bounded route-epoch protocol models. Loom is absent from ordinary builds.
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
 [dev-dependencies]
 serde = { workspace = true }
 toml = { workspace = true }

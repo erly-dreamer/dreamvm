@@ -5,12 +5,16 @@
   record.
 - **Branch**: landed as a shadow-only decision packet.
 - **Status**: segmented stable ingress plus a scheduler-local boxed resident is
-  the proof leader. Production has adopted only the C3-D1 hash-map precursor.
+  the proof leader. Production has adopted the C3-D1 hash-map precursor and the
+  first C3-D2 process-layer route-epoch capability, but not scheduler routing
+  through that capability.
 - **Current state**: `PidDirectory` joins fresh PID allocation, `+P`, one
   generation-stamped 48-byte `ArrivalCell` value, liveness, and an optional
-  route. Lifecycle `Process`, execution `Task`, queue membership, initial home,
-  and migration override authority remain distributed. Migration removes and
-  carries `Process` and `Task` by value.
+  route with a nonwrapping epoch. The process layer can publish exact
+  `Active -> Moving -> Active` transitions. Lifecycle `Process`, execution
+  `Task`, queue membership, initial home, and migration override authority
+  remain distributed. Scheduler migration does not consume the new capability;
+  it removes and carries `Process` and `Task` by value.
 - **Hypothesis**: A sparse segmented directory can keep remote arrival stable
   while one local owner retains the ordinary send, receive, and run paths. A
   boxed combined resident can transfer by pointer without imposing a shared
@@ -20,8 +24,8 @@
   observation is part of this decision.
 - **Safe/unsafe**: safe Rust only. The shadow packet changes no production
   directory, PID generator, scheduler table, migration payload, inbox, or wake
-  behavior. C3-D1 separately adopts the safe hash-map precursor described
-  below.
+  behavior. C3-D1 and the first C3-D2 process-layer precursor separately adopt
+  the safe hash-map cell and route-epoch capability described below.
 
 ## Decision
 
@@ -82,7 +86,7 @@ Every candidate executes the same independent scenarios:
 | Migration | 8 | Exact record authority reaches the destination |
 | Close/exit | 8 | Entries become dead, with intermediate reuse where declared |
 | PID reuse | 8 | Old PID tickets are rejected after serial and directory advance |
-| Stale route | 16 | Current control repairs the unversioned home; generation-stamped candidates reject the old ticket |
+| Stale route | 16 | Frozen current control repairs the unversioned home; generation-stamped candidates reject the old ticket |
 | Sparse high-ID admission | 1 | Maximum 28-bit PID allocates one segment, not a dense prefix |
 
 Each scenario starts with one independent `Active` entry and charges that
@@ -110,15 +114,16 @@ bytes, `Task<LatencyPolicy>` is 560 bytes, and the combined C-layout body is
 1,352 bytes with no intervening size growth. The tournament does not split or
 shrink either record.
 
-Production C3-D1 now measures its 64-bit Linux `ArrivalCell` value at 48 bytes
-with 8-byte alignment. This is not the 128-byte, 64-byte-aligned stable cell in
-the selected shadow candidate: the target cell models the complete segmented
-authority, while the production precursor contains only generation, lifecycle,
-and optional route state behind an `RwLock`. The 48-byte measurement excludes
-the per-cell `Arc` control block and allocation plus hash-map bucket and control
-bytes. It therefore cannot replace the packet's 10K and 100K population rows or
-an RSS slope. The precursor versus segmented layout remains an open production
-density packet.
+The production C3-D1 cell, extended by the first C3-D2 process-layer
+precursor, measures 48 bytes with 8-byte alignment on 64-bit Linux. This is not
+the 128-byte, 64-byte-aligned stable cell in the selected shadow candidate: the
+target cell models the complete segmented authority, while the production
+precursor contains directory generation,
+lifecycle including `Moving`, an optional route, and a nonwrapping route epoch
+behind an `RwLock`. The 48-byte measurement excludes the per-cell `Arc` control
+block and allocation plus hash-map bucket and control bytes. It therefore
+cannot replace the packet's 10K and 100K population rows or an RSS slope. The
+precursor versus segmented layout remains an open production density packet.
 
 Rows labelled `Current maps` below retain the deterministic pre-C3-D1 control
 captured when the tournament selected its target. They are useful as the
@@ -210,11 +215,12 @@ cell sits on operations that the selected candidate keeps scheduler-local.
 The candidate rows deliberately perform more generation checks than the
 captured pre-C3-D1 control. That arm checks exact PID id and serial where the
 path has that identity and has neither directory nor route generation at these
-boundaries. Production now has a directory generation, but no route generation,
-and this historical arm has not been relabelled as a fresh production count.
-The candidate checks are required authority work, not optional overhead hidden
-from the comparison. Missing route generations remain a correctness and design
-gap, not free work credited to the control.
+boundaries. Production now has a directory generation and a process-layer route
+epoch, but scheduler routing has not adopted the exact movement capability and
+this historical arm has not been relabelled as a fresh production count. The
+candidate checks are required authority work, not optional overhead hidden from
+the comparison. Missing scheduler route-epoch validation remains a correctness
+and design gap, not free work credited to the control.
 
 ### Locality and movement work
 
@@ -242,11 +248,14 @@ The identical post-migration triples are intentional. A pointer-stable body is
 not assumed cache-warm on its new scheduler. Likewise, retaining the source
 allocation is not a NUMA-rehoming policy.
 
-The current arm's stale-route classifications are repairs, not generation
-rejections. Production consults the latest unversioned migration override and
-forwards work from the stale home. The candidate arms reject an old exact route
-ticket. The packet keeps these outcomes separate so absent current authority
-does not look like free generation validation.
+The historical current arm's stale-route classifications are repairs, not
+generation rejections. Production scheduler routing still consults the latest
+unversioned migration override and forwards work from the stale home. Its
+compatibility adapter advances the process-layer route epoch with the home
+update, but the scheduler does not consume the exact movement capability. The
+candidate arms reject an old exact route ticket. The packet keeps these
+outcomes separate so absent scheduler authority does not look like free
+generation validation.
 
 ## Spine scenarios
 
@@ -317,8 +326,10 @@ from exhaustion is a future VM lifecycle policy, not silent reuse.
 
 The captured `Current maps` arm models the old wrapping `PidGenerator` serial
 arithmetic. Production C3-D1 now terminalizes fresh identity allocation before
-wrap. The complete target still must terminalize directory, route, reuse, and
-reclamation generations before it can claim the full stale-PID safety proof.
+wrap and uses a nonwrapping directory generation. The first C3-D2 process-layer
+precursor also declines movement before route-epoch wrap. Scheduler movement
+adoption, reuse, and reclamation still must complete the target protocol before
+it can claim the full stale-PID safety proof.
 
 ## Bounded Loom proof
 
@@ -352,6 +363,10 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources \
   --test loom_pid_directory_reclamation
 ```
 
+That shadow model remains distinct from the production process-layer
+`loom_pid_route_epoch.rs` proof. The latter covers exact movement outcome and
+newer-generation cleanup races, but it does not claim scheduler adoption.
+
 The model does not prove a physical atomic packing, local run-lease mapping,
 real term ownership, priority mailbox behavior, or NUMA placement. Those stay
 explicit production prerequisites.
@@ -374,9 +389,10 @@ are mapped precisely:
    can affect ordering. Installation must seat the resident and exact route
    before making it runnable.
 4. **Generation authority**: define the atomic publication and read protocol
-   for directory state, directory generation, route generation, and wake
-   sequence. Terminalize every generation before wrap. Replace the current
-   wrapping public PID serial behavior or widen its identity domain.
+   that makes the existing nonwrapping directory generation and process-layer
+   route epoch authoritative for scheduler routing, close, reuse, and wake
+   sequence. The public PID serial, directory generation, and process-layer
+   route epoch already refuse wrap; later generations must retain that law.
 5. **Recoverable transfer**: connect the RA-3 owner-grant
    `Accepted -> InFlight` transition to extraction and channel ownership of the
    resident box. Panic, source close, destination close, and VM teardown must
