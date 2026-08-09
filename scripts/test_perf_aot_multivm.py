@@ -250,6 +250,87 @@ class PerfAotMultivmTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "already has measurement"):
                 HARNESS.install_measurement_subject(eject)
 
+    def test_empty_catalog_retains_exact_generated_runtime_identity(self) -> None:
+        identity = (
+            "#[allow(dead_code)]\n"
+            "pub(crate) fn runtime_identity() -> dreamvm_native_code::RuntimeIdentity {\n"
+            "    exact_runtime_identity()\n"
+            "}\n\n"
+        )
+        generated = (
+            "static RETAINED: u8 = 1;\n"
+            f"{identity}"
+            "#[inline(never)]\n"
+            "pub(crate) fn linked_artifacts() -> &'static [u8] { &[RETAINED] }\n"
+        ).encode("ascii")
+
+        empty = HARNESS.empty_catalog_source(generated)
+
+        self.assertIn(identity.rstrip(), empty)
+        self.assertIn("StaticArtifactRegistration", empty)
+        self.assertIn("{\n    &[]\n}", empty)
+        self.assertNotIn("RETAINED", empty)
+
+    def test_empty_catalog_rejects_ambiguous_generated_authorities(self) -> None:
+        identity = (
+            "#[allow(dead_code)]\n"
+            "pub(crate) fn runtime_identity() {}\n"
+        )
+        accessor = (
+            "#[inline(never)]\n"
+            "pub(crate) fn linked_artifacts() {}\n"
+        )
+        for source in (
+            accessor,
+            identity,
+            identity + identity + accessor,
+            identity + accessor + accessor,
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(
+                ValueError, "unique"
+            ):
+                HARNESS.empty_catalog_source(source.encode("ascii"))
+
+    def test_invalid_empty_catalog_keeps_both_generated_inputs(self) -> None:
+        identity = (
+            "#[allow(dead_code)]\n"
+            "pub(crate) fn runtime_identity() {}\n"
+        )
+        accessor = (
+            "static DREAM_AOT_LINKED_ARTIFACTS: &[u8] = &[1];\n"
+            "#[inline(never)]\n"
+            "pub(crate) fn linked_artifacts() {}\n"
+        )
+        cases = (
+            ("missing", accessor.encode("ascii"), "unique runtime identity"),
+            (
+                "ambiguous",
+                (identity + identity + accessor).encode("ascii"),
+                "unique runtime identity",
+            ),
+            ("non-ascii", (identity + accessor).encode("ascii") + b"\xff", "not ASCII"),
+        )
+
+        for name, original_catalog, error in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                eject = pathlib.Path(directory)
+                artifact_root = eject / ".dreamvm/aot"
+                artifact_root.mkdir(parents=True)
+                link_plan = artifact_root / "link-plan.txt"
+                catalog = artifact_root / "catalog.rs"
+                original_plan = (
+                    HARNESS.EMPTY_LINK_PLAN + "object\tretained.o\n"
+                ).encode("ascii")
+                link_plan.write_bytes(original_plan)
+                catalog.write_bytes(original_catalog)
+
+                with self.assertRaisesRegex(ValueError, error):
+                    with HARNESS.empty_static_artifact_inputs(eject):
+                        self.fail("invalid generated catalog entered mutation scope")
+
+                self.assertEqual(link_plan.read_bytes(), original_plan)
+                self.assertEqual(catalog.read_bytes(), original_catalog)
+
     def test_subject_template_keeps_real_per_vm_scheduler_topology(self) -> None:
         source = HARNESS.SUBJECT_MAIN.read_text(encoding="utf-8")
 

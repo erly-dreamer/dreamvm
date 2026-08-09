@@ -37,15 +37,19 @@ BUILD_PROFILE = "release"
 REUSE_MANIFEST = "reuse-provenance.json"
 CLI_BINDING_SUFFIX = ".perf-aot-multivm-provenance.json"
 EMPTY_LINK_PLAN = "DREAM_AOT_LINK_PLAN_V1\n"
-EMPTY_CATALOG = """// Generated measurement control: no retained static artifacts.
+EMPTY_CATALOG_PREFIX = """// Generated measurement control: no retained static artifacts.
 use dreamvm_native_code::StaticArtifactRegistration;
 
+"""
+EMPTY_CATALOG_SUFFIX = """#[inline(never)]
 pub(crate) fn linked_artifacts() ->
     &'static [&'static StaticArtifactRegistration]
 {
     &[]
 }
 """
+RUNTIME_IDENTITY_START = "#[allow(dead_code)]\npub(crate) fn runtime_identity()"
+LINKED_ARTIFACTS_START = "#[inline(never)]\npub(crate) fn linked_artifacts()"
 GENERATED_RUNTIME_ENV_VARS = (
     "DREAM_OTP_ROOT",
     "DREAM_EMBED_OTP_ROOT",
@@ -371,6 +375,21 @@ def install_measurement_subject(eject: pathlib.Path) -> None:
     shutil.copyfile(SUBJECT_MAIN, eject / "src/main.rs")
 
 
+def empty_catalog_source(generated: bytes) -> str:
+    try:
+        source = generated.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError("generated AOT catalog is not ASCII") from error
+    if source.count(RUNTIME_IDENTITY_START) != 1:
+        raise ValueError("generated AOT catalog has no unique runtime identity")
+    if source.count(LINKED_ARTIFACTS_START) != 1:
+        raise ValueError("generated AOT catalog has no unique artifact accessor")
+    identity_start = source.index(RUNTIME_IDENTITY_START)
+    identity_end = source.index(LINKED_ARTIFACTS_START, identity_start)
+    runtime_identity = source[identity_start:identity_end].rstrip()
+    return f"{EMPTY_CATALOG_PREFIX}{runtime_identity}\n\n{EMPTY_CATALOG_SUFFIX}"
+
+
 @contextlib.contextmanager
 def empty_static_artifact_inputs(eject: pathlib.Path) -> Iterator[None]:
     artifact_root = eject / ".dreamvm/aot"
@@ -384,13 +403,16 @@ def empty_static_artifact_inputs(eject: pathlib.Path) -> Iterator[None]:
         raise ValueError(f"{link_plan} has no retained object")
     if b"DREAM_AOT_LINKED_ARTIFACTS" not in original_catalog:
         raise ValueError(f"{catalog} has no retained catalog")
-    link_plan.write_text(EMPTY_LINK_PLAN, encoding="ascii")
-    catalog.write_text(EMPTY_CATALOG, encoding="ascii")
+    empty_catalog = empty_catalog_source(original_catalog)
     try:
+        link_plan.write_text(EMPTY_LINK_PLAN, encoding="ascii")
+        catalog.write_text(empty_catalog, encoding="ascii")
         yield
     finally:
-        link_plan.write_bytes(original_plan)
-        catalog.write_bytes(original_catalog)
+        try:
+            link_plan.write_bytes(original_plan)
+        finally:
+            catalog.write_bytes(original_catalog)
 
 
 def cargo_build_subject(
