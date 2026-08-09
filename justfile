@@ -114,6 +114,19 @@ ecosystem PKG="" SEL="": _guard-cargo-target
 ecosystem-list PKG="":
     cargo xtask ecosystem list {{PKG}}
 
+# Verify EVERY committed baseline, several at a time.
+#
+# The recurring operation: re-running the whole corpus is how a regression is
+# caught, and one suite at a time wastes most of the machine. JOBS defaults to
+# half the cores, capped -- headroom on purpose, because timetrap-marginal
+# suites are decided by load rather than by cores.
+corpus-all JOBS="" ONLY="": _guard-cargo-target
+    cargo xtask corpus-run-all {{ if JOBS != "" { "--jobs " + JOBS } else { "" } }} {{ if ONLY != "" { "--only " + ONLY } else { "" } }}
+
+# Record a baseline for every corpus suite that has none, several at a time.
+corpus-harvest JOBS="" ONLY="": _guard-cargo-target
+    cargo xtask corpus-regen-all {{ if JOBS != "" { "--jobs " + JOBS } else { "" } }} {{ if ONLY != "" { "--only " + ONLY } else { "" } }}
+
 corpus SUITE="lists_SUITE": _guard-cargo-target
     cargo xtask corpus run {{SUITE}}
 

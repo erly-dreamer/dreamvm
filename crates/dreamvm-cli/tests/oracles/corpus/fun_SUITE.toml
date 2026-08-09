@@ -63,12 +63,13 @@ name = "fun_SUITE"
 "t_arity" = "ok"
 "t_fun_info" = "ok"
 "t_fun_info_mfa" = "ok"
-"t_fun_to_list" = "failed"
+"t_fun_to_list" = "ok"
 "t_is_function2" = "ok"
 "t_phash" = "ok"
 "t_phash2" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
 case = "fun_to_port"
@@ -104,13 +105,4 @@ dream = "ok"
 classification = "ADDRESS"
 note = """
 Not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "t_fun_to_list"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Fixed in this batch: the external-fun form now quotes atoms that need it, matching OTP's print_atom_name. Re-record to clear.
 """

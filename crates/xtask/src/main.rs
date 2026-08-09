@@ -387,6 +387,30 @@ fn main() {
             ))
         }
         Some("check-ecosystem-anchors") => exit_on_err(ecosystem::check_anchors()),
+        Some("corpus-run-all") => {
+            let mut jobs = None;
+            let mut only = None;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()),
+                    "--only" => only = args.next(),
+                    _ => {}
+                }
+            }
+            exit_on_err(corpus::cmd_corpus_run_all(jobs, only.as_deref()))
+        }
+        Some("corpus-regen-all") => {
+            let mut jobs = None;
+            let mut only = None;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()),
+                    "--only" => only = args.next(),
+                    _ => {}
+                }
+            }
+            exit_on_err(corpus::cmd_corpus_regen_all(jobs, only.as_deref()))
+        }
         Some("corpus-coverage") => {
             let check = args.next().as_deref() == Some("--check");
             exit_on_err(corpus::cmd_corpus_coverage(check))
@@ -548,6 +572,12 @@ fn usage() {
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
     eprintln!("  corpus-status [--check]  regenerate the per-language status pages");
     eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
+    eprintln!(
+        "  corpus-regen-all [--jobs N] [--only PAT]  baseline every suite that has none, in parallel"
+    );
+    eprintln!(
+        "  corpus-run-all [--jobs N] [--only PAT]  verify every committed baseline, in parallel"
+    );
     eprintln!(
         "  ecosystem <run|list|refresh> [pkg] [selector]  run an ecosystem package's own suite; \
          `list <pkg>` shows what a selector can name"

@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-30 suites, 642 cases, 594 agreeing with C BEAM. 16 suites match completely.
+30 suites, 642 cases, 595 agreeing with C BEAM. 16 suites match completely.
 
 **Coverage: 30 of 263 suites in the fetched corpus have a baseline; 233 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -26,7 +26,7 @@ not DREAM's and is not listed.
 | `error_handler_SUITE` | 3 | 3 | 0 |
 | `erts_debug_SUITE` | 10 | 5 | 5 |
 | `filename_SUITE` | 29 | 29 | 0 |
-| `fun_SUITE` | 20 | 15 | 5 |
+| `fun_SUITE` | 20 | 16 | 4 |
 | `guard_SUITE` | 8 | 7 | 1 |
 | `io_ansi_SUITE` | 8 | 8 | 0 |
 | `list_bif_SUITE` | 11 | 9 | 2 |
@@ -87,7 +87,6 @@ still needs proof either way.
 - **`ordering`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
 - **`spurious_badfun`** — ADDRESS. A fun that OTP calls raises {badfun, _} on DREAM. Not yet isolated.
 - **`t_arity`** — ADDRESS. Not yet isolated.
-- **`t_fun_to_list`** — ADDRESS. Fixed in this batch: the external-fun form now quotes atoms that need it, matching OTP's print_atom_name. Re-record to clear.
 
 ### `guard_SUITE`
 

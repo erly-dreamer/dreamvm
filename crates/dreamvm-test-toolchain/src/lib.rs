@@ -731,6 +731,44 @@ impl SpawnedEpmd {
         Self::spawn(otp_root.join("bin").join("epmd"), port, true)
     }
 
+    /// Start a private `epmd` on a port this call picks, retrying if the port
+    /// is taken between choosing it and binding it.
+    ///
+    /// [`free_port`] binds `:0`, reads the port, and drops the listener so the
+    /// daemon can have it — and in that window a concurrent caller can be
+    /// handed the same number. Sequentially that never happens; with several
+    /// suites harvesting at once it is a matter of time, and it surfaces as a
+    /// distribution failure that looks nothing like a port collision.
+    ///
+    /// # Errors
+    ///
+    /// Returns the last [`OtpToolchainError::EpmdSpawn`] when every attempt is
+    /// beaten to its port.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a loopback listener cannot be bound, via [`free_port`].
+    pub fn start_on_free_port(
+        otp: &OtpInstallation,
+        attempts: usize,
+        relaxed: bool,
+    ) -> Result<(Self, u16), OtpToolchainError> {
+        let mut last = None;
+        for _ in 0..attempts.max(1) {
+            let port = free_port();
+            let started = if relaxed {
+                Self::from_installation_relaxed(otp, port)
+            } else {
+                Self::from_installation(otp, port)
+            };
+            match started {
+                Ok(guard) => return Ok((guard, port)),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.expect("at least one attempt"))
+    }
+
     /// [`Self::start_relaxed`] from a resolved [`OtpInstallation`].
     ///
     /// # Errors

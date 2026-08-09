@@ -277,10 +277,12 @@ fn run_suite(
     let needs_distribution =
         suite_needs_distribution(&read_source(&suite_dir.join(format!("{suite}.erl")))?);
     let epmd = if needs_distribution {
-        let port = dreamvm_test_toolchain::free_port();
-        let guard = dreamvm_test_toolchain::SpawnedEpmd::from_installation(&otp, port)
-            .map_err(|e| e.to_string())?;
-        Some((guard, port))
+        // Retries its port: several suites harvesting at once can be handed the
+        // same "free" port between choosing it and binding it.
+        Some(
+            dreamvm_test_toolchain::SpawnedEpmd::start_on_free_port(&otp, 8, false)
+                .map_err(|e| e.to_string())?,
+        )
     } else {
         None
     };
@@ -991,8 +993,6 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Generated status documents
 // ---------------------------------------------------------------------------
@@ -1334,4 +1334,200 @@ mod tests {
         assert_eq!(corpus_name("atom_test.exs"), "elixir");
         assert_eq!(corpus_name("atom_test"), "elixir");
     }
+}
+
+/// `cargo xtask corpus-regen-all [--jobs N] [--only PATTERN]` -- record a
+/// baseline for every corpus suite that has none, several at a time.
+///
+/// A single suite run leaves the host almost idle: measured at load ~1.5 on 24
+/// cores, because it is one BEAM process per engine run back to back. Four
+/// hundred suites sequentially is most of a day; run in parallel it is about an
+/// hour, and the harvest is the long pole in this whole program.
+///
+/// Every per-suite resource is already isolated -- work directory, epmd port,
+/// node name -- so the parallelism needs no new separation. What it does need
+/// is a corpus materialised BEFORE the threads start, since a concurrent first
+/// fetch would race on the shared cache directory.
+///
+/// ## Why not saturate
+///
+/// Timing is the constraint, not cores. `queue_SUITE:oops` and
+/// `dict_SUITE:store` have already been observed passing on a quiet host and
+/// exceeding their Common Test timetrap under load, and the two engines for one
+/// suite run back to back rather than simultaneously -- so wildly varying load
+/// makes them see different conditions and turns a real comparison into a
+/// coin flip. The default leaves headroom rather than filling the machine.
+pub(crate) fn cmd_corpus_regen_all(jobs: Option<usize>, only: Option<&str>) -> Result<(), String> {
+    let root = workspace_root()?;
+    let baselined: BTreeSet<String> = baselined_suites(&root)?.into_iter().collect();
+    let candidates = candidate_suites(&root)?;
+
+    let mut queue: Vec<String> = candidates
+        .values()
+        .flatten()
+        .filter(|name| !baselined.contains(*name))
+        .filter(|name| only.is_none_or(|pattern| name.contains(pattern)))
+        .cloned()
+        .collect();
+    queue.sort();
+    queue.dedup();
+    if queue.is_empty() {
+        eprintln!("corpus regen-all: every candidate suite already has a baseline");
+        return Ok(());
+    }
+    drive_parallel(&root, "regen", queue, jobs)
+}
+
+/// `cargo xtask corpus-run-all [--jobs N] [--only PATTERN]` -- verify every
+/// committed baseline, in parallel.
+///
+/// This is the recurring operation, not the harvest: re-running the whole
+/// corpus after a change is how a regression is caught, and doing it one suite
+/// at a time wastes 23 of 24 cores. Parallel is the default here for the same
+/// reason it is in `regen-all`.
+///
+/// Unlike `regen-all`, a failure here IS an error: a baseline that no longer
+/// reproduces is exactly what this tier exists to report.
+pub(crate) fn cmd_corpus_run_all(jobs: Option<usize>, only: Option<&str>) -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut queue: Vec<String> = baselined_suites(&root)?
+        .into_iter()
+        .filter(|name| only.is_none_or(|pattern| name.contains(pattern)))
+        .collect();
+    queue.sort();
+    if queue.is_empty() {
+        eprintln!("corpus run-all: no committed baselines to verify");
+        return Ok(());
+    }
+    drive_parallel(&root, "run", queue, jobs)
+}
+
+/// Drive `cargo xtask corpus <action> <suite>` across a queue, N at a time.
+fn drive_parallel(
+    root: &Path,
+    action: &str,
+    queue: Vec<String>,
+    jobs: Option<usize>,
+) -> Result<(), String> {
+    // Materialise every corpus once, before any thread starts.
+    let matrix = OtpMatrix::load(&root)?;
+    for corpus in &matrix.corpora {
+        let _ = crate::upstream_corpus::materialize(&root, corpus)?;
+    }
+
+    let jobs = jobs.unwrap_or_else(default_jobs).max(1);
+    eprintln!(
+        "corpus {action}-all: {} suite(s), {jobs} at a time",
+        queue.len()
+    );
+
+    let total = queue.len();
+    let pending = std::sync::Mutex::new(queue);
+    let failures = std::sync::Mutex::new(Vec::<String>::new());
+    let done = std::sync::atomic::AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let Some(suite) = pending.lock().expect("queue lock").pop() else {
+                        return;
+                    };
+                    // Each suite is recorded through a child `xtask`, so a
+                    // panic or an abort in one cannot take the harvest down.
+                    let outcome = Command::new("cargo")
+                        .args(["xtask", "corpus", action, &suite])
+                        .current_dir(root)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    let index = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    match outcome {
+                        Ok(status) if status.success() => {
+                            eprintln!("  [{index}/{total}] {suite}");
+                        }
+                        Ok(status) => {
+                            eprintln!(
+                                "  [{index}/{total}] {suite} FAILED (exit {:?})",
+                                status.code()
+                            );
+                            failures.lock().expect("failure lock").push(suite);
+                        }
+                        Err(error) => {
+                            eprintln!("  [{index}/{total}] {suite} FAILED to launch: {error}");
+                            failures.lock().expect("failure lock").push(suite);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut failures = failures.into_inner().expect("failure lock");
+
+    // Re-run failures one at a time before reporting them.
+    //
+    // Measured: verifying 30 suites 8-way produced 3 divergences, and all of
+    // them passed when re-run alone. Timetrap-marginal suites -- `small_SUITE`
+    // compiling a module per case, `bif_SUITE` -- are decided by host load, and
+    // a baseline recorded on a quiet host does not reproduce under a full one.
+    //
+    // Lowering the job count would trade a lot of speed for that, and would
+    // still be a guess. Retrying serially distinguishes the two cases directly:
+    // fails-under-load-but-passes-alone is a load artifact, fails-both-ways is a
+    // real divergence. It costs a second run of only the suites that failed.
+    if !failures.is_empty() {
+        eprintln!(
+            "corpus {action}-all: re-running {} suite(s) serially to separate load \
+             artifacts from real divergences",
+            failures.len()
+        );
+        let mut confirmed = Vec::new();
+        for suite in failures {
+            let retried = Command::new("cargo")
+                .args(["xtask", "corpus", action, &suite])
+                .current_dir(root)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            match retried {
+                Ok(status) if status.success() => {
+                    eprintln!("  {suite}: passed alone -- load artifact, not a divergence");
+                }
+                _ => confirmed.push(suite),
+            }
+        }
+        failures = confirmed;
+    }
+
+    eprintln!(
+        "corpus {action}-all: {} ok, {} not",
+        total - failures.len(),
+        failures.len()
+    );
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let listed = failures.join("\n  ");
+    if action == "run" {
+        // A baseline that no longer reproduces is the whole point of the tier.
+        return Err(format!(
+            "{} suite(s) diverge from their baseline:\n  {listed}",
+            failures.len()
+        ));
+    }
+    // Recording is different: a suite DREAM cannot run is a finding that needs
+    // a human to classify, so naming them is the useful output rather than an
+    // error that stops the rest of the harvest being usable.
+    eprintln!("suites that could not be recorded:\n  {listed}");
+    Ok(())
+}
+
+/// Half the machine, leaving headroom so timetrap-marginal suites are not
+/// decided by load. Never fewer than one, never more than eight -- past that
+/// the shared Cargo target lock and the corpus cache serialise anyway.
+fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(1, 8))
+        .unwrap_or(2)
 }
