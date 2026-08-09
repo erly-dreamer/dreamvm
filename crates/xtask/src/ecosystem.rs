@@ -151,6 +151,17 @@ pub(crate) fn check_anchors() -> Result<(), String> {
     let packages = load(&root)?;
     let mut stale = Vec::new();
     for package in &packages {
+        // A rule that interpolates nothing tracks nothing: it would agree with
+        // itself forever and the entry would be an orphan literal wearing an
+        // anchor's name. The corpus manifest enforces the same property on its
+        // `tag_rule`.
+        if !package.anchor.rule.contains("{version}") {
+            stale.push(format!(
+                "  {}: anchor rule {:?} interpolates nothing, so it cannot track {} {}",
+                package.name, package.anchor.rule, package.anchor.file, package.anchor.field
+            ));
+            continue;
+        }
         let expected = package.anchor.expected_tag(&root)?;
         if expected != package.tag {
             stale.push(format!(
@@ -267,6 +278,96 @@ fn refresh(root: &Path, packages: &[Package]) -> Result<(), String> {
     Ok(())
 }
 
+/// Drive a Gleam project's gleeunit suite on C BEAM and on DREAM.
+///
+/// `gleam test` is a native binary that compiles the project and then starts
+/// the BEAM itself, so which VM runs the tests is decided entirely by what
+/// `erl` resolves to on `PATH`. The DREAM side therefore runs with a link
+/// directory of DREAM's own multi-call entries as the ONLY `PATH` element --
+/// the same recipe `install_gleam_interop_development_tools` uses for the
+/// worked example, and the reason it is `env_clear` rather than a prepend: with
+/// any other entry the compiler can silently borrow the host's `erl`, `erlc` or
+/// `escript` and the run would prove nothing.
+///
+/// `gleam test` fetches Hex dependencies on first use, so this tier needs
+/// network access the same way the Mix runner does.
+fn run_gleeunit(
+    root: &Path,
+    package: &Package,
+    checkout: &Path,
+    selector: Option<&str>,
+) -> Result<(), String> {
+    let project = package
+        .paths
+        .first()
+        .filter(|first| first.as_str() != ".")
+        .map_or_else(|| checkout.to_path_buf(), |first| checkout.join(first));
+    if !project.join("gleam.toml").is_file() {
+        return Err(format!(
+            "package {}: {} has no gleam.toml",
+            package.name,
+            project.display()
+        ));
+    }
+    let gleam = dreamvm_test_toolchain::gleam_executable().map_err(|e| e.to_string())?;
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().map_err(|e| e.to_string())?;
+
+    // A home and cache inside the work tree: `gleam` writes package caches, and
+    // a shared one would let two engines -- or two packages -- interfere.
+    let home = project.join(".dream-home");
+    let cache = project.join(".dream-cache");
+    std::fs::create_dir_all(&home).map_err(|e| format!("creating {}: {e}", home.display()))?;
+    std::fs::create_dir_all(&cache).map_err(|e| format!("creating {}: {e}", cache.display()))?;
+
+    // DREAM's own tool entries, so `erl` under this PATH is DREAM.
+    let tools = project.join(".dream-tools");
+    let dream = crate::corpus::dream_binary(root)?;
+    let linked = Command::new(&dream)
+        .current_dir(&project)
+        .arg("link")
+        .arg(&tools)
+        .output()
+        .map_err(|e| format!("creating DREAM tool entries: {e}"))?;
+    if !linked.status.success() {
+        return Err(format!(
+            "creating DREAM tool entries failed (exit {:?}):\n{}",
+            linked.status.code(),
+            String::from_utf8_lossy(&linked.stderr)
+        ));
+    }
+
+    for (engine, path) in [("cbeam", otp.root().join("bin")), ("dream", tools.clone())] {
+        eprintln!("ecosystem: {} under {engine} ...", package.name);
+        let mut command = Command::new(&gleam);
+        command.arg("test");
+        // `gleam test -- <args>` forwards to the test runner; gleeunit takes a
+        // module name, so a selector names a module rather than a file.
+        if let Some(selector) = selector {
+            command.arg("--").arg(selector);
+        }
+        let output = command
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("PATH", &path)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off")
+            .output()
+            .map_err(|e| format!("running {} under {engine}: {e}", package.name))?;
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        if !output.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            eprintln!(
+                "ecosystem: {} under {engine} exited {:?}",
+                package.name,
+                output.status.code()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// List what a package offers to select, in its runner's vocabulary.
 fn list_selectors(root: &Path, package: &Package) -> Result<(), String> {
     let checkout = crate::upstream_corpus::materialize_repo(
@@ -331,6 +432,7 @@ fn run_package(root: &Path, package: &Package, selector: Option<&str>) -> Result
     )?;
     match package.runner.as_str() {
         "exunit-mix" => run_exunit_mix(root, package, &checkout, selector),
+        "gleeunit" => run_gleeunit(root, package, &checkout, selector),
         other => Err(format!(
             "package {}: unknown runner {other:?}; add it to `run_package`",
             package.name

@@ -408,6 +408,13 @@ pub enum OtpToolchainError {
     #[error("OTP root {} is not a directory", .0.display())]
     InvalidRoot(PathBuf),
 
+    /// A `mise.toml`-pinned tool outside the OTP tree could not be resolved.
+    #[error("cannot resolve the mise.toml-pinned `{name}`; run `mise install`")]
+    MissingPinnedTool {
+        /// Bare executable name.
+        name: String,
+    },
+
     /// A required reference executable is absent.
     #[error(
         "OTP executable `{name}` is missing under {}; install the `mise.toml`-pinned OTP toolchain",
@@ -643,6 +650,34 @@ fn collect_ebin_dirs(root: &Path) -> Result<Vec<PathBuf>, CodePathError> {
 // ---------------------------------------------------------------------------
 // Private epmd
 // ---------------------------------------------------------------------------
+
+/// The `mise.toml`-pinned `gleam` executable.
+///
+/// Resolved through `mise which` rather than found on `PATH`. A bare-name spawn
+/// is what `cargo xtask check-toolchain-resolution` exists to reject: DREAM does
+/// not ship a `gleam` entry, but the pinned toolchain is the point -- a host
+/// `gleam` of a different version would compile to different Erlang and the
+/// comparison would not be against what `mise.toml` names.
+///
+/// # Errors
+///
+/// Returns [`OtpToolchainError::MissingPinnedTool`] when `mise` cannot resolve
+/// it or the path it names is absent.
+pub fn gleam_executable() -> Result<std::path::PathBuf, OtpToolchainError> {
+    let output = std::process::Command::new("mise")
+        .args(["which", "gleam"])
+        .output()
+        .map_err(|_| OtpToolchainError::MissingPinnedTool {
+            name: "gleam".to_owned(),
+        })?;
+    let path = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if !output.status.success() || !path.is_file() {
+        return Err(OtpToolchainError::MissingPinnedTool {
+            name: "gleam".to_owned(),
+        });
+    }
+    Ok(path)
+}
 
 /// An ephemeral TCP port the OS has just confirmed is free.
 ///
