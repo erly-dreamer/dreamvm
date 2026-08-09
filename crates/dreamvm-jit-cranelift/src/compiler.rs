@@ -171,6 +171,12 @@ use crate::static_catalog::{
     StaticArtifactCatalog, StaticBoundEntry, StaticEntryAdmission, StaticEntryFallback,
     linked_static_artifacts,
 };
+use crate::text_artifact_observation::{
+    TextArtifactBudgetDeclarations, TextArtifactBudgetDeclaredBytes,
+    TextArtifactBudgetFailureStage, TextArtifactBudgetObservation, TextArtifactBudgetSlack,
+    TextArtifactBudgetTerminal, TextArtifactObjectReservationObservation,
+    TextArtifactObjectReservationTerminal,
+};
 
 use crate::frame::{
     JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_NATIVE_RECURSION_YIELD, JITFRAME_OK, JITFRAME_UNWIND,
@@ -2834,15 +2840,20 @@ enum PreparedTextArtifactDeclaredBytes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PreparedTextArtifactBuildDeclarations {
     artifact_count: u64,
+    source_entry_count: u64,
     definition_count: u64,
     local_binding_count: u64,
+    recipe_count: u64,
     recipe_member_count: u64,
     rejected_entry_count: u64,
     canonical_key_bytes: PreparedTextArtifactDeclaredBytes,
     identity_heap_payload_bytes: PreparedTextArtifactDeclaredBytes,
+    object_bytes: PreparedTextArtifactDeclaredBytes,
     text_mapped_bytes: PreparedTextArtifactDeclaredBytes,
     material_mapped_bytes: PreparedTextArtifactDeclaredBytes,
     sealed_metadata_bytes: PreparedTextArtifactDeclaredBytes,
+    retained_requested_bytes: PreparedTextArtifactDeclaredBytes,
+    transient_build_bytes: PreparedTextArtifactDeclaredBytes,
 }
 
 /// One canonical object build prepared before any backend state is created.
@@ -3244,8 +3255,21 @@ impl PreparedTextArtifactBuildDeclarations {
             prepared_usize_as_u64(identity.canonical_key.len(), "canonical key bytes")?;
         let definition_count =
             prepared_usize_as_u64(identity.definitions.len(), "definition count")?;
+        let catalog_entry_count = prepared_usize_as_u64(
+            identity
+                .definitions
+                .iter()
+                .filter(|definition| definition.linkage == ArtifactConsumerLinkage::CatalogEntry)
+                .count(),
+            "catalog entry count",
+        )?;
         let rejected_entry_count =
             prepared_usize_as_u64(identity.rejected_entries.len(), "rejected entry count")?;
+        let source_entry_count = catalog_entry_count
+            .checked_add(rejected_entry_count)
+            .ok_or(PreparedTextArtifactBuildError::DeclarationOverflow {
+                dimension: "source entry count",
+            })?;
         let definition_array_bytes = prepared_declared_product(
             definition_count,
             std::mem::size_of::<ArtifactConsumerDefinition>() as u64,
@@ -3310,20 +3334,55 @@ impl PreparedTextArtifactBuildDeclarations {
 
         Ok(Self {
             artifact_count: 1,
+            source_entry_count,
             definition_count,
             local_binding_count,
+            recipe_count: definition_count,
             recipe_member_count,
             rejected_entry_count,
             canonical_key_bytes: PreparedTextArtifactDeclaredBytes::Exact(canonical_key_bytes),
             identity_heap_payload_bytes: PreparedTextArtifactDeclaredBytes::Exact(
                 identity_heap_payload_bytes,
             ),
+            object_bytes: PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
             text_mapped_bytes: PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
             material_mapped_bytes:
                 PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
             sealed_metadata_bytes:
                 PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
+            retained_requested_bytes:
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
+            transient_build_bytes:
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
         })
+    }
+
+    fn budget_observation(self) -> TextArtifactBudgetDeclarations {
+        let declared = |bytes| match bytes {
+            PreparedTextArtifactDeclaredBytes::Exact(bytes) => {
+                TextArtifactBudgetDeclaredBytes::Exact(bytes)
+            }
+            PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection => {
+                TextArtifactBudgetDeclaredBytes::UnavailableBeforeObjectInspection
+            }
+        };
+        TextArtifactBudgetDeclarations {
+            artifact_count: self.artifact_count,
+            source_entry_count: self.source_entry_count,
+            definition_count: self.definition_count,
+            rejected_entry_count: self.rejected_entry_count,
+            local_binding_count: self.local_binding_count,
+            recipe_count: self.recipe_count,
+            recipe_member_count: self.recipe_member_count,
+            canonical_key_bytes: declared(self.canonical_key_bytes),
+            identity_heap_payload_bytes: declared(self.identity_heap_payload_bytes),
+            object_bytes: declared(self.object_bytes),
+            text_mapped_bytes: declared(self.text_mapped_bytes),
+            material_mapped_bytes: declared(self.material_mapped_bytes),
+            sealed_metadata_bytes: declared(self.sealed_metadata_bytes),
+            retained_requested_bytes: declared(self.retained_requested_bytes),
+            transient_build_bytes: declared(self.transient_build_bytes),
+        }
     }
 }
 
@@ -3909,6 +3968,199 @@ struct InspectedArtifactObject {
     relocations: Vec<ArtifactRelocation>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ArtifactObjectOutputMode {
+    Production,
+    BudgetDiagnostic { max_bytes: Option<usize> },
+}
+
+struct ArtifactModuleEmission {
+    artifact: StaticModuleArtifact,
+    object_reservation: Option<TextArtifactObjectReservationObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedObjectBufferTerminal {
+    AwaitingReservation,
+    Accepted,
+    RejectedByLimit,
+    AllocationFailed,
+    ProtocolViolation,
+}
+
+/// Diagnostic-only object buffer which observes the dependency's exact size
+/// callback before attempting output allocation.
+struct BoundedObjectBuffer {
+    max_bytes: Option<usize>,
+    bytes: Vec<u8>,
+    exact_size: Option<usize>,
+    allocation_attempted_before_exact_size: bool,
+    allocation_attempted_after_exact_size: bool,
+    terminal: BoundedObjectBufferTerminal,
+}
+
+impl BoundedObjectBuffer {
+    fn new(max_bytes: Option<usize>) -> Self {
+        Self {
+            max_bytes,
+            bytes: Vec::new(),
+            exact_size: None,
+            allocation_attempted_before_exact_size: false,
+            allocation_attempted_after_exact_size: false,
+            terminal: BoundedObjectBufferTerminal::AwaitingReservation,
+        }
+    }
+
+    fn record_protocol_violation(&mut self) {
+        if matches!(
+            self.terminal,
+            BoundedObjectBufferTerminal::AwaitingReservation
+                | BoundedObjectBufferTerminal::Accepted
+        ) {
+            self.terminal = BoundedObjectBufferTerminal::ProtocolViolation;
+        }
+    }
+
+    fn record_pre_reservation_operation(&mut self) {
+        self.allocation_attempted_before_exact_size = true;
+        self.record_protocol_violation();
+    }
+
+    fn observation(&self) -> TextArtifactObjectReservationObservation {
+        let exact_serialized_bytes = self.exact_size.map(|exact_size| {
+            u64::try_from(exact_size).expect("usize fits u64 on supported Rust targets")
+        });
+        let diagnostic_limit_bytes = self
+            .max_bytes
+            .map(|limit| u64::try_from(limit).expect("usize fits u64 on supported Rust targets"));
+        let terminal = match self.terminal {
+            BoundedObjectBufferTerminal::Accepted => {
+                TextArtifactObjectReservationTerminal::Accepted
+            }
+            BoundedObjectBufferTerminal::RejectedByLimit => {
+                TextArtifactObjectReservationTerminal::RejectedByLimit
+            }
+            BoundedObjectBufferTerminal::AllocationFailed => {
+                TextArtifactObjectReservationTerminal::AllocationFailed
+            }
+            BoundedObjectBufferTerminal::ProtocolViolation
+            | BoundedObjectBufferTerminal::AwaitingReservation => {
+                TextArtifactObjectReservationTerminal::ProtocolViolation
+            }
+        };
+        TextArtifactObjectReservationObservation {
+            exact_serialized_bytes,
+            diagnostic_limit_bytes,
+            allocation_attempted_before_exact_size: self.allocation_attempted_before_exact_size,
+            allocation_attempted_after_exact_size: self.allocation_attempted_after_exact_size,
+            terminal,
+        }
+    }
+
+    fn finish(
+        mut self,
+        emission: Result<(), object::write::Error>,
+    ) -> Result<(Vec<u8>, TextArtifactObjectReservationObservation), ArtifactObjectError> {
+        if self.terminal == BoundedObjectBufferTerminal::AwaitingReservation
+            || (self.terminal == BoundedObjectBufferTerminal::Accepted && self.exact_size.is_none())
+        {
+            self.record_protocol_violation();
+        }
+        let observation = self.observation();
+        match observation.terminal {
+            TextArtifactObjectReservationTerminal::RejectedByLimit => {
+                return Err(ArtifactObjectError::DiagnosticObjectLimit { observation });
+            }
+            TextArtifactObjectReservationTerminal::AllocationFailed => {
+                return Err(ArtifactObjectError::DiagnosticObjectAllocation { observation });
+            }
+            TextArtifactObjectReservationTerminal::ProtocolViolation => {
+                return Err(ArtifactObjectError::DiagnosticObjectProtocol {
+                    detail: "object writer violated its exact reservation",
+                    observation,
+                });
+            }
+            TextArtifactObjectReservationTerminal::Accepted => {}
+        }
+        emission?;
+        if self.bytes.len()
+            != self
+                .exact_size
+                .expect("accepted reservation has exact size")
+        {
+            self.record_protocol_violation();
+            return Err(ArtifactObjectError::DiagnosticObjectProtocol {
+                detail: "object writer emitted a byte count different from its reservation",
+                observation: self.observation(),
+            });
+        }
+        Ok((self.bytes, observation))
+    }
+}
+
+impl object::write::WritableBuffer for BoundedObjectBuffer {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn reserve(&mut self, size: usize) -> Result<(), ()> {
+        if self.terminal != BoundedObjectBufferTerminal::AwaitingReservation
+            || self.exact_size.is_some()
+        {
+            self.record_protocol_violation();
+            return Err(());
+        }
+        self.exact_size = Some(size);
+        if self.max_bytes.is_some_and(|limit| size > limit) {
+            self.terminal = BoundedObjectBufferTerminal::RejectedByLimit;
+            return Err(());
+        }
+        self.allocation_attempted_after_exact_size = true;
+        if self.bytes.try_reserve_exact(size).is_err() {
+            self.terminal = BoundedObjectBufferTerminal::AllocationFailed;
+            return Err(());
+        }
+        self.terminal = BoundedObjectBufferTerminal::Accepted;
+        Ok(())
+    }
+
+    fn resize(&mut self, new_len: usize) {
+        let Some(exact_size) = self.exact_size else {
+            self.record_pre_reservation_operation();
+            return;
+        };
+        if self.terminal != BoundedObjectBufferTerminal::Accepted {
+            self.record_protocol_violation();
+            return;
+        }
+        if new_len < self.bytes.len() || new_len > exact_size {
+            self.record_protocol_violation();
+            return;
+        }
+        self.bytes.resize(new_len, 0);
+    }
+
+    fn write_bytes(&mut self, value: &[u8]) {
+        let Some(exact_size) = self.exact_size else {
+            self.record_pre_reservation_operation();
+            return;
+        };
+        if self.terminal != BoundedObjectBufferTerminal::Accepted {
+            self.record_protocol_violation();
+            return;
+        }
+        let Some(new_len) = self.bytes.len().checked_add(value.len()) else {
+            self.record_protocol_violation();
+            return;
+        };
+        if new_len > exact_size {
+            self.record_protocol_violation();
+            return;
+        }
+        self.bytes.extend_from_slice(value);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(not(test), allow(dead_code))]
 enum ArtifactObjectError {
@@ -3974,6 +4226,19 @@ enum ArtifactObjectError {
     Module(#[from] cranelift_module::ModuleError),
     #[error("artifact object write failed: {0}")]
     Write(#[from] object::write::Error),
+    #[error("artifact object output exceeded its diagnostic limit: {observation:?}")]
+    DiagnosticObjectLimit {
+        observation: TextArtifactObjectReservationObservation,
+    },
+    #[error("artifact output allocation failed after exact reservation: {observation:?}")]
+    DiagnosticObjectAllocation {
+        observation: TextArtifactObjectReservationObservation,
+    },
+    #[error("artifact output reservation protocol failed: {detail}: {observation:?}")]
+    DiagnosticObjectProtocol {
+        detail: &'static str,
+        observation: TextArtifactObjectReservationObservation,
+    },
     #[error("artifact object inspection failed: {0}")]
     Read(#[from] object::Error),
     #[error("artifact object has incompatible normalized fields: {actual}")]
@@ -5118,6 +5383,34 @@ fn emit_prepared_artifact_module_product(
     emit_artifact_module_product_from_plan(&plan, module, bif_table, key, None)
 }
 
+fn emit_prepared_artifact_module_product_for_budget(
+    prepared: PreparedTextArtifactBuild,
+    module: &DreamModule,
+    bif_table: &BifTable,
+    max_object_bytes: Option<usize>,
+) -> Result<ArtifactModuleEmission, ArtifactObjectError> {
+    let plan = prepared.into_persistent_consumer()?;
+    #[cfg(not(test))]
+    let ArtifactPlanKey::Persistent(key) = &plan.artifact_key;
+    #[cfg(test)]
+    let key = match &plan.artifact_key {
+        ArtifactPlanKey::Persistent(key) => key,
+        ArtifactPlanKey::TestDigest(_) => {
+            return Err(ArtifactObjectError::NonPersistentPlan);
+        }
+    };
+    if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
+        return Err(ArtifactObjectError::SourceMismatch);
+    }
+    emit_artifact_module_product_from_plan_for_budget(
+        &plan,
+        module,
+        bif_table,
+        key,
+        max_object_bytes,
+    )
+}
+
 #[cfg(test)]
 fn emit_artifact_module_product(
     plan: &ArtifactConsumerPlan,
@@ -5174,6 +5467,47 @@ fn emit_artifact_module_product_from_plan(
     key: &PersistentArtifactKey,
     diagnostics: Option<&mut NativeDiagnosticBatch>,
 ) -> Result<StaticModuleArtifact, ArtifactObjectError> {
+    let emission = emit_artifact_module_product_from_plan_with_output(
+        plan,
+        module,
+        bif_table,
+        key,
+        diagnostics,
+        ArtifactObjectOutputMode::Production,
+    )?;
+    debug_assert!(emission.object_reservation.is_none());
+    Ok(emission.artifact)
+}
+
+fn emit_artifact_module_product_from_plan_for_budget(
+    plan: &ArtifactConsumerPlan,
+    module: &DreamModule,
+    bif_table: &BifTable,
+    key: &PersistentArtifactKey,
+    max_object_bytes: Option<usize>,
+) -> Result<ArtifactModuleEmission, ArtifactObjectError> {
+    let emission = emit_artifact_module_product_from_plan_with_output(
+        plan,
+        module,
+        bif_table,
+        key,
+        None,
+        ArtifactObjectOutputMode::BudgetDiagnostic {
+            max_bytes: max_object_bytes,
+        },
+    )?;
+    debug_assert!(emission.object_reservation.is_some());
+    Ok(emission)
+}
+
+fn emit_artifact_module_product_from_plan_with_output(
+    plan: &ArtifactConsumerPlan,
+    module: &DreamModule,
+    bif_table: &BifTable,
+    key: &PersistentArtifactKey,
+    diagnostics: Option<&mut NativeDiagnosticBatch>,
+    output_mode: ArtifactObjectOutputMode,
+) -> Result<ArtifactModuleEmission, ArtifactObjectError> {
     validate_current_static_artifact_key(key, bif_table)?;
     let mut object_module = baseline_object_module(key)?;
     let producer = diagnostics.as_ref().map(|batch| {
@@ -5290,7 +5624,16 @@ fn emit_artifact_module_product_from_plan(
         }
     }
 
-    let object = object_module.finish().emit()?;
+    let product = object_module.finish();
+    let (object, object_reservation) = match output_mode {
+        ArtifactObjectOutputMode::Production => (product.emit()?, None),
+        ArtifactObjectOutputMode::BudgetDiagnostic { max_bytes } => {
+            let mut buffer = BoundedObjectBuffer::new(max_bytes);
+            let emission = product.object.emit(&mut buffer);
+            let (object, observation) = buffer.finish(emission)?;
+            (object, Some(observation))
+        }
+    };
     let inspected = inspect_artifact_module_object(&object, plan, &serialized_materials)?;
     if let Some(batch) = diagnostics {
         let file = object::File::parse(object.as_slice())?;
@@ -5359,7 +5702,270 @@ fn emit_artifact_module_product_from_plan(
     }
     let manifest = artifact_manifest_from_inspection(key, &object, plan, &inspected)?;
     debug_assert_eq!(manifest.artifact(), artifact);
-    Ok(StaticModuleArtifact { object, manifest })
+    Ok(ArtifactModuleEmission {
+        artifact: StaticModuleArtifact { object, manifest },
+        object_reservation,
+    })
+}
+
+fn budget_declared_slack(
+    declaration: TextArtifactBudgetDeclaredBytes,
+    actual: u64,
+    dimension: &'static str,
+) -> Result<TextArtifactBudgetDeclaredBytes, &'static str> {
+    match declaration {
+        TextArtifactBudgetDeclaredBytes::Exact(declared) => declared
+            .checked_sub(actual)
+            .map(TextArtifactBudgetDeclaredBytes::Exact)
+            .ok_or(dimension),
+        TextArtifactBudgetDeclaredBytes::UnavailableBeforeObjectInspection => {
+            Ok(TextArtifactBudgetDeclaredBytes::UnavailableBeforeObjectInspection)
+        }
+    }
+}
+
+fn budget_slack(
+    declarations: TextArtifactBudgetDeclarations,
+    actuals: crate::text_artifact_observation::TextArtifactBudgetActuals,
+) -> Result<TextArtifactBudgetSlack, &'static str> {
+    Ok(TextArtifactBudgetSlack {
+        object_bytes: budget_declared_slack(
+            declarations.object_bytes,
+            actuals.object_bytes,
+            "object bytes",
+        )?,
+        text_mapped_bytes: budget_declared_slack(
+            declarations.text_mapped_bytes,
+            actuals.text.mapped_bytes,
+            "text mapped bytes",
+        )?,
+        material_mapped_bytes: budget_declared_slack(
+            declarations.material_mapped_bytes,
+            actuals.material.map_or(0, |material| material.mapped_bytes),
+            "material mapped bytes",
+        )?,
+        sealed_metadata_bytes: budget_declared_slack(
+            declarations.sealed_metadata_bytes,
+            actuals.metadata.retained_heap_bytes,
+            "sealed metadata bytes",
+        )?,
+        retained_requested_bytes: budget_declared_slack(
+            declarations.retained_requested_bytes,
+            actuals.retained_requested_bytes,
+            "retained requested bytes",
+        )?,
+        transient_build_bytes: budget_declared_slack(
+            declarations.transient_build_bytes,
+            actuals.transient_peak_bytes,
+            "transient build bytes",
+        )?,
+    })
+}
+
+fn budget_object_failure_observation(
+    error: &ArtifactObjectError,
+) -> (
+    TextArtifactBudgetFailureStage,
+    Option<TextArtifactObjectReservationObservation>,
+) {
+    match error {
+        ArtifactObjectError::DiagnosticObjectLimit { observation } => (
+            TextArtifactBudgetFailureStage::ObjectOutputReservation,
+            Some(*observation),
+        ),
+        ArtifactObjectError::DiagnosticObjectAllocation { observation } => (
+            TextArtifactBudgetFailureStage::ObjectOutputReservation,
+            Some(*observation),
+        ),
+        ArtifactObjectError::DiagnosticObjectProtocol { observation, .. } => (
+            TextArtifactBudgetFailureStage::ObjectOutputReservation,
+            Some(*observation),
+        ),
+        _ => (TextArtifactBudgetFailureStage::ObjectEmission, None),
+    }
+}
+
+/// Observe one exact prepared build through emission, P1 load, P2 seal, and
+/// final owner drop without exposing the artifact or changing production
+/// compilation.
+#[cfg_attr(not(test), allow(dead_code))]
+fn observe_text_artifact_budget(
+    module: &DreamModule,
+    key: &PersistentArtifactKey,
+    bif_table: &BifTable,
+    max_object_bytes: Option<usize>,
+) -> TextArtifactBudgetObservation {
+    let artifact = key.digest();
+    let source_entry_count = match u64::try_from(module.functions.len()) {
+        Ok(count) => count,
+        Err(_) => {
+            return TextArtifactBudgetObservation::rejected(
+                artifact,
+                u64::MAX,
+                None,
+                None,
+                None,
+                TextArtifactBudgetFailureStage::Planning,
+                "source entry count does not fit u64",
+            );
+        }
+    };
+    if let Err(error) = validate_current_static_artifact_key(key, bif_table) {
+        return TextArtifactBudgetObservation::rejected(
+            artifact,
+            source_entry_count,
+            None,
+            None,
+            None,
+            TextArtifactBudgetFailureStage::KeyValidation,
+            error.to_string(),
+        );
+    }
+    let graph = match ArtifactModulePlan::new(module, key, bif_table) {
+        Ok(graph) => graph,
+        Err(error) => {
+            return TextArtifactBudgetObservation::rejected(
+                artifact,
+                source_entry_count,
+                None,
+                None,
+                None,
+                TextArtifactBudgetFailureStage::Planning,
+                error.to_string(),
+            );
+        }
+    };
+    if graph.definitions.is_empty() {
+        let rejected_entry_count = u64::try_from(graph.rejected_entries.len()).unwrap_or(u64::MAX);
+        return TextArtifactBudgetObservation {
+            artifact,
+            source_entry_count,
+            declarations: None,
+            object_reservation: None,
+            actuals: None,
+            slack: None,
+            accounting_while_live: None,
+            accounting_after_drop: None,
+            terminal: TextArtifactBudgetTerminal::NoDefinitions {
+                rejected_entry_count,
+            },
+        };
+    }
+    let consumer = match ArtifactConsumerPlan::from_plan(&graph) {
+        Ok(consumer) => consumer,
+        Err(error) => {
+            return TextArtifactBudgetObservation::rejected(
+                artifact,
+                source_entry_count,
+                None,
+                None,
+                None,
+                TextArtifactBudgetFailureStage::ConsumerProjection,
+                error.to_string(),
+            );
+        }
+    };
+    let prepared = match PreparedTextArtifactBuild::try_new(consumer) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return TextArtifactBudgetObservation::rejected(
+                artifact,
+                source_entry_count,
+                None,
+                None,
+                None,
+                TextArtifactBudgetFailureStage::Preparation,
+                error.to_string(),
+            );
+        }
+    };
+    let declarations = prepared.declarations.budget_observation();
+    if declarations.source_entry_count != source_entry_count {
+        return TextArtifactBudgetObservation::rejected(
+            artifact,
+            source_entry_count,
+            Some(declarations),
+            None,
+            None,
+            TextArtifactBudgetFailureStage::ObservationJoin,
+            "prepared source-entry count differs from the exact module",
+        );
+    }
+    let emission = match emit_prepared_artifact_module_product_for_budget(
+        prepared,
+        module,
+        bif_table,
+        max_object_bytes,
+    ) {
+        Ok(emission) => emission,
+        Err(error) => {
+            let (stage, object_reservation) = budget_object_failure_observation(&error);
+            return TextArtifactBudgetObservation::rejected(
+                artifact,
+                source_entry_count,
+                Some(declarations),
+                object_reservation,
+                None,
+                stage,
+                error.to_string(),
+            );
+        }
+    };
+    let object_reservation = emission
+        .object_reservation
+        .expect("budget emission records one output reservation");
+    let loader =
+        crate::safe_artifact_loader::observe_static_module_artifact_budget(emission.artifact);
+    if let Some(failure) = loader.failure {
+        return TextArtifactBudgetObservation::rejected(
+            artifact,
+            source_entry_count,
+            Some(declarations),
+            Some(object_reservation),
+            Some(loader.accounting_after_drop),
+            failure.stage,
+            failure.detail,
+        );
+    }
+    let actuals = loader
+        .actuals
+        .expect("successful loader observation retains exact actuals");
+    if object_reservation.exact_serialized_bytes != Some(actuals.object_bytes) {
+        return TextArtifactBudgetObservation::rejected(
+            artifact,
+            source_entry_count,
+            Some(declarations),
+            Some(object_reservation),
+            Some(loader.accounting_after_drop),
+            TextArtifactBudgetFailureStage::ObservationJoin,
+            "output reservation differs from the P1 temporary object extent",
+        );
+    }
+    let slack = match budget_slack(declarations, actuals) {
+        Ok(slack) => slack,
+        Err(dimension) => {
+            return TextArtifactBudgetObservation::rejected(
+                artifact,
+                source_entry_count,
+                Some(declarations),
+                Some(object_reservation),
+                Some(loader.accounting_after_drop),
+                TextArtifactBudgetFailureStage::ObservationJoin,
+                format!("actual {dimension} exceeds its prepared declaration"),
+            );
+        }
+    };
+    TextArtifactBudgetObservation {
+        artifact,
+        source_entry_count,
+        declarations: Some(declarations),
+        object_reservation: Some(object_reservation),
+        actuals: Some(actuals),
+        slack: Some(slack),
+        accounting_while_live: loader.accounting_while_live,
+        accounting_after_drop: Some(loader.accounting_after_drop),
+        terminal: TextArtifactBudgetTerminal::Completed,
+    }
 }
 
 /// Project one exact module's current static admission and emitted shape.
@@ -21237,7 +21843,7 @@ mod tests {
     use dreamvm_native_code::{
         ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest, ArtifactMaterialKind,
         ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity, CpuProfile, Endianness,
-        Fingerprint, ObjectFormat, RuntimeIdentity, TargetSpec,
+        Fingerprint, ObjectFormat, RuntimeIdentity, TEXT_ARTIFACT_UNAVAILABLE_COSTS, TargetSpec,
     };
 
     #[test]
@@ -22733,6 +23339,12 @@ mod tests {
             );
             assert_eq!(prepared.declarations.artifact_count, 1);
             assert_eq!(
+                prepared.declarations.source_entry_count,
+                u64::try_from(module.functions.len()).expect("fixture source entry count fits"),
+                "{} source entry count",
+                golden.fixture
+            );
+            assert_eq!(
                 prepared.declarations.definition_count, dimensions.definition_count,
                 "{} definition count",
                 golden.fixture
@@ -22740,6 +23352,11 @@ mod tests {
             assert_eq!(
                 prepared.declarations.local_binding_count, dimensions.local_binding_count,
                 "{} local binding count",
+                golden.fixture
+            );
+            assert_eq!(
+                prepared.declarations.recipe_count, dimensions.definition_count,
+                "{} recipe count",
                 golden.fixture
             );
             assert_eq!(
@@ -22765,6 +23382,10 @@ mod tests {
                 golden.fixture
             );
             assert_eq!(
+                prepared.declarations.object_bytes,
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
+            );
+            assert_eq!(
                 prepared.declarations.text_mapped_bytes,
                 PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
             );
@@ -22774,6 +23395,14 @@ mod tests {
             );
             assert_eq!(
                 prepared.declarations.sealed_metadata_bytes,
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
+            );
+            assert_eq!(
+                prepared.declarations.retained_requested_bytes,
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
+            );
+            assert_eq!(
+                prepared.declarations.transient_build_bytes,
                 PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
             );
 
@@ -22846,6 +23475,632 @@ mod tests {
                 golden.fixture
             );
         }
+    }
+
+    fn assert_object_reservation_error_observation(
+        error: ArtifactObjectError,
+        expected: TextArtifactObjectReservationObservation,
+    ) {
+        match (&error, expected.terminal) {
+            (
+                ArtifactObjectError::DiagnosticObjectLimit { observation },
+                TextArtifactObjectReservationTerminal::RejectedByLimit,
+            )
+            | (
+                ArtifactObjectError::DiagnosticObjectAllocation { observation },
+                TextArtifactObjectReservationTerminal::AllocationFailed,
+            ) => assert_eq!(*observation, expected),
+            (
+                ArtifactObjectError::DiagnosticObjectProtocol {
+                    detail,
+                    observation,
+                },
+                TextArtifactObjectReservationTerminal::ProtocolViolation,
+            ) => {
+                assert_eq!(*detail, "object writer violated its exact reservation");
+                assert_eq!(*observation, expected);
+            }
+            (actual, terminal) => {
+                panic!("unexpected reservation error {actual:?} for {terminal:?}")
+            }
+        }
+        assert_eq!(
+            budget_object_failure_observation(&error),
+            (
+                TextArtifactBudgetFailureStage::ObjectOutputReservation,
+                Some(expected),
+            )
+        );
+    }
+
+    #[test]
+    fn bounded_object_buffer_reports_pre_reservation_mutations_exactly() {
+        let expected = TextArtifactObjectReservationObservation {
+            exact_serialized_bytes: None,
+            diagnostic_limit_bytes: Some(64),
+            allocation_attempted_before_exact_size: true,
+            allocation_attempted_after_exact_size: false,
+            terminal: TextArtifactObjectReservationTerminal::ProtocolViolation,
+        };
+
+        let mut resized = BoundedObjectBuffer::new(Some(64));
+        object::write::WritableBuffer::resize(&mut resized, 1);
+        assert_eq!(
+            object::write::WritableBuffer::reserve(&mut resized, 8),
+            Err(())
+        );
+        assert_object_reservation_error_observation(
+            resized.finish(Ok(())).expect_err("resize before reserve"),
+            expected,
+        );
+
+        let mut written = BoundedObjectBuffer::new(Some(64));
+        object::write::WritableBuffer::write_bytes(&mut written, &[1]);
+        assert_eq!(
+            object::write::WritableBuffer::reserve(&mut written, 8),
+            Err(())
+        );
+        assert_object_reservation_error_observation(
+            written.finish(Ok(())).expect_err("write before reserve"),
+            expected,
+        );
+    }
+
+    #[test]
+    fn bounded_object_buffer_repeated_reserve_preserves_first_exact_size() {
+        for repeated_size in [8, 9] {
+            let mut buffer = BoundedObjectBuffer::new(Some(64));
+            assert_eq!(
+                object::write::WritableBuffer::reserve(&mut buffer, 8),
+                Ok(())
+            );
+            assert_eq!(
+                object::write::WritableBuffer::reserve(&mut buffer, repeated_size),
+                Err(())
+            );
+
+            object::write::WritableBuffer::resize(&mut buffer, 8);
+            object::write::WritableBuffer::write_bytes(&mut buffer, &[1]);
+            assert_eq!(
+                object::write::WritableBuffer::reserve(&mut buffer, 4),
+                Err(())
+            );
+            assert_object_reservation_error_observation(
+                buffer.finish(Ok(())).expect_err("repeated reserve"),
+                TextArtifactObjectReservationObservation {
+                    exact_serialized_bytes: Some(8),
+                    diagnostic_limit_bytes: Some(64),
+                    allocation_attempted_before_exact_size: false,
+                    allocation_attempted_after_exact_size: true,
+                    terminal: TextArtifactObjectReservationTerminal::ProtocolViolation,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_object_buffer_rejection_terminals_are_sticky_and_complete() {
+        let limit_observation = TextArtifactObjectReservationObservation {
+            exact_serialized_bytes: Some(8),
+            diagnostic_limit_bytes: Some(7),
+            allocation_attempted_before_exact_size: false,
+            allocation_attempted_after_exact_size: false,
+            terminal: TextArtifactObjectReservationTerminal::RejectedByLimit,
+        };
+        let mut limited = BoundedObjectBuffer::new(Some(7));
+        assert_eq!(
+            object::write::WritableBuffer::reserve(&mut limited, 8),
+            Err(())
+        );
+        object::write::WritableBuffer::resize(&mut limited, 8);
+        object::write::WritableBuffer::write_bytes(&mut limited, &[1]);
+        assert_eq!(
+            object::write::WritableBuffer::reserve(&mut limited, 4),
+            Err(())
+        );
+        assert_object_reservation_error_observation(
+            limited.finish(Ok(())).expect_err("sticky limit rejection"),
+            limit_observation,
+        );
+
+        let allocation_observation = TextArtifactObjectReservationObservation {
+            exact_serialized_bytes: Some(8),
+            diagnostic_limit_bytes: Some(16),
+            allocation_attempted_before_exact_size: false,
+            allocation_attempted_after_exact_size: true,
+            terminal: TextArtifactObjectReservationTerminal::AllocationFailed,
+        };
+        let mut allocation_failed = BoundedObjectBuffer {
+            max_bytes: Some(16),
+            bytes: Vec::new(),
+            exact_size: Some(8),
+            allocation_attempted_before_exact_size: false,
+            allocation_attempted_after_exact_size: true,
+            terminal: BoundedObjectBufferTerminal::AllocationFailed,
+        };
+        object::write::WritableBuffer::resize(&mut allocation_failed, 8);
+        object::write::WritableBuffer::write_bytes(&mut allocation_failed, &[1]);
+        assert_eq!(
+            object::write::WritableBuffer::reserve(&mut allocation_failed, 4),
+            Err(())
+        );
+        assert_object_reservation_error_observation(
+            allocation_failed
+                .finish(Ok(()))
+                .expect_err("sticky allocation failure"),
+            allocation_observation,
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct TextArtifactMapBudgetGolden {
+        content_bytes: u64,
+        logical_bytes: u64,
+        mapped_bytes: u64,
+        internal_padding_bytes: u64,
+        tail_padding_bytes: u64,
+        section_count: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct TextArtifactBudgetGolden {
+        fixture: &'static str,
+        source_entry_count: u64,
+        definition_count: u64,
+        rejected_entry_count: u64,
+        local_binding_count: u64,
+        recipe_member_count: u64,
+        identity_heap_payload_bytes: u64,
+        object_bytes: u64,
+        text: TextArtifactMapBudgetGolden,
+        material: Option<TextArtifactMapBudgetGolden>,
+        canonical_descriptor_bytes: u64,
+        section_inventory_bytes: u64,
+        definition_inventory_bytes: u64,
+        material_inventory_bytes: u64,
+        relocation_inventory_bytes: u64,
+        retained_schema_bytes: u64,
+        retained_heap_bytes: u64,
+        retained_requested_bytes: u64,
+        material_payload_bytes: u64,
+        relocation_field_bytes: u64,
+        p1_build_scratch_peak_bytes: u64,
+        p2_seal_scratch_peak_bytes: u64,
+        transient_peak_bytes: u64,
+    }
+
+    const TEXT_ARTIFACT_BUDGET_GOLDENS: &[TextArtifactBudgetGolden] = &[
+        TextArtifactBudgetGolden {
+            fixture: "arith",
+            source_entry_count: 7,
+            definition_count: 5,
+            rejected_entry_count: 2,
+            local_binding_count: 0,
+            recipe_member_count: 0,
+            identity_heap_payload_bytes: 1_281,
+            object_bytes: 2_504,
+            text: TextArtifactMapBudgetGolden {
+                content_bytes: 1_020,
+                logical_bytes: 1_020,
+                mapped_bytes: 4_096,
+                internal_padding_bytes: 0,
+                tail_padding_bytes: 3_076,
+                section_count: 5,
+            },
+            material: None,
+            canonical_descriptor_bytes: 668,
+            section_inventory_bytes: 240,
+            definition_inventory_bytes: 240,
+            material_inventory_bytes: 0,
+            relocation_inventory_bytes: 0,
+            retained_schema_bytes: 992,
+            retained_heap_bytes: 2_092,
+            retained_requested_bytes: 6_188,
+            material_payload_bytes: 0,
+            relocation_field_bytes: 0,
+            p1_build_scratch_peak_bytes: 1_336,
+            p2_seal_scratch_peak_bytes: 1_456,
+            transient_peak_bytes: 3_840,
+        },
+        TextArtifactBudgetGolden {
+            fixture: "rec_mutual",
+            source_entry_count: 17,
+            definition_count: 19,
+            rejected_entry_count: 4,
+            local_binding_count: 13,
+            recipe_member_count: 13,
+            identity_heap_payload_bytes: 4_143,
+            object_bytes: 24_688,
+            text: TextArtifactMapBudgetGolden {
+                content_bytes: 19_504,
+                logical_bytes: 19_504,
+                mapped_bytes: 20_480,
+                internal_padding_bytes: 0,
+                tail_padding_bytes: 976,
+                section_count: 19,
+            },
+            material: None,
+            canonical_descriptor_bytes: 1_611,
+            section_inventory_bytes: 912,
+            definition_inventory_bytes: 912,
+            material_inventory_bytes: 0,
+            relocation_inventory_bytes: 1_040,
+            retained_schema_bytes: 3_376,
+            retained_heap_bytes: 5_419,
+            retained_requested_bytes: 25_899,
+            material_payload_bytes: 0,
+            relocation_field_bytes: 52,
+            p1_build_scratch_peak_bytes: 5_550,
+            p2_seal_scratch_peak_bytes: 3_624,
+            transient_peak_bytes: 30_238,
+        },
+        TextArtifactBudgetGolden {
+            fixture: "sieve",
+            source_entry_count: 5,
+            definition_count: 2,
+            rejected_entry_count: 3,
+            local_binding_count: 1,
+            recipe_member_count: 1,
+            identity_heap_payload_bytes: 734,
+            object_bytes: 2_152,
+            text: TextArtifactMapBudgetGolden {
+                content_bytes: 1_117,
+                logical_bytes: 1_117,
+                mapped_bytes: 4_096,
+                internal_padding_bytes: 0,
+                tail_padding_bytes: 2_979,
+                section_count: 2,
+            },
+            material: None,
+            canonical_descriptor_bytes: 599,
+            section_inventory_bytes: 96,
+            definition_inventory_bytes: 96,
+            material_inventory_bytes: 0,
+            relocation_inventory_bytes: 80,
+            retained_schema_bytes: 784,
+            retained_heap_bytes: 1_815,
+            retained_requested_bytes: 5_911,
+            material_payload_bytes: 0,
+            relocation_field_bytes: 4,
+            p1_build_scratch_peak_bytes: 804,
+            p2_seal_scratch_peak_bytes: 1_264,
+            transient_peak_bytes: 2_956,
+        },
+        TextArtifactBudgetGolden {
+            fixture: "jit_shared_callout_literals",
+            source_entry_count: 9,
+            definition_count: 5,
+            rejected_entry_count: 4,
+            local_binding_count: 3,
+            recipe_member_count: 2,
+            identity_heap_payload_bytes: 1_333,
+            object_bytes: 6_856,
+            text: TextArtifactMapBudgetGolden {
+                content_bytes: 3_686,
+                logical_bytes: 3_688,
+                mapped_bytes: 4_096,
+                internal_padding_bytes: 2,
+                tail_padding_bytes: 408,
+                section_count: 5,
+            },
+            material: Some(TextArtifactMapBudgetGolden {
+                content_bytes: 278,
+                logical_bytes: 278,
+                mapped_bytes: 4_096,
+                internal_padding_bytes: 0,
+                tail_padding_bytes: 3_818,
+                section_count: 1,
+            }),
+            canonical_descriptor_bytes: 1_109,
+            section_inventory_bytes: 288,
+            definition_inventory_bytes: 240,
+            material_inventory_bytes: 320,
+            relocation_inventory_bytes: 240,
+            retained_schema_bytes: 1_600,
+            retained_heap_bytes: 3_141,
+            retained_requested_bytes: 11_333,
+            material_payload_bytes: 278,
+            relocation_field_bytes: 12,
+            p1_build_scratch_peak_bytes: 3_064,
+            p2_seal_scratch_peak_bytes: 2_360,
+            transient_peak_bytes: 9_920,
+        },
+    ];
+
+    fn assert_budget_map(
+        actual: crate::text_artifact_observation::TextArtifactMapBudgetObservation,
+        expected: TextArtifactMapBudgetGolden,
+        fixture: &str,
+    ) {
+        assert_eq!(actual.content_bytes, expected.content_bytes, "{fixture}");
+        assert_eq!(actual.logical_bytes, expected.logical_bytes, "{fixture}");
+        assert_eq!(actual.mapped_bytes, expected.mapped_bytes, "{fixture}");
+        assert_eq!(
+            actual.internal_padding_bytes, expected.internal_padding_bytes,
+            "{fixture}"
+        );
+        assert_eq!(
+            actual.tail_padding_bytes, expected.tail_padding_bytes,
+            "{fixture}"
+        );
+        assert_eq!(actual.section_count, expected.section_count, "{fixture}");
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    fn text_artifact_budget_observation_matches_exact_goldens_and_conserves_drop() {
+        use crate::text_artifact_observation::TextArtifactAccountingObservation;
+
+        let unavailable = TextArtifactBudgetDeclaredBytes::UnavailableBeforeObjectInspection;
+        let bif_table = BifTable::new();
+        for golden in TEXT_ARTIFACT_BUDGET_GOLDENS {
+            let module = lowered_fixture_module(golden.fixture, &bif_table);
+            let key = persistent_test_key(module.metadata.source_identity);
+            let observation = observe_text_artifact_budget(&module, &key, &bif_table, None);
+            let repeated = observe_text_artifact_budget(&module, &key, &bif_table, None);
+            assert_eq!(observation, repeated, "{} determinism", golden.fixture);
+            assert_eq!(
+                observation.artifact,
+                key.digest(),
+                "{} identity",
+                golden.fixture
+            );
+            assert_eq!(observation.terminal, TextArtifactBudgetTerminal::Completed);
+            assert_eq!(observation.source_entry_count, golden.source_entry_count);
+
+            let declarations = observation.declarations.expect("completed declarations");
+            assert_eq!(declarations.artifact_count, 1);
+            assert_eq!(declarations.source_entry_count, golden.source_entry_count);
+            assert_eq!(declarations.definition_count, golden.definition_count);
+            assert_eq!(
+                declarations.rejected_entry_count,
+                golden.rejected_entry_count
+            );
+            assert_eq!(declarations.local_binding_count, golden.local_binding_count);
+            assert_eq!(declarations.recipe_count, golden.definition_count);
+            assert_eq!(declarations.recipe_member_count, golden.recipe_member_count);
+            assert_eq!(
+                declarations.canonical_key_bytes,
+                TextArtifactBudgetDeclaredBytes::Exact(328)
+            );
+            assert_eq!(
+                declarations.identity_heap_payload_bytes,
+                TextArtifactBudgetDeclaredBytes::Exact(golden.identity_heap_payload_bytes)
+            );
+            assert_eq!(declarations.object_bytes, unavailable);
+            assert_eq!(declarations.text_mapped_bytes, unavailable);
+            assert_eq!(declarations.material_mapped_bytes, unavailable);
+            assert_eq!(declarations.sealed_metadata_bytes, unavailable);
+            assert_eq!(declarations.retained_requested_bytes, unavailable);
+            assert_eq!(declarations.transient_build_bytes, unavailable);
+
+            assert_eq!(
+                observation.object_reservation,
+                Some(TextArtifactObjectReservationObservation {
+                    exact_serialized_bytes: Some(golden.object_bytes),
+                    diagnostic_limit_bytes: None,
+                    allocation_attempted_before_exact_size: false,
+                    allocation_attempted_after_exact_size: true,
+                    terminal: TextArtifactObjectReservationTerminal::Accepted,
+                })
+            );
+            let actuals = observation.actuals.expect("completed actuals");
+            assert_eq!(actuals.object_bytes, golden.object_bytes);
+            assert_budget_map(actuals.text, golden.text, golden.fixture);
+            assert_eq!(actuals.material.is_some(), golden.material.is_some());
+            if let (Some(actual), Some(expected)) = (actuals.material, golden.material) {
+                assert_budget_map(actual, expected, golden.fixture);
+            }
+            let expected_logical = golden.text.logical_bytes
+                + golden.material.map_or(0, |material| material.logical_bytes);
+            let expected_mapped = golden.text.mapped_bytes
+                + golden.material.map_or(0, |material| material.mapped_bytes);
+            let expected_content = golden.text.content_bytes
+                + golden.material.map_or(0, |material| material.content_bytes);
+            assert_eq!(actuals.logical_bytes, expected_logical);
+            assert_eq!(actuals.mapped_bytes, expected_mapped);
+            assert_eq!(actuals.padding_bytes, expected_mapped - expected_content);
+            assert_eq!(
+                actuals.metadata.canonical_descriptor_bytes,
+                golden.canonical_descriptor_bytes
+            );
+            assert_eq!(actuals.metadata.canonical_key_bytes, 328);
+            assert_eq!(
+                actuals.metadata.section_inventory_bytes,
+                golden.section_inventory_bytes
+            );
+            assert_eq!(
+                actuals.metadata.definition_inventory_bytes,
+                golden.definition_inventory_bytes
+            );
+            assert_eq!(
+                actuals.metadata.material_inventory_bytes,
+                golden.material_inventory_bytes
+            );
+            assert_eq!(
+                actuals.metadata.relocation_inventory_bytes,
+                golden.relocation_inventory_bytes
+            );
+            assert_eq!(actuals.metadata.schema_owner_bytes, 512);
+            assert_eq!(actuals.metadata.concrete_owner_bytes, 104);
+            assert_eq!(
+                actuals.metadata.retained_schema_bytes,
+                golden.retained_schema_bytes
+            );
+            assert_eq!(
+                actuals.metadata.retained_heap_bytes,
+                golden.retained_heap_bytes
+            );
+            assert_eq!(actuals.metadata.source_map_bytes, 0);
+            assert_eq!(actuals.metadata.platform_unwind_bytes, 0);
+            assert_eq!(
+                actuals.retained_requested_bytes,
+                golden.retained_requested_bytes
+            );
+            assert_eq!(
+                actuals.material_payload_bytes,
+                golden.material_payload_bytes
+            );
+            assert_eq!(
+                actuals.relocation_field_bytes,
+                golden.relocation_field_bytes
+            );
+            assert_eq!(
+                actuals.p1_build_scratch_peak_bytes,
+                golden.p1_build_scratch_peak_bytes
+            );
+            assert_eq!(
+                actuals.p2_seal_scratch_peak_bytes,
+                golden.p2_seal_scratch_peak_bytes
+            );
+            assert_eq!(actuals.transient_peak_bytes, golden.transient_peak_bytes);
+            assert_eq!(actuals.unavailable_costs, TEXT_ARTIFACT_UNAVAILABLE_COSTS);
+            assert_eq!(
+                observation.slack,
+                Some(TextArtifactBudgetSlack {
+                    object_bytes: unavailable,
+                    text_mapped_bytes: unavailable,
+                    material_mapped_bytes: unavailable,
+                    sealed_metadata_bytes: unavailable,
+                    retained_requested_bytes: unavailable,
+                    transient_build_bytes: unavailable,
+                })
+            );
+
+            let map_count = if golden.material.is_some() { 2 } else { 1 };
+            let relocation_writes = golden.relocation_field_bytes / 4;
+            let while_live = TextArtifactAccountingObservation {
+                load_attempts: 1,
+                build_failures: 0,
+                successful_loads: 1,
+                drafts_constructed: 1,
+                object_bytes_received: golden.object_bytes,
+                object_bytes_retired: golden.object_bytes,
+                scratch_retirements: 1,
+                maps_created: map_count,
+                mapped_bytes_created: expected_mapped,
+                relocation_writes,
+                final_owner_drops: 0,
+                proven_map_drop_completions: 0,
+                proven_mapped_bytes_retired: 0,
+                unconfirmed_map_reclaims: 0,
+                unconfirmed_mapped_bytes: 0,
+                contained_dependency_unwinds: 0,
+                saturated: false,
+            };
+            let after_drop = TextArtifactAccountingObservation {
+                final_owner_drops: 1,
+                proven_map_drop_completions: map_count,
+                proven_mapped_bytes_retired: expected_mapped,
+                ..while_live
+            };
+            assert_eq!(observation.accounting_while_live, Some(while_live));
+            assert_eq!(observation.accounting_after_drop, Some(after_drop));
+            assert!(while_live.load_terminals_conserve());
+            assert!(while_live.final_owner_terminals_conserve(1));
+            assert!(while_live.map_terminals_conserve(map_count, expected_mapped));
+            assert!(after_drop.load_terminals_conserve());
+            assert!(after_drop.final_owner_terminals_conserve(0));
+            assert!(after_drop.map_terminals_conserve(0, 0));
+        }
+    }
+
+    #[test]
+    fn text_artifact_budget_observation_reports_no_definition_terminal() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("d1c_stub", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+
+        let observation = observe_text_artifact_budget(&module, &key, &bif_table, None);
+
+        assert_eq!(observation.artifact, key.digest());
+        assert_eq!(observation.source_entry_count, 3);
+        assert_eq!(
+            observation.terminal,
+            TextArtifactBudgetTerminal::NoDefinitions {
+                rejected_entry_count: 3,
+            }
+        );
+        assert_eq!(observation.declarations, None);
+        assert_eq!(observation.object_reservation, None);
+        assert_eq!(observation.actuals, None);
+        assert_eq!(observation.accounting_while_live, None);
+        assert_eq!(observation.accounting_after_drop, None);
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    fn text_artifact_budget_object_limit_rejects_before_output_allocation() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("arith", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+
+        let rejected = observe_text_artifact_budget(&module, &key, &bif_table, Some(2_503));
+        assert!(matches!(
+            rejected.terminal,
+            TextArtifactBudgetTerminal::Rejected(ref failure)
+                if failure.stage == TextArtifactBudgetFailureStage::ObjectOutputReservation
+        ));
+        assert_eq!(
+            rejected.object_reservation,
+            Some(TextArtifactObjectReservationObservation {
+                exact_serialized_bytes: Some(2_504),
+                diagnostic_limit_bytes: Some(2_503),
+                allocation_attempted_before_exact_size: false,
+                allocation_attempted_after_exact_size: false,
+                terminal: TextArtifactObjectReservationTerminal::RejectedByLimit,
+            })
+        );
+        assert!(rejected.declarations.is_some());
+        assert_eq!(rejected.actuals, None);
+        assert_eq!(rejected.accounting_after_drop, None);
+
+        let accepted = observe_text_artifact_budget(&module, &key, &bif_table, Some(2_504));
+        assert_eq!(accepted.terminal, TextArtifactBudgetTerminal::Completed);
+        assert_eq!(
+            accepted
+                .object_reservation
+                .expect("exact-limit reservation")
+                .terminal,
+            TextArtifactObjectReservationTerminal::Accepted
+        );
+    }
+
+    #[test]
+    fn text_artifact_budget_p1_rejection_is_typed_and_conserves() {
+        use crate::text_artifact_observation::TextArtifactAccountingObservation;
+
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("arith", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let mut artifact = emit_static_module_artifact(&module, &key, &bif_table)
+            .expect("arithmetic artifact emits")
+            .expect("arithmetic artifact has definitions");
+        let last = artifact.object.len() - 1;
+        artifact.object[last] ^= 1;
+
+        let observation =
+            crate::safe_artifact_loader::observe_static_module_artifact_budget(artifact);
+
+        assert!(matches!(
+            observation.failure,
+            Some(ref failure) if failure.stage == TextArtifactBudgetFailureStage::P1Load
+        ));
+        assert_eq!(observation.actuals, None);
+        assert_eq!(observation.accounting_while_live, None);
+        let after_drop = TextArtifactAccountingObservation {
+            load_attempts: 1,
+            build_failures: 1,
+            successful_loads: 0,
+            drafts_constructed: 0,
+            object_bytes_received: 2_504,
+            object_bytes_retired: 2_504,
+            ..TextArtifactAccountingObservation::default()
+        };
+        assert_eq!(observation.accounting_after_drop, after_drop);
+        assert!(after_drop.load_terminals_conserve());
+        assert!(after_drop.final_owner_terminals_conserve(0));
+        assert!(after_drop.map_terminals_conserve(0, 0));
     }
 
     fn prepared_fixture_build(fixture: &str, bif_table: &BifTable) -> PreparedTextArtifactBuild {

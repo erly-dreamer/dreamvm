@@ -62,6 +62,62 @@ Those observations require a later live measurement joined by exact module
 and artifact identities. Do not infer that an admitted definition ran merely
 because it appears in this inventory.
 
+## Private text-artifact budget prerequisite
+
+The Cranelift adapter has a private, one-pass budget observation for the later
+P3 corpus command. It consumes one exact `PreparedTextArtifactBuild`, emits the
+real object through a diagnostic-only exact-size buffer, traverses the real P1
+load and P2 seal, copies pointer-free ledger and accounting values, and drops
+the final artifact before returning. It does not clone or replan the prepared
+handoff and exports no object, map, address, owner, store, binding,
+publication, or invocation authority.
+
+The output buffer sees the exact serialized size before attempting its output
+allocation. The focused feasibility case presents a 2,503-byte bound to the
+2,504-byte `arith` object and receives a typed rejection with no output
+allocation and no P1 load attempt. An exact 2,504-byte bound succeeds. This
+proves only that a future object-output envelope can fail before allocating
+the serialized buffer. It does not bound allocations Cranelift owns before
+serialization.
+
+The initial x86_64 Linux, 4,096-byte-page goldens are:
+
+| Fixture | Source | Definitions | Rejected | Local bindings | Recipe members | Identity heap | Object |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `arith` | 7 | 5 | 2 | 0 | 0 | 1,281 | 2,504 |
+| `rec_mutual` | 17 | 19 | 4 | 13 | 13 | 4,143 | 24,688 |
+| `sieve` | 5 | 2 | 3 | 1 | 1 | 734 | 2,152 |
+| `jit_shared_callout_literals` | 9 | 5 | 4 | 3 | 2 | 1,333 | 6,856 |
+
+| Fixture | Text mapped | Material mapped | Sealed metadata | Retained requested | P1 scratch | P2 scratch | Transient peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `arith` | 4,096 | 0 | 2,092 | 6,188 | 1,336 | 1,456 | 3,840 |
+| `rec_mutual` | 20,480 | 0 | 5,419 | 25,899 | 5,550 | 3,624 | 30,238 |
+| `sieve` | 4,096 | 0 | 1,815 | 5,911 | 804 | 1,264 | 2,956 |
+| `jit_shared_callout_literals` | 4,096 | 4,096 | 3,141 | 11,333 | 3,064 | 2,360 | 9,920 |
+
+Each successful row records one load terminal, one draft and final-owner
+terminal, and exact map and mapped-byte creation and retirement. Repeating an
+observation produces the same pointer-free value. The all-rejected `d1c_stub`
+fixture terminates before preparation or emission with three source entries
+and three rejected entries. A deliberately corrupted object terminates at P1
+and conserves its object owner without creating a map.
+
+Run the focused evidence with:
+
+```console
+cargo test -p dreamvm-jit-cranelift --lib text_artifact_budget
+```
+
+No production cap follows from these four rows. Object, mapped, sealed
+metadata, retained, and transient pre-build declarations remain typed
+unavailable until a representative corpus and explicit conservative envelopes
+exist. RSS, allocator metadata, reference-count headers, page tables, kernel
+mapping metadata, parser containers, seal-container spare capacity, and shared
+observer allocation remain typed unavailable. The VM plan remains
+`Unselected`; there is no P3 owner, store, singleflight, production hook, P4
+binding, publication, or invocation path.
+
 The harness assembles a production ejected project containing the committed
 `rec_mutual.beam`, then replaces only the ejected main with a measurement
 subject. It builds that subject twice:

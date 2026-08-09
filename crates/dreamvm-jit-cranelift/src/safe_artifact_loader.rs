@@ -43,6 +43,11 @@ use object::{
 use sha2::{Digest as _, Sha256};
 
 use crate::compiler::StaticModuleArtifact;
+use crate::text_artifact_observation::{
+    TextArtifactAccountingObservation, TextArtifactBudgetActuals, TextArtifactBudgetFailure,
+    TextArtifactBudgetFailureStage, TextArtifactLoaderBudgetObservation,
+    TextArtifactMapBudgetObservation, TextArtifactMetadataBudgetObservation,
+};
 
 const RELOCATION_FIELD_BYTES: usize = 4;
 const ELF64_TABLE_ALIGNMENT: u64 = 8;
@@ -3902,6 +3907,126 @@ fn load_static_module_artifact(
     let (object, manifest) = artifact.into_parts();
     let draft = load_parts_with_hooks(object, manifest, &ProductionHooks { accounting })?;
     seal_artifact_draft(draft)
+}
+
+fn budget_accounting_observation(
+    snapshot: ArtifactAccountingSnapshot,
+) -> TextArtifactAccountingObservation {
+    TextArtifactAccountingObservation {
+        load_attempts: snapshot.load_attempts,
+        build_failures: snapshot.build_failures,
+        successful_loads: snapshot.successful_loads,
+        drafts_constructed: snapshot.drafts_constructed,
+        object_bytes_received: snapshot.object_bytes_received,
+        object_bytes_retired: snapshot.object_bytes_retired,
+        scratch_retirements: snapshot.scratch_retirements,
+        maps_created: snapshot.maps_created,
+        mapped_bytes_created: snapshot.mapped_bytes_created,
+        relocation_writes: snapshot.relocation_writes,
+        final_owner_drops: snapshot.final_owner_drops,
+        proven_map_drop_completions: snapshot.proven_map_drop_completions,
+        proven_mapped_bytes_retired: snapshot.proven_mapped_bytes_retired,
+        unconfirmed_map_reclaims: snapshot.unconfirmed_map_reclaims,
+        unconfirmed_mapped_bytes: snapshot.unconfirmed_mapped_bytes,
+        contained_dependency_unwinds: snapshot.contained_dependency_unwinds,
+        saturated: snapshot.saturated,
+    }
+}
+
+fn budget_map_observation(ledger: TextArtifactMapLedger) -> TextArtifactMapBudgetObservation {
+    TextArtifactMapBudgetObservation {
+        content_bytes: ledger.content_bytes(),
+        logical_bytes: ledger.logical_bytes(),
+        mapped_bytes: ledger.mapped_bytes(),
+        internal_padding_bytes: ledger.internal_padding_bytes(),
+        tail_padding_bytes: ledger.tail_padding_bytes(),
+        section_count: ledger.section_count(),
+    }
+}
+
+fn budget_actuals(artifact: &TextArtifact) -> TextArtifactBudgetActuals {
+    let ledger = artifact.descriptor.ledger();
+    TextArtifactBudgetActuals {
+        object_bytes: ledger.temporary_object_bytes(),
+        text: budget_map_observation(ledger.text()),
+        material: ledger.material().map(budget_map_observation),
+        logical_bytes: ledger.logical_bytes(),
+        mapped_bytes: ledger.mapped_bytes(),
+        padding_bytes: ledger.padding_bytes(),
+        metadata: TextArtifactMetadataBudgetObservation {
+            canonical_descriptor_bytes: ledger.canonical_descriptor_bytes(),
+            canonical_key_bytes: ledger.canonical_key_bytes(),
+            section_inventory_bytes: ledger.section_inventory_bytes(),
+            definition_inventory_bytes: ledger.definition_inventory_bytes(),
+            material_inventory_bytes: ledger.material_inventory_bytes(),
+            relocation_inventory_bytes: ledger.relocation_inventory_bytes(),
+            schema_owner_bytes: ledger.schema_owner_bytes(),
+            concrete_owner_bytes: ledger.concrete_owner_bytes(),
+            retained_schema_bytes: ledger.retained_schema_bytes(),
+            retained_heap_bytes: ledger.retained_heap_bytes(),
+            source_map_bytes: ledger.source_map_bytes(),
+            platform_unwind_bytes: ledger.platform_unwind_bytes(),
+        },
+        retained_requested_bytes: ledger.retained_requested_bytes(),
+        material_payload_bytes: ledger.material_bytes(),
+        relocation_field_bytes: ledger.relocation_bytes(),
+        p1_build_scratch_peak_bytes: ledger.build_scratch_peak_bytes(),
+        p2_seal_scratch_peak_bytes: ledger.seal_scratch_peak_bytes(),
+        transient_peak_bytes: ledger.transient_peak_bytes(),
+        unavailable_costs: *ledger.unavailable_costs(),
+    }
+}
+
+/// Traverse the real P1 load, P2 seal, and final-owner drop without letting
+/// the artifact or either mapping escape the diagnostic.
+pub(super) fn observe_static_module_artifact_budget(
+    artifact: StaticModuleArtifact,
+) -> TextArtifactLoaderBudgetObservation {
+    let accounting = ArtifactAccountingScope::new();
+    let (object, manifest) = artifact.into_parts();
+    let draft = match load_parts_with_hooks(
+        object,
+        manifest,
+        &ProductionHooks {
+            accounting: &accounting,
+        },
+    ) {
+        Ok(draft) => draft,
+        Err(error) => {
+            return TextArtifactLoaderBudgetObservation {
+                actuals: None,
+                accounting_while_live: None,
+                accounting_after_drop: budget_accounting_observation(accounting.snapshot()),
+                failure: Some(TextArtifactBudgetFailure {
+                    stage: TextArtifactBudgetFailureStage::P1Load,
+                    detail: error.to_string(),
+                }),
+            };
+        }
+    };
+    let artifact = match seal_artifact_draft(draft) {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            return TextArtifactLoaderBudgetObservation {
+                actuals: None,
+                accounting_while_live: None,
+                accounting_after_drop: budget_accounting_observation(accounting.snapshot()),
+                failure: Some(TextArtifactBudgetFailure {
+                    stage: TextArtifactBudgetFailureStage::P2Seal,
+                    detail: error.to_string(),
+                }),
+            };
+        }
+    };
+    let actuals = budget_actuals(&artifact);
+    let accounting_while_live = budget_accounting_observation(accounting.snapshot());
+    drop(artifact);
+    TextArtifactLoaderBudgetObservation {
+        actuals: Some(actuals),
+        accounting_while_live: Some(accounting_while_live),
+        accounting_after_drop: budget_accounting_observation(accounting.snapshot()),
+        failure: None,
+    }
 }
 
 #[allow(clippy::too_many_lines)]

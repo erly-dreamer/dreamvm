@@ -15,7 +15,9 @@ implements the P2 pointer-free declared schema and closed-graph validator. The
 descriptor is not physical authority; the private adapter owns the concrete
 map-bearing artifact. The checked P3 composition input, exact finalized
 runtime identity, and deliberately unselected count and memory budget plan are
-present as inert values. P3 store and P4 binding packets remain absent.
+present as inert values. The private Cranelift diagnostic can now read the
+existing descriptor ledger as pointer-free cap-selection evidence, but adds no
+type or behavior to this crate. P3 store and P4 binding packets remain absent.
 Public AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
@@ -207,7 +209,10 @@ payload.
 evidence. The concrete JIT consumer must compare every declared map and
 coordinate with immutable draft facts and actual tracked-map lengths, then
 revalidate material digests and patched relocation bytes before constructing
-the private outer `Arc<TextArtifact>`.
+the private outer `Arc<TextArtifact>`. A private JIT-only budget observation
+may copy these ledger values before dropping that owner. Such a copy is
+diagnostic data, not physical ownership, and this crate still exports no store
+or observation route.
 
 ## Out of scope
 
@@ -394,6 +399,10 @@ the private outer `Arc<TextArtifact>`.
 - Benchmarks: no benchmark is required before the first cache/build consumer.
   That consumer must measure lookup overhead if it moves key construction onto
   a runtime path.
+- The private text-artifact budget observation is an offline evidence path. It
+  adds no work to key construction, lookup, scheduler dispatch, or normal
+  artifact emission. A later corpus command must select and measure explicit
+  envelopes before `VmNativeTextBudgetPlan::Selected` is constructed.
 
 ## Test strategy
 

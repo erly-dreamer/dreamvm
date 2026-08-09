@@ -128,6 +128,10 @@ mod shims;
 #[allow(dead_code, unused_imports)]
 pub(crate) use dreamvm_native_statepoint as statepoint;
 mod static_catalog;
+// Private data-only evidence for selecting later VM-local text-store budgets.
+// This module owns no map, store, binding, publication, or invocation route.
+#[allow(dead_code)]
+mod text_artifact_observation;
 
 pub use artifact_material::{
     DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,

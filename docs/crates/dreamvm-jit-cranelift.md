@@ -19,7 +19,10 @@ store, and P1 through P4 ordering for that continuation. The private P1
 loader, reclaim evidence, owner-local accounting, and P2 closed artifact seal
 are implemented but unreachable from every runtime route. The first P3
 prerequisite now prepares one exact, one-shot object build without creating a
-store. The VM-local store and all of P4 remain unimplemented.
+store. A private data-only diagnostic now consumes that handoff once through
+real object emission, P1 load, P2 seal, and final drop. It measures evidence
+for later cap selection without making the seam runtime-reachable. The
+VM-local store and all of P4 remain unimplemented.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -482,13 +485,27 @@ execution boundary actually used.
 
 The implemented store-free prerequisite joins the complete canonical
 persistent-key bytes, closed definition closure, and existing consumer plan in
-one private `PreparedTextArtifactBuild`. It declares exact definition, local
-binding, recipe-member, rejection, and identity-payload dimensions with checked
-arithmetic. Text-map, material-map, and sealed-metadata bytes remain typed
-unavailable until object emission and inspection; no production budget is
-guessed. Static emission consumes the prepared value once and cannot replan it.
-The value has no clone, facade export, VM or store owner, map, binding,
-publication, address, or invocation authority.
+one private `PreparedTextArtifactBuild`. It declares exact source-entry,
+definition, rejection, local-binding, recipe, recipe-member, canonical-key,
+and identity-payload dimensions with checked arithmetic. Object, text-map,
+material-map, sealed-metadata, retained, and transient declarations remain
+typed unavailable until a conservative envelope is selected; no production
+budget is guessed. Static emission consumes the prepared value once and cannot
+replan it. The value has no clone, facade export, VM or store owner, map,
+binding, publication, address, or invocation authority.
+
+The private budget observation follows that same one-shot value into the real
+object adapter. Its diagnostic-only `WritableBuffer` receives the exact final
+serialized size before attempting output allocation and can reject a supplied
+test bound at that callback. This proves a future hard object-output gate is
+possible, but does not select an envelope or bound Cranelift's earlier internal
+allocations. The accepted diagnostic then passes the unchanged object and
+manifest through the real P1 draft and P2 seal, copies only pointer-free ledger
+values, and drops the final `Arc<TextArtifact>` before returning. It reports
+exact map, padding, metadata, scratch, transient, and isolated lifecycle
+counters plus typed unavailable costs and declaration slack. It exposes no
+object bytes, map, address, artifact owner, store, binding, publication, or
+invocation authority.
 
 ### Compiler backend boundary
 
@@ -1447,6 +1464,11 @@ ran. The principal tests are:
   definition-descriptor, relocation, and rejection output. They independently
   enumerate exact identity allocations and prove that key, closure, and
   declaration corruption rejects before emitter handoff;
+- private budget-observation tests pin all declarations and P1/P2 actuals for
+  the four base fixtures, repeat each observation deterministically, prove
+  complete load, owner, map, and mapped-byte conservation through final drop,
+  cover a no-definition terminal and a typed P1 rejection, and prove an exact
+  object limit rejects before output allocation;
 - the focused bit-syntax, Y-tuple, and error-tail equivalence suites;
 - workspace JIT reload, native-activation, trapping-BIF, and stack-headroom
   regressions using real `.beam` fixtures where bytecode execution is involved.
