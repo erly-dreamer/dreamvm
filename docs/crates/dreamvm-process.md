@@ -78,9 +78,10 @@ conditional pending-limit capacity plus a private `Created` process while the
 scheduler prepares execution ownership. `reserve_existing` remains a bounded
 bridge for already-minted local runtime-helper identities, and the substrate's
 `local_pid` plus unbound test adapters remain identity-only seams. The current
-process-layer cells now own nonwrapping route epochs and one exact
-`Active -> Moving -> Active` capability. The scheduler handoff has not adopted
-that capability and still uses the compatibility adapter described below. The
+process-layer cells now own nonwrapping route epochs, one coherent exact route
+resolution including the stable producer, and exact destination activation or
+source restoration from `Moving`. The scheduler handoff has not adopted that
+capability and still uses the compatibility adapter described below. The
 cells do not yet own `Closing`, persistent dead state, PID reuse, lookup pins,
 arrival queues, wake frontiers, reclamation, a boxed resident, or `RunLease`,
 so this is not the complete C3 lifecycle.
@@ -454,15 +455,25 @@ complete published cell. Separate lookups remain observations rather than
 lifecycle leases and must tolerate a racing exit.
 
 Exit marks the cell dead, clears its route, and removes the record under its
-exact shard. The first C3-D2 precursor adds a nonwrapping `RouteEpoch` and
-semantic `Active` and `Moving` route states inside the same cell. An
-observational `RouteSnapshot` carries no pin, admission, producer, or resident
-authority. `begin_migration` revalidates its exact VM, PID, directory
-generation, epoch, source, destination, and stable producer before changing
-`Active(e)` to `Moving(e + 1)`. Exact activation publishes
-`Active(e + 1)` at the destination; abandoning the move terminalizes only the
-matching moving generation and releases its one `+P` reservation. Exhaustion
-declines before mutation, so an old epoch cannot become current again.
+exact shard. The inactive C3-D2 route foundation adds a nonwrapping
+`RouteEpoch` and exhaustive routed `PendingSpawn`, `Active`, and `Moving`
+states inside the same cell. One coherent cell read returns an immutable
+`ResolvedPidRoute`: its `ExactRouteKey` contains PID, directory generation, and
+route epoch, while the resolution also carries the complete state and stable
+`InboxProducer` selected by that read. The producer remains the existing
+delivery handle; the resolution carries no pin, admission, resident, or
+movement authority and may become stale immediately.
+
+`begin_migration` consumes that complete resolution rather than accepting a
+separately supplied PID or producer. It revalidates the exact VM, PID,
+directory generation, epoch, source, state, destination, and producer before
+changing `Active(e)` to `Moving(e + 1)`. Exact destination activation publishes
+`Active(destination, e + 1)`. Exact source restoration publishes
+`Active(source, e + 1)`, retaining the incremented epoch so the abandoned
+attempt can never create an ABA match. Dropping live movement authority
+terminalizes only the matching moving generation and releases its one `+P`
+reservation. Exhaustion declines before mutation, so an old epoch cannot
+become current again.
 
 Every packed-state read uses one total decoder. It rejects zero epochs,
 unassigned phase tags, reserved high bits, and inconsistent route presence,
@@ -472,13 +483,15 @@ typed corrupt-state decline. No packed input reaches a partial phase decode or
 panic path.
 
 With `test-observability`, VM-shared movement counters distinguish terminal
-capability outcomes from cleanup ownership. Every successful begin contributes
-exactly one activation or abandonment outcome even when exit already removed
-the moving cell or installed a newer generation. Cleanup-won,
-already-terminal, and inconclusive observations remain separate, so an old
-capability cannot release the newer generation's `+P` reservation. Counter
-overflow never wraps or silently clamps: a sticky saturation bit makes the
-snapshot inconclusive, and conservation queries return no result.
+capability outcomes from cleanup ownership. After movement workers stop, exact
+accounting requires `begins = destination activations + source restorations +
+terminalizations`. Every terminalization also contributes exactly one
+cleanup-won, already-terminal, or cleanup-inconclusive observation, including
+when exit already removed the moving cell or installed a newer generation. An
+old capability cannot release the newer generation's `+P` reservation. Counter
+overflow never wraps or silently clamps. Saturation or corrupt-state cleanup
+sets sticky inconclusive evidence, and conservation queries then return no
+result.
 
 The bounded process-layer route-epoch race model is reproduced with:
 
@@ -487,11 +500,14 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-process \
   --test loom_pid_route_epoch
 ```
 
-This model proves exact activation or abandonment outcome accounting and an
-old movement capability racing a newer PID generation. It does not claim that
-the scheduler handoff consumes the capability.
+This model proves coherent complete resolution, one winning begin, exact
+destination activation or source restoration, competing activation,
+restoration, and terminalization, terminal epoch decline, exact outcome
+accounting, and an old movement capability racing a newer PID generation. It
+does not claim that the scheduler handoff consumes the capability.
 
-The scheduler has not adopted that capability yet. Its current split-record
+The scheduler has no `begin_migration` call site and has not adopted that
+capability. Its current split-record
 handoff still uses the named `prepare_route_home_update` compatibility adapter,
 which validates the retained generation and stable producer, pins the shard
 while the destination seats, and advances the route epoch with the home update.
@@ -520,8 +536,10 @@ control bytes, so it is not a process-density result. The existing
 layout tournament measures the complete selected shadow cell at 128 bytes with
 64-byte alignment and records 10K and 100K population shapes. The production
 hash-map precursor versus segmented target, allocator overhead, and RSS slopes
-remain an explicit open density packet. C3-D2 commit 1 preserves rather than
-generalizes from the 48-byte partial measurement.
+remain an explicit open density packet. This C3-D2 route-foundation packet
+preserves rather than generalizes from the 48-byte partial measurement. The
+exact route projection, source restoration, and counters add no field to
+`ArrivalCell`.
 
 Directory lookup synchronizes through the same pid shard as liveness. Its
 aggregate route count is a diagnostic sum across shard snapshots rather than a

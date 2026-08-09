@@ -296,9 +296,9 @@ impl ArrivalState {
 /// Stable cross-thread identity for one directory generation.
 ///
 /// The production arrival queues and wake protocol are later C3 packets. This
-/// cell deliberately owns only the lifecycle and current fresh-route
-/// projection needed to retire the split live and route maps without claiming
-/// those later authorities.
+/// cell deliberately owns only the lifecycle, coherent route projection, and
+/// inactive exact-movement precursor needed to retire the split live and route
+/// maps without claiming those later authorities.
 struct ArrivalCell {
     generation: DirectoryGeneration,
     state: RwLock<ArrivalState>,
@@ -555,7 +555,7 @@ impl ProcessPublication {
         .flatten()
     }
 
-    fn route_observation(&self, pid: &Pid) -> Result<RouteObservation, RouteMigrationError> {
+    fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
         let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
         if !self.routes_enabled.load(Ordering::Acquire) {
             return Err(RouteMigrationError::RoutesDisabled);
@@ -576,31 +576,35 @@ impl ProcessPublication {
             .map_err(|_| RouteMigrationError::CorruptState)?;
         let source = decoded.home.ok_or(RouteMigrationError::MissingRoute)?;
         let phase = match decoded.phase {
-            ArrivalPhase::Active => RouteObservationPhase::Active { home: source },
-            ArrivalPhase::Moving => RouteObservationPhase::Moving {
+            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn { home: source },
+            ArrivalPhase::Active => ResolvedRoutePhase::Active { home: source },
+            ArrivalPhase::Moving => ResolvedRoutePhase::Moving {
                 source,
                 destination: decoded
                     .destination
                     .ok_or(RouteMigrationError::CorruptState)?,
             },
-            ArrivalPhase::PendingSpawn => return Err(RouteMigrationError::NotActive),
             ArrivalPhase::Reserved | ArrivalPhase::Dead => {
                 return Err(RouteMigrationError::NotLive);
             }
         };
-        Ok(RouteObservation {
+        let producer = state
+            .producer
+            .as_ref()
+            .ok_or(RouteMigrationError::MissingRoute)?;
+        Ok(ResolvedRoute {
             generation: cell.generation,
             epoch: decoded.epoch,
             phase,
+            producer: Arc::clone(producer),
         })
     }
 
     fn begin_route_migration(
         &self,
         pid: &Pid,
-        expected: RouteObservation,
+        expected: &ResolvedRoute,
         destination: usize,
-        producer: &Arc<InboxProducer>,
     ) -> Result<StartedRouteMigration, RouteMigrationError> {
         let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
         if !self.routes_enabled.load(Ordering::Acquire) {
@@ -608,7 +612,7 @@ impl ProcessPublication {
         }
         let destination =
             u16::try_from(destination).map_err(|_| RouteMigrationError::HomeOutOfRange)?;
-        let RouteObservationPhase::Active { home: source } = expected.phase else {
+        let ResolvedRoutePhase::Active { home: source } = expected.phase else {
             return Err(RouteMigrationError::NotActive);
         };
         if source == destination {
@@ -647,7 +651,7 @@ impl ProcessPublication {
             .producer
             .as_ref()
             .ok_or(RouteMigrationError::MissingRoute)?;
-        if !Arc::ptr_eq(current_producer, producer) {
+        if !Arc::ptr_eq(current_producer, &expected.producer) {
             return Err(RouteMigrationError::StaleProducer);
         }
         let epoch = decoded
@@ -667,7 +671,7 @@ impl ProcessPublication {
             epoch,
             source,
             destination,
-            producer: Arc::clone(producer),
+            producer: Arc::clone(&expected.producer),
         })
     }
 
@@ -687,6 +691,29 @@ impl ProcessPublication {
             .ok_or(RouteMigrationError::NotLive)?;
         validate_moving_state(&cell, migration)?;
         Ok(PreparedRouteMigrationActivation {
+            guard,
+            key,
+            cell,
+            expected: migration.clone(),
+        })
+    }
+
+    fn prepare_route_migration_restoration(
+        &self,
+        pid: &Pid,
+        migration: &StartedRouteMigration,
+    ) -> Result<PreparedRouteMigrationRestoration<'_>, RouteMigrationError> {
+        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+        let guard = self.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .cloned()
+            .ok_or(RouteMigrationError::NotLive)?;
+        validate_moving_state(&cell, migration)?;
+        Ok(PreparedRouteMigrationRestoration {
             guard,
             key,
             cell,
@@ -887,16 +914,18 @@ pub(crate) enum RouteUpdateError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteObservationPhase {
+pub(crate) enum ResolvedRoutePhase {
+    PendingSpawn { home: u16 },
     Active { home: u16 },
     Moving { source: u16, destination: u16 },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RouteObservation {
+#[derive(Clone)]
+pub(crate) struct ResolvedRoute {
     pub(crate) generation: DirectoryGeneration,
     pub(crate) epoch: RouteEpoch,
-    pub(crate) phase: RouteObservationPhase,
+    pub(crate) phase: ResolvedRoutePhase,
+    pub(crate) producer: Arc<InboxProducer>,
 }
 
 #[derive(Clone)]
@@ -1011,6 +1040,15 @@ pub(crate) struct PreparedRouteMigrationActivation<'a> {
     expected: StartedRouteMigration,
 }
 
+/// An exact `Moving -> Active(source)` transition pinned under the PID shard.
+#[must_use = "a prepared migration remains Moving until restored"]
+pub(crate) struct PreparedRouteMigrationRestoration<'a> {
+    guard: RwLockWriteGuard<'a, PublicationShard>,
+    key: LocalLivePidKey,
+    cell: Arc<ArrivalCell>,
+    expected: StartedRouteMigration,
+}
+
 /// A generation-bound `PendingSpawn -> Active` publication.
 ///
 /// The write guard pins the exact directory cell while the scheduler seats the
@@ -1059,6 +1097,27 @@ impl PreparedRouteMigrationActivation<'_> {
         state.control = state
             .control
             .with_route(self.expected.destination)
+            .with_phase(ArrivalPhase::Active);
+        state.moving_destination = 0;
+    }
+}
+
+impl PreparedRouteMigrationRestoration<'_> {
+    pub(crate) fn publish(self) {
+        let current = self
+            .guard
+            .entries
+            .get(&self.key)
+            .expect("a prepared moving route remains present while locked");
+        assert!(Arc::ptr_eq(current, &self.cell));
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.control = state
+            .control
+            .with_route(self.expected.source)
             .with_phase(ArrivalPhase::Active);
         state.moving_destination = 0;
     }
@@ -1253,22 +1312,18 @@ impl LiveSet {
         self.publication.route(pid)
     }
 
-    pub(crate) fn route_observation(
-        &self,
-        pid: &Pid,
-    ) -> Result<RouteObservation, RouteMigrationError> {
-        self.publication.route_observation(pid)
+    pub(crate) fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
+        self.publication.resolve_route(pid)
     }
 
     pub(crate) fn begin_route_migration(
         &self,
         pid: &Pid,
-        expected: RouteObservation,
+        expected: &ResolvedRoute,
         destination: usize,
-        producer: &Arc<InboxProducer>,
     ) -> Result<StartedRouteMigration, RouteMigrationError> {
         self.publication
-            .begin_route_migration(pid, expected, destination, producer)
+            .begin_route_migration(pid, expected, destination)
     }
 
     pub(crate) fn prepare_route_migration_activation(
@@ -1278,6 +1333,15 @@ impl LiveSet {
     ) -> Result<PreparedRouteMigrationActivation<'_>, RouteMigrationError> {
         self.publication
             .prepare_route_migration_activation(pid, migration)
+    }
+
+    pub(crate) fn prepare_route_migration_restoration(
+        &self,
+        pid: &Pid,
+        migration: &StartedRouteMigration,
+    ) -> Result<PreparedRouteMigrationRestoration<'_>, RouteMigrationError> {
+        self.publication
+            .prepare_route_migration_restoration(pid, migration)
     }
 
     pub(crate) fn abandon_route_migration(
@@ -1781,10 +1845,10 @@ mod tests {
         assert_eq!(set.len(), 0);
         assert_eq!(set.route_len(), 0);
         assert!(set.snapshot().is_empty());
-        assert_eq!(
-            set.route_observation(&target),
+        assert!(matches!(
+            set.resolve_route(&target),
             Err(RouteMigrationError::CorruptState)
-        );
+        ));
         assert_eq!(
             set.seed_initial_route(&target, generation, 1, Arc::clone(&producer)),
             Err(RouteUpdateError::CorruptState)

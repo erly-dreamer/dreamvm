@@ -2362,6 +2362,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "loom",
+ "proptest",
  "serde",
  "toml 0.8.23",
  "tracing",

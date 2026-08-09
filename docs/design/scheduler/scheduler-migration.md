@@ -3,9 +3,12 @@
 Status: the first sections describe the implemented split-record migration.
 ADR 0043 selects its C3 replacement contract. C3-D1 has adopted the fresh-PID,
 `+P`, private directory generation, stable-cell publication, and migration-
-generation retention prefix. C3-D2 commit 1 adds the process-layer route-epoch
-and `Active -> Moving -> Active` capability precursor, but this scheduler has
-not adopted it. No production boxed-resident, ordering-frontier, wake,
+generation retention prefix. The inactive C3-D2 route foundation adds a
+coherent exact route resolution, route epoch, and
+`Active -> Moving -> Active(destination)` or `Active(source)` capability
+precursor, but
+this scheduler has no `begin_migration` call site and has not adopted it. No
+production boxed-resident, ordering-frontier, wake,
 reclamation, or owner-granted transfer adoption is claimed here.
 
 ## Selected C3 boundary
@@ -100,11 +103,14 @@ but the separate `MigrationOverride` also records the actual scheduler for the
 current resolver. Both are scrubbed when the process exits. A later migration
 still updates both split scheduler authorities. The process-layer cell now
 also owns a nonwrapping route epoch and an exact
-`Active -> Moving -> Active` capability, but this scheduler handoff does not
-consume that capability. Its `prepare_route_home_update` compatibility adapter
-pins the exact cell while the destination seats, then advances the route epoch
-with the home update. `MigrationOverride` remains a separate scheduler routing
-authority.
+`Active -> Moving -> Active(destination)` or `Active(source)` capability. One
+cell read
+resolves its exact PID, directory generation, epoch, exhaustive routed state,
+and stable producer together. Movement begin consumes and revalidates that
+complete observation, but this scheduler handoff does not call it. Its
+`prepare_route_home_update` compatibility adapter pins the exact cell while the
+destination seats, then advances the route epoch with the home update.
+`MigrationOverride` remains a separate scheduler routing authority.
 
 The override is published before the handoff is sent. That creates a short
 period in which routing names the destination but the records have not arrived.
@@ -210,8 +216,10 @@ shadow-only RA-4 tournament selects the segmented stable-ingress plus local
 boxed-resident endpoint for the bounded owner/run-transfer proof below.
 Production C3-D1 now supplies a smaller hash-map precursor with a nonwrapping
 fresh PID, directory generation, stable cell, and migration-generation lease.
-The first C3-D2 process-layer precursor adds a nonwrapping route epoch and an
-exact `Active -> Moving -> Active` capability to that same cell. Its
+The inactive C3-D2 process-layer route foundation adds a nonwrapping route
+epoch, coherent exact route resolution, and an exact
+`Active -> Moving -> Active(destination)` or `Active(source)` capability to
+that same cell. Its
 pending-spawn tail pins the exact generation, seats Task plus `Runnable` state
 privately, changes the cell to `Active`, and only then publishes membership
 plus the Chase-Lev token. A deterministic cloned-stealer test finds no child at

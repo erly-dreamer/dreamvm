@@ -186,9 +186,10 @@ pub use pending_work_limits::{
 pub use pid_directory::PidMigrationObservation;
 #[doc(hidden)]
 pub use pid_directory::{
-    FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory, PidMigration,
-    PidMigrationError, PidReserveError, PidRouteUpdateError, PreparedPidMigrationActivation,
-    RouteSnapshot, RouteSnapshotState,
+    ExactRouteKey, FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory,
+    PidMigration, PidMigrationError, PidReserveError, PidRouteUpdateError,
+    PreparedPidMigrationActivation, PreparedPidMigrationRestoration, ResolvedPidRoute,
+    ResolvedPidRouteState,
 };
 pub use pid_gen::{PidAllocationError, PidGenerator};
 pub use process::{
