@@ -581,9 +581,7 @@ fn usage() {
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
     eprintln!("  corpus-status [--check]  regenerate the per-language status pages");
     eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
-    eprintln!(
-        "  check-corpus-classification  no recorded corpus divergence is still UNCLASSIFIED"
-    );
+    eprintln!("  check-corpus-classification  no recorded corpus divergence is still UNCLASSIFIED");
     eprintln!(
         "  corpus-regen-all [--jobs N] [--only PAT] [--rerecord]  baseline every suite that has \
          none, in parallel; --rerecord also re-records the ones that do"

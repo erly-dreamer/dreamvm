@@ -29346,8 +29346,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // `autoload_already_failed` is called unconditionally
                         // because it also CLEARS a stale hint left by a
                         // different module's miss.
-                        let already_failed =
-                            self.process.autoload_already_failed(&closure.module);
+                        let already_failed = self.process.autoload_already_failed(&closure.module);
                         let module_present = self
                             .proc_ctx
                             .as_ref()
@@ -29393,11 +29392,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &closure.module,
                                 &closure.function,
                                 arity,
-                            ) || self.try_dispatch_module_undefined_handler(
-                                &closure.module,
-                                &closure.function,
-                                arity,
-                            );
+                            ) || self
+                                .try_dispatch_module_undefined_handler(
+                                    &closure.module,
+                                    &closure.function,
+                                    arity,
+                                );
                             if dispatched_to_handler {
                                 return Ok(DispatchStep::Continue);
                             }
