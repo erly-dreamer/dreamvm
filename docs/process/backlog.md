@@ -198,6 +198,16 @@ micro-probes—raw `-eval` expressions mostly measure `erl_eval` overhead—and 
 hardware instruction counters for regression verdicts rather than wall time
 alone.
 
+- **Compiling a real dependency tree: 53x, and now measurable.** The Mix
+  compile row had only synthetic inputs behind it. Giving each engine its own
+  `_build` root in the ecosystem tier made a real one routine: Phoenix 1.8.9
+  plus its 40 dependencies, `rebar3`-built Erlang deps included, compiles in
+  **12s on C BEAM and 632s on DREAM** on an otherwise-loaded 24-core host.
+  Most of DREAM's time is a small number of dependencies rather than a uniform
+  slowdown — `cowlib` and `ranch` under `rebar3` alone account for roughly
+  half — so the shape to profile is those, not the Elixir compiler in general.
+  It completes and it is correct: all 17 baselined Phoenix files reproduce
+  their committed verdicts against DREAM-compiled artifacts. Slow, not wrong.
 - **List subtraction with a large right-hand side — fixed, and worth keeping as
   a method note.** The first upstream conformance suite run surfaced it:
   `lists_SUITE:subtract` took 224s on DREAM against 1.9s on C BEAM. A small
