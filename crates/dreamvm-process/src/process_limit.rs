@@ -156,20 +156,13 @@ impl ProcessAdmission {
     }
 
     pub(crate) fn release(&self) {
-        self.release_many(1);
-    }
-
-    pub(crate) fn release_many(&self, released: u32) {
-        if released == 0 {
-            return;
-        }
         let mut state = self.state.load(Ordering::Acquire);
         loop {
             let (limit, count) = Self::unpack(state);
-            assert!(count >= released, "process admission count underflow");
+            assert!(count > 0, "process admission count underflow");
             match self.state.compare_exchange_weak(
                 state,
-                Self::pack(limit, count - released),
+                Self::pack(limit, count - 1),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -190,74 +183,14 @@ impl ProcessAdmission {
 
 /// A transactional reservation in one VM's live-process count.
 ///
-/// A fresh spawn commits the reservation once its process record is resident.
-/// Migration uses the same guard to retain the existing count while a record is
-/// between scheduler tables. Dropping an uncommitted guard returns the slot.
+/// A fresh spawn commits the reservation once its process record and directory
+/// generation are published. Dropping an uncommitted guard returns the slot.
 pub(crate) struct ProcessAdmissionReservation {
     admission: std::sync::Arc<ProcessAdmission>,
     active: bool,
 }
 
-/// Cloneable access to one VM's process-admission domain.
-///
-/// Runtime adapters use this handle when an off-scheduler operation must
-/// reserve a process slot before it publishes a pid. The permit is completed
-/// only when the owning process table installs the corresponding record.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct ProcessAdmissionHandle {
-    admission: std::sync::Arc<ProcessAdmission>,
-}
-
-impl ProcessAdmissionHandle {
-    pub(crate) fn new(admission: std::sync::Arc<ProcessAdmission>) -> Self {
-        Self { admission }
-    }
-
-    /// Try to reserve one process slot without publishing process state.
-    #[must_use]
-    pub fn try_reserve(&self) -> Option<ProcessAdmissionPermit> {
-        self.admission
-            .try_reserve()
-            .map(|reservation| ProcessAdmissionPermit { reservation })
-    }
-}
-
-/// An admission slot reserved before its process record is installed.
-///
-/// Dropping an unused permit returns the slot. Installation consumes it and
-/// transfers responsibility to the destination [`crate::ProcessTable`].
-#[doc(hidden)]
-pub struct ProcessAdmissionPermit {
-    reservation: ProcessAdmissionReservation,
-}
-
-impl ProcessAdmissionPermit {
-    pub(crate) fn belongs_to(&self, admission: &std::sync::Arc<ProcessAdmission>) -> bool {
-        self.reservation.belongs_to(admission)
-    }
-
-    pub(crate) fn commit(self) {
-        self.reservation.commit();
-    }
-}
-
 impl ProcessAdmissionReservation {
-    /// Guard a reservation which is already included in the shared count.
-    ///
-    /// Migration removes a process from one table before another table can seat
-    /// it. This guard owns that in-transit count without incrementing it again.
-    pub(crate) fn existing(admission: std::sync::Arc<ProcessAdmission>) -> Self {
-        Self {
-            admission,
-            active: true,
-        }
-    }
-
-    pub(crate) fn belongs_to(&self, admission: &std::sync::Arc<ProcessAdmission>) -> bool {
-        std::sync::Arc::ptr_eq(&self.admission, admission)
-    }
-
     /// Transfer responsibility for the count to a resident process table.
     pub(crate) fn commit(mut self) {
         self.active = false;
@@ -306,23 +239,5 @@ mod tests {
         drop(second);
         let replacement = admission.try_reserve().expect("released reservation");
         drop((first, third, replacement));
-    }
-
-    #[test]
-    fn unused_public_permit_returns_its_slot() {
-        let admission = std::sync::Arc::new(ProcessAdmission::new(1));
-        let handle = ProcessAdmissionHandle::new(std::sync::Arc::clone(&admission));
-
-        let permit = handle.try_reserve().expect("only slot is available");
-        assert!(
-            handle.try_reserve().is_none(),
-            "a live permit must consume its process slot"
-        );
-
-        drop(permit);
-        assert!(
-            handle.try_reserve().is_some(),
-            "cancelling before installation must return the slot"
-        );
     }
 }

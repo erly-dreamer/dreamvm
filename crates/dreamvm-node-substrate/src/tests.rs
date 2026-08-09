@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{PidGenerator, ProcessTable};
 use dreamvm_term::{
     OffHeapTerm, ReprView, Term as DreamTerm, VmIdentityDomain, VmIdentityRuntimeOwner,
 };
@@ -636,6 +636,72 @@ fn send_carries_the_host_self_pid_as_from() {
         ),
         other => panic!("expected HostOp::Send, got {other:?}"),
     }
+}
+
+#[test]
+fn scheduler_wired_spawn_carries_the_joined_pid_reservation() {
+    let identity_domain = VmIdentityDomain::new();
+    let atom_table = Arc::new(AtomTable::new(1024));
+    let table = ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
+    table.set_max_processes(1);
+    let (host_tx, _host_rx) = mpsc::channel();
+    let sender = HostOpSender::without_wake_in_domain(host_tx, identity_domain)
+        .with_pid_directory(table.pid_directory_handle());
+    let mut substrate = DreamSubstrateTx::new(sender, table.arc_pid_gen(), atom_table);
+
+    let (first_pid, first_mailbox) = substrate
+        .spawn_local(SpawnOptions::default())
+        .expect("first host PID reservation");
+    assert!(matches!(
+        substrate.spawn_local(SpawnOptions::default()).unwrap_err(),
+        SubstrateError::ProcessLimitReached
+    ));
+    assert!(
+        !table.live_set_handle().contains(
+            &table
+                .identity_domain()
+                .classify_pid(first_pid, None)
+                .expect("reserved host PID belongs to the table VM")
+        ),
+        "a carried reservation remains private until a table installs it"
+    );
+
+    drop(first_mailbox);
+    let (replacement_pid, mut replacement_mailbox) = substrate
+        .spawn_local(SpawnOptions::default())
+        .expect("dropping the mailbox returns its +P slot");
+    let reservation = replacement_mailbox
+        .take_fresh_pid_reservation()
+        .expect("scheduler-wired mailbox carries the move-only reservation");
+    assert_eq!(reservation.pid().to_erly(), replacement_pid);
+}
+
+#[test]
+fn resident_bootstrap_spawn_reuses_the_installed_pid_without_double_admission() {
+    let identity_domain = VmIdentityDomain::new();
+    let atom_table = Arc::new(AtomTable::new(1024));
+    let mut table = ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
+    table.set_max_processes(1);
+    let resident = table.spawn(dreamvm_process::SpawnOpts::default());
+    let (host_tx, _host_rx) = mpsc::channel();
+    let sender = HostOpSender::without_wake_in_domain(host_tx, identity_domain)
+        .with_pid_directory(table.pid_directory_handle());
+    let mut substrate = DreamSubstrateTx::with_resident_bootstrap_pid(
+        sender,
+        table.arc_pid_gen(),
+        atom_table,
+        resident.clone(),
+    );
+
+    let (bootstrap_pid, mut mailbox) = substrate
+        .spawn_local_named(atom("resident_host"), SpawnOptions::default())
+        .expect("the resident host constructor reuses its installed PID");
+    assert_eq!(bootstrap_pid, resident.to_erly());
+    assert!(mailbox.take_fresh_pid_reservation().is_none());
+    assert!(matches!(
+        substrate.spawn_local(SpawnOptions::default()).unwrap_err(),
+        SubstrateError::ProcessLimitReached
+    ));
 }
 
 #[test]

@@ -262,16 +262,16 @@ async fn drive(
     supervisor_pid: DreamPid,
     sink: Box<dyn IoSink>,
 ) {
-    let mut tx = DreamSubstrateTx::with_self_pid(
+    let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
         host_op_tx,
         pid_gen,
         Arc::clone(&atom_table),
         supervisor_pid,
     );
 
-    // with_substrate spawns an erly-side host pid and queues its own
-    // register("group_leader", _) (which loses to the supervisor's earlier
-    // one). The transmitter remains bound to the resident supervisor pid, so
+    // with_substrate binds the existing resident supervisor pid and queues its
+    // own idempotent register("group_leader", _). The transmitter remains
+    // bound to the resident supervisor pid, so
     // outbound io replies pass the scheduler's ordinary-sender liveness check.
     // If construction fails (a closed HostOp channel, or the name already
     // taken), there is nothing to drive; end the task.

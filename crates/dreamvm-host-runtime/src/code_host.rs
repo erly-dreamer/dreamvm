@@ -260,17 +260,17 @@ async fn drive(
     supervisor_pid: DreamPid,
     modules: Vec<ModuleEntry>,
 ) {
-    let mut tx = DreamSubstrateTx::with_self_pid(
+    let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
         host_op_tx,
         pid_gen,
         Arc::clone(&atom_table),
         supervisor_pid.clone(),
     );
 
-    // with_substrate mints an erly-side host pid and queues its own
-    // HostOp::Register for code_server (which loses to the supervisor's earlier
-    // one). The transmitter remains bound to the resident supervisor pid, so
-    // outbound replies pass the scheduler's ordinary-sender liveness check. If
+    // with_substrate binds the existing resident supervisor pid and queues its
+    // own idempotent HostOp::Register for code_server. The transmitter remains
+    // bound to that resident pid, so outbound replies pass the scheduler's
+    // ordinary-sender liveness check. If
     // construction fails (only on a closed HostOp channel), there is nothing
     // to drive; end the task.
     let mut host = match CodeHost::with_substrate(&mut tx, modules) {

@@ -1461,17 +1461,16 @@ impl Scheduler {
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let environment = Arc::clone(&env.vm_registries.environment);
         let port_id_generator = self.io.port_table.id_generator();
-        let pid_gen = self.kernel.table.arc_pid_gen();
+        let pid_directory = self.kernel.table.pid_directory_handle();
         let atom_table = Arc::clone(&env.atom_table);
         let identity_domain = self.kernel.table.identity_domain().clone();
-        let mut table = ProcessTable::with_arc_pid_gen_and_defaults_in_domain(
-            pid_gen,
+        let mut table = ProcessTable::with_pid_directory_and_defaults_in_domain(
+            pid_directory,
             Arc::clone(&atom_table),
             Arc::clone(&env.vm_registries.spawn_defaults),
             self.kernel.table.pending_work_defaults_store(),
             identity_domain.clone(),
         );
-        table.share_process_admission_with(&self.kernel.table);
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
@@ -1502,7 +1501,6 @@ impl Scheduler {
         // Sharing the set lets a cross-scheduler liveness query (OTP's logger
         // asserts `is_process_alive(OlpPid)` on every log event) see every live
         // node-local pid regardless of which scheduler owns it.
-        table.set_live_set(self.kernel.table.live_set_handle());
         // A task-less local pid for runtime-owned operations. Spawn from the
         // shared generator so it is unique across the scheduler set.
         let runtime_helper_key = table.spawn(SpawnOpts::default());

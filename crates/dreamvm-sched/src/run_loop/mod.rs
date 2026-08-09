@@ -105,14 +105,14 @@ mod direct_admission_reservation_tests {
 /// pool, process table plus joined live/route shard, and (when placement differs
 /// from the pure home) migration-override shard. Dropping this private candidate
 /// before [`Self::publish`] exposes nothing and returns the `+P` reservation.
-struct ReservedBeamProcess<'pool, 'table, 'publication, 'migration> {
+struct ReservedBeamProcess<'pool, 'table, 'migration> {
     task_admission: PreparedDirectTaskAdmission<'pool, LatencyPolicy>,
-    process: ReservedProcess<'table, 'publication>,
+    process: ReservedProcess<'table>,
     migration: Option<dreamvm_resources::cross_sched::PreparedMigrationOverride<'migration>>,
     task: Task<LatencyPolicy>,
 }
 
-impl ReservedBeamProcess<'_, '_, '_, '_> {
+impl ReservedBeamProcess<'_, '_, '_> {
     /// Enter the no-error publication tail.
     ///
     /// Task storage is seated privately first. The optional routing override
@@ -666,7 +666,6 @@ impl Scheduler {
             opts.priority
                 .unwrap_or(dreamvm_process::ProcessPriority::Normal),
         );
-        let live_set = self.kernel.table.live_set_handle();
         let identity_domain = self.kernel.table.identity_domain().clone();
         let my_home = self.kernel.table.cross_sched_home();
         let scheduler_count = self.scheduler_count() as usize;
@@ -687,7 +686,7 @@ impl Scheduler {
         let process = self
             .kernel
             .table
-            .reserve_direct_process(opts, &live_set)
+            .reserve_direct_process(opts)
             .map_err(|_| DirectSpawnError::SystemLimit)?;
         let pid = process.pid().clone();
         #[cfg(all(test, feature = "fault-inject"))]

@@ -1283,7 +1283,7 @@ async fn drive(
     );
     let mut sup = SupervisorHost::<HostMailbox>::with_pid(
         supervisor_pid.to_erly(),
-        HostMailbox,
+        HostMailbox::resident(),
         strategy,
         max_restarts,
         max_seconds,

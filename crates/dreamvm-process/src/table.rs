@@ -121,12 +121,13 @@ use erly_symbols::{Atom as ErlAtom, NodeName};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
-use crate::live_set::{PreparedProcessPublication, PublicationReservationError, SharedLiveSet};
+use crate::live_set::{PublicationPhase, SharedLiveSet};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::pending_work_limits::{
     PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
     PendingWorkLimits,
 };
+use crate::pid_directory::{FreshPidReservation, MigrationPidReservation, PidDirectory};
 use crate::pid_gen::PidGenerator;
 use crate::process::{
     ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, OutgoingMonitorTarget,
@@ -2312,17 +2313,13 @@ pub struct ProcessTable {
     /// immediately before returning the ref. Its drop guard removes an
     /// abandoned preparation through the ordinary cancel operation.
     prepared_native_timers: HashMap<DreamRef, PreparedNativeTimer>,
-    /// PID generator for this node.
+    /// One VM-local PID allocation, `+P`, generation, and publication root.
     ///
-    /// Held as `Arc<PidGenerator>` so an in-process erly host (the
-    /// `dreamvm-node-substrate` `DreamSubstrateTx`) mints its self-pids from
-    /// the SAME counter the table spawns from: otherwise two independent atomic
-    /// counters starting at the same state would mint colliding `ErlPid`s.
-    /// `PidGenerator::next(&self)` is already atomic (interior-mutable), so the
-    /// `Arc` shares the counter lock-free with no API change. This is the same
-    /// status as the shared `Arc<AtomTable>` below: a pure counter is not
-    /// runtime state, so the by-value-table rule is unaffected.
-    pid_gen: Arc<PidGenerator>,
+    /// OTP's default ceiling is 1,048,576 (`ERTS_DEFAULT_MAX_PROCESSES`).
+    /// Fallible BEAM spawn maps exhaustion to `error:system_limit`; internal
+    /// infallible wrappers panic when their established capacity assumption is
+    /// violated.
+    pid_directory: Arc<PidDirectory>,
     /// Term-owned identity shared by every runtime component in this VM.
     ///
     /// A retained Rustler `LocalPid` clones this compact domain handle, never a
@@ -2635,7 +2632,6 @@ pub struct ProcessTable {
     /// still alive, just relocating). At N=1 the single table owns its own set and
     /// the answer is byte-identical. `Scheduler::new_sibling` installs the
     /// primary's handle so every table reads/writes one shared set under the lock.
-    live_set: SharedLiveSet,
 
     /// Per-node timer wheel backing `erlang:start_timer/3,4`,
     /// `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
@@ -2678,19 +2674,6 @@ pub struct ProcessTable {
     /// instead of hanging.
     native_spawner: Option<Arc<dyn NativeSpawner>>,
 
-    /// VM-wide admission shared by every sibling scheduler table.
-    ///
-    /// OTP default: 1 048 576 (2^20, `ERTS_DEFAULT_MAX_PROCESSES`). When the
-    /// table reaches this count, `try_spawn` / `try_spawn_link` return
-    /// `Err(())`, and the BIF layer maps that to `error:system_limit` (OTP:
-    /// `spawn_3`, `create_process` return value check).
-    ///
-    /// The un-guarded `spawn` method is kept for internal VM paths (setup,
-    /// tests) that never hit the limit; it panics on overflow with an
-    /// explanatory message. BEAM code paths must use `try_spawn` /
-    /// `try_spawn_link`.
-    process_admission: Arc<crate::process_limit::ProcessAdmission>,
-
     /// Cross-scheduler outbox.
     ///
     /// `None` in a one-scheduler runtime, where every local-node pid belongs to
@@ -2717,37 +2700,43 @@ pub struct ProcessTable {
 
 impl Drop for ProcessTable {
     fn drop(&mut self) {
-        // A table owns one admission count for each resident record. Migration
-        // removes its record into an armed `MigratingProcess`, so in-transit
-        // processes are deliberately absent from this total.
-        let resident = u32::try_from(self.processes.len())
-            .expect("a process table cannot exceed the u32 admission count");
-        self.process_admission.release_many(resident);
+        // Directory entries, rather than table cardinality, own +P. Teardown
+        // closes only records still resident in this table; an in-flight record
+        // remains owned by the VM directory until its transfer settles or the
+        // whole directory is dropped.
+        let resident: Vec<_> = self
+            .processes
+            .iter()
+            .map(|(_, process)| process.pid.clone())
+            .collect();
+        for pid in resident {
+            self.pid_directory.remove_for_vm_halt(&pid);
+        }
     }
 }
 
 /// A process record temporarily owned by a scheduler-to-scheduler handoff.
 ///
-/// The envelope keeps the VM-wide admission count armed while the process is
-/// resident in neither table. Dropping an abandoned handoff releases the slot;
-/// installing it transfers responsibility to the destination table.
+/// The envelope retains the exact live directory generation while the process
+/// is resident in neither table. Dropping an abandoned handoff removes that
+/// generation and releases its `+P` slot; installation keeps both in place.
 #[doc(hidden)]
 pub struct MigratingProcess {
     process: Process,
-    admission: crate::process_limit::ProcessAdmissionReservation,
     dist_spawn_migration: Option<DistSpawnMigrationReservation>,
+    pid_reservation: MigrationPidReservation,
 }
 
 impl MigratingProcess {
     fn new(
         process: Process,
-        admission: crate::process_limit::ProcessAdmissionReservation,
         dist_spawn_migration: Option<DistSpawnMigrationReservation>,
+        pid_reservation: MigrationPidReservation,
     ) -> Self {
         Self {
             process,
-            admission,
             dist_spawn_migration,
+            pid_reservation,
         }
     }
 
@@ -2755,10 +2744,14 @@ impl MigratingProcess {
         self,
     ) -> (
         Process,
-        crate::process_limit::ProcessAdmissionReservation,
         Option<DistSpawnMigrationReservation>,
+        MigrationPidReservation,
     ) {
-        (self.process, self.admission, self.dist_spawn_migration)
+        (
+            self.process,
+            self.dist_spawn_migration,
+            self.pid_reservation,
+        )
     }
 }
 
@@ -2774,27 +2767,26 @@ impl std::ops::Deref for MigratingProcess {
 ///
 /// This move-only token is the process-table half of direct BEAM admission. It
 /// retains exclusive access to one exact table, the VM-wide `+P` reservation,
-/// and the exact joined live/route publication shard. The process record stays
+/// and one private generation-stamped directory cell. The process record stays
 /// private and [`ProcessStatus::Created`] while the scheduler prepares its
 /// execution task. Dropping the token returns the admission slot and publishes
 /// no resident, live, route, or pending-work state.
 ///
 /// [`Self::publish`] begins an operationally infallible tail: every map insert
-/// has retained capacity and the joined shared publication holds its exact
-/// shard lock. It deliberately returns no `Result`, so a caller cannot start
-/// publication and then recover through a partially visible state.
+/// has retained capacity and the directory cell is already reserved. It
+/// deliberately returns no `Result`, so a caller cannot start publication and
+/// then recover through a partially visible state.
 #[doc(hidden)]
 #[must_use = "dropping a reserved process returns admission and publishes nothing"]
-pub struct ReservedProcess<'table, 'publication> {
+pub struct ReservedProcess<'table> {
     table: &'table mut ProcessTable,
     process: Process,
     key: PackedLocalPidKey,
     has_pending_work_limits: bool,
-    admission: crate::process_limit::ProcessAdmissionReservation,
-    publication: PreparedProcessPublication<'publication>,
+    reservation: FreshPidReservation,
 }
 
-impl ReservedProcess<'_, '_> {
+impl ReservedProcess<'_> {
     /// The exact VM-domain pid owned by this still-private candidate.
     pub fn pid(&self) -> &Pid {
         &self.process.pid
@@ -2816,8 +2808,7 @@ impl ReservedProcess<'_, '_> {
             mut process,
             key,
             has_pending_work_limits,
-            admission,
-            publication,
+            reservation,
         } = self;
         debug_assert_eq!(
             process.status,
@@ -2844,10 +2835,9 @@ impl ReservedProcess<'_, '_> {
             );
         }
 
-        // This is the first shared visibility point. The retained shard guard
-        // publishes liveness and the optional stable-producer route together.
-        publication.publish();
-        admission.commit();
+        // This is the first shared visibility point. The private stable cell
+        // publishes liveness and the optional producer route together.
+        reservation.publish();
         pid
     }
 }
@@ -3137,14 +3127,56 @@ impl ProcessTable {
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
         identity_domain: VmIdentityDomain,
     ) -> Self {
+        let pid_directory = PidDirectory::new(
+            identity_domain.clone(),
+            pid_gen,
+            Self::DEFAULT_MAX_PROCESSES,
+        );
+        Self::with_pid_directory_and_defaults_in_domain(
+            pid_directory,
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            identity_domain,
+        )
+    }
+
+    /// Create an empty sibling table under an existing VM PID-directory root.
+    #[doc(hidden)]
+    pub fn with_pid_directory_in_domain(
+        pid_directory: Arc<PidDirectory>,
+        atom_table: Arc<AtomTable>,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
+        Self::with_pid_directory_and_defaults_in_domain(
+            pid_directory,
+            atom_table,
+            Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
+            identity_domain,
+        )
+    }
+
+    /// Create a sibling table under an existing VM PID-directory root.
+    #[doc(hidden)]
+    pub fn with_pid_directory_and_defaults_in_domain(
+        pid_directory: Arc<PidDirectory>,
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+        identity_domain: VmIdentityDomain,
+    ) -> Self {
+        assert!(
+            pid_directory.belongs_to_vm(&identity_domain),
+            "a process table and PID directory must share one VM identity"
+        );
         let timers = TimerWheel::new_in_domain(identity_domain.clone());
         let dist_port_suspends = PortRegistryMap::new(identity_domain.clone());
-        let live_set = crate::live_set::new_shared(identity_domain.clone());
         Self {
             processes: LocalPidMap::new(),
             pending_work_limited_processes: HashSet::new(),
             prepared_native_timers: HashMap::new(),
-            pid_gen,
+            pid_directory,
             identity_domain: identity_domain.clone(),
             atom_table,
             spawn_defaults,
@@ -3180,13 +3212,9 @@ impl ProcessTable {
             alias_table: crate::alias_registry::new_shared(identity_domain),
             monitor_tags: HashMap::new(),
             name_registry: crate::name_registry::new_shared(),
-            live_set,
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             native_spawner: None,
-            process_admission: Arc::new(crate::process_limit::ProcessAdmission::new(
-                Self::DEFAULT_MAX_PROCESSES,
-            )),
             cross_sched: None,
             inbox_directory: None,
             receive_trace_hook: None,
@@ -3200,12 +3228,12 @@ impl ProcessTable {
     /// Must be called before the first `try_spawn`; changing it after processes
     /// exist is safe but the limit takes effect on the next spawn attempt.
     pub fn set_max_processes(&self, limit: u32) {
-        self.process_admission.set_limit(limit);
+        self.pid_directory.set_limit(limit);
     }
 
     /// The configured process limit.
     pub fn max_processes(&self) -> u32 {
-        self.process_admission.limit()
+        self.pid_directory.limit()
     }
 
     /// Current VM-wide `+P` admission count for fault-injection assertions.
@@ -3216,25 +3244,13 @@ impl ProcessTable {
     #[cfg(feature = "fault-inject")]
     #[doc(hidden)]
     pub fn fault_inject_admitted_process_count(&self) -> u32 {
-        self.process_admission.count()
+        self.pid_directory.admitted_count()
     }
 
-    /// Join another table's VM-wide process admission state.
-    ///
-    /// Runtime assembly calls this on an empty sibling before spawning its
-    /// helper process. Standalone process tables retain an independent limit.
-    ///
-    /// # Panics
-    ///
-    /// Panics when this table already owns a process, because transferring live
-    /// reservations between VM admission domains would be ambiguous.
+    /// Return this VM's exact joined PID-directory root.
     #[doc(hidden)]
-    pub fn share_process_admission_with(&mut self, owner: &Self) {
-        assert!(
-            self.processes.is_empty(),
-            "process admission can only be shared by an empty table"
-        );
-        self.process_admission = Arc::clone(&owner.process_admission);
+    pub fn pid_directory_handle(&self) -> Arc<PidDirectory> {
+        Arc::clone(&self.pid_directory)
     }
 
     /// Return the VM identity shared by this table's runtime siblings.
@@ -3290,13 +3306,6 @@ impl ProcessTable {
     #[must_use]
     pub fn local_pid_domain(&self) -> LocalPidDomain {
         LocalPidDomain::from_vm_domain(self.identity_domain().clone())
-    }
-
-    /// Return a cloneable handle for reserving helper-process slots before an
-    /// off-scheduler host publishes their pids.
-    #[doc(hidden)]
-    pub fn process_admission_handle(&self) -> crate::ProcessAdmissionHandle {
-        crate::ProcessAdmissionHandle::new(Arc::clone(&self.process_admission))
     }
 
     /// Install the per-Scheduler export-lookup hook. Called by
@@ -3483,7 +3492,7 @@ impl ProcessTable {
             processes,
             pending_work_limited_processes,
             prepared_native_timers,
-            pid_gen,
+            pid_directory,
             identity_domain,
             atom_table,
             spawn_defaults,
@@ -3517,11 +3526,9 @@ impl ProcessTable {
             alias_table,
             monitor_tags,
             name_registry,
-            live_set,
             timers,
             export_lookup,
             native_spawner,
-            process_admission,
             cross_sched,
             inbox_directory,
             receive_trace_hook,
@@ -3531,7 +3538,7 @@ impl ProcessTable {
         let _: &LocalPidMap = processes;
         let _: &HashSet<PackedLocalPidKey> = pending_work_limited_processes;
         let _: &HashMap<DreamRef, PreparedNativeTimer> = prepared_native_timers;
-        let _: &Arc<PidGenerator> = pid_gen;
+        let _: &Arc<PidDirectory> = pid_directory;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Arc<AtomTable> = atom_table;
         let _: &Arc<SpawnDefaultsStore> = spawn_defaults;
@@ -3590,10 +3597,8 @@ impl ProcessTable {
         let _: fn(&PreparedNativeTimer) = PreparedNativeTimer::assert_detached_root_contract;
         let _: &HashMap<DreamRef, dreamvm_term::OffHeapTerm> = monitor_tags;
         let _: &SharedNameRegistry = name_registry;
-        let _: &SharedLiveSet = live_set;
         let _: &Option<Arc<dyn ExportLookup>> = export_lookup;
         let _: &Option<Arc<dyn NativeSpawner>> = native_spawner;
-        let _: &Arc<crate::process_limit::ProcessAdmission> = process_admission;
         let _: &Option<CrossSchedOutbox> = cross_sched;
         let _: &Option<Arc<InboxDirectory>> = inbox_directory;
         let _: &Option<ReceiveTraceHook> = receive_trace_hook;
@@ -3602,7 +3607,7 @@ impl ProcessTable {
 
         let _: fn(&LocalPidMap) = LocalPidMap::assert_gc_field_contract;
         let _: fn(&PackedLocalPidKey) = PackedLocalPidKey::assert_gc_field_contract;
-        let _: fn(&PidGenerator) = PidGenerator::assert_gc_field_contract;
+        let _: fn(&PidDirectory) = PidDirectory::assert_detached_root_contract;
         let _: fn(&AtomTable) = AtomTable::assert_gc_field_contract;
         let _: fn(&SpawnDefaultsStore) = SpawnDefaultsStore::assert_gc_field_contract;
         let _: fn(&PendingWorkDefaultsStore) = PendingWorkDefaultsStore::assert_gc_field_contract;
@@ -3619,9 +3624,6 @@ impl ProcessTable {
             crate::alias_registry::AliasRegistry::assert_detached_root_contract;
         let _: fn(&crate::name_registry::NameRegistry) =
             crate::name_registry::NameRegistry::assert_gc_field_contract;
-        let _: fn(&crate::live_set::LiveSet) = crate::live_set::LiveSet::assert_gc_field_contract;
-        let _: fn(&crate::process_limit::ProcessAdmission) =
-            crate::process_limit::ProcessAdmission::assert_gc_field_contract;
         let _: fn(&CrossSchedOutbox) = CrossSchedOutbox::assert_detached_root_contract;
         let _: fn(&InboxDirectory) = InboxDirectory::assert_detached_root_contract;
         #[cfg(feature = "test-observability")]
@@ -5571,7 +5573,7 @@ impl ProcessTable {
     /// Mirrors [`Self`]'s `Arc<AtomTable>` sharing and the scheduler's
     /// `arc_atom_table()` / `arc_pid_gen()` accessors.
     pub fn arc_pid_gen(&self) -> Arc<PidGenerator> {
-        Arc::clone(&self.pid_gen)
+        self.pid_directory.identity_allocator()
     }
 
     /// Whether `target` is owned by this scheduler's table.
@@ -5674,8 +5676,9 @@ impl ProcessTable {
     /// Panics when `directory` does not use this table's exact live-set
     /// backing. Scheduler assembly must wire both facades from one VM handle.
     pub fn install_inbox_directory(&mut self, directory: Arc<InboxDirectory>) {
+        let live_set = self.pid_directory.live_set();
         assert!(
-            directory.shares_live_set(&self.live_set),
+            directory.shares_live_set(&live_set),
             "an inbox directory must share this table's live publication backing"
         );
         self.inbox_directory = Some(directory);
@@ -6560,24 +6563,28 @@ impl ProcessTable {
     /// override, route the `Migrate` signal) in one drain pass under its `&mut`.
     /// [`Self::install_migrated`] updates the shared producer route only after
     /// the destination process record is seated.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a resident process is missing its live PID-directory generation.
+    /// That mismatch means an internal lifecycle writer bypassed the joined root.
     pub fn pack_for_migration(&mut self, pid: &Pid) -> Option<MigratingProcess> {
         let key = self.packed_local_pid_key(pid)?;
         match self.processes.get_by_key(key) {
             Some(proc) if proc.is_migratable() => {}
             _ => return None,
         }
-        // Arm the in-transit owner immediately after removal. From here on, an
-        // early return or unwind drops the reservation instead of leaking the
-        // VM-wide live-process count.
         let dist_spawn_migration = self
             .processes
             .get_by_key(key)
             .and_then(Process::rare_opt)
             .is_some_and(|rare| !rare.dist_spawn_reply_state.is_empty())
             .then(|| self.dist_spawn_cleanup.begin_pending_reply_migration());
-        let admission = Arc::clone(&self.process_admission);
+        let pid_reservation = self
+            .pid_directory
+            .retain_migration(pid)
+            .expect("a resident migratable process retains a live directory generation");
         let mut process = self.processes.remove_by_key(key)?;
-        let admission = crate::process_limit::ProcessAdmissionReservation::existing(admission);
         self.pending_work_limited_processes.remove(&key);
         // Migrate the `receive ... after T` timer WITH the process. Its live entry
         // sits in THIS (origin) scheduler's per-table timer wheel, which the
@@ -6595,8 +6602,8 @@ impl ProcessTable {
         }
         Some(MigratingProcess::new(
             process,
-            admission,
             dist_spawn_migration,
+            pid_reservation,
         ))
     }
 
@@ -6611,22 +6618,18 @@ impl ProcessTable {
     /// # Panics
     ///
     /// Panics when a same-VM or handoff invariant is broken: `migrating`'s pid
-    /// does not carry this VM's local parts; its admission reservation does not
-    /// belong to this table's `process_admission`; carried distributed-spawn
+    /// does not carry this VM's local parts; its generation reservation does not
+    /// belong to this table's PID directory; carried distributed-spawn
     /// reply state names a different cleanup registry; or a resident process
     /// already occupies the pid's slot. With a multi-scheduler directory
     /// installed, it also panics when assembly omitted the scheduler home or
     /// the process no longer has its exact migration-stable route and producer.
     pub fn install_migrated(&mut self, migrating: MigratingProcess) {
-        let (mut process, admission, dist_spawn_migration) = migrating.into_parts();
+        let (mut process, dist_spawn_migration, pid_reservation) = migrating.into_parts();
         let pid = process.pid.clone();
         let key = self
             .packed_local_pid_key(&pid)
             .expect("a migrated process must retain this VM's PID authority");
-        assert!(
-            admission.belongs_to(&self.process_admission),
-            "a process can only migrate between tables in the same VM"
-        );
         if let Some(migration) = &dist_spawn_migration {
             assert!(
                 Arc::ptr_eq(&migration.registry, &self.dist_spawn_cleanup),
@@ -6637,14 +6640,20 @@ impl ProcessTable {
             self.processes.get_by_key(key).is_none(),
             "a migrated process cannot replace a resident process"
         );
-        let directory = self.inbox_directory.as_ref().map(Arc::clone);
+        assert!(pid_reservation.belongs_to(&self.pid_directory));
+        assert_eq!(pid_reservation.pid(), &pid);
+        let pid_directory = Arc::clone(&self.pid_directory);
         let home = self.cross_sched_home();
-        let route_update = directory.as_ref().map(|directory| {
+        let route_update = self.inbox_directory.as_ref().map(|_| {
             let home = home.expect("an installed inbox directory requires a scheduler home");
             let producer = process.inbox.producer();
             (
-                directory
-                    .prepare_home_update(&pid, &producer)
+                pid_directory
+                    .prepare_route_home_update(
+                        &pid,
+                        pid_reservation.generation(),
+                        &producer,
+                    )
                     .unwrap_or_else(|error| {
                         panic!(
                             "a migrated process must retain its exact live route and producer: {error}"
@@ -6681,6 +6690,7 @@ impl ProcessTable {
             // route whose destination table is not ready.
             route_update.publish(home);
         }
+        pid_reservation.commit();
         if dist_spawn_migration.is_some() {
             // Node-down may have crossed the migration handoff through the
             // separate distribution inbox. The reservation keeps quarantine
@@ -6690,7 +6700,6 @@ impl ProcessTable {
             }
         }
         drop(dist_spawn_migration);
-        admission.commit();
     }
 
     /// Install a newly minted runtime-helper process at an existing pid.
@@ -6700,11 +6709,11 @@ impl ProcessTable {
     /// after admission succeeds.
     #[doc(hidden)]
     pub fn try_install_process(&mut self, process: Process) -> Result<(), SpawnLimitError> {
-        let permit = self
-            .process_admission_handle()
-            .try_reserve()
-            .ok_or(SpawnLimitError)?;
-        self.install_reserved_process(process, permit);
+        let reservation = self
+            .pid_directory
+            .reserve_existing(process.pid.clone())
+            .map_err(|_| SpawnLimitError)?;
+        self.install_reserved_process(process, reservation);
         Ok(())
     }
 
@@ -6714,7 +6723,7 @@ impl ProcessTable {
     pub fn install_reserved_process(
         &mut self,
         process: Process,
-        permit: crate::ProcessAdmissionPermit,
+        mut reservation: FreshPidReservation,
     ) {
         let pid = process.pid.clone();
         let key = self
@@ -6724,19 +6733,16 @@ impl ProcessTable {
             self.processes.get_by_key(key).is_none(),
             "an installed process cannot replace a resident process"
         );
-        assert!(
-            permit.belongs_to(&self.process_admission),
-            "a reserved process can only be installed in its originating VM"
-        );
-        let publication_owner = Arc::clone(&self.live_set);
+        assert!(reservation.belongs_to(&self.pid_directory));
+        assert_eq!(reservation.pid(), &pid);
         let route = self.inbox_directory.as_ref().map(|_| {
             let home = self
                 .cross_sched_home()
                 .expect("an installed inbox directory requires a scheduler home");
             (home, process.inbox.producer())
         });
-        let publication = publication_owner
-            .prepare_publication(&pid, route)
+        reservation
+            .prepare_publication(route, PublicationPhase::Active)
             .unwrap_or_else(|error| {
                 panic!("a reserved process requires a fresh publication slot: {error:?}")
             });
@@ -6744,8 +6750,7 @@ impl ProcessTable {
             self.pending_work_limited_processes.insert(key);
         }
         self.processes.insert(key, process);
-        publication.publish();
-        permit.commit();
+        reservation.publish();
     }
 
     /// Whether `pid` has a live `Process` record in *this* table
@@ -6771,17 +6776,14 @@ impl ProcessTable {
     /// [`SpawnIntent`] protocol instead.
     ///
     /// Exact resident-map and conditional pending-limit capacity is retained
-    /// before the VM-wide `+P` slot is reserved. The pid is minted only after
-    /// those typed allocations succeed. The returned [`ReservedProcess`] then
-    /// holds the exact joined live/route shard while the scheduler constructs
-    /// the interpreter task. A failed later preparation can drop the token to
-    /// restore the admission count without making the minted pid discoverable.
+    /// before the joined directory reserves `+P`, mints a nonwrapping pid, and
+    /// installs its private generation cell. The returned [`ReservedProcess`]
+    /// keeps that move-only reservation while the scheduler constructs the
+    /// interpreter task. A failed later preparation can drop the token to
+    /// restore admission and remove the private cell without making the minted
+    /// pid discoverable.
     /// PID numbers themselves are monotonic and are not reused after an
     /// abandoned private candidate.
-    ///
-    /// `publication_owner` must be a clone of this table's shared live-set
-    /// handle. Passing it explicitly gives the returned shard guard a lifetime
-    /// independent of the token's exclusive table borrow.
     ///
     /// # Errors
     ///
@@ -6789,21 +6791,11 @@ impl ProcessTable {
     /// VM-wide `+P` limit has been reached. No pid is externally visible and no
     /// admission slot remains consumed on error.
     ///
-    /// # Panics
-    ///
-    /// Panics if `publication_owner` is not this table's exact shared live set,
-    /// or a newly minted pid already occupies its joined publication shard.
     #[doc(hidden)]
-    pub fn reserve_direct_process<'table, 'publication>(
-        &'table mut self,
+    pub fn reserve_direct_process(
+        &mut self,
         opts: SpawnOpts,
-        publication_owner: &'publication SharedLiveSet,
-    ) -> Result<ReservedProcess<'table, 'publication>, SpawnLimitError> {
-        assert!(
-            Arc::ptr_eq(publication_owner, &self.live_set),
-            "direct process reservation must retain this table's live-set shard"
-        );
-
+    ) -> Result<ReservedProcess<'_>, SpawnLimitError> {
         let has_pending_work_limits = !opts.pending_work_limits.is_empty();
         self.processes.try_reserve(1).map_err(|_| SpawnLimitError)?;
         if has_pending_work_limits {
@@ -6814,16 +6806,15 @@ impl ProcessTable {
 
         // Capacity is already retained, so +P admission cannot be stranded by
         // a later typed resident-map allocation.
-        let admission = self
-            .process_admission
-            .try_reserve()
-            .ok_or(SpawnLimitError)?;
-        let number = self.pid_gen.next();
-        let pid = self
-            .identity_domain
-            .mint_pid(number.id, number.serial)
-            .expect("an active process table owns a live VM identity domain");
-        let key = PackedLocalPidKey::from_parts(number.id, number.serial);
+        let mut reservation = self
+            .pid_directory
+            .reserve_fresh()
+            .map_err(|_| SpawnLimitError)?;
+        let pid = reservation.pid().clone();
+        let (id, serial) = pid
+            .local_parts(&self.identity_domain)
+            .expect("a PID-directory reservation belongs to this VM");
+        let key = PackedLocalPidKey::from_parts(id, serial);
         let defaults = self.spawn_defaults.get();
         let process =
             Process::new_with_defaults(self.identity_domain.clone(), pid.clone(), opts, &defaults);
@@ -6836,21 +6827,16 @@ impl ProcessTable {
                 .expect("an installed inbox directory requires a scheduler home");
             (home, process.inbox.producer())
         });
-        let publication = match publication_owner.prepare_publication(&pid, route) {
-            Ok(publication) => publication,
-            Err(PublicationReservationError::Capacity) => return Err(SpawnLimitError),
-            Err(error) => {
-                panic!("a freshly minted pid must have a vacant publication slot: {error:?}")
-            }
-        };
+        reservation
+            .prepare_publication(route, PublicationPhase::Active)
+            .map_err(|_| SpawnLimitError)?;
 
         Ok(ReservedProcess {
             table: self,
             process,
             key,
             has_pending_work_limits,
-            admission,
-            publication,
+            reservation,
         })
     }
 
@@ -7381,18 +7367,17 @@ impl ProcessTable {
         // OTP source: `bif.c::spawn_3` checks `create_process` return value;
         // `erl_process.c::create_process` returns NULL when `erts_max_processes`
         // is hit.
-        let admission = self
-            .process_admission
-            .try_reserve()
-            .ok_or(SpawnLimitError)?;
+        let mut reservation = self
+            .pid_directory
+            .reserve_fresh()
+            .map_err(|_| SpawnLimitError)?;
 
         let has_pending_work_limits = !opts.pending_work_limits.is_empty();
-        let number = self.pid_gen.next();
-        let pid = self
-            .identity_domain
-            .mint_pid(number.id, number.serial)
-            .expect("an active process table owns a live VM identity domain");
-        let local_key = PackedLocalPidKey::from_parts(number.id, number.serial);
+        let pid = reservation.pid().clone();
+        let (id, serial) = pid
+            .local_parts(&self.identity_domain)
+            .expect("a PID-directory reservation belongs to this VM");
+        let local_key = PackedLocalPidKey::from_parts(id, serial);
         let defaults = self.spawn_defaults.get();
         let mut process =
             Process::new_with_defaults(self.identity_domain.clone(), pid.clone(), opts, &defaults);
@@ -7414,23 +7399,25 @@ impl ProcessTable {
             process.rare_mut().links.insert(p_pid.clone());
         }
 
-        // Reserve both shared publication entries before installing any local
-        // state. The returned guard owns this pid's exact shard and mutates
-        // neither view until the complete local process state is ready.
-        let publication_owner = Arc::clone(&self.live_set);
+        // Configure the already-private directory cell before installing local
+        // state. Neither liveness nor routing is visible until the complete
+        // local process state is ready.
         let route = self.inbox_directory.as_ref().map(|_| {
             let home = self
                 .cross_sched_home()
                 .expect("an installed inbox directory requires a scheduler home");
             (home, process.inbox.producer())
         });
-        let publication = match publication_owner.prepare_publication(&pid, route) {
-            Ok(publication) => publication,
-            Err(PublicationReservationError::Capacity) => return Err(SpawnLimitError),
-            Err(error) => {
-                panic!("a freshly minted pid must have a vacant publication slot: {error:?}")
-            }
-        };
+        reservation
+            .prepare_publication(
+                route,
+                if pending_spawn {
+                    PublicationPhase::PendingSpawn
+                } else {
+                    PublicationPhase::Active
+                },
+            )
+            .map_err(|_| SpawnLimitError)?;
 
         self.processes.insert(local_key, process);
         if pending_spawn {
@@ -7505,8 +7492,7 @@ impl ProcessTable {
         // reserved and are now infallible under the retained shard guard. A
         // one-scheduler table publishes membership only; a scheduler set
         // publishes membership and its stable-producer route together.
-        publication.publish();
-        admission.commit();
+        reservation.publish();
 
         Ok(pid)
     }
@@ -7940,7 +7926,7 @@ impl ProcessTable {
             // this arm is never taken -- the answer is byte-identical to before.
             // The set is sharded; this locks only the key's own shard (read),
             // not a node-global lock.
-            return self.live_set.contains(pid);
+            return self.pid_directory.live_set().contains(pid);
         };
         if !self.is_alive(pid) {
             return false;
@@ -10133,7 +10119,7 @@ impl ProcessTable {
             // the pid's publication shard. Once the pid leaves the set, a later
             // call reports `noproc` instead of installing a monitor that can
             // never fire.
-            self.live_set.remove(&exact_pid);
+            self.pid_directory.remove(&exact_pid);
             callers
         };
         for caller in off_vm_callers {
@@ -10147,9 +10133,7 @@ impl ProcessTable {
         if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
             proc.transition_to_exited();
         }
-        if self.processes.remove_by_key(pid_key).is_some() {
-            self.process_admission.release();
-        }
+        self.processes.remove_by_key(pid_key);
         self.pending_work_limited_processes.remove(&pid_key);
     }
 
@@ -10274,7 +10258,7 @@ impl ProcessTable {
             // See `exit_process`: this lock pairing closes the registration vs
             // exit race. Halt does not deliver DOWN, so dropping these senders
             // makes callers observe VM closure instead of a fabricated reason.
-            self.live_set.remove_for_vm_halt(&exact_pid);
+            self.pid_directory.remove_for_vm_halt(&exact_pid);
             callers
         };
         drop(abandoned_callers);
@@ -10283,9 +10267,7 @@ impl ProcessTable {
         if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
             proc.transition_to_exited();
         }
-        if self.processes.remove_by_key(pid_key).is_some() {
-            self.process_admission.release();
-        }
+        self.processes.remove_by_key(pid_key);
         self.pending_work_limited_processes.remove(&pid_key);
     }
 
@@ -10621,7 +10603,7 @@ impl ProcessTable {
             .alias_table
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.live_set.contains(&target) {
+        if !self.pid_directory.live_set().contains(&target) {
             return Err(sender);
         }
         aliases.insert_monitored_channel(alias, target, sender);
@@ -10785,12 +10767,12 @@ impl ProcessTable {
 
     /// Clone the shared node-global live-pid set handle (K-A chunk 5f).
     ///
-    /// `Scheduler::new_sibling` installs the primary's handle into each sibling
-    /// table via [`Self::set_live_set`] so all N tables share one live set, and a
-    /// cross-scheduler `is_process_alive` sees every node-local pid regardless of
-    /// home scheduler. Also exposed for tests asserting the share is real.
+    /// Sibling construction receives the primary's PID-directory root, so all
+    /// tables share one live set and cross-scheduler `is_process_alive` sees
+    /// every node-local pid regardless of home scheduler. Also exposed for tests
+    /// asserting the share is real.
     pub fn live_set_handle(&self) -> SharedLiveSet {
-        Arc::clone(&self.live_set)
+        self.pid_directory.live_set()
     }
 
     /// Snapshot every live local pid in node process-table order.
@@ -10798,28 +10780,7 @@ impl ProcessTable {
     /// The returned pids remain addresses, not lifecycle leases. Callers must
     /// tolerate a process exiting before its later owner-routed query runs.
     pub fn live_pids(&self) -> Vec<Pid> {
-        self.live_set.snapshot()
-    }
-
-    /// Replace this table's live-set handle with a shared one.
-    ///
-    /// Called once at sibling construction, before any BEAM code runs, so the
-    /// freshly-created sibling table joins the primary's node-global live set
-    /// instead of keeping its own empty one. A no-op-equivalent at N=1 (the
-    /// single table keeps the set it was constructed with).
-    ///
-    /// # Panics
-    ///
-    /// Panics when a previously installed inbox directory does not use
-    /// `live_set` as its exact publication backing.
-    pub fn set_live_set(&mut self, live_set: SharedLiveSet) {
-        if let Some(directory) = &self.inbox_directory {
-            assert!(
-                directory.shares_live_set(&live_set),
-                "a table cannot detach its live set from an installed inbox directory"
-            );
-        }
-        self.live_set = live_set;
+        self.pid_directory.live_set().snapshot()
     }
 
     // -----------------------------------------------------------------------
@@ -11602,6 +11563,7 @@ impl From<Term> for ExitReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbox::InboxProducer;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_term::Term;
     use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
@@ -11628,6 +11590,37 @@ mod tests {
 
     fn table() -> ProcessTable {
         ProcessTable::new(Arc::new(AtomTable::default()))
+    }
+
+    fn sibling_table(owner: &ProcessTable, atoms: Arc<AtomTable>) -> ProcessTable {
+        ProcessTable::with_pid_directory_in_domain(
+            owner.pid_directory_handle(),
+            atoms,
+            owner.identity_domain().clone(),
+        )
+    }
+
+    fn publish_nonresident(table: &ProcessTable, pid: &Pid) {
+        table
+            .live_set_handle()
+            .prepare_publication(pid, None, PublicationPhase::Active)
+            .expect("test PID publication")
+            .publish();
+    }
+
+    fn seed_initial_test_route(
+        table: &ProcessTable,
+        pid: &Pid,
+        home: usize,
+        producer: Arc<InboxProducer>,
+    ) {
+        let directory = table.pid_directory_handle();
+        let generation = directory
+            .directory_generation(pid)
+            .expect("a test route requires a live directory generation");
+        directory
+            .seed_initial_route(pid, generation, home, producer)
+            .expect("the test route is seeded once for the exact generation");
     }
 
     /// The table-global distribution queue is not owned by any one process
@@ -11892,14 +11885,13 @@ mod tests {
 
     #[test]
     fn inbox_directory_tracks_live_processes_and_routes_to_them() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
         let mut t = table();
         // The directory rides with an outbox (installed together at N>1); the
         // outbox home is what spawn publishes as each process's directory home.
         let (tx, _rx) = Channel::<CrossSchedSignal>::new();
         t.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
-        let dir = Arc::new(InboxDirectory::new(t.live_set_handle()));
+        let dir = t.pid_directory_handle().enable_inbox_routes();
         t.install_inbox_directory(Arc::clone(&dir));
 
         // Spawn publishes the resident process's producer into the directory.
@@ -11930,44 +11922,36 @@ mod tests {
 
     #[test]
     fn failed_publication_reservation_leaves_no_process_or_route() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let mut table = table();
         table.set_max_processes(1);
         let (tx, _rx) = Channel::<CrossSchedSignal>::new();
         table.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
-        let directory = Arc::new(InboxDirectory::new(table.live_set_handle()));
+        let directory = table.pid_directory_handle().enable_inbox_routes();
         table.install_inbox_directory(Arc::clone(&directory));
-        table.live_set.fail_next_publication_reservation();
+        table.live_set_handle().fail_next_publication_reservation();
 
         assert_eq!(table.try_spawn(SpawnOpts::default()), Err(SpawnLimitError));
         assert_eq!(table.len(), 0);
-        assert!(table.live_set.is_empty());
+        assert!(table.live_set_handle().is_empty());
         assert!(directory.is_empty());
 
         let pid = table
             .try_spawn(SpawnOpts::default())
             .expect("failed publication returns its admission slot");
         assert!(table.get(&pid).is_some());
-        assert!(table.live_set.contains(&pid));
+        assert!(table.live_set_handle().contains(&pid));
         assert!(directory.get(&pid).is_some());
     }
 
     #[test]
     fn migration_publishes_the_new_home_after_destination_seating() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut origin = ProcessTable::new(Arc::clone(&atoms));
-        let mut destination = ProcessTable::with_arc_pid_gen_in_domain(
-            origin.arc_pid_gen(),
-            atoms,
-            origin.identity_domain().clone(),
-        );
-        destination.share_process_admission_with(&origin);
-        destination.set_live_set(origin.live_set_handle());
+        let mut destination = sibling_table(&origin, atoms);
         let (origin_tx, _origin_rx) = Channel::<CrossSchedSignal>::new();
         let (destination_tx, _destination_rx) = Channel::<CrossSchedSignal>::new();
         origin.install_cross_sched_outbox(
@@ -11976,7 +11960,7 @@ mod tests {
             Box::new(|_| 0),
         );
         destination.install_cross_sched_outbox(1, vec![origin_tx, destination_tx], Box::new(|_| 1));
-        let directory = Arc::new(InboxDirectory::new(origin.live_set_handle()));
+        let directory = origin.pid_directory_handle().enable_inbox_routes();
         origin.install_inbox_directory(Arc::clone(&directory));
         destination.install_inbox_directory(Arc::clone(&directory));
 
@@ -11993,8 +11977,8 @@ mod tests {
 
         assert!(origin.get(&pid).is_none());
         assert!(destination.get(&pid).is_some());
-        assert!(origin.live_set.contains(&pid));
-        assert_eq!(origin.live_set.len(), 1);
+        assert!(origin.live_set_handle().contains(&pid));
+        assert_eq!(origin.live_set_handle().len(), 1);
         assert_eq!(directory.len(), 1);
         let (home, migrated) = directory.get(&pid).expect("migrated route");
         assert_eq!(home, 1);
@@ -12104,7 +12088,7 @@ mod tests {
         // The host's view: the SAME generator the table spawns from.
         let host_gen = t.arc_pid_gen();
         assert!(
-            Arc::ptr_eq(&host_gen, &t.pid_gen),
+            Arc::ptr_eq(&host_gen, &t.arc_pid_gen()),
             "arc_pid_gen must hand out the table's own generator, not a clone of the value"
         );
 
@@ -12603,11 +12587,7 @@ mod tests {
         let atoms = Arc::new(AtomTable::default());
         let mut sender_table = ProcessTable::new(Arc::clone(&atoms));
         let caller = sender_table.spawn(SpawnOpts::default());
-        let mut receiver_table = ProcessTable::with_arc_pid_gen_in_domain(
-            sender_table.arc_pid_gen(),
-            atoms,
-            sender_table.identity_domain().clone(),
-        );
+        let mut receiver_table = sibling_table(&sender_table, atoms);
         let target = receiver_table.spawn(SpawnOpts::default());
         let (sender_tx, _sender_rx) = Channel::<CrossSchedSignal>::new();
         let (receiver_tx, receiver_rx) = Channel::<CrossSchedSignal>::new();
@@ -12643,19 +12623,13 @@ mod tests {
     #[cfg(feature = "test-observability")]
     #[test]
     fn message_observation_does_not_call_a_directory_dead_drop_a_handoff() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut sender_table = ProcessTable::new(Arc::clone(&atoms));
         let caller = sender_table.spawn(SpawnOpts::default());
-        let mut receiver_table = ProcessTable::with_arc_pid_gen_in_domain(
-            sender_table.arc_pid_gen(),
-            atoms,
-            sender_table.identity_domain().clone(),
-        );
-        receiver_table.set_live_set(sender_table.live_set_handle());
-        let directory = Arc::new(InboxDirectory::new(sender_table.live_set_handle()));
+        let mut receiver_table = sibling_table(&sender_table, atoms);
+        let directory = sender_table.pid_directory_handle().enable_inbox_routes();
         sender_table.install_inbox_directory(Arc::clone(&directory));
         receiver_table.install_inbox_directory(directory);
         let target = receiver_table.spawn(SpawnOpts::default());
@@ -13565,7 +13539,6 @@ mod tests {
     #[test]
     fn deliver_send_local_alias_to_nonresident_owner_stages_signal_into_producer() {
         use crate::inbox::Inbox;
-        use crate::inbox_directory::InboxDirectory;
         let mut t = table();
         let caller = t.spawn(SpawnOpts::default());
 
@@ -13575,15 +13548,14 @@ mod tests {
             .identity_domain()
             .mint_pid(4242, 0)
             .expect("valid nonresident sibling pid");
-        t.live_set.insert(owner.clone());
+        publish_nonresident(&t, &owner);
 
         // Install a directory so the non-resident branch is reachable, and publish
         // the owner's producer into it (as spawn does at N>1).
         let owner_inbox = Inbox::new();
         let producer = owner_inbox.producer();
-        let dir = std::sync::Arc::new(InboxDirectory::new(t.live_set_handle()));
-        dir.set(&owner, 1, std::sync::Arc::clone(&producer))
-            .expect("owner is live");
+        let dir = t.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&t, &owner, 1, std::sync::Arc::clone(&producer));
         t.install_inbox_directory(std::sync::Arc::clone(&dir));
 
         let alias = t
@@ -13642,24 +13614,21 @@ mod tests {
     #[test]
     fn external_alias_to_nonresident_owner_uses_routed_producer() {
         use crate::inbox::Inbox;
-        use crate::inbox_directory::InboxDirectory;
 
         let mut sender_table = table();
         let owner = sender_table
             .identity_domain()
             .mint_pid(4243, 0)
             .expect("valid nonresident sibling pid");
-        sender_table.live_set.insert(owner.clone());
+        publish_nonresident(&sender_table, &owner);
         let alias = sender_table
             .identity_domain()
             .mint_ref([10, 0, 0])
             .expect("valid local alias");
 
         let mut owner_inbox = Inbox::new();
-        let directory = Arc::new(InboxDirectory::new(sender_table.live_set_handle()));
-        directory
-            .set(&owner, 1, owner_inbox.producer())
-            .expect("owner is live");
+        let directory = sender_table.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&sender_table, &owner, 1, owner_inbox.producer());
         sender_table.install_inbox_directory(directory);
         sender_table.insert_alias(alias.clone(), owner);
 
@@ -13713,11 +13682,7 @@ mod tests {
         // MIGRATE: pack the whole record off the victim and install it on a
         // sibling thief that shares the node-global alias registry (as
         // `Scheduler::new_sibling` wires it), so resolution follows the process.
-        let mut thief = ProcessTable::new_in_domain(
-            Arc::new(AtomTable::default()),
-            victim.identity_domain().clone(),
-        );
-        thief.share_process_admission_with(&victim);
+        let mut thief = sibling_table(&victim, Arc::new(AtomTable::default()));
         thief.set_alias_registry(victim.alias_registry_handle());
         let packed = victim
             .pack_for_migration(&owner)
@@ -14416,10 +14381,7 @@ mod tests {
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
         // A sibling table sharing the owner's VM domain and process-admission
         // state, the way `Scheduler::new_sibling` wires it.
-        let mut sibling =
-            ProcessTable::new_in_domain(Arc::clone(&atoms), owner.identity_domain().clone());
-        sibling.share_process_admission_with(&owner);
-        sibling.set_live_set(owner.live_set_handle());
+        let sibling = sibling_table(&owner, Arc::clone(&atoms));
         assert!(
             Arc::ptr_eq(&owner.live_set_handle(), &sibling.live_set_handle()),
             "owner and sibling must share one node-global live set"
@@ -16139,14 +16101,13 @@ mod tests {
             Arc::clone(&pending_work_defaults),
             domain.clone(),
         );
-        let mut sibling = ProcessTable::with_arc_pid_gen_and_defaults_in_domain(
-            pid_gen,
+        let mut sibling = ProcessTable::with_pid_directory_and_defaults_in_domain(
+            owner.pid_directory_handle(),
             atoms,
             spawn_defaults,
             pending_work_defaults,
             domain,
         );
-        sibling.share_process_admission_with(&owner);
         let pid = owner
             .try_spawn(SpawnOpts {
                 pending_work_limits: PendingWorkLimits::new()
@@ -16971,12 +16932,7 @@ mod tests {
     fn shared_process_admission_is_vm_wide_and_migration_neutral() {
         let atoms = Arc::new(AtomTable::default());
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        let mut sibling = ProcessTable::with_arc_pid_gen_in_domain(
-            owner.arc_pid_gen(),
-            atoms,
-            owner.identity_domain().clone(),
-        );
-        sibling.share_process_admission_with(&owner);
+        let mut sibling = sibling_table(&owner, atoms);
         owner.set_max_processes(2);
 
         let first = owner.try_spawn(SpawnOpts::default()).expect("first slot");
@@ -17010,12 +16966,7 @@ mod tests {
     fn abandoned_migration_returns_its_process_admission_slot() {
         let atoms = Arc::new(AtomTable::default());
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        let mut sibling = ProcessTable::with_arc_pid_gen_in_domain(
-            owner.arc_pid_gen(),
-            atoms,
-            owner.identity_domain().clone(),
-        );
-        sibling.share_process_admission_with(&owner);
+        let mut sibling = sibling_table(&owner, atoms);
         owner.set_max_processes(1);
 
         let pid = owner.try_spawn(SpawnOpts::default()).expect("only slot");
@@ -17040,12 +16991,7 @@ mod tests {
     fn dropping_a_table_releases_only_its_resident_processes() {
         let atoms = Arc::new(AtomTable::default());
         let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        let mut sibling = ProcessTable::with_arc_pid_gen_in_domain(
-            owner.arc_pid_gen(),
-            atoms,
-            owner.identity_domain().clone(),
-        );
-        sibling.share_process_admission_with(&owner);
+        let mut sibling = sibling_table(&owner, atoms);
         owner.set_max_processes(2);
 
         owner.try_spawn(SpawnOpts::default()).expect("owner slot");
@@ -17065,7 +17011,7 @@ mod tests {
     fn installed_runtime_processes_participate_in_process_admission() {
         let mut table = table();
         table.set_max_processes(1);
-        let number = table.pid_gen.next();
+        let number = table.arc_pid_gen().next();
         let pid = table
             .identity_domain()
             .mint_pid(number.id, number.serial)
@@ -17128,11 +17074,7 @@ mod tests {
         // (`nonode@nohost`) -- the multi-scheduler case is same node, distinct
         // schedulers, exactly what a sibling-owned pid looks like.
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
+        let mut sched_b = sibling_table(&sched_a, atoms);
 
         // Each scheduler owns an inbox; the senders form the routing registry.
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
@@ -17209,17 +17151,11 @@ mod tests {
     /// FIFO-safe by construction, migration-stable.
     #[test]
     fn cross_scheduler_send_stages_into_producer_and_wakes_with_directory() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -17228,15 +17164,14 @@ mod tests {
 
         // The shared producer directory: publish B's receiver so any scheduler
         // resolves its migration-stable producer without B's &mut table.
-        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
+        let dir = sched_a.pid_directory_handle().enable_inbox_routes();
         let receiver_producer = sched_b
             .get(&receiver)
             .expect("receiver on B")
             .inbox
             .producer();
         // Publish the receiver at home 1 (B) -- the Wake is posted to THIS home.
-        dir.set(&receiver, 1, Arc::clone(&receiver_producer))
-            .expect("receiver is live");
+        seed_initial_test_route(&sched_a, &receiver, 1, Arc::clone(&receiver_producer));
 
         // A homes the receiver on B (index 1); install the SAME directory on A.
         let receiver_for_resolver = receiver.clone();
@@ -17295,24 +17230,16 @@ mod tests {
 
     #[test]
     fn cross_scheduler_nif_send_reports_producer_admission_and_exit_race() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
         let caller = sched_a.spawn(SpawnOpts::default());
         let target = sched_b.spawn(SpawnOpts::default());
         let producer = sched_b.get(&target).unwrap().inbox.producer();
-        let directory = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
-        directory
-            .set(&target, 1, Arc::clone(&producer))
-            .expect("target is live");
+        let directory = sched_a.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&sched_a, &target, 1, Arc::clone(&producer));
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
         let target_for_home = target.clone();
@@ -17365,32 +17292,26 @@ mod tests {
 
     #[test]
     fn monitor_losing_admission_to_closed_sibling_delivers_noproc_down() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
         let watcher = sched_a.spawn(SpawnOpts::default());
         let target = sched_b.spawn(SpawnOpts::default());
-        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
-        dir.set(
+        let dir = sched_a.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(
+            &sched_a,
             &watcher,
             0,
             sched_a.get(&watcher).expect("watcher").inbox.producer(),
-        )
-        .expect("watcher is live");
-        dir.set(
+        );
+        seed_initial_test_route(
+            &sched_a,
             &target,
             1,
             sched_b.get(&target).expect("target").inbox.producer(),
-        )
-        .expect("target is live");
+        );
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
         let target_for_home = target.clone();
@@ -17452,17 +17373,11 @@ mod tests {
     /// ordinary (N=1 was exact; only N>1 lost it).
     #[test]
     fn cross_scheduler_priority_send_stages_into_the_priority_prefix() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
@@ -17474,14 +17389,13 @@ mod tests {
         assert!(sched_b.send(&receiver, ordinary.clone()));
 
         // Shared producer directory: publish B's receiver at home 1.
-        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
+        let dir = sched_a.pid_directory_handle().enable_inbox_routes();
         let receiver_producer = sched_b
             .get(&receiver)
             .expect("receiver on B")
             .inbox
             .producer();
-        dir.set(&receiver, 1, Arc::clone(&receiver_producer))
-            .expect("receiver is live");
+        seed_initial_test_route(&sched_a, &receiver, 1, Arc::clone(&receiver_producer));
 
         let receiver_for_resolver = receiver.clone();
         sched_a.install_cross_sched_outbox(
@@ -17524,25 +17438,18 @@ mod tests {
     /// producer instead of dropping.
     #[test]
     fn migrated_away_pure_home_here_reroutes_via_directory_not_drop() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
 
         // The target actually lives on B; publish it in the shared directory at
         // home 1 (B) with its migration-stable producer.
         let target = sched_b.spawn(SpawnOpts::default());
         let target_producer = sched_b.get(&target).expect("target on B").inbox.producer();
-        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
-        dir.set(&target, 1, Arc::clone(&target_producer))
-            .expect("target is live");
+        let dir = sched_a.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&sched_a, &target, 1, Arc::clone(&target_producer));
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -17616,7 +17523,6 @@ mod tests {
     /// the arming scheduler A.
     #[test]
     fn alias_reply_to_migrated_owner_routes_to_current_home_not_arming_scheduler() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
         let atoms = Arc::new(AtomTable::default());
         // A = the alias-arming / reply-sending scheduler (home 0).
@@ -17625,12 +17531,7 @@ mod tests {
         // so pids are node-unique across the two tables -- a per-table generator
         // would mint COLLIDING pids and make the decoy/owner the same identity.
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
         // One node-global alias table across both siblings (as `new_sibling` wires
         // it in production), so an alias armed by a process on B resolves from a send
         // running on A.
@@ -17649,10 +17550,9 @@ mod tests {
         sched_a.insert_alias(alias_ref.clone(), owner.clone());
 
         // Publish P's migration-stable producer at its CURRENT home (B, index 1).
-        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
+        let dir = sched_a.pid_directory_handle().enable_inbox_routes();
         let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
-        dir.set(&owner, 1, Arc::clone(&owner_producer))
-            .expect("owner is live");
+        seed_initial_test_route(&sched_a, &owner, 1, Arc::clone(&owner_producer));
 
         // A's outbox homes the owner on B (index 1) and everything else on A -- the
         // override-wrapped resolver's post-migration answer for the stolen owner.
@@ -17728,18 +17628,12 @@ mod tests {
     /// `migrated_away_pure_home_here_reroutes_via_directory_not_drop`.
     #[test]
     fn alias_reply_static_home_here_but_migrated_reroutes_via_directory() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
         let atoms = Arc::new(AtomTable::default());
         // Shared pid generator (see the sibling note in the test above): distinct
         // node-unique pids for the owner and the decoy.
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
         sched_a.set_alias_registry(sched_b.alias_registry_handle());
 
         // The owner actually lives on B; a decoy lives on A (the sender).
@@ -17752,10 +17646,9 @@ mod tests {
             .expect("valid local alias");
         sched_a.insert_alias(alias_ref.clone(), owner.clone());
 
-        let dir = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
+        let dir = sched_a.pid_directory_handle().enable_inbox_routes();
         let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
-        dir.set(&owner, 1, Arc::clone(&owner_producer))
-            .expect("owner is live");
+        seed_initial_test_route(&sched_a, &owner, 1, Arc::clone(&owner_producer));
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -17817,7 +17710,6 @@ mod tests {
     /// (`[1, 2]`) with the ingest-before-push.
     #[test]
     fn resident_send_folds_staged_producer_first_preserving_sender_fifo() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
@@ -17837,9 +17729,8 @@ mod tests {
         // receiver to THIS scheduler (index 0), and the receiver is physically
         // resident, so `home_is_local(receiver)` is true -> the resident
         // direct-push arm of `deliver_to_local_pid_routed` is taken.
-        let dir = Arc::new(InboxDirectory::new(sched_b.live_set_handle()));
-        dir.set(&receiver, 0, Arc::clone(&receiver_producer))
-            .expect("receiver is live");
+        let dir = sched_b.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&sched_b, &receiver, 0, Arc::clone(&receiver_producer));
         let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
         sched_b.install_cross_sched_outbox(0, vec![b_tx], Box::new(|_pid: &Pid| 0));
         sched_b.install_inbox_directory(Arc::clone(&dir));
@@ -17880,7 +17771,6 @@ mod tests {
     /// message) on the pre-fix push_signal path and `['m', 's']` with the fold.
     #[test]
     fn exit_walk_monitor_down_folds_staged_message_first_preserving_fifo() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
@@ -17906,9 +17796,8 @@ mod tests {
         // scheduler (index 0); the observer is resident, so the exit-walk's
         // monitor-DOWN takes the resident push_signal arm (not the cross route),
         // where the fold now runs.
-        let dir = Arc::new(InboxDirectory::new(sched.live_set_handle()));
-        dir.set(&observer, 0, Arc::clone(&observer_producer))
-            .expect("observer is live");
+        let dir = sched.pid_directory_handle().enable_inbox_routes();
+        seed_initial_test_route(&sched, &observer, 0, Arc::clone(&observer_producer));
         let (tx, _rx) = Channel::<CrossSchedSignal>::new();
         sched.install_cross_sched_outbox(0, vec![tx], Box::new(|_pid: &Pid| 0));
         sched.install_inbox_directory(dir);
@@ -17934,17 +17823,11 @@ mod tests {
     /// OTP protocols such as `mod_esi` waiting forever for a child that is gone.
     #[test]
     fn link_exit_reaches_peer_migrated_away_from_its_static_home() {
-        use crate::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
-        let mut sched_b = ProcessTable::with_arc_pid_gen_in_domain(
-            sched_a.arc_pid_gen(),
-            atoms,
-            sched_a.identity_domain().clone(),
-        );
-        sched_b.set_live_set(sched_a.live_set_handle());
+        let mut sched_b = sibling_table(&sched_a, atoms);
 
         let child = sched_a.spawn(SpawnOpts::default());
         let parent = sched_b.spawn(SpawnOpts::default());
@@ -17961,11 +17844,9 @@ mod tests {
             .links
             .insert(child.clone());
 
-        let directory = Arc::new(InboxDirectory::new(sched_a.live_set_handle()));
+        let directory = sched_a.pid_directory_handle().enable_inbox_routes();
         let parent_producer = sched_b.get(&parent).expect("parent on B").inbox.producer();
-        directory
-            .set(&parent, 1, parent_producer)
-            .expect("parent is live");
+        seed_initial_test_route(&sched_a, &parent, 1, parent_producer);
 
         let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
         let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
@@ -18293,8 +18174,7 @@ mod tests {
     fn install_migrated_reseats_the_record_verbatim() {
         let atoms = Arc::new(AtomTable::default());
         let mut victim = ProcessTable::new(Arc::clone(&atoms));
-        let mut thief = ProcessTable::new_in_domain(atoms, victim.identity_domain().clone());
-        thief.share_process_admission_with(&victim);
+        let mut thief = sibling_table(&victim, atoms);
 
         let p = victim.spawn(SpawnOpts::default());
         // Give the process some observable lifecycle state before the move.
@@ -18339,8 +18219,7 @@ mod tests {
     fn receive_after_timer_migrates_with_the_process() {
         let atoms = Arc::new(AtomTable::default());
         let mut victim = ProcessTable::new(Arc::clone(&atoms));
-        let mut thief = ProcessTable::new_in_domain(atoms, victim.identity_domain().clone());
-        thief.share_process_admission_with(&victim);
+        let mut thief = sibling_table(&victim, atoms);
 
         let p = victim.spawn(SpawnOpts::default());
         victim.get_mut(&p).unwrap().status = ProcessStatus::Waiting;

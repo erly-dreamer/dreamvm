@@ -35,10 +35,12 @@
 //!   protocol send from a non-resident identity is dropped;
 //! - and a peer replying to that pid addresses a process with no mailbox.
 //!
-//! [`DreamSubstrateTx::spawn_local`] mints an identity and nothing else -- no
-//! `ProcessTable` slot, no mailbox -- so `PgHost::with_substrate` is the wrong
-//! constructor here. Each scope instead spawns a real [`PgScopeProcess`] through
-//! the scheduler's [`SpawnChildRequest`] round-trip (which is what makes scope
+//! A scheduler-wired [`DreamSubstrateTx::spawn_local`] returns a private joined
+//! PID reservation in its mailbox marker, but does not itself seat a
+//! `ProcessTable` record. `PgHost::with_substrate` has no path to transfer that
+//! reservation back to the scheduler, so it is still the wrong constructor
+//! here. Each scope instead spawns a real [`PgScopeProcess`] through the
+//! scheduler's [`SpawnChildRequest`] round-trip (which is what makes scope
 //! creation `async`) and builds its registry with `PgHost::with_pid` around that
 //! pid, exactly as `global_host.rs` does for `global_name_server`.
 //!
@@ -579,7 +581,7 @@ async fn create_scope(
     // `HostMailbox` is the substrate's placeholder mailbox token: DREAM's real
     // mailbox is the scheduler-owned process table, drained through the scope
     // process rather than through `PgHost::mailbox`.
-    let pg = PgHost::<HostMailbox>::with_pid(pid.to_erly(), HostMailbox, scope.clone());
+    let pg = PgHost::<HostMailbox>::with_pid(pid.to_erly(), HostMailbox::resident(), scope.clone());
 
     // Bind the scope name to the resident pid so a peer's REG_SEND to
     // `{Scope, Node}` lands in this scope's mailbox. `with_pid` deliberately

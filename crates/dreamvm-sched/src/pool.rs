@@ -45,6 +45,10 @@ type PidHashMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PoolPidHasher
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DirectTaskReservationError;
 
+/// Failure to retain pending-spawn task or queue-membership capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingSpawnTaskReservationError;
+
 /// A move-only reservation for one exact scheduler pool.
 ///
 /// Both task storage and the run-queue membership mirror retain one slot while
@@ -63,6 +67,31 @@ pub(crate) struct PreparedDirectTaskAdmission<'pool, P: SchedulingPolicy> {
 #[must_use = "a seated direct task must publish its run-queue token"]
 pub(crate) struct SeatedDirectTask<'pool, P: SchedulingPolicy> {
     pool: &'pool mut Pool<P>,
+    pid: Pid,
+    priority: Priority,
+    armed: bool,
+}
+
+/// Retained pool capacity for one scheduler-owned pending spawn.
+///
+/// This token does not alter task storage, process status, queue membership, or
+/// the Chase-Lev deque. It lets the activation path complete every fallible
+/// allocation before entering its private-seat and publication tail.
+#[must_use = "dropping pending-spawn task capacity publishes nothing"]
+pub(crate) struct PreparedPendingSpawnTaskAdmission<'pool, P: SchedulingPolicy> {
+    pool: &'pool mut Pool<P>,
+}
+
+/// A pending spawn whose task and `Runnable` status are still owner-private.
+///
+/// The exact directory cell remains `PendingSpawn` while this value is first
+/// created. The scheduler publishes that cell as `Active`, then consumes this
+/// token to publish `in_queue` and the Chase-Lev token last. Dropping before
+/// that no-error tail restores the process to `Created` and removes its task.
+#[must_use = "a seated pending spawn must publish its run-queue token"]
+pub(crate) struct SeatedPendingSpawnTask<'pool, 'process, P: SchedulingPolicy> {
+    pool: &'pool mut Pool<P>,
+    process: &'process mut Process,
     pid: Pid,
     priority: Priority,
     armed: bool,
@@ -130,6 +159,19 @@ impl<P: SchedulingPolicy> Pool<P> {
         Ok(PreparedDirectTaskAdmission { pool: self })
     }
 
+    /// Retain every map allocation needed by one pending-spawn activation.
+    pub(crate) fn prepare_pending_spawn_task_admission(
+        &mut self,
+    ) -> Result<PreparedPendingSpawnTaskAdmission<'_, P>, PendingSpawnTaskReservationError> {
+        self.tasks
+            .try_reserve(1)
+            .map_err(|_| PendingSpawnTaskReservationError)?;
+        self.in_queue
+            .try_reserve(1)
+            .map_err(|_| PendingSpawnTaskReservationError)?;
+        Ok(PreparedPendingSpawnTaskAdmission { pool: self })
+    }
+
     /// Enqueue a task at the given priority.
     ///
     /// Inserts `task` into the task map and `pid` into the run queue. The
@@ -143,60 +185,6 @@ impl<P: SchedulingPolicy> Pool<P> {
         if self.in_queue.insert(pool_key(&pid)) {
             self.run_queue.enqueue(pid, priority);
         }
-    }
-
-    /// Activate one `Created/PendingSpawn` BEAM child.
-    ///
-    /// This is the joined owner-local publication seam for the only lifecycle
-    /// transition that creates a BEAM task after its process record is already
-    /// observable. It preserves the cross-owner invariant at every statement:
-    ///
-    /// 1. install the task in the resident map while the process stays parked;
-    /// 2. publish the process as `Runnable`;
-    /// 3. publish its run-queue token at the front of the priority lane.
-    ///
-    /// Keeping the sequence in one narrow primitive prevents callers from
-    /// exposing `Runnable` without a task or from seating a task before its
-    /// lifecycle record is runnable. The spawn-intent payload must already have
-    /// been consumed by the owner before this call.
-    pub(crate) fn activate_pending_spawn_front(
-        &mut self,
-        process: &mut Process,
-        task: Task<P>,
-    ) {
-        assert_eq!(
-            process.status,
-            ProcessStatus::Created,
-            "pending-spawn activation requires a Created process"
-        );
-        assert!(
-            process.spawn_intent.is_none(),
-            "pending-spawn activation requires the owner to consume its intent"
-        );
-        assert_eq!(
-            pool_key(&process.pid),
-            pool_key(&task.pid),
-            "pending-spawn process and task identities must agree"
-        );
-
-        let pid = process.pid.clone();
-        let key = pool_key(&pid);
-        let priority = task.priority;
-        assert!(
-            !self.tasks.contains_key(&key),
-            "pending-spawn activation must not replace a resident task"
-        );
-        assert!(
-            !self.in_queue.contains(&key),
-            "pending-spawn activation must begin without a run-queue token"
-        );
-
-        // The order is the contract. Do not fold this back into ordinary
-        // `enqueue`, whose callers publish lifecycle state before they arrive.
-        self.tasks.insert(key, task);
-        process.status = ProcessStatus::Runnable;
-        self.in_queue.insert(key);
-        self.run_queue.enqueue_front(pid, priority);
     }
 
     /// Install a task that begins its life parked.
@@ -609,6 +597,53 @@ impl<'pool, P: SchedulingPolicy> PreparedDirectTaskAdmission<'pool, P> {
     }
 }
 
+impl<'pool, P: SchedulingPolicy> PreparedPendingSpawnTaskAdmission<'pool, P> {
+    /// Seat execution state and mark its process runnable without publishing a
+    /// queue-membership claim or stealable token.
+    pub(crate) fn seat<'process>(
+        self,
+        process: &'process mut Process,
+        task: Task<P>,
+    ) -> SeatedPendingSpawnTask<'pool, 'process, P> {
+        assert_eq!(
+            process.status,
+            ProcessStatus::Created,
+            "pending-spawn activation requires a Created process"
+        );
+        assert!(
+            process.spawn_intent.is_none(),
+            "pending-spawn activation requires the owner to consume its intent"
+        );
+        assert_eq!(
+            pool_key(&process.pid),
+            pool_key(&task.pid),
+            "pending-spawn process and task identities must agree"
+        );
+
+        let pid = process.pid.clone();
+        let key = pool_key(&pid);
+        assert!(
+            !self.pool.tasks.contains_key(&key),
+            "pending-spawn activation must not replace a resident task"
+        );
+        assert!(
+            !self.pool.in_queue.contains(&key),
+            "pending-spawn activation must begin without a run-queue token"
+        );
+        let priority = task.priority;
+        let replaced = self.pool.tasks.insert(key, task);
+        assert!(replaced.is_none(), "a prepared pending task remains vacant");
+        process.status = ProcessStatus::Runnable;
+        SeatedPendingSpawnTask {
+            pool: self.pool,
+            process,
+            pid,
+            priority,
+            armed: true,
+        }
+    }
+}
+
 impl<P: SchedulingPolicy> SeatedDirectTask<'_, P> {
     /// Publish membership and then the stealable run-queue token.
     ///
@@ -638,6 +673,46 @@ impl<P: SchedulingPolicy> Drop for SeatedDirectTask<'_, P> {
     }
 }
 
+impl<P: SchedulingPolicy> SeatedPendingSpawnTask<'_, '_, P> {
+    /// Observe the private lifecycle state in deterministic ordering tests.
+    #[cfg(test)]
+    pub(crate) fn process_status(&self) -> ProcessStatus {
+        self.process.status.clone()
+    }
+
+    /// Publish membership and then the front-positioned Chase-Lev token.
+    ///
+    /// The caller first consumes the exact directory activation capability.
+    /// Both map capacities were retained before private seating, so this method
+    /// is the final no-error tail and makes the process stealable only after its
+    /// directory cell is `Active`.
+    pub(crate) fn publish_front(mut self) {
+        assert_eq!(
+            self.process.status,
+            ProcessStatus::Runnable,
+            "a pending-spawn task becomes queued only while Runnable"
+        );
+        let key = pool_key(&self.pid);
+        let inserted = self.pool.in_queue.insert(key);
+        assert!(inserted, "an activating child has no queue membership");
+        self.pool
+            .run_queue
+            .enqueue_front(self.pid.clone(), self.priority);
+        self.armed = false;
+    }
+}
+
+impl<P: SchedulingPolicy> Drop for SeatedPendingSpawnTask<'_, '_, P> {
+    fn drop(&mut self) {
+        if self.armed {
+            let key = pool_key(&self.pid);
+            self.pool.in_queue.remove(&key);
+            self.pool.tasks.remove(&key);
+            self.process.status = ProcessStatus::Created;
+        }
+    }
+}
+
 impl<P: SchedulingPolicy> Default for Pool<P> {
     fn default() -> Self {
         Self::new()
@@ -651,9 +726,13 @@ impl<P: SchedulingPolicy> Default for Pool<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossbeam_deque::Steal;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_interp::{LatencyPolicy, Process};
     use dreamvm_ir::{DreamModule, Instruction, Label};
+    use dreamvm_process::{
+        PidActivationError, ProcessPriority, ProcessTable, SpawnIntent, SpawnOpts,
+    };
     use dreamvm_term::{AtomIndex, Pid, VmIdentityDomain};
     use std::sync::Arc;
 
@@ -740,6 +819,131 @@ mod tests {
             .publish();
         assert_eq!(pool.task_count(), 1);
         assert_eq!(pool.dequeue(), Some(pid));
+    }
+
+    #[test]
+    fn pending_spawn_activates_before_a_thief_can_observe_its_token() {
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        let module_name = atom_table.intern("pending_activation").unwrap();
+        let function = atom_table.intern("run").unwrap();
+        let child = table
+            .try_spawn_beam(
+                SpawnOpts {
+                    priority: Some(ProcessPriority::Max),
+                    ..SpawnOpts::default()
+                },
+                SpawnIntent::Mfa {
+                    module: module_name,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending child admission");
+        let intent = table
+            .take_spawn_intent(&child)
+            .expect("the owner consumes the pending intent");
+        drop(intent);
+
+        let directory = table.pid_directory_handle();
+        let generation = directory
+            .directory_generation(&child)
+            .expect("pending child generation");
+        let activation = directory
+            .prepare_pending_spawn_activation(&child, generation)
+            .expect("exact pending activation");
+
+        let module = Arc::new(empty_module(&atom_table));
+        let interp = Process::new(child.clone());
+        let task = Task::new(child.clone(), interp, module, Priority::Max);
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let thief = pool.stealers().max;
+        let admission = pool
+            .prepare_pending_spawn_task_admission()
+            .expect("empty pool retains activation capacity");
+        let process = table.get_mut(&child).expect("pending child resident");
+        let seated = admission.seat(process, task);
+
+        assert_eq!(seated.process_status(), ProcessStatus::Runnable);
+        assert!(
+            matches!(thief.steal(), Steal::Empty),
+            "private task seating must not publish a Chase-Lev token"
+        );
+
+        activation.publish();
+        assert_eq!(directory.directory_generation(&child), Some(generation));
+        assert!(matches!(
+            directory.prepare_pending_spawn_activation(&child, generation),
+            Err(PidActivationError::NotPendingSpawn)
+        ));
+        assert!(
+            matches!(thief.steal(), Steal::Empty),
+            "Active publication must still precede queue publication"
+        );
+
+        seated.publish_front();
+        match thief.steal() {
+            Steal::Success(stolen) => assert_eq!(stolen, child),
+            Steal::Empty | Steal::Retry => {
+                panic!("the child becomes stealable only at the final queue tail")
+            }
+        }
+    }
+
+    #[test]
+    fn abandoned_pending_spawn_seating_restores_created_without_queue_residue() {
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        let child = table
+            .try_spawn_beam(
+                SpawnOpts::default(),
+                SpawnIntent::Mfa {
+                    module: atom_table.intern("pending_rollback").unwrap(),
+                    function: atom_table.intern("run").unwrap(),
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending child admission");
+        drop(
+            table
+                .take_spawn_intent(&child)
+                .expect("the owner consumes the pending intent"),
+        );
+        let directory = table.pid_directory_handle();
+        let generation = directory
+            .directory_generation(&child)
+            .expect("pending child generation");
+        let activation = directory
+            .prepare_pending_spawn_activation(&child, generation)
+            .expect("exact pending activation");
+
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let task = Task::new(
+            child.clone(),
+            Process::new(child.clone()),
+            Arc::new(empty_module(&atom_table)),
+            Priority::Normal,
+        );
+        let seated = pool
+            .prepare_pending_spawn_task_admission()
+            .expect("empty pool retains activation capacity")
+            .seat(table.get_mut(&child).expect("pending child resident"), task);
+        drop(seated);
+        drop(activation);
+
+        assert_eq!(
+            table.get(&child).expect("child remains pending").status,
+            ProcessStatus::Created
+        );
+        assert!(!pool.has_task(&child));
+        assert!(!pool.has_runnable());
+        assert!(pool.dequeue().is_none());
+        assert!(
+            directory
+                .prepare_pending_spawn_activation(&child, generation)
+                .is_ok(),
+            "abandonment leaves the exact directory cell PendingSpawn"
+        );
     }
 
     #[test]

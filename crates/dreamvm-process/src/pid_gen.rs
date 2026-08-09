@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `ERTS_MAX_INTERNAL_PID_NUMBER` is `(1 << 28) - 1`. `NEW_PID_EXT` (tag 88)
 /// carries the same 28-bit id on the wire.
 const PID_ID_MAX: u32 = (1 << 28) - 1;
+const EXHAUSTED_STATE: u64 = pack_state(0, u32::MAX);
 
 /// Pack `(id, serial)` into the generator's counter word: `serial` high, `id`
 /// low. Kept next to [`unpack_state`] so the layout is defined in one place.
@@ -41,6 +42,18 @@ pub struct PidNumber {
     pub serial: u32,
 }
 
+/// The VM has issued every representable local PID identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PidAllocationError;
+
+impl std::fmt::Display for PidAllocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local PID identity space exhausted")
+    }
+}
+
+impl std::error::Error for PidAllocationError {}
+
 /// Monotonically-increasing PID-number generator for one VM.
 ///
 /// Thread-safe: the `(id, serial)` counter lives in a single atomic word
@@ -53,8 +66,7 @@ pub struct PidNumber {
 /// PIDs are unique within a single node lifetime. The generator does NOT
 /// recycle `(id, serial)` pairs, so a PID is never reused during the node's
 /// uptime. After serial overflow (2^32 wraparounds of the 28-bit id space)
-/// the generator silently wraps; this edge case does not arise in practice
-/// for processes that live shorter than years.
+/// the generator terminalizes. It never issues an earlier identity again.
 ///
 pub struct PidGenerator {
     /// The `(id, serial)` counter packed into a single word: `serial` in the
@@ -102,7 +114,7 @@ impl PidGenerator {
         }
     }
 
-    /// Issue the next unique PID.
+    /// Try to issue the next unique PID.
     ///
     /// The `(id, serial)` counter advances as a SINGLE atomic CAS on one packed
     /// word: this caller reads the current `(id, serial)`, computes the
@@ -117,15 +129,27 @@ impl PidGenerator {
     /// `AcqRel` on success orders the transition against sibling schedulers;
     /// `Relaxed` on the failed-CAS reload is sufficient because the retry
     /// re-reads and re-validates.
-    pub fn next(&self) -> PidNumber {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PidAllocationError`] after issuing the final representable
+    /// `(id, serial)` identity. The generator remains terminal thereafter.
+    pub fn try_next(&self) -> Result<PidNumber, PidAllocationError> {
         let mut cur = self.state.load(Ordering::Relaxed);
         loop {
+            if cur == EXHAUSTED_STATE {
+                return Err(PidAllocationError);
+            }
             let (id, serial) = unpack_state(cur);
             // The successor pair: wrap id -> 1 and bump serial at the bound,
-            // otherwise just advance id. `serial` wraps silently on overflow
-            // (2^32 wraps of the id space -- see the type-level docs).
+            // otherwise just advance id. The final representable identity
+            // transitions to a permanent sentinel rather than wrapping.
             let next = if id >= self.id_wrap_max {
-                pack_state(1, serial.wrapping_add(1))
+                if serial == u32::MAX {
+                    EXHAUSTED_STATE
+                } else {
+                    pack_state(1, serial + 1)
+                }
             } else {
                 pack_state(id + 1, serial)
             };
@@ -133,10 +157,26 @@ impl PidGenerator {
                 .state
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
             {
-                Ok(_) => return PidNumber { id, serial },
+                Ok(_) => return Ok(PidNumber { id, serial }),
                 Err(observed) => cur = observed,
             }
         }
+    }
+
+    /// Issue an identity for an infallible identity-only compatibility seam.
+    ///
+    /// Process birth uses [`Self::try_next`] and maps exhaustion to a typed
+    /// `system_limit`. The remaining callers of this method construct
+    /// identity-only or test PIDs whose external trait cannot yet report
+    /// exhaustion. The generator still terminalizes and never wraps.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the generator has issued its final identity. Process birth
+    /// must use [`Self::try_next`] so exhaustion remains typed.
+    pub fn next(&self) -> PidNumber {
+        self.try_next()
+            .expect("identity-only local PID allocation exhausted")
     }
 }
 
@@ -167,6 +207,20 @@ mod tests {
         let p3 = pid_gen.next();
         assert!(p1.id < p2.id, "successive PIDs must have increasing ids");
         assert!(p2.id < p3.id);
+    }
+
+    #[test]
+    fn final_identity_is_issued_once_then_generator_terminalizes() {
+        let pid_gen = PidGenerator::with_counters(PID_ID_MAX, u32::MAX, PID_ID_MAX);
+        assert_eq!(
+            pid_gen.try_next(),
+            Ok(PidNumber {
+                id: PID_ID_MAX,
+                serial: u32::MAX,
+            })
+        );
+        assert_eq!(pid_gen.try_next(), Err(PidAllocationError));
+        assert_eq!(pid_gen.try_next(), Err(PidAllocationError));
     }
 
     #[test]

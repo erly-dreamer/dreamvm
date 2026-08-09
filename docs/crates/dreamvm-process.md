@@ -54,31 +54,49 @@ queue-membership token; release parks, closes, transfers, or republishes one
 token. A thread-affine attachment never enters movable flight and is
 terminalized and destroyed by its final-thread owner before that thread exits.
 The complete boxed-resident contract is not current production state. Its first
-production admission slice is integrated: local BEAM spawn BIFs and inbound
-distributed spawn requests construct a detached `SpawnIntent` before publishing
-the child. The child is observable as `Created` until the scheduler consumes
-that intent and installs its task. A second bounded precursor joins live-pid
-membership and the optional cross-scheduler producer route behind one shared
-publication shard. Fresh table admission prepares capacity for both entries,
-finishes local installation while holding the exact shard, then publishes both
-in one infallible tail. Ordinary parentless direct scheduler admission now has
-a second move-only precursor. `ReservedProcess` retains exact resident-map and
-conditional pending-limit capacity, one `+P` reservation, a private `Created`
-process with no `SpawnIntent`, and the exact live/route shard while the
-scheduler prepares execution ownership. Dropping it publishes nothing and
-returns exactly the admission slot; the monotonic PID number is not reused.
-Runtime-helper, Rust-host, native, and fiber execution ownership retain the
-current split paths until their C3 migrations. These precursors have no
-directory generation, stable `ArrivalCell`, boxed resident, `RunLease`, or
-reuse/reclamation protocol and are not the complete C3 lifecycle.
+production directory slice is integrated. One VM-shared `PidDirectory` owns
+nonwrapping fresh-PID allocation, `+P` admission, and a private
+generation-stamped `ArrivalCell` before returning a move-only reservation. Local
+BEAM spawn, direct scheduler admission, runtime helpers, and scheduler-wired
+Rust-host children all carry that same reservation into `ProcessTable`
+installation. Dropping it removes the exact private generation, restores its
+`+P` slot, and burns the PID identity. Publication changes the cell from
+`Reserved` to `PendingSpawn` or `Active` only after local process state is ready.
+The live-set and read-only inbox-directory facades project liveness and the
+optional producer route from that one physical cell.
 
-Host child construction uses that same lifecycle. Owner acceptance creates one
-private `Reserved` slot, seating enters `PendingSpawn`, and complete execution
-kind installation enters `Active`. A cleanup capability may remain live while
-an active child completes its user-level initialization and spawn reply, so it
-is not only pending-spawn ownership. All construction, cancellation, timeout,
-reply-drop, and initialization failures consume the ordinary close ledger once.
-Stable lifecycle and identity queries read the exact directory generation;
+Typed BEAM spawn still constructs a detached `SpawnIntent` before publishing
+the child. The child is observable as `Created` until the scheduler consumes
+that intent. Activation retains task-map and queue-membership capacity, pins
+the exact pending directory generation, seats the task and `Runnable` status
+privately, flips that cell to `Active`, and publishes `in_queue` plus the
+Chase-Lev token last. Dropping private seating before that no-error tail
+restores `Created` and removes the task exactly. A sibling thief therefore
+cannot observe runnable work while its joined cell is `PendingSpawn`.
+Ordinary parentless direct admission instead retains resident-map and
+conditional pending-limit capacity plus a private `Created` process while the
+scheduler prepares execution ownership. `reserve_existing` remains a bounded
+bridge for already-minted local runtime-helper identities, and the substrate's
+`local_pid` plus unbound test adapters remain identity-only seams. The current
+cells do not yet own moving, closing, persistent dead state, PID reuse, route
+epochs, lookup pins, arrival queues, wake frontiers, reclamation, a boxed
+resident, or `RunLease`, so this is not the complete C3 lifecycle.
+
+Scheduler-wired file-device births carry the same fresh reservation in their
+move-only lifecycle event. The host-side synchronous spawn result waits on a
+bounded scheduler acknowledgement sent only after the exact directory record,
+resident mailbox, and device-driver tracking are published. Consequently an
+`{ok, DevicePid}` reply routed to another scheduler cannot expose a Reserved or
+absent PID to the caller's first I/O request.
+
+The remaining C3 host-child contract builds on that directory slice. Owner
+acceptance will create one private `Reserved` slot, seating will enter
+`PendingSpawn`, and complete execution-kind installation will enter `Active`.
+A cleanup capability may remain live while an active child completes its
+user-level initialization and spawn reply, so it is not only pending-spawn
+ownership. All construction, cancellation, timeout, reply-drop, and
+initialization failures must consume the ordinary close ledger once. Stable
+lifecycle and identity queries will read the exact directory generation;
 resident summaries and memory contributions require inspection authority.
 
 A pending higher-order call stores its callback execution mode alongside the
@@ -91,14 +109,12 @@ twice.
 
 Sibling tables in one VM share the state that must have node-wide meaning:
 
-- `PidGenerator` and the atom table;
+- the joined `PidDirectory` for PID allocation, `+P`, generations, liveness,
+  and routes, plus the atom table;
 - the term-owned VM identity domain shared with retained Rustler handles and
   sibling runtime components;
 - registered-name and alias registries;
-- the shared process-publication backing exposed through live-set and inbox-
-  directory facades;
 - process spawn defaults and pending-work limits;
-- process admission and its configured live-process limit;
 - OS-signal ingress and scheduler routing hooks.
 
 Those values are supplied when the scheduler set is assembled. Separate VMs
@@ -174,18 +190,22 @@ The table also owns a `TimerWheel` for its resident processes. A migration
 moves the `Process` and its live receive timer together; leaving the timer on
 the old scheduler would make a legal receive timeout disappear.
 
-Process admission is VM-wide. Every sibling table reserves against one atomic
-count before publishing a new process. A genuine exit returns that reservation;
-migration moves an existing reservation with the process. `ProcessLimit` is the
-checked nonzero value used by the embedding facade, while low-level `+P` and
-daemon configuration update the same shared ceiling through `ProcessTable`.
-Standalone tables keep their own admission state unless runtime assembly joins
-them explicitly.
+Process admission is VM-wide and inseparable from the PID-directory root shared
+by sibling tables. A fresh reservation acquires one atomic `+P` slot, mints one
+nonwrapping PID, and installs one private directory generation before it returns.
+A genuine exit removes the published generation and returns its slot. Migration
+carries a lease for that exact generation; abandoning the handoff removes it and
+releases `+P`, while installation commits the same live entry. `ProcessLimit` is
+the checked nonzero value used by the embedding facade, while low-level `+P` and
+daemon configuration update the same directory-owned ceiling through
+`ProcessTable`. Independently constructed standalone tables receive separate
+directory roots.
 
 For an ordinary direct scheduler child, `reserve_direct_process` retains table
-capacity before acquiring `+P`, then mints the PID and builds the process
-privately. The move-only result keeps its exact table and publication shard
-borrowed until the scheduler has prepared the task and any placement override.
+capacity before asking the directory for its joined reservation, then builds the
+process privately. The move-only result keeps its exact table, private
+generation cell, and `+P` slot until the scheduler has prepared the task and any
+placement override.
 This is narrower than `spawn_impl` and deliberately cannot represent a parent,
 link, or pending BEAM spawn. Typed BEAM spawn remains the sole legitimate path
 that publishes a `Created` child before its task exists, because its process
@@ -200,8 +220,9 @@ demonitor cleanup. A terminal monitor exit or node-down consumes the reply
 alias without sending a redundant demonitor.
 
 Exit cleanup is two-sided. Removing a process must also release its registered
-name and aliases, remove its live-set and inbox-directory entries, unlink its
-peers, notify its monitors, and cancel or invalidate pending timer state.
+name and aliases, remove its joined directory generation (which clears both
+liveness and route), unlink its peers, notify its monitors, and cancel or
+invalidate pending timer state.
 Keeping a pid in one of those shared registries after its lifecycle record is
 gone is a correctness bug, not harmless stale metadata.
 
@@ -407,50 +428,56 @@ or the named fiber fields.
 ### Cross-scheduler delivery
 
 Every inbox can expose a stable `InboxProducer` for staged delivery. The shared
-publication backing stores a local pid's live membership and, in a
-multi-scheduler VM, its current scheduler home and producer in one of sixteen
-exact-pid shards. `LiveSet` and `InboxDirectory` are API facades over that one
-backing. Node and creation are excluded because this is a VM-local index, and
-excluding them lets a wire-round-tripped pid address the same producer.
+PID-directory backing stores one generation-stamped `ArrivalCell` for a local
+pid in one of sixteen exact-key shards. The cell owns its lifecycle phase and,
+in a multi-scheduler VM, the current scheduler home plus producer. `LiveSet` and
+the read-only `InboxDirectory` are projections of that one record. Node and
+creation are excluded because the root is already VM-local, which lets a
+wire-round-tripped pid address the same cell after provenance classification.
 
-Fresh process publication first locks the pid's shard, rejects an occupied live
-or route key, and uses `try_reserve` for membership plus the optional route.
-Dropping that preparation changes neither view. After the local process record,
-pending-work index, inheritance, and relationship state are ready, the
-infallible tail inserts membership and route before releasing the lock. A
-lookup therefore observes the state before or after that complete shard
-transition. An individual caller still has to tolerate an exit between two
-separate lookup calls; the facade results are observations, not lifecycle
-leases.
+Fresh reservation locks the pid's shard, rejects an occupied key, reserves map
+capacity, assigns a nonwrapping directory generation, and inserts a private
+`Reserved` cell before returning. The caller configures its eventual
+`PendingSpawn` or `Active` phase and optional route while the cell remains
+undiscoverable. After the local process record, pending-work index, inheritance,
+and relationship state are ready, the infallible tail flips that exact cell to
+its visible phase and commits `+P`. Dropping the reservation removes only its
+private generation. A lookup therefore observes either no live record or the
+complete published cell. Separate lookups remain observations rather than
+lifecycle leases and must tolerate a racing exit.
 
-The direct scheduler precursor retains this same exact shard while its process
-record remains private. A preparation failure therefore cannot leave a live
-key or producer route. Its successful tail seats the already-capacity-backed
-record, publishes the joined shard, and commits `+P` without a recoverable
-branch.
+Exit marks the cell dead, clears its route, and removes the record under its
+exact shard. Migration retains the published directory generation, validates
+the migration-stable producer, holds the exact shard while the destination seats
+the process, and then changes its home before unlocking. A stale generation,
+stale producer, or missing route is an invariant failure rather than permission
+to replace another arrival path. This packet has not yet added a `Moving` phase
+or route epoch.
 
-Exit removes membership and route under the same shard lock. Migration leaves
-membership present, validates the migration-stable producer, retains the exact
-shard while the destination seats the process, and then changes its home before
-unlocking. A stale producer or missing route is an invariant failure rather
-than permission to replace another arrival path.
+The inbox creates its producer lazily when a route is required, and the handle
+then remains stable while the process moves between tables. The `PidDirectory`
+enables routes only for a scheduler set that needs cross-scheduler addressing
+and returns an `InboxDirectory` with no mutation surface. A one-scheduler VM
+still publishes the same liveness cell, but its route field remains empty and no
+producer is created. An allocated but empty producer avoids its staging lock.
+The separate sixteen-shard `MigrationOverride` remains allocated until the later
+C3 routing transition.
 
-The inbox creates its producer lazily on first route publication, and the handle
-then remains stable while the process moves between tables. The shared
-directory facade is installed only for a scheduler set that needs cross-
-scheduler addressing. Constructing that facade lazily enables boxed route maps
-inside the existing shards. A one-scheduler VM retains disabled route storage
-in this joined backing, publishes membership only, and allocates no joined
-route map, route entry, producer, or route lock. The separate sixteen-shard
-`MigrationOverride` remains allocated until the later C3 routing transition.
-An allocated but empty producer avoids its staging lock.
+The current 64-bit Linux `ArrivalCell` value is measured at 48 bytes with
+8-byte alignment. That excludes its `Arc` control block, allocation, hash-map
+bucket, and control bytes, so it is not a process-density result. The existing
+layout tournament measures the complete selected shadow cell at 128 bytes with
+64-byte alignment and records 10K and 100K population shapes. The production
+hash-map precursor versus segmented target, allocator overhead, and RSS slopes
+remain an explicit open density packet. C3-D1 does not redesign the cell around
+the 48-byte partial measurement.
 
 Directory lookup synchronizes through the same pid shard as liveness. Its
 aggregate route count is a diagnostic sum across shard snapshots rather than a
-publication barrier, and lookup always consults the exact shard. Scheduler-set
-assembly constructs the directory from the primary table's live-set handle and
-seeds routes for processes created before wiring, so it cannot install an
-independently locked mirror.
+publication barrier. Scheduler-set assembly fills a route for a process created
+before wiring only through the joined directory's exact PID-and-generation,
+one-shot transition. The process must already be live and route-less; foreign,
+stale, or duplicate writes are rejected and cannot create liveness.
 
 Every route that leaves a table also advances that table's source-owned
 activity generation. The generation cells are cache-line-separated in the
@@ -755,15 +782,16 @@ features:
 - Rare signal payloads and sequence tokens are boxed so the ordinary inbox
   entry remains small.
 - `InboxProducer` is created on first route publication; an empty producer
-  avoids its staging lock. A single-scheduler runtime keeps route maps disabled
-  only in the joined `LiveSet` and `InboxDirectory` backing while using the same
-  membership facade. The separate sixteen-shard `MigrationOverride` remains
-  allocated until the later C3 routing transition.
+  avoids its staging lock. A single-scheduler runtime uses the same stable
+  liveness cells with empty route fields and does not construct the read-only
+  inbox facade. The separate sixteen-shard `MigrationOverride` remains allocated
+  until the later C3 routing transition.
 - Resident lookup packs a local pid's id and serial into `LocalPidKey` and uses
   an identity hasher; the node component has already been checked before that
   hot lookup.
-- `LiveSet` and `InboxDirectory` share several publication shards, removing a
-  second lock acquisition and half-state window from fresh spawn and exit.
+- `LiveSet` and `InboxDirectory` project one stable cell per published
+  generation, removing duplicate liveness and route maps and their half-state
+  window from fresh spawn and exit.
 - `SpawnDefaultsStore` publishes immutable snapshots and caches them per thread
   by store identity and generation.
 

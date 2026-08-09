@@ -150,6 +150,7 @@ macro_rules! observe_selective_receive_removal {
 pub mod name_registry;
 mod pending;
 mod pending_work_limits;
+mod pid_directory;
 mod pid_gen;
 mod process;
 pub mod process_bif;
@@ -178,7 +179,12 @@ pub use pending_work_limits::{
     PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit, PendingWorkLimitError,
     PendingWorkLimits,
 };
-pub use pid_gen::PidGenerator;
+#[doc(hidden)]
+pub use pid_directory::{
+    FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory, PidReserveError,
+    PidRouteUpdateError,
+};
+pub use pid_gen::{PidAllocationError, PidGenerator};
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MailboxAwaitResolution, MailboxAwaitState,
@@ -196,8 +202,6 @@ pub use process::{
     OpaqueProcessRootAuthority, ProcessGcRootParts, ProcessRareState,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
-#[doc(hidden)]
-pub use process_limit::{ProcessAdmissionHandle, ProcessAdmissionPermit};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};

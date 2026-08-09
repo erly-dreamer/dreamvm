@@ -17,16 +17,19 @@
 //! original caller.
 //!
 //! Device creation is ordered before the `{ok, DevicePid}` reply on the host
-//! lanes. The scheduler installs the device slot before the unparked caller can
-//! send its first request. Closing a device or observing its owner exit removes
-//! the process slot through the ordinary host-operation path.
+//! lanes. The host's synchronous spawn result waits for a bounded acknowledgement
+//! sent after the scheduler installs the exact directory record and device slot,
+//! so even a reply routed to another scheduler cannot let the unparked caller's
+//! first request race publication. Closing a device or observing its owner exit
+//! removes the process slot through the ordinary host-operation path.
 //!
 //! The registered server and device bridges share the same lifecycle: closing
 //! their process-side channels ends the drive task and drops its open handles.
 
 use std::sync::Arc;
 use std::sync::mpsc::{
-    Receiver as StdReceiver, Sender as StdSender, TryRecvError, channel as std_channel,
+    Receiver as StdReceiver, Sender as StdSender, SyncSender as StdSyncSender, TryRecvError,
+    channel as std_channel, sync_channel,
 };
 
 use dreamvm_atom_table::AtomTable;
@@ -158,7 +161,6 @@ impl SupervisedFileHost {
         supervisor_pid: DreamPid,
         inbound: FileHostInbound,
         wiring: SubstrateWiring,
-        process_admission: dreamvm_process::ProcessAdmissionHandle,
         root: FileRoot,
         config: FileHostConfig,
         runtime: &Handle,
@@ -208,7 +210,6 @@ impl SupervisedFileHost {
                 host_op_tx,
                 pid_gen,
                 atom_table,
-                process_admission,
                 root,
                 config,
             ),
@@ -274,7 +275,6 @@ pub fn install_file_server_2(
             // This host answers reads from its own state.
             query_tx: None,
         },
-        sched.process_table().process_admission_handle(),
         root,
         config,
         runtime,
@@ -331,7 +331,10 @@ enum DeviceLifecycle {
     /// A device pid was just `spawn_local`'d by `open_device`.
     Spawned {
         pid: DreamPid,
-        admission: dreamvm_process::ProcessAdmissionPermit,
+        reservation: dreamvm_process::FreshPidReservation,
+        /// Scheduler-side acknowledgement sent only after the exact directory
+        /// generation and resident mailbox slot are published.
+        published: StdSyncSender<()>,
     },
     /// A device pid was just `terminate_local`'d (close / owner-DOWN).
     Terminated(DreamPid),
@@ -344,7 +347,7 @@ enum DeviceLifecycle {
 /// `&mut ProcessTable` and:
 ///
 /// 1. Drains the lifecycle channel: each newly `spawn_local`'d device pid and
-///    its pre-publication admission permit become a real mailbox slot (a bare
+///    its joined PID-directory reservation become a real mailbox slot (a bare
 ///    [`Process`]), so a caller's `{io_request, From, ReplyAs, Req}` to the
 ///    device pid is enqueued rather than dropped. A `Terminated` event removes
 ///    the pid from the tracked set.
@@ -395,13 +398,17 @@ impl FileDeviceDriver {
     fn apply_lifecycle(&mut self, table: &mut ProcessTable) {
         loop {
             match self.lifecycle_rx.try_recv() {
-                Ok(DeviceLifecycle::Spawned { pid, admission }) => {
+                Ok(DeviceLifecycle::Spawned {
+                    pid,
+                    reservation,
+                    published,
+                }) => {
                     // Give the host-minted device pid a real mailbox slot so a
                     // caller's `{io_request, ...}` lands. The pid came from the
-                    // same `PidGenerator` the table spawns from, so it is
-                    // unique and node-valid. The admission permit was reserved
-                    // before the pid became observable; installing the bare
-                    // `Process` completes that transaction.
+                    // table's joined PID directory, so its nonwrapping identity,
+                    // `+P` slot, and private generation cell are one move-only
+                    // reservation. Installing the bare `Process` publishes that
+                    // transaction.
                     if !table.owns(&pid) {
                         let defaults = table.spawn_defaults().get();
                         let process = Process::new_with_defaults(
@@ -410,15 +417,22 @@ impl FileDeviceDriver {
                             SpawnOpts::default(),
                             &defaults,
                         );
-                        table.install_reserved_process(process, admission);
+                        table.install_reserved_process(process, reservation);
                     } else {
                         debug_assert!(false, "a reserved file-device pid was already resident");
-                        drop(admission);
+                        drop(reservation);
                         continue;
                     }
                     if !self.devices.contains(&pid) {
                         self.devices.push(pid);
                     }
+                    // This is the release edge for `DeviceObservingTx`'s
+                    // synchronous spawn result. The bounded channel cannot
+                    // block the scheduler, and the send happens only after the
+                    // exact PID-directory record, resident slot, and driver
+                    // tracking are all present. The host may now construct its
+                    // `{ok, DevicePid}` reply, including a route to a sibling.
+                    let _ = published.send(());
                 }
                 Ok(DeviceLifecycle::Terminated(pid)) => {
                     self.devices.retain(|p| p != &pid);
@@ -515,7 +529,10 @@ impl DriveRustProcess for FileDeviceDriver {
 struct DeviceObservingTx<'a> {
     inner: &'a mut DreamSubstrateTx,
     lifecycle_tx: StdSender<DeviceLifecycle>,
-    process_admission: &'a dreamvm_process::ProcessAdmissionHandle,
+    /// Deterministic test observation after the lifecycle event is queued but
+    /// before scheduler publication is acknowledged.
+    #[cfg(test)]
+    publication_wait_probe: Option<StdSender<DreamPid>>,
 }
 
 impl NodeSubstrate for DeviceObservingTx<'_> {
@@ -534,23 +551,37 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
         &mut self,
         options: SpawnOptions,
     ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
-        let admission = self
-            .process_admission
-            .try_reserve()
-            .ok_or(dreamvm_node_substrate::SubstrateError::ProcessLimitReached)?;
-        let (pid, mailbox) = self.inner.spawn_local(options)?;
+        let (pid, mut mailbox) = self.inner.spawn_local(options)?;
+        let reservation = mailbox
+            .take_fresh_pid_reservation()
+            .expect("a scheduler-wired file device carries its PID reservation");
         let retained_pid = self
             .inner
             .identity_domain()
             .classify_pid(pid.clone(), None)
             .expect("file device pid belongs to the substrate VM");
+        let (published_tx, published_rx) = sync_channel(1);
         // A bare `spawn_local` is a device pid (the host's self-pid uses
-        // `spawn_local_named`). Announce the birth so the driver gives it a slot.
+        // `spawn_local_named`). Announce the birth so the driver gives it a
+        // slot. The reservation remains move-only inside this event. There is
+        // no PID-keyed side store from which it could be detached or reused.
         self.lifecycle_tx
             .send(DeviceLifecycle::Spawned {
-                pid: retained_pid,
-                admission,
+                pid: retained_pid.clone(),
+                reservation,
+                published: published_tx,
             })
+            .map_err(|_| dreamvm_node_substrate::SubstrateError::ChannelClosed)?;
+        #[cfg(test)]
+        if let Some(probe) = &self.publication_wait_probe {
+            let _ = probe.send(retained_pid);
+        }
+        // `FileHost::open_device` constructs and emits `{ok, DevicePid}` only
+        // after this trait call returns. Waiting for the scheduler-side ack
+        // therefore orders every possible reply route after exact directory
+        // publication and closes the first-I/O Reserved/absent-PID race.
+        published_rx
+            .recv()
             .map_err(|_| dreamvm_node_substrate::SubstrateError::ChannelClosed)?;
         Ok((pid, mailbox))
     }
@@ -679,11 +710,10 @@ async fn drive(
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
-    process_admission: dreamvm_process::ProcessAdmissionHandle,
     root: FileRoot,
     config: FileHostConfig,
 ) {
-    let mut tx = DreamSubstrateTx::with_self_pid(
+    let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
         host_op_tx,
         pid_gen,
         Arc::clone(&atom_table),
@@ -700,7 +730,8 @@ async fn drive(
         let mut obs = DeviceObservingTx {
             inner: &mut tx,
             lifecycle_tx: lifecycle_tx.clone(),
-            process_admission: &process_admission,
+            #[cfg(test)]
+            publication_wait_probe: None,
         };
         match FileHost::with_substrate(&mut obs, root, config) {
             Ok(host) => host,
@@ -722,7 +753,6 @@ async fn drive(
                     &mut host,
                     &mut tx,
                     &lifecycle_tx,
-                    &process_admission,
                     &atom_table,
                     dream_term.as_term(),
                 );
@@ -737,7 +767,6 @@ async fn drive(
                     &mut host,
                     &mut tx,
                     &lifecycle_tx,
-                    &process_admission,
                     &atom_table,
                     &device_pid,
                     dream_term.as_term(),
@@ -753,7 +782,6 @@ fn serve_gen_call(
     host: &mut FileHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
-    process_admission: &dreamvm_process::ProcessAdmissionHandle,
     _atom_table: &AtomTable,
     dream_term: &DreamTerm,
 ) {
@@ -769,7 +797,8 @@ fn serve_gen_call(
     let mut obs = DeviceObservingTx {
         inner: tx,
         lifecycle_tx: lifecycle_tx.clone(),
-        process_admission,
+        #[cfg(test)]
+        publication_wait_probe: None,
     };
     // Keep a reply route for the one adapter-owned failure. The generic erly
     // host correctly surfaces substrate failures, but DREAM's VM-wide process
@@ -796,7 +825,6 @@ fn serve_device_message(
     host: &mut FileHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
-    process_admission: &dreamvm_process::ProcessAdmissionHandle,
     _atom_table: &AtomTable,
     device_pid: &DreamPid,
     dream_term: &DreamTerm,
@@ -811,7 +839,8 @@ fn serve_device_message(
     let mut obs = DeviceObservingTx {
         inner: tx,
         lifecycle_tx: lifecycle_tx.clone(),
-        process_admission,
+        #[cfg(test)]
+        publication_wait_probe: None,
     };
     // handle_device_event decodes the request, serves it against the open
     // handle, `substrate.send`s the `{io_reply, ...}` / `{file_reply, ...}` back
@@ -823,4 +852,154 @@ fn serve_device_message(
         &device_pid.to_erly(),
         SubstrateEvent::Message(etf_term),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_mailbox::RecvResult;
+    use dreamvm_process::ProcessStatus;
+    use dreamvm_sched::SchedulerSet;
+    use dreamvm_term::ReprView;
+    use erly_node_substrate::GenCallTag;
+
+    use super::*;
+
+    #[test]
+    fn device_reply_to_sibling_waits_for_exact_scheduler_publication() {
+        let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut schedulers = SchedulerSet::build(primary, 2).into_schedulers();
+        let mut owner = schedulers.remove(0);
+        let mut caller_home = schedulers.remove(0);
+
+        let supervisor_pid = owner
+            .process_table_mut()
+            .try_spawn(SpawnOpts::default())
+            .expect("supervisor process capacity");
+        let caller_pid = caller_home
+            .process_table_mut()
+            .try_spawn(SpawnOpts::default())
+            .expect("caller process capacity");
+        caller_home
+            .process_table_mut()
+            .get_mut(&caller_pid)
+            .expect("caller resident")
+            .status = ProcessStatus::Waiting;
+
+        let mref = owner
+            .vm_identity_domain()
+            .mint_ref([41, 0, 0])
+            .expect("test reference")
+            .to_erly();
+        let envelope = GenCallEnvelope {
+            from_pid: caller_pid.to_erly(),
+            tag: GenCallTag::Mref(mref),
+            request: erly_etf::Term::Atom(Atom::from_utf8(b"open").expect("static test atom")),
+        };
+
+        let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
+        let (device_msg_tx, _device_msg_rx) =
+            tokio_unbounded_channel::<(DreamPid, dreamvm_term::OffHeapTerm)>();
+        let mut driver = FileDeviceDriver::new(supervisor_pid.clone(), lifecycle_rx, device_msg_tx);
+        let (wait_probe_tx, wait_probe_rx) = std_channel::<DreamPid>();
+        let (finished_tx, finished_rx) = std_channel::<ErlPid>();
+
+        let host_op_tx = owner.host_op_sender();
+        let pid_gen = owner.arc_pid_gen();
+        let atom_table = owner.arc_atom_table();
+        let worker = std::thread::spawn(move || {
+            let mut substrate =
+                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
+            let mut observing = DeviceObservingTx {
+                inner: &mut substrate,
+                lifecycle_tx,
+                publication_wait_probe: Some(wait_probe_tx),
+            };
+            let (device_pid, _mailbox) = observing
+                .spawn_local(SpawnOptions::default())
+                .expect("scheduler publishes the file device");
+            observing
+                .reply_gen_call(
+                    &envelope,
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(Atom::from_utf8(b"ok").expect("static test atom")),
+                        erly_etf::Term::Pid(device_pid.clone()),
+                    ]),
+                )
+                .expect("published device reply queues");
+            finished_tx
+                .send(device_pid)
+                .expect("test observes reply production");
+        });
+
+        // The probe fires after the move-only reservation has entered the
+        // lifecycle channel and immediately before `spawn_local` waits for the
+        // scheduler ack. This deterministically reaches the old race window.
+        let device_pid = wait_probe_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("device spawn reaches its publication wait");
+        assert!(!owner.process_table().owns(&device_pid));
+        assert_eq!(
+            owner
+                .process_table()
+                .pid_directory_handle()
+                .directory_generation(&device_pid),
+            None,
+            "the reservation is not yet a published directory generation"
+        );
+
+        // Even after both scheduler homes take a slot, no sibling-visible
+        // `{ok, DevicePid}` can exist because `spawn_local` has not returned.
+        let _ = owner.run_one();
+        let _ = caller_home.run_one();
+        assert!(
+            caller_home
+                .process_table()
+                .get(&caller_pid)
+                .expect("caller resident")
+                .inbox
+                .message_is_empty(),
+            "the sibling caller cannot observe a pre-publication reply"
+        );
+
+        driver.apply_lifecycle(owner.process_table_mut());
+        let replied_pid = finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ack releases reply production");
+        assert_eq!(replied_pid, device_pid.to_erly());
+        worker.join().expect("device spawn worker");
+        assert!(owner.process_table().owns(&device_pid));
+        assert!(
+            owner
+                .process_table()
+                .pid_directory_handle()
+                .directory_generation(&device_pid)
+                .is_some(),
+            "the exact directory record precedes the reply"
+        );
+
+        // Drain the reply at its source, then at the sibling home. The routed
+        // reply can become observable only after the assertions above hold.
+        let _ = owner.run_one();
+        let _ = caller_home.run_one();
+        let reply = match caller_home
+            .process_table_mut()
+            .get_mut(&caller_pid)
+            .expect("caller resident")
+            .inbox
+            .try_receive(|_| true)
+        {
+            RecvResult::Consumed(reply) => reply,
+            other => panic!("sibling caller must receive the device reply, got {other:?}"),
+        };
+        let ReprView::Tuple(pair) = reply.view() else {
+            panic!("gen reply must be a pair, got {reply:?}");
+        };
+        let ReprView::Tuple(ok) = pair[1].view() else {
+            panic!("device reply must be {{ok, Pid}}, got {:?}", pair[1]);
+        };
+        assert!(matches!(ok[1].view(), ReprView::Pid(pid) if pid == &device_pid));
+    }
 }

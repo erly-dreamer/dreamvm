@@ -17892,17 +17892,15 @@ mod tests {
     /// false-reply path as a target absent from the directory.
     #[test]
     fn request_system_task_directory_close_race_replies_false_for_both_kinds() {
-        use dreamvm_process::inbox_directory::InboxDirectory;
         use dreamvm_resources::cross_sched::Channel;
 
         let atoms = Arc::new(AtomTable::default());
         let mut requester_table = make_table_with_atoms(Arc::clone(&atoms));
-        let mut target_table = ProcessTable::with_arc_pid_gen_in_domain(
-            requester_table.arc_pid_gen(),
+        let mut target_table = ProcessTable::with_pid_directory_in_domain(
+            requester_table.pid_directory_handle(),
             Arc::clone(&atoms),
             requester_table.identity_domain().clone(),
         );
-        target_table.set_live_set(requester_table.live_set_handle());
 
         let caller_erl = requester_table.spawn(SpawnOpts::default());
         let caller = caller_erl.clone();
@@ -17921,9 +17919,13 @@ mod tests {
             .get_mut(&target_erl)
             .expect("target")
             .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
-        let directory = Arc::new(InboxDirectory::new(requester_table.live_set_handle()));
-        directory
-            .set(&target_erl, 0, Arc::clone(&target_producer))
+        let pid_directory = requester_table.pid_directory_handle();
+        let directory = pid_directory.enable_inbox_routes();
+        let generation = pid_directory
+            .directory_generation(&target_erl)
+            .expect("target remains live during the modeled close window");
+        pid_directory
+            .seed_initial_route(&target_erl, generation, 0, Arc::clone(&target_producer))
             .expect("target remains live during the modeled close window");
         let (self_tx, self_rx) = Channel::new();
         requester_table.install_cross_sched_outbox(0, vec![self_tx], Box::new(|_| 0));

@@ -717,6 +717,15 @@ runtime-owned OTP services:
 | `install_erpc_host` | Supervised host endpoint for erpc spawn requests |
 | `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
+Each per-open file device carries its move-only fresh-PID reservation directly
+to the scheduler-side driver. The host's synchronous `spawn_local` does not
+return until a bounded acknowledgement confirms that the exact directory
+generation, mailbox resident, and driver tracking are published. Since the
+erly file host constructs `{ok, DevicePid}` only after that return, a reply
+routed to a sibling scheduler cannot let the caller's first I/O request race a
+Reserved or absent PID. No PID-keyed reservation side map participates in this
+handshake.
+
 The I/O host keeps OTP's formatter/device separation. In particular,
 `io_lib` may return a raw integer from unicode `~tc`; the group-leader device
 validates the resulting chardata before dispatching it to the sink. A negative

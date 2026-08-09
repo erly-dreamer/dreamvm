@@ -41,6 +41,62 @@ use super::helpers::{
 };
 use crate::{NoprocReply, Priority, Scheduler, Task};
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingSpawnActivationFailpoint {
+    AfterPrivateSeat,
+    AfterDirectoryActivation,
+}
+
+#[cfg(test)]
+type PendingSpawnActivationProbe =
+    Box<dyn FnMut(PendingSpawnActivationFailpoint, &DreamPid, ProcessStatus)>;
+
+#[cfg(test)]
+thread_local! {
+    static PENDING_SPAWN_ACTIVATION_PROBE:
+        std::cell::RefCell<Option<PendingSpawnActivationProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct PendingSpawnActivationProbeGuard;
+
+#[cfg(test)]
+impl Drop for PendingSpawnActivationProbeGuard {
+    fn drop(&mut self) {
+        PENDING_SPAWN_ACTIVATION_PROBE.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn arm_pending_spawn_activation_probe(
+    probe: impl FnMut(PendingSpawnActivationFailpoint, &DreamPid, ProcessStatus) + 'static,
+) -> PendingSpawnActivationProbeGuard {
+    PENDING_SPAWN_ACTIVATION_PROBE.with(|slot| {
+        assert!(
+            slot.borrow_mut().replace(Box::new(probe)).is_none(),
+            "pending-spawn activation probe already armed"
+        );
+    });
+    PendingSpawnActivationProbeGuard
+}
+
+#[cfg(test)]
+fn pending_spawn_activation_failpoint(
+    point: PendingSpawnActivationFailpoint,
+    pid: &DreamPid,
+    status: ProcessStatus,
+) {
+    PENDING_SPAWN_ACTIVATION_PROBE.with(|slot| {
+        if let Some(probe) = slot.borrow_mut().as_mut() {
+            probe(point, pid, status);
+        }
+    });
+}
+
 /// Build the one-frame bytecode entry used by a process spawned directly into
 /// a native MFA.
 ///
@@ -8515,6 +8571,36 @@ impl Scheduler {
                     let task =
                         Task::new(pid_term.clone(), interp, Arc::clone(&module), proc_priority);
 
+                    // Bind the activation to the exact generation published by
+                    // this pending spawn. The directory token pins that cell
+                    // while pool capacity is retained and execution state is
+                    // seated privately. No PID-only/idempotent activation can
+                    // accidentally bless a later or already-active record.
+                    let pid_directory = self.kernel.table.pid_directory_handle();
+                    let generation = pid_directory
+                        .directory_generation(&pid)
+                        .expect("a pending spawn retains its directory generation");
+                    let directory_activation = pid_directory
+                        .prepare_pending_spawn_activation(&pid, generation)
+                        .expect("a pending spawn activates only its exact pending cell");
+                    let task_admission =
+                        match self.pool.prepare_pending_spawn_task_admission() {
+                            Ok(admission) => admission,
+                            Err(_) => {
+                                // The child PID was already returned to its
+                                // parent. A recoverable pool-capacity failure
+                                // therefore closes that published child through
+                                // its ordinary lifecycle and returns `+P`, rather
+                                // than leaving a taskless Created record.
+                                drop(directory_activation);
+                                self.terminate_process_immediately(
+                                    &pid,
+                                    ExitReason::Abnormal(Term::atom(Atom::known("system_limit"))),
+                                );
+                                continue;
+                            }
+                        };
+
                     let Some(proc) = self.kernel.table.get_mut(&pid) else {
                         continue;
                     };
@@ -8537,11 +8623,11 @@ impl Scheduler {
                     if proc.initial_call.is_none() {
                         proc.initial_call = Some(initial_call_mfa);
                     }
-                    // Install the Task while the child remains Created, then
-                    // publish Runnable, then seat it at the FRONT of the
-                    // priority sub-queue. `activate_pending_spawn_front` owns
-                    // that exact joined sequence, so every observable Runnable
-                    // BEAM child already has its Task.
+                    // Seat the Task and Runnable process state privately while
+                    // the exact directory cell is still PendingSpawn. Then
+                    // publish that cell Active, followed by `in_queue` and the
+                    // Chase-Lev token at the FRONT of the priority lane. A
+                    // sibling thief cannot observe the child before Active.
                     //
                     // The child runs before any process that was already runnable
                     // when the spawn intent was drained.
@@ -8561,7 +8647,21 @@ impl Scheduler {
                     //
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
-                    self.pool.activate_pending_spawn_front(proc, task);
+                    let seated_task = task_admission.seat(proc, task);
+                    #[cfg(test)]
+                    pending_spawn_activation_failpoint(
+                        PendingSpawnActivationFailpoint::AfterPrivateSeat,
+                        &pid,
+                        seated_task.process_status(),
+                    );
+                    directory_activation.publish();
+                    #[cfg(test)]
+                    pending_spawn_activation_failpoint(
+                        PendingSpawnActivationFailpoint::AfterDirectoryActivation,
+                        &pid,
+                        seated_task.process_status(),
+                    );
+                    seated_task.publish_front();
                     // M3: this child is now a candidate for spawn-placement
                     // re-homing (re-homed below iff its pid-id home is a sibling).
                     freshly_spawned.push(pid);
@@ -8984,8 +9084,11 @@ fn ram_reply_payload(reply: &dreamvm_port::RamReply, binary_mode: bool) -> Term 
 
 #[cfg(test)]
 mod migration_locality_tests {
+    use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::rc::Rc;
 
+    use crossbeam_deque::Steal;
     use super::*;
     use crate::io::{
         ApplyResultRoute, FiberResolvedOperation, FiberResolverPayload, ModuleTracePayload,
@@ -9001,6 +9104,79 @@ mod migration_locality_tests {
         domain
             .mint_ref([id, 0, 0])
             .expect("active test domain mints a valid ref")
+    }
+
+    #[test]
+    fn spawn_intent_drain_reaches_both_private_publication_failpoints_before_stealing() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let module = scheduler.atom_table().intern("erlang").unwrap();
+        let function = scheduler.atom_table().intern("node").unwrap();
+        let child = scheduler
+            .process_table_mut()
+            .try_spawn_beam(
+                SpawnOpts {
+                    priority: Some(dreamvm_process::ProcessPriority::Max),
+                    ..SpawnOpts::default()
+                },
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: Vec::new(),
+                },
+            )
+            .expect("pending child admission");
+        let directory = scheduler.process_table().pid_directory_handle();
+        let generation = directory
+            .directory_generation(&child)
+            .expect("pending child generation");
+        let failpoint_thief = scheduler.pool_stealers().max;
+        let published_thief = scheduler.pool_stealers().max;
+        let observations = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&observations);
+        let expected = child.clone();
+        let probe_directory = Arc::clone(&directory);
+        let probe = arm_pending_spawn_activation_probe(move |point, pid, status| {
+            assert_eq!(pid, &expected);
+            let queue_empty = matches!(failpoint_thief.steal(), Steal::Empty);
+            let active = point == PendingSpawnActivationFailpoint::AfterDirectoryActivation
+                && matches!(
+                    probe_directory.prepare_pending_spawn_activation(pid, generation),
+                    Err(dreamvm_process::PidActivationError::NotPendingSpawn)
+                );
+            captured
+                .borrow_mut()
+                .push((point, status, queue_empty, active));
+        });
+
+        scheduler.drain_spawn_intents();
+        drop(probe);
+
+        assert_eq!(
+            observations.borrow().as_slice(),
+            &[
+                (
+                    PendingSpawnActivationFailpoint::AfterPrivateSeat,
+                    ProcessStatus::Runnable,
+                    true,
+                    false,
+                ),
+                (
+                    PendingSpawnActivationFailpoint::AfterDirectoryActivation,
+                    ProcessStatus::Runnable,
+                    true,
+                    true,
+                ),
+            ]
+        );
+        match published_thief.steal() {
+            Steal::Success(stolen) => assert_eq!(stolen, child),
+            Steal::Empty | Steal::Retry => {
+                panic!("the final queue tail must publish the active child")
+            }
+        }
     }
 
     /// A published BEAM child remains pending-spawn work until its

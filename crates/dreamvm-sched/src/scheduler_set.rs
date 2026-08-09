@@ -59,7 +59,6 @@ use std::sync::Arc;
 use crate::queue::StealHandles;
 use crate::{Scheduler, SchedulerId};
 
-use dreamvm_process::inbox_directory::InboxDirectory;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, Sender as CrossSchedSender};
 use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
 #[cfg(test)]
@@ -479,9 +478,8 @@ fn wire_scheduler_refs(
             .install_dist_spawn_cleanup_registry(Arc::clone(&dist_spawn_cleanup));
     }
     if scheds.len() > 1 {
-        let inbox_directory = Arc::new(InboxDirectory::new(
-            scheds[0].process_table().live_set_handle(),
-        ));
+        let pid_directory = scheds[0].process_table().pid_directory_handle();
+        let inbox_directory = pid_directory.enable_inbox_routes();
         let dist_routes = Arc::new(dist_routes);
         for (i, sched) in scheds.iter_mut().enumerate() {
             sched.install_dist_inbox_routes(Arc::clone(&dist_routes));
@@ -515,8 +513,11 @@ fn wire_scheduler_refs(
             let existing_pids: Vec<DreamPid> = sched.process_table().iter_pids().collect();
             for pid in existing_pids {
                 if let Some(proc) = sched.process_table().get(&pid) {
-                    inbox_directory
-                        .set(&proc.pid, i, proc.inbox.producer())
+                    let generation = pid_directory
+                        .directory_generation(&proc.pid)
+                        .expect("a resident process retains a live directory generation");
+                    pid_directory
+                        .seed_initial_route(&proc.pid, generation, i, proc.inbox.producer())
                         .expect("scheduler assembly seeds a live process route");
                 }
             }

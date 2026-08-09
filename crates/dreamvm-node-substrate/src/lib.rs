@@ -123,7 +123,7 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream_in_domain;
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{FreshPidReservation, PidDirectory, PidGenerator};
 use dreamvm_term::{
     OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, VmIdentityDomain,
     VmIdentityError, next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
@@ -232,6 +232,8 @@ pub struct DreamSubstrateTx {
     tx: HostOpSender,
     /// The node pid generator (shared), for `local_pid` / `is_local_pid`.
     pid_gen: Arc<PidGenerator>,
+    /// Joined process-birth authority when this handle came from a scheduler.
+    pid_directory: Option<Arc<PidDirectory>>,
     /// The VM identity retained by every local pid and reference this seam mints.
     identity_domain: VmIdentityDomain,
     /// The shared node atom table, for etf -> DREAM term conversion.
@@ -243,6 +245,8 @@ pub struct DreamSubstrateTx {
     /// `spawn_local` / `spawn_local_named` pid; scheduler-installed hosts bind
     /// their existing resident pid through [`Self::with_self_pid`].
     self_pid: Mutex<Option<DreamPid>>,
+    /// Existing resident PID consumed by one generic host constructor spawn.
+    resident_bootstrap_pid: Mutex<Option<DreamPid>>,
     /// Composite native processes whose exit is settled by their owning host
     /// before the scheduler publishes DOWN.
     controlled_exits: Mutex<HashMap<DreamPid, Arc<dyn HostExitControl>>>,
@@ -266,8 +270,38 @@ pub struct DreamSubstrateTx {
 /// The real mailbox lives in the scheduler-owned process table. The host
 /// runtime installs the matching native process driver and forwards messages;
 /// erly host code only needs an associated mailbox value to retain.
-#[derive(Debug, Clone, Copy)]
-pub struct HostMailbox;
+#[derive(Debug)]
+pub struct HostMailbox {
+    reservation: Option<FreshPidReservation>,
+}
+
+impl HostMailbox {
+    fn reserved(reservation: FreshPidReservation) -> Self {
+        Self {
+            reservation: Some(reservation),
+        }
+    }
+
+    /// Build a mailbox marker for a host process already resident in DREAM.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn resident() -> Self {
+        Self { reservation: None }
+    }
+
+    /// Take the joined fresh-PID reservation carried by this mailbox.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_fresh_pid_reservation(&mut self) -> Option<FreshPidReservation> {
+        self.reservation.take()
+    }
+}
+
+impl Default for HostMailbox {
+    fn default() -> Self {
+        Self::resident()
+    }
+}
 
 impl DreamSubstrateTx {
     /// Borrow the VM identity domain used to classify source-erased protocol
@@ -287,13 +321,16 @@ impl DreamSubstrateTx {
     /// authoritative VM state.
     pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         let identity_domain = tx.identity_domain().clone();
+        let pid_directory = tx.pid_directory_handle();
         Self {
             tx,
             pid_gen,
+            pid_directory,
             identity_domain,
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
+            resident_bootstrap_pid: Mutex::new(None),
             controlled_exits: Mutex::new(HashMap::new()),
             pending_spawn_peers: HashMap::new(),
             query_tx: None,
@@ -319,6 +356,27 @@ impl DreamSubstrateTx {
         substrate
     }
 
+    /// Build a substrate for a resident host whose generic constructor will
+    /// immediately call `spawn_local` or `spawn_local_named` for that same host.
+    ///
+    /// The next process-spawn operation returns `self_pid` with an empty mailbox
+    /// marker instead of minting and reserving a second process identity. Later
+    /// child spawns use the joined PID directory normally.
+    #[doc(hidden)]
+    pub fn with_resident_bootstrap_pid(
+        tx: HostOpSender,
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+        self_pid: DreamPid,
+    ) -> Self {
+        let substrate = Self::with_self_pid(tx, pid_gen, atom_table, self_pid.clone());
+        *substrate
+            .resident_bootstrap_pid
+            .lock()
+            .expect("resident_bootstrap_pid mutex poisoned") = Some(self_pid);
+        substrate
+    }
+
     /// Build a substrate handle wired to the authoritative-read query channel.
     ///
     /// Identical to [`Self::new`] plus a [`SubstrateQuery`] sender: the
@@ -337,13 +395,16 @@ impl DreamSubstrateTx {
         atom_table: Arc<AtomTable>,
     ) -> Self {
         let identity_domain = tx.identity_domain().clone();
+        let pid_directory = tx.pid_directory_handle();
         Self {
             tx,
             pid_gen,
+            pid_directory,
             identity_domain,
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
+            resident_bootstrap_pid: Mutex::new(None),
             controlled_exits: Mutex::new(HashMap::new()),
             pending_spawn_peers: HashMap::new(),
             query_tx: Some(query_tx),
@@ -472,6 +533,27 @@ impl DreamSubstrateTx {
                     panic!("the shared pid generator produced an invalid host pid: {other}")
                 }
             })
+    }
+
+    fn reserve_host_pid(&self) -> Result<(DreamPid, HostMailbox), SubstrateError> {
+        if let Some(pid) = self
+            .resident_bootstrap_pid
+            .lock()
+            .expect("resident_bootstrap_pid mutex poisoned")
+            .take()
+        {
+            return Ok((pid, HostMailbox::resident()));
+        }
+        let Some(directory) = &self.pid_directory else {
+            return self
+                .mint_host_pid()
+                .map(|pid| (pid, HostMailbox::resident()));
+        };
+        let reservation = directory
+            .reserve_fresh()
+            .map_err(|_| SubstrateError::ProcessLimitReached)?;
+        let pid = reservation.pid().clone();
+        Ok((pid, HostMailbox::reserved(reservation)))
     }
 
     /// Queue a [`HostOp`] for the scheduler drain, mapping a closed channel to
@@ -716,13 +798,11 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn spawn_local(&mut self, _options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
-        // The substrate mints the identity; the host runtime owns process-slot
-        // allocation and mailbox wiring. The pid is node-valid immediately.
-        let pid = self.mint_host_pid()?;
+        let (pid, mailbox) = self.reserve_host_pid()?;
         // The host's first spawn is its own self-pid; record it for the
         // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);
-        Ok((pid.to_erly(), HostMailbox))
+        Ok((pid.to_erly(), mailbox))
     }
 
     fn spawn_local_named(
@@ -730,7 +810,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         name: Atom,
         _options: SpawnOptions,
     ) -> Result<(Pid, Self::Mailbox), Self::Error> {
-        let pid = self.mint_host_pid()?;
+        let (pid, mailbox) = self.reserve_host_pid()?;
         // The host's first spawn is its own self-pid; record it for the
         // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);
@@ -744,7 +824,7 @@ impl NodeSubstrate for DreamSubstrateTx {
             name,
             pid: pid.clone(),
         })?;
-        Ok((pid.to_erly(), HostMailbox))
+        Ok((pid.to_erly(), mailbox))
     }
 
     fn terminate_local(&mut self, pid: &Pid) {

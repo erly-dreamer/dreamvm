@@ -5,10 +5,12 @@
   record.
 - **Branch**: landed as a shadow-only decision packet.
 - **Status**: segmented stable ingress plus a scheduler-local boxed resident is
-  the proof leader. Production storage is unchanged.
-- **Current state**: lifecycle `Process`, execution `Task`, inbox producer,
-  initial home, and migration override authority are distributed across maps.
-  Migration removes and carries `Process` and `Task` by value.
+  the proof leader. Production has adopted only the C3-D1 hash-map precursor.
+- **Current state**: `PidDirectory` joins fresh PID allocation, `+P`, one
+  generation-stamped 48-byte `ArrivalCell` value, liveness, and an optional
+  route. Lifecycle `Process`, execution `Task`, queue membership, initial home,
+  and migration override authority remain distributed. Migration removes and
+  carries `Process` and `Task` by value.
 - **Hypothesis**: A sparse segmented directory can keep remote arrival stable
   while one local owner retains the ordinary send, receive, and run paths. A
   boxed combined resident can transfer by pointer without imposing a shared
@@ -16,8 +18,10 @@
 - **Attribution target**: exact declared authority operations and Rust layout
   bytes over fixed logical work. No wall time, host-load test, or cgroup
   observation is part of this decision.
-- **Safe/unsafe**: safe Rust only. The packet changes no production directory,
-  PID generator, scheduler table, migration payload, inbox, or wake behavior.
+- **Safe/unsafe**: safe Rust only. The shadow packet changes no production
+  directory, PID generator, scheduler table, migration payload, inbox, or wake
+  behavior. C3-D1 separately adopts the safe hash-map precursor described
+  below.
 
 ## Decision
 
@@ -106,6 +110,22 @@ bytes, `Task<LatencyPolicy>` is 560 bytes, and the combined C-layout body is
 1,352 bytes with no intervening size growth. The tournament does not split or
 shrink either record.
 
+Production C3-D1 now measures its 64-bit Linux `ArrivalCell` value at 48 bytes
+with 8-byte alignment. This is not the 128-byte, 64-byte-aligned stable cell in
+the selected shadow candidate: the target cell models the complete segmented
+authority, while the production precursor contains only generation, lifecycle,
+and optional route state behind an `RwLock`. The 48-byte measurement excludes
+the per-cell `Arc` control block and allocation plus hash-map bucket and control
+bytes. It therefore cannot replace the packet's 10K and 100K population rows or
+an RSS slope. The precursor versus segmented layout remains an open production
+density packet.
+
+Rows labelled `Current maps` below retain the deterministic pre-C3-D1 control
+captured when the tournament selected its target. They are useful as the
+comparison that motivated the selection, but they are not a fresh model of the
+production precursor. Regenerating that control with complete `Arc`, hash-map,
+allocator, and RSS costs is part of the open density packet.
+
 | Declared layout | Size | Reported alignment |
 | --- | ---: | ---: |
 | `Process` | 792 B | packet does not report separately |
@@ -138,8 +158,8 @@ charges 1,023 slack slots.
 
 These are exact sums of the Rust values listed by the packet. Every row
 excludes allocator metadata, `Arc` control blocks, and local `HashMap` bucket
-and control allocations. The current row is additionally only a strict known
-lower bound because all three production map bucket arrays are opaque. The
+and control allocations. The captured control row is additionally only a
+strict known lower bound because all three map bucket arrays are opaque. The
 rows are therefore not total RSS estimates and are not mutually complete
 heap-footprint comparisons.
 
@@ -187,13 +207,14 @@ cell sits on operations that the selected candidate keeps scheduler-local.
 | Stable leased | 106 | 115 | 128 | 251 | 178 | 549 | 195 |
 | Split indexed | 106 | 115 | 128 | 251 | 178 | 485 | 195 |
 
-The candidate rows deliberately perform more generation checks than current
-production. Current checks cover exact PID id and serial where the path has
-that identity. Current production has neither a directory generation nor a
-route generation at these boundaries, so its route-generation count is zero.
+The candidate rows deliberately perform more generation checks than the
+captured pre-C3-D1 control. That arm checks exact PID id and serial where the
+path has that identity and has neither directory nor route generation at these
+boundaries. Production now has a directory generation, but no route generation,
+and this historical arm has not been relabelled as a fresh production count.
 The candidate checks are required authority work, not optional overhead hidden
-from the comparison. The missing current generations remain a correctness and
-design gap, not free work credited to the control.
+from the comparison. Missing route generations remain a correctness and design
+gap, not free work credited to the control.
 
 ### Locality and movement work
 
@@ -294,11 +315,10 @@ overflow enters terminal `Exhausted`; exact public PID identity is never
 reused. Route generation also refuses a migration that would wrap. Recovery
 from exhaustion is a future VM lifecycle policy, not silent reuse.
 
-Current `PidGenerator` serial arithmetic wraps. That is acceptable only for
-the unchanged current protocol evidence, where the exact counterexample is
-already recorded. Production adoption of this directory requires terminal
-exhaustion or a wider nonwrapping identity before the new protocol can claim
-stale-PID safety.
+The captured `Current maps` arm models the old wrapping `PidGenerator` serial
+arithmetic. Production C3-D1 now terminalizes fresh identity allocation before
+wrap. The complete target still must terminalize directory, route, reuse, and
+reclamation generations before it can claim the full stale-PID safety proof.
 
 ## Bounded Loom proof
 
@@ -406,5 +426,5 @@ Stop or reopen this selection if production mapping shows any of the following:
 - exact lifetime reservations require a global lock rather than per-slot or
   per-arrival ownership.
 
-Until then, micro-optimizing the current independent maps or by-value migration
-is lower priority than closing these authority prerequisites.
+Until then, micro-optimizing the remaining independent maps or by-value
+migration is lower priority than closing these authority prerequisites.

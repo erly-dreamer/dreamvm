@@ -715,6 +715,7 @@ impl ProcessKernel {
             self.reply_scope.clone(),
             self.live_node.clone(),
         )
+        .with_pid_directory(self.table.pid_directory_handle())
     }
 
     #[cfg(feature = "beam")]

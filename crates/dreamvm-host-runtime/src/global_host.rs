@@ -330,7 +330,8 @@ async fn drive(
     // this loop can read. `HostMailbox` is the substrate's placeholder mailbox
     // token: DREAM's real mailbox is the scheduler-owned process table, drained
     // through `inbound_rx` below rather than through `host.mailbox()`.
-    let mut host = GlobalHost::<HostMailbox>::with_pid(supervisor_pid.to_erly(), HostMailbox);
+    let mut host =
+        GlobalHost::<HostMailbox>::with_pid(supervisor_pid.to_erly(), HostMailbox::resident());
 
     while let Some(dream_term) = inbound_rx.recv().await {
         let dream_term = dream_term.into_inner();
@@ -521,7 +522,8 @@ mod tests {
             sched.arc_atom_table(),
             host_pid.clone(),
         );
-        let mut host = GlobalHost::<HostMailbox>::with_pid(host_pid.to_erly(), HostMailbox);
+        let mut host =
+            GlobalHost::<HostMailbox>::with_pid(host_pid.to_erly(), HostMailbox::resident());
 
         let name = atom("my_service");
         host.register_name(&mut tx, name.clone(), svc_pid.to_erly())

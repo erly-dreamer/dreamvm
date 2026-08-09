@@ -1,8 +1,11 @@
 # Process migration and scheduler load balancing
 
 Status: the first sections describe the implemented split-record migration.
-ADR 0043 selects its C3 replacement contract, but no production resident,
-directory, ordering, or transfer adoption is claimed here.
+ADR 0043 selects its C3 replacement contract. C3-D1 has adopted the fresh-PID,
+`+P`, private directory generation, stable-cell publication, and migration-
+generation retention prefix. No production boxed-resident, route-epoch,
+ordering-frontier, wake, reclamation, or owner-granted transfer adoption is
+claimed here.
 
 ## Selected C3 boundary
 
@@ -87,10 +90,14 @@ records and can pack them directly.
 
 ## Routing during migration
 
-A pid's initial scheduler is derived from the configured home resolver. Once a
-process moves, `MigrationOverride` records its actual scheduler. The directory
-is shared by the scheduler set, sharded behind `RwLock<HashMap<...>>`, and
-scrubbed when the process exits. A later migration overwrites the entry.
+A pid's initial scheduler is derived from the configured home resolver. The
+VM-shared `PidDirectory` publishes its generation-stamped live cell and optional
+`(home, producer)` route together. Scheduler assembly can fill a missing route
+for a pre-wiring resident only once, with its exact PID and directory generation.
+Once a process moves, that cell's validated stable-producer route changes home,
+but the separate `MigrationOverride` also records the actual scheduler for the
+current resolver. Both are scrubbed when the process exits. A later migration
+updates both current authorities; the route has no independent epoch yet.
 
 The override is published before the handoff is sent. That creates a short
 period in which routing names the destination but the records have not arrived.
@@ -142,8 +149,9 @@ numeric-home `SubstrateQuery::process_target` and
 
 ### Current-record Loom boundary
 
-`loom_current_routing_wake.rs` models the current records, not the target
-`ArrivalCell` protocol:
+`loom_current_routing_wake.rs` models the pre-C3-D1 routing and wake records. It
+does not model the production generation-stamped cell precursor or the complete
+target `ArrivalCell` protocol:
 
 - the stable producer's mutex-protected staged buffer, acquire/release empty
   fast path, and close bit;
@@ -169,14 +177,14 @@ bound of three. Within that bound it establishes these conservation points:
   with an advanced serial cannot deliver the old payload or wake to the
   replacement.
 
-The same harness records one exact counterexample. `PidGenerator` eventually
-wraps its 32-bit serial. If a node remains alive long enough to repeat the
-complete `(id, serial)` key, a queued payload-free wake from the previous
-occupant is indistinguishable from a wake for the replacement and can schedule
-it spuriously. The closed old producer still prevents payload contamination.
-This is not an ordinary close or id-reuse failure: ordinary reuse advances the
-serial and passes the model. It is the precise point at which the target design
-needs a directory generation and generation-aware wake validation.
+The same harness recorded one exact counterexample against the former wrapping
+PID allocator. Repeating the complete `(id, serial)` key let a queued payload-
+free wake from the previous occupant schedule the replacement spuriously. The
+production process-bound allocator now refuses wrap and every fresh reservation
+receives a nonreusable directory generation, closing the identity-allocation
+half of that counterexample. Wake records still carry no directory generation,
+and PID reuse is not implemented, so generation-aware wake validation remains a
+required later packet rather than a claimed proof.
 
 The harness does not invent a route epoch, wake sequence, publication frontier,
 or resident generation. It also does not model NIF-send reservation waiting,
@@ -190,9 +198,18 @@ being inferred from this bounded model.
 ### Shadow PID-directory and resident-layout selection
 
 The current production records and routing protocol above remain authority. A
-shadow-only RA-4 tournament selects a stable ingress plus local boxed-resident
-layout for the bounded owner/run-transfer proof below. It does not install a
-directory, change PID generation, or alter migration.
+shadow-only RA-4 tournament selects the segmented stable-ingress plus local
+boxed-resident endpoint for the bounded owner/run-transfer proof below.
+Production C3-D1 now supplies a smaller hash-map precursor with a nonwrapping
+fresh PID, directory generation, stable cell, and migration-generation lease.
+Its pending-spawn tail pins the exact generation, seats Task plus `Runnable`
+state privately, changes the cell to `Active`, and only then publishes
+membership plus the Chase-Lev token. A deterministic cloned-stealer test finds
+no child at either pre-queue boundary. Scheduler-wired file devices additionally
+hold their synchronous PID result behind a scheduler publication
+acknowledgement, including when the eventual reply routes to another scheduler.
+It does not adopt the selected segmentation, route generation, complete
+lifecycle, boxed resident, run lease, reclamation, or transfer protocol.
 
 The selected candidate allocates 1,024-slot directory segments lazily across
 64 VM-local shards. Each live stable slot carries PID id and serial, directory
@@ -202,6 +219,12 @@ The owning scheduler separately holds an exact-generation local entry whose
 same-owner work follows that local entry without touching the stable directory
 or wake line. Migration transfers the box pointer and advances the route
 generation, rather than carrying the 1,352-byte resident extent by value.
+
+The production precursor's `ArrivalCell` value currently measures 48 bytes at
+8-byte alignment on 64-bit Linux, before its `Arc` allocation, control block,
+and hash-map bucket cost. The selected complete shadow cell measures 128 bytes
+at 64-byte alignment. Those values describe different authority sets and do
+not settle density; the existing 10K/100K layout and RSS packet remains open.
 
 The layout decision is not a minimum-byte decision. An inline stable leased
 cell uses fewer declared candidate bytes, but puts shared lease and stable-owner
@@ -225,8 +248,9 @@ before wrap.
 Loom-backed cross-scheduler channel. It proves close versus lookup and
 admission, queued-arrival cleanup, reservation retention during movement,
 dead-to-vacant reuse, stale-route rejection, move versus close, and terminal
-directory, route, and serial generation behavior. Production `PidGenerator`
-still wraps its serial and must change before adopting this target protocol.
+directory, route, and serial generation behavior. Production fresh-PID
+allocation now terminalizes before wrap, but route epochs, reuse, pins, and
+reclamation must still adopt the target protocol.
 
 The local no-shared-line path also depends on an explicit ordering edge. The
 destination must consume the transfer fence for causally prior control and

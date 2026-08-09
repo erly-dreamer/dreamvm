@@ -37515,7 +37515,6 @@ mod tests {
 
     #[test]
     fn rustler_nif_send_emits_process_trace_but_not_sequence_trace() {
-        use dreamvm_process::inbox_directory::InboxDirectory;
         use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken, SpawnOpts};
         use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
         use dreamvm_trace::flags::TRACE_SEND;
@@ -37523,12 +37522,11 @@ mod tests {
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller = process_table.spawn(SpawnOpts::default());
-        let mut receiver_table = ProcessTable::with_arc_pid_gen_in_domain(
-            process_table.arc_pid_gen(),
+        let mut receiver_table = ProcessTable::with_pid_directory_in_domain(
+            process_table.pid_directory_handle(),
             std::sync::Arc::clone(&atom_table),
             process_table.identity_domain().clone(),
         );
-        receiver_table.set_live_set(process_table.live_set_handle());
         let receiver = receiver_table.spawn(SpawnOpts::default());
         // A process may trace to the receiver itself. This is the case that
         // would deadlock if prepare held the receiver's producer mutex across
@@ -37536,10 +37534,15 @@ mod tests {
         // directly observable in one mailbox.
         let process_tracer = receiver.clone();
         let sequence_tracer = process_table.spawn(SpawnOpts::default());
-        let directory = std::sync::Arc::new(InboxDirectory::new(process_table.live_set_handle()));
-        directory
-            .set(
+        let pid_directory = process_table.pid_directory_handle();
+        let directory = pid_directory.enable_inbox_routes();
+        let generation = pid_directory
+            .directory_generation(&receiver)
+            .expect("receiver has a live directory generation");
+        pid_directory
+            .seed_initial_route(
                 &receiver,
+                generation,
                 1,
                 receiver_table
                     .get(&receiver)

@@ -13,7 +13,8 @@
 //! only one shard. A lookup racing exit observes either side of the serialized
 //! update; callers must not use this boolean as a synchronization barrier.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard, Weak};
 
 use dreamvm_term::{Pid, VmIdentityDomain};
@@ -45,21 +46,57 @@ pub(crate) struct LocalLivePidKey {
 
 pub(crate) type DirectoryEntry = (usize, Arc<InboxProducer>);
 
+/// Non-reusable authority for one publication lifetime.
+///
+/// Zero is reserved as the exhausted-generation sentinel. A directory burns a
+/// generation for every private reservation, including reservations that are
+/// later abandoned, so an old handle can never name a later process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DirectoryGeneration(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublicationPhase {
+    PendingSpawn,
+    Active,
+}
+
+#[derive(Debug)]
+enum ArrivalPhase {
+    Reserved,
+    PendingSpawn,
+    Active,
+    Dead,
+}
+
+struct ArrivalState {
+    phase: ArrivalPhase,
+    route: Option<DirectoryEntry>,
+}
+
+/// Stable cross-thread identity for one directory generation.
+///
+/// The production arrival queues and wake protocol are later C3 packets. This
+/// cell deliberately owns only the lifecycle and current fresh-route
+/// projection needed to retire the split live and route maps without claiming
+/// those later authorities.
+struct ArrivalCell {
+    generation: DirectoryGeneration,
+    state: RwLock<ArrivalState>,
+}
+
 #[derive(Default)]
 struct PublicationShard {
-    live: HashSet<LocalLivePidKey>,
-    // Route storage is allocated only when a multi-scheduler directory facade
-    // is installed. A one-scheduler VM retains one null pointer per shard and
-    // creates no route map or route entry.
-    #[allow(clippy::box_collection)] // Keep a disabled +S1 shard to one pointer.
-    routes: Option<Box<HashMap<LocalLivePidKey, DirectoryEntry>>>,
+    /// One physical record per reserved or published PID generation.
+    ///
+    /// Liveness and routing are projections of the stable arrival cell. There
+    /// is no parallel membership set or route table.
+    entries: HashMap<LocalLivePidKey, Arc<ArrivalCell>>,
 }
 
 impl PublicationShard {
     fn assert_detached_root_contract(&self) {
-        let Self { live, routes } = self;
-        let _: &HashSet<LocalLivePidKey> = live;
-        let _: &Option<Box<HashMap<LocalLivePidKey, DirectoryEntry>>> = routes;
+        let Self { entries } = self;
+        let _: &HashMap<LocalLivePidKey, Arc<ArrivalCell>> = entries;
         let _: fn(&LocalLivePidKey) = LocalLivePidKey::assert_gc_field_contract;
         let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
     }
@@ -68,6 +105,8 @@ impl PublicationShard {
 struct ProcessPublication {
     domain: VmIdentityDomain,
     shards: [RwLock<PublicationShard>; NUM_SHARDS],
+    next_generation: AtomicU64,
+    routes_enabled: AtomicBool,
     native_resource_domain: OnceLock<Arc<dreamvm_resources::NativeResourceDomain>>,
     #[cfg(test)]
     fail_next_reservation: std::sync::atomic::AtomicBool,
@@ -78,6 +117,8 @@ impl ProcessPublication {
         Self {
             domain,
             shards: core::array::from_fn(|_| RwLock::new(PublicationShard::default())),
+            next_generation: AtomicU64::new(1),
+            routes_enabled: AtomicBool::new(false),
             native_resource_domain: OnceLock::new(),
             #[cfg(test)]
             fail_next_reservation: std::sync::atomic::AtomicBool::new(false),
@@ -88,12 +129,16 @@ impl ProcessPublication {
         let Self {
             domain,
             shards,
+            next_generation,
+            routes_enabled,
             native_resource_domain,
             #[cfg(test)]
             fail_next_reservation,
         } = self;
         let _: &VmIdentityDomain = domain;
         let _: &[RwLock<PublicationShard>; NUM_SHARDS] = shards;
+        let _: &AtomicU64 = next_generation;
+        let _: &AtomicBool = routes_enabled;
         let _: &OnceLock<Arc<dreamvm_resources::NativeResourceDomain>> = native_resource_domain;
         #[cfg(test)]
         let _: &std::sync::atomic::AtomicBool = fail_next_reservation;
@@ -105,37 +150,21 @@ impl ProcessPublication {
     }
 
     fn enable_routes(&self) {
-        for shard in &self.shards {
-            let mut guard = shard
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.routes.get_or_insert_with(|| Box::new(HashMap::new()));
-        }
+        self.routes_enabled.store(true, Ordering::Release);
     }
 
     fn prepare_fresh(
-        &self,
+        self: &Arc<Self>,
         pid: &Pid,
-        route: Option<DirectoryEntry>,
-    ) -> Result<PreparedProcessPublication<'_>, PublicationReservationError> {
+    ) -> Result<PreparedProcessPublication, PublicationReservationError> {
         let key = self
             .local_key(pid)
             .expect("process publication only accepts its VM's exact local pids");
         let mut guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.live.contains(&key) {
+        if guard.entries.contains_key(&key) {
             return Err(PublicationReservationError::AlreadyLive);
-        }
-        if guard
-            .routes
-            .as_deref()
-            .is_some_and(|routes| routes.contains_key(&key))
-        {
-            return Err(PublicationReservationError::AlreadyRouted);
-        }
-        if route.is_some() && guard.routes.is_none() {
-            return Err(PublicationReservationError::RoutesDisabled);
         }
         #[cfg(test)]
         if self
@@ -145,43 +174,58 @@ impl ProcessPublication {
             return Err(PublicationReservationError::Capacity);
         }
         guard
-            .live
+            .entries
             .try_reserve(1)
             .map_err(|_| PublicationReservationError::Capacity)?;
-        if route.is_some() {
-            guard
-                .routes
-                .as_mut()
-                .expect("route publication was enabled before reservation")
-                .try_reserve(1)
-                .map_err(|_| PublicationReservationError::Capacity)?;
-        }
-        Ok(PreparedProcessPublication { guard, key, route })
+        let generation = self.next_generation()?;
+        let cell = Arc::new(ArrivalCell {
+            generation,
+            state: RwLock::new(ArrivalState {
+                phase: ArrivalPhase::Reserved,
+                route: None,
+            }),
+        });
+        let replaced = guard.entries.insert(key, Arc::clone(&cell));
+        debug_assert!(replaced.is_none());
+        Ok(PreparedProcessPublication {
+            owner: Arc::clone(self),
+            key,
+            cell,
+            phase: None,
+            published: false,
+        })
     }
 
-    fn insert_live(&self, pid: Pid) {
-        let key = self
-            .local_key(&pid)
-            .expect("a VM live set only accepts pids minted by its identity domain");
-        self.shards[shard_of_key(key)]
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live
-            .insert(key);
-    }
-
-    fn remove(&self, pid: &Pid, notify_resources: bool) -> bool {
+    fn remove(
+        &self,
+        pid: &Pid,
+        generation: Option<DirectoryGeneration>,
+        notify_resources: bool,
+    ) -> bool {
         let Some(key) = self.local_key(pid) else {
             return false;
         };
         let mut guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _route_removed = guard
-            .routes
-            .as_mut()
-            .is_some_and(|routes| routes.remove(&key).is_some());
-        let live_removed = guard.live.remove(&key);
+        let live_removed = guard.entries.get(&key).is_some_and(|cell| {
+            if generation.is_some_and(|generation| generation != cell.generation) {
+                return false;
+            }
+            let mut state = cell
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(state.phase, ArrivalPhase::Reserved | ArrivalPhase::Dead) {
+                return false;
+            }
+            state.phase = ArrivalPhase::Dead;
+            state.route = None;
+            true
+        });
+        if live_removed {
+            guard.entries.remove(&key);
+        }
         drop(guard);
         if live_removed
             && notify_resources
@@ -199,8 +243,69 @@ impl ProcessPublication {
         self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live
-            .contains(&key)
+            .entries
+            .get(&key)
+            .is_some_and(|cell| {
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                matches!(
+                    state.phase,
+                    ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+                )
+            })
+    }
+
+    fn generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {
+        let key = self.local_key(pid)?;
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard.entries.get(&key)?;
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(
+            state.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+        )
+        .then_some(cell.generation)
+    }
+
+    fn prepare_pending_spawn_activation(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+    ) -> Result<PreparedPendingSpawnActivation<'_>, PendingSpawnActivationError> {
+        let key = self
+            .local_key(pid)
+            .ok_or(PendingSpawnActivationError::ForeignPid)?;
+        // Retain the exact shard through publication. Exit, migration, and a
+        // stale generation therefore cannot replace or remove the cell between
+        // validation and the scheduler's private task seating.
+        let guard = self.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .cloned()
+            .ok_or(PendingSpawnActivationError::NotLive)?;
+        if cell.generation != generation {
+            return Err(PendingSpawnActivationError::StaleGeneration);
+        }
+        {
+            let state = cell
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !matches!(state.phase, ArrivalPhase::PendingSpawn) {
+                return Err(PendingSpawnActivationError::NotPendingSpawn);
+            }
+        }
+        Ok(PreparedPendingSpawnActivation { guard, key, cell })
     }
 
     fn route(&self, pid: &Pid) -> Option<DirectoryEntry> {
@@ -208,73 +313,94 @@ impl ProcessPublication {
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .routes
-            .as_deref()
-            .and_then(|routes| routes.get(&key))
-            .cloned()
+        let cell = guard.entries.get(&key)?;
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(
+            state.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+        )
+        .then(|| state.route.clone())
+        .flatten()
     }
 
-    fn set_route(
+    fn seed_initial_route(
         &self,
         pid: &Pid,
+        generation: DirectoryGeneration,
         home: usize,
         producer: Arc<InboxProducer>,
     ) -> Result<(), RouteUpdateError> {
-        let key = self
-            .local_key(pid)
-            .expect("an inbox directory only accepts its VM's exact local pids");
-        let mut guard = self.shards[shard_of_key(key)]
+        let key = self.local_key(pid).ok_or(RouteUpdateError::ForeignPid)?;
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.routes_enabled.load(Ordering::Acquire) {
+            return Err(RouteUpdateError::RoutesDisabled);
+        }
+        let cell = guard.entries.get(&key).ok_or(RouteUpdateError::NotLive)?;
+        if cell.generation != generation {
+            return Err(RouteUpdateError::StaleGeneration);
+        }
+        let mut state = cell
+            .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.live.contains(&key) {
+        if !matches!(
+            state.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+        ) {
             return Err(RouteUpdateError::NotLive);
         }
-        let routes = guard
-            .routes
-            .as_mut()
-            .ok_or(RouteUpdateError::RoutesDisabled)?;
-        if let Some((current_home, current_producer)) = routes.get_mut(&key) {
-            if !Arc::ptr_eq(current_producer, &producer) {
-                return Err(RouteUpdateError::StaleProducer);
-            }
-            *current_home = home;
-            return Ok(());
+        if state.route.is_some() {
+            return Err(RouteUpdateError::RouteAlreadyPresent);
         }
-        routes
-            .try_reserve(1)
-            .map_err(|_| RouteUpdateError::Capacity)?;
-        routes.insert(key, (home, producer));
+        state.route = Some((home, producer));
         Ok(())
     }
 
     fn prepare_route_home_update(
         &self,
         pid: &Pid,
+        generation: DirectoryGeneration,
         producer: &Arc<InboxProducer>,
     ) -> Result<PreparedRouteHomeUpdate<'_>, RouteUpdateError> {
-        let key = self
-            .local_key(pid)
-            .expect("an inbox directory only accepts its VM's exact local pids");
+        let key = self.local_key(pid).ok_or(RouteUpdateError::ForeignPid)?;
         let guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.live.contains(&key) {
-            return Err(RouteUpdateError::NotLive);
+        if !self.routes_enabled.load(Ordering::Acquire) {
+            return Err(RouteUpdateError::RoutesDisabled);
+        }
+        let cell = guard
+            .entries
+            .get(&key)
+            .cloned()
+            .ok_or(RouteUpdateError::NotLive)?;
+        if cell.generation != generation {
+            return Err(RouteUpdateError::StaleGeneration);
         }
         {
-            let routes = guard
-                .routes
-                .as_ref()
-                .ok_or(RouteUpdateError::RoutesDisabled)?;
-            let Some((_, current_producer)) = routes.get(&key) else {
+            let state = cell
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !matches!(
+                state.phase,
+                ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+            ) {
+                return Err(RouteUpdateError::NotLive);
+            }
+            let Some((_, current_producer)) = state.route.as_ref() else {
                 return Err(RouteUpdateError::MissingRoute);
             };
             if !Arc::ptr_eq(current_producer, producer) {
                 return Err(RouteUpdateError::StaleProducer);
             }
         }
-        Ok(PreparedRouteHomeUpdate { guard, key })
+        Ok(PreparedRouteHomeUpdate { guard, key, cell })
     }
 
     #[cfg(test)]
@@ -285,44 +411,80 @@ impl ProcessPublication {
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            guard.live.contains(&key),
-            guard
-                .routes
-                .as_deref()
-                .is_some_and(|routes| routes.contains_key(&key)),
-        )
+        let Some(cell) = guard.entries.get(&key) else {
+            return (false, false);
+        };
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = matches!(
+            state.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+        );
+        (live, live && state.route.is_some())
+    }
+
+    fn next_generation(&self) -> Result<DirectoryGeneration, PublicationReservationError> {
+        let mut current = self.next_generation.load(Ordering::Acquire);
+        loop {
+            if current == 0 {
+                return Err(PublicationReservationError::GenerationExhausted);
+            }
+            let next = if current == u64::MAX { 0 } else { current + 1 };
+            match self.next_generation.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(DirectoryGeneration(current)),
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PublicationReservationError {
     AlreadyLive,
-    AlreadyRouted,
     RoutesDisabled,
     Capacity,
+    GenerationExhausted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RouteUpdateError {
+    ForeignPid,
     NotLive,
     MissingRoute,
+    RouteAlreadyPresent,
+    StaleGeneration,
     StaleProducer,
     RoutesDisabled,
-    Capacity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingSpawnActivationError {
+    ForeignPid,
+    NotLive,
+    StaleGeneration,
+    NotPendingSpawn,
 }
 
 /// A fallible fresh-process publication whose visible tail is infallible.
 ///
-/// The reservation holds the exact pid shard while the caller finishes local
-/// installation. Dropping it publishes nothing. [`Self::publish`] inserts live
-/// membership and the optional multi-scheduler route before releasing the
-/// shard, so a lookup sees the state before or after the complete transition.
+/// The reservation installs a private stable cell while the caller finishes
+/// local installation. Dropping it removes that exact generation.
+/// [`Self::publish`] changes the cell to its visible phase under the cell lock,
+/// so a lookup sees either the private or complete published state.
 #[must_use = "dropping a prepared process publication leaves the pid unpublished"]
-pub(crate) struct PreparedProcessPublication<'a> {
-    guard: RwLockWriteGuard<'a, PublicationShard>,
+pub(crate) struct PreparedProcessPublication {
+    owner: Arc<ProcessPublication>,
     key: LocalLivePidKey,
-    route: Option<DirectoryEntry>,
+    cell: Arc<ArrivalCell>,
+    phase: Option<PublicationPhase>,
+    published: bool,
 }
 
 /// A validated migration-home update which retains the exact publication
@@ -330,32 +492,137 @@ pub(crate) struct PreparedProcessPublication<'a> {
 pub(crate) struct PreparedRouteHomeUpdate<'a> {
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
+    cell: Arc<ArrivalCell>,
+}
+
+/// A generation-bound `PendingSpawn -> Active` publication.
+///
+/// The write guard pins the exact directory cell while the scheduler seats the
+/// execution task privately. Publishing is then an infallible phase flip. The
+/// scheduler can make queue membership and its Chase-Lev token visible only
+/// after this token has been consumed.
+#[must_use = "a prepared pending spawn remains PendingSpawn until published"]
+pub(crate) struct PreparedPendingSpawnActivation<'a> {
+    guard: RwLockWriteGuard<'a, PublicationShard>,
+    key: LocalLivePidKey,
+    cell: Arc<ArrivalCell>,
 }
 
 impl PreparedRouteHomeUpdate<'_> {
-    pub(crate) fn publish(mut self, home: usize) {
-        let (current_home, _) = self
+    pub(crate) fn publish(self, home: usize) {
+        let current = self
             .guard
-            .routes
+            .entries
+            .get(&self.key)
+            .expect("a prepared migration route remains present while locked");
+        assert!(Arc::ptr_eq(current, &self.cell));
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (current_home, _) = state
+            .route
             .as_mut()
-            .and_then(|routes| routes.get_mut(&self.key))
             .expect("a prepared migration route remains present while locked");
         *current_home = home;
     }
 }
 
-impl PreparedProcessPublication<'_> {
+impl PreparedPendingSpawnActivation<'_> {
+    pub(crate) fn publish(self) {
+        let current = self
+            .guard
+            .entries
+            .get(&self.key)
+            .expect("a prepared pending spawn remains present while locked");
+        assert!(Arc::ptr_eq(current, &self.cell));
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(matches!(state.phase, ArrivalPhase::PendingSpawn));
+        state.phase = ArrivalPhase::Active;
+    }
+}
+
+impl PreparedProcessPublication {
+    pub(crate) fn generation(&self) -> DirectoryGeneration {
+        self.cell.generation
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        route: Option<DirectoryEntry>,
+        phase: PublicationPhase,
+    ) -> Result<DirectoryGeneration, PublicationReservationError> {
+        assert!(
+            self.phase.is_none(),
+            "one directory reservation can be configured only once"
+        );
+        if route.is_some() && !self.owner.routes_enabled.load(Ordering::Acquire) {
+            return Err(PublicationReservationError::RoutesDisabled);
+        }
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(matches!(state.phase, ArrivalPhase::Reserved));
+        state.route = route;
+        self.phase = Some(phase);
+        Ok(self.generation())
+    }
+
     pub(crate) fn publish(mut self) {
-        // Capacity for both inserts was reserved while this same write guard was
-        // held. Neither insertion can observe a competing writer or allocate.
-        let _ = self.guard.live.insert(self.key);
-        if let Some(route) = self.route.take() {
-            let routes = self
-                .guard
-                .routes
-                .as_mut()
-                .expect("route storage remains enabled while its shard is locked");
-            let _ = routes.insert(self.key, route);
+        let guard = self.owner.shards[shard_of_key(self.key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = guard
+            .entries
+            .get(&self.key)
+            .expect("a prepared directory reservation remains present");
+        assert!(Arc::ptr_eq(current, &self.cell));
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(matches!(state.phase, ArrivalPhase::Reserved));
+        state.phase = match self
+            .phase
+            .expect("a directory reservation is configured before publication")
+        {
+            PublicationPhase::PendingSpawn => ArrivalPhase::PendingSpawn,
+            PublicationPhase::Active => ArrivalPhase::Active,
+        };
+        self.published = true;
+    }
+}
+
+impl Drop for PreparedProcessPublication {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let mut guard = self.owner.shards[shard_of_key(self.key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_remove = guard.entries.get(&self.key).is_some_and(|current| {
+            Arc::ptr_eq(current, &self.cell)
+                && current.generation == self.cell.generation
+                && matches!(
+                    current
+                        .state
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .phase,
+                    ArrivalPhase::Reserved
+                )
+        });
+        if should_remove {
+            guard.entries.remove(&self.key);
         }
     }
 }
@@ -381,9 +648,8 @@ pub type SharedLiveSet = Arc<LiveSet>;
 
 /// Create a fresh, empty shared live-pid set.
 ///
-/// `ProcessTable::new` / `with_arc_pid_gen` each call this for a standalone
-/// table; `Scheduler::new_sibling` instead clones the primary's handle so all
-/// N tables share one node-global live set.
+/// `PidDirectory::new` calls this once. Sibling process tables share that joined
+/// directory root rather than replacing the liveness handle after construction.
 pub fn new_shared(domain: VmIdentityDomain) -> SharedLiveSet {
     Arc::new(LiveSet::new(domain))
 }
@@ -391,21 +657,21 @@ pub fn new_shared(domain: VmIdentityDomain) -> SharedLiveSet {
 /// The node-global set of live (created, not-yet-exited) local-node pids,
 /// sharded into `NUM_SHARDS` independent stable-key buckets.
 pub struct LiveSet {
-    publication: ProcessPublication,
+    publication: Arc<ProcessPublication>,
 }
 
 impl LiveSet {
     /// Compile-time ownership contract for the shared liveness index.
     pub(crate) fn assert_gc_field_contract(&self) {
         let Self { publication } = self;
-        let _: &ProcessPublication = publication;
+        let _: &Arc<ProcessPublication> = publication;
         let _: fn(&ProcessPublication) = ProcessPublication::assert_detached_root_contract;
     }
 
     /// Create a fresh, empty live-pid set.
     pub fn new(domain: VmIdentityDomain) -> Self {
         Self {
-            publication: ProcessPublication::new(domain),
+            publication: Arc::new(ProcessPublication::new(domain)),
         }
     }
 
@@ -413,33 +679,48 @@ impl LiveSet {
         self.publication.enable_routes();
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_publication(
         &self,
         pid: &Pid,
         route: Option<DirectoryEntry>,
-    ) -> Result<PreparedProcessPublication<'_>, PublicationReservationError> {
-        self.publication.prepare_fresh(pid, route)
+        phase: PublicationPhase,
+    ) -> Result<PreparedProcessPublication, PublicationReservationError> {
+        let mut publication = self.reserve_publication(pid)?;
+        publication.configure(route, phase)?;
+        Ok(publication)
+    }
+
+    pub(crate) fn reserve_publication(
+        &self,
+        pid: &Pid,
+    ) -> Result<PreparedProcessPublication, PublicationReservationError> {
+        self.publication.prepare_fresh(pid)
     }
 
     pub(crate) fn route(&self, pid: &Pid) -> Option<DirectoryEntry> {
         self.publication.route(pid)
     }
 
-    pub(crate) fn set_route(
+    pub(crate) fn seed_initial_route(
         &self,
         pid: &Pid,
+        generation: DirectoryGeneration,
         home: usize,
         producer: Arc<InboxProducer>,
     ) -> Result<(), RouteUpdateError> {
-        self.publication.set_route(pid, home, producer)
+        self.publication
+            .seed_initial_route(pid, generation, home, producer)
     }
 
     pub(crate) fn prepare_route_home_update(
         &self,
         pid: &Pid,
+        generation: DirectoryGeneration,
         producer: &Arc<InboxProducer>,
     ) -> Result<PreparedRouteHomeUpdate<'_>, RouteUpdateError> {
-        self.publication.prepare_route_home_update(pid, producer)
+        self.publication
+            .prepare_route_home_update(pid, generation, producer)
     }
 
     pub(crate) fn route_len(&self) -> usize {
@@ -450,29 +731,29 @@ impl LiveSet {
                 let guard = shard
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.routes.as_deref().map_or(0, HashMap::len)
+                guard
+                    .entries
+                    .values()
+                    .filter(|cell| {
+                        let state = cell
+                            .state
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        matches!(
+                            state.phase,
+                            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+                        ) && state.route.is_some()
+                    })
+                    .count()
             })
             .sum()
-    }
-
-    /// Record that `pid` now names a live process. Called at spawn, BEFORE any
-    /// BEAM code can observe the pid. Locks only `pid`'s shard.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `pid` carries local parts from a different VM identity
-    /// domain than the one this live set is bound to. Every pid the spawn
-    /// path inserts here is minted by this VM, so a foreign-domain pid
-    /// indicates a caller bug upstream, not a reachable runtime condition.
-    pub fn insert(&self, pid: Pid) {
-        self.publication.insert_live(pid);
     }
 
     /// Record that `pid` has exited. Called from the process-reap paths.
     /// Returns whether the pid was present (test/introspection helper). Locks
     /// only `pid`'s shard.
-    pub fn remove(&self, pid: &Pid) -> bool {
-        self.publication.remove(pid, true)
+    pub(crate) fn remove(&self, pid: &Pid) -> bool {
+        self.publication.remove(pid, None, true)
     }
 
     /// Remove a pid during VM halt without dispatching resource callbacks.
@@ -480,13 +761,30 @@ impl LiveSet {
     /// `erlang:halt` bypasses ordinary process-exit signaling. Resource-domain
     /// shutdown subsequently cancels the still-active monitors.
     pub(crate) fn remove_for_vm_halt(&self, pid: &Pid) -> bool {
-        self.publication.remove(pid, false)
+        self.publication.remove(pid, None, false)
+    }
+
+    pub(crate) fn remove_generation(&self, pid: &Pid, generation: DirectoryGeneration) -> bool {
+        self.publication.remove(pid, Some(generation), true)
+    }
+
+    pub(crate) fn generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {
+        self.publication.generation(pid)
     }
 
     /// Whether `pid` names a live process on the node. Locks only `pid`'s shard
     /// (read), so concurrent probes for pids in different shards do not contend.
     pub fn contains(&self, pid: &Pid) -> bool {
         self.publication.contains(pid)
+    }
+
+    pub(crate) fn prepare_pending_spawn_activation(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+    ) -> Result<PreparedPendingSpawnActivation<'_>, PendingSpawnActivationError> {
+        self.publication
+            .prepare_pending_spawn_activation(pid, generation)
     }
 
     /// Take a consistent node-wide snapshot of the live pids.
@@ -519,13 +817,23 @@ impl LiveSet {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             })
             .collect();
-        let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.live.len()).sum());
+        let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.entries.len()).sum());
         for shard in guards {
-            pids.extend(shard.live.iter().map(|key| {
-                self.publication
-                    .domain
-                    .mint_pid(key.id, key.serial)
-                    .expect("live-set entries were minted by this VM")
+            pids.extend(shard.entries.iter().filter_map(|(key, cell)| {
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                matches!(
+                    state.phase,
+                    ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+                )
+                .then(|| {
+                    self.publication
+                        .domain
+                        .mint_pid(key.id, key.serial)
+                        .expect("live-set entries were minted by this VM")
+                })
             }));
         }
         pids.sort_by_key(|pid| (pid.id(), pid.serial()));
@@ -541,8 +849,18 @@ impl LiveSet {
             .map(|s| {
                 s.read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .live
-                    .len()
+                    .entries
+                    .values()
+                    .filter(|cell| {
+                        matches!(
+                            cell.state
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .phase,
+                            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+                        )
+                    })
+                    .count()
             })
             .sum()
     }
@@ -552,8 +870,17 @@ impl LiveSet {
         self.publication.shards.iter().all(|s| {
             s.read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .live
-                .is_empty()
+                .entries
+                .values()
+                .all(|cell| {
+                    !matches!(
+                        cell.state
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .phase,
+                        ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+                    )
+                })
         })
     }
 
@@ -621,9 +948,32 @@ impl dreamvm_resources::NativeResourceProcessLiveness for LiveSet {
 mod tests {
     use super::*;
     use dreamvm_term::{NodeIdentityReservation, NodeName};
+    use std::collections::HashSet;
+
+    #[test]
+    fn production_arrival_cell_layout_stays_in_the_open_density_packet() {
+        let bytes = std::mem::size_of::<ArrivalCell>();
+        let alignment = std::mem::align_of::<ArrivalCell>();
+        if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            assert_eq!(bytes, 48, "update the documented production measurement");
+            assert_eq!(alignment, 8);
+        } else {
+            // The selected shadow layout is 128 bytes. This is only a broad
+            // portability guard; the complete density packet measures Arc
+            // control blocks, hash buckets, and RSS rather than this value
+            // alone.
+            assert!(bytes <= 128);
+        }
+    }
 
     fn pid(domain: &VmIdentityDomain, id: u32, serial: u32) -> Pid {
         domain.mint_pid(id, serial).expect("live test domain")
+    }
+
+    fn publish(set: &LiveSet, target: Pid) {
+        set.prepare_publication(&target, None, PublicationPhase::Active)
+            .expect("test publication")
+            .publish();
     }
 
     /// A contained panic that unwound while holding a shard lock must not make
@@ -640,7 +990,7 @@ mod tests {
     fn a_poisoned_shard_still_serves_membership() {
         let domain = VmIdentityDomain::new();
         let set = Arc::new(LiveSet::new(domain.clone()));
-        set.insert(pid(&domain, 1, 0));
+        publish(&set, pid(&domain, 1, 0));
 
         let poisoner = Arc::clone(&set);
         let target = pid(&domain, 1, 0);
@@ -649,7 +999,7 @@ mod tests {
         assert!(panicked.is_err(), "the helper thread must have panicked");
 
         assert!(set.contains(&pid(&domain, 1, 0)));
-        set.insert(pid(&domain, 2, 0));
+        publish(&set, pid(&domain, 2, 0));
         assert_eq!(set.len(), 2);
         assert!(!set.is_empty());
         assert_eq!(set.snapshot().len(), 2);
@@ -662,7 +1012,7 @@ mod tests {
         let domain = VmIdentityDomain::new();
         let set = LiveSet::new(domain.clone());
         for id in 1..=100 {
-            set.insert(pid(&domain, id, 0));
+            publish(&set, pid(&domain, id, 0));
         }
         assert_eq!(set.len(), 100);
         let expected: HashSet<_> = (1..=100)
@@ -678,7 +1028,7 @@ mod tests {
             .collect();
         assert_eq!(actual, expected);
         for shard in &set.publication.shards {
-            assert!(!shard.read().unwrap().live.is_empty());
+            assert!(!shard.read().unwrap().entries.is_empty());
         }
         for id in 1..=100 {
             assert!(set.remove(&pid(&domain, id, 0)));
@@ -692,7 +1042,7 @@ mod tests {
         let foreign_domain = VmIdentityDomain::new();
         let set = LiveSet::new(domain.clone());
         let live = pid(&domain, 1, 0);
-        set.insert(live.clone());
+        publish(&set, live.clone());
 
         assert!(!set.contains(&pid(&domain, 1, 7)));
         assert!(!set.contains(&pid(&foreign_domain, 1, 0)));
@@ -705,7 +1055,7 @@ mod tests {
         let domain = VmIdentityDomain::new();
         let set = LiveSet::new(domain.clone());
         let process = pid(&domain, 41, 2);
-        set.insert(process.clone());
+        publish(&set, process.clone());
 
         let first_token = domain.begin_distribution_incarnation().unwrap();
         let mut first =
@@ -738,7 +1088,7 @@ mod tests {
         let domain = VmIdentityDomain::new();
         let set = Arc::new(LiveSet::new(domain.clone()));
         let target = pid(&domain, 1, 0);
-        set.insert(target.clone());
+        publish(&set, target.clone());
         let barrier = Arc::new(std::sync::Barrier::new(9));
         let readers: Vec<_> = (0..8)
             .map(|_| {
@@ -767,19 +1117,13 @@ mod tests {
         let set = LiveSet::new(domain.clone());
         let target = pid(&domain, 1, 0);
 
-        set.prepare_publication(&target, None)
+        set.prepare_publication(&target, None, PublicationPhase::Active)
             .expect("single-scheduler membership reservation")
             .publish();
 
         assert!(set.contains(&target));
         assert_eq!(set.publication_presence(&target), (true, false));
         assert_eq!(set.route_len(), 0);
-        assert!(set.publication.shards.iter().all(|shard| {
-            shard
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .routes
-                .is_none()
-        }));
+        assert!(!set.publication.routes_enabled.load(Ordering::Acquire));
     }
 }

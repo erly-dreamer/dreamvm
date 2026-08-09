@@ -1175,12 +1175,11 @@ mod tests {
     fn initialization_whereis_resolves_a_sibling_owned_registered_process() {
         let atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
         let mut owner = dreamvm_process::ProcessTable::new(std::sync::Arc::clone(&atoms));
-        let mut caller = dreamvm_process::ProcessTable::new_in_domain(
+        let mut caller = dreamvm_process::ProcessTable::with_pid_directory_in_domain(
+            owner.pid_directory_handle(),
             std::sync::Arc::clone(&atoms),
             owner.identity_domain().clone(),
         );
-        caller.share_process_admission_with(&owner);
-        caller.set_live_set(owner.live_set_handle());
         caller.set_name_registry(owner.name_registry_handle());
 
         let registered = owner.spawn(dreamvm_process::SpawnOpts::default());

@@ -11,6 +11,7 @@
 
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
+use dreamvm_process::PidDirectory;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, NodeName};
 
@@ -28,6 +29,7 @@ pub struct HostOpSender {
     notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     reply_scope: ReplyScope,
     live_node: LiveNodeIdentity,
+    pid_directory: Option<std::sync::Arc<PidDirectory>>,
 }
 
 /// The scheduler dropped its trusted host-effect receiver.
@@ -68,6 +70,7 @@ impl HostOpSender {
             notify: Some(notify),
             reply_scope,
             live_node,
+            pid_directory: None,
         }
     }
 
@@ -86,7 +89,24 @@ impl HostOpSender {
             notify: None,
             reply_scope: ReplyScope::from_domain(identity_domain.clone()),
             live_node: LiveNodeIdentity::from_domain(identity_domain),
+            pid_directory: None,
         }
+    }
+
+    /// Bind process-creating host operations to the VM's joined PID directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_pid_directory(mut self, pid_directory: std::sync::Arc<PidDirectory>) -> Self {
+        assert!(
+            pid_directory.belongs_to_vm(self.identity_domain()),
+            "a host effect sender and PID directory must share one VM identity"
+        );
+        self.pid_directory = Some(pid_directory);
+        self
+    }
+
+    pub(crate) fn pid_directory_handle(&self) -> Option<std::sync::Arc<PidDirectory>> {
+        self.pid_directory.as_ref().map(std::sync::Arc::clone)
     }
 
     /// The VM identity used to bind process-home reply capabilities.
