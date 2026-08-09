@@ -146,7 +146,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -155,7 +155,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -164,7 +164,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -173,7 +173,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -182,7 +182,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -191,7 +191,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -200,7 +200,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -209,7 +209,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -218,7 +218,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -227,7 +227,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -236,7 +236,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -245,7 +245,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -254,7 +254,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -263,7 +263,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -272,7 +272,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -281,7 +281,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -290,7 +290,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -299,7 +299,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -308,7 +308,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -317,7 +317,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -326,7 +326,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -335,7 +335,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -344,7 +344,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -353,7 +353,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -362,7 +362,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -371,7 +371,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -380,7 +380,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -389,7 +389,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -398,7 +398,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -407,7 +407,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -416,7 +416,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -425,7 +425,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -434,7 +434,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -443,7 +443,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -452,7 +452,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -461,7 +461,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -470,7 +470,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -479,7 +479,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -488,7 +488,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -497,7 +497,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -506,7 +506,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -515,7 +515,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -524,7 +524,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -533,7 +533,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -542,7 +542,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -551,7 +551,7 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
 
 [[suite.divergence]]
@@ -560,5 +560,5 @@ otp = "ok"
 dream = "absent"
 classification = "ADDRESS"
 note = """
-DREAM never starts this case. OTP's ExUnit run reports it and DREAM's does not, so the case contributes no verdict at all rather than a wrong one. The same trace parser reads both engines, so a parser defect would drop cases symmetrically; dropping them on one side means either DREAM runs fewer cases or its ExUnit output differs enough to defeat the parser, and both are DREAM-side. This is the single largest cluster in the Elixir tier and shares one unisolated root cause across suites -- see base_test.exs, where it was first recorded. Isolating it once should close most of them.
+DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it -- the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this -- four tests around a failing one all run on DREAM -- so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
 """
