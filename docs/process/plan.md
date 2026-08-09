@@ -318,6 +318,30 @@ removing the slot ceiling unblocked `binary_module_SUITE` and `ref_SUITE`,
 both of which had been recorded as unbaselineable for a cause that did not
 exist.
 
+**Then the corpus caught the harness lying about the oracle.** `ref_SUITE`'s
+one remaining divergence ran the wrong way — C BEAM failed where DREAM passed
+— and that shape deserves more suspicion than an ordinary divergence, because
+a case the oracle itself fails is not evidence about DREAM in either
+direction. It was `-setcookie` arriving twice at every `?CT_PEER()` peer, once
+from the inherited `ERL_FLAGS` and once from `peer`'s own argv. OTP's
+`auth:init_setcookie/3` discards *any* duplicate — identical values included —
+and falls back to `$HOME/.erlang.cookie` without logging, so C BEAM's peers
+authenticated with the wrong cookie and were rejected at the handshake, across
+the whole distribution-capable tier rather than this one case. DREAM took the
+first occurrence instead, agreed with its peer, and "passed".
+
+Both halves were wrong and both are fixed: the driver clears `ERL_FLAGS` once
+the emulator has consumed it, and DREAM resolves its cookie under OTP's
+multiplicity rule rather than first-wins. DREAM completing a handshake C BEAM
+refuses is the wrong direction for a divergence to run.
+
+Landed alongside: **the classification discipline is enforced rather than
+merely documented.** `check-corpus-classification` fails on a divergence still
+carrying the placeholder a re-record writes and on any classification outside
+the register's taxonomy, and a whole suite that is off-target for one
+structural reason can be classified once — with a mandatory note, because that
+escape removes the entire suite from per-case review.
+
 **Before that: the audrey audit corpus, worked out.** 448 findings across 48
 files, in eleven chunks. What the pass was actually worth is not the count:
 roughly half of every file declined, and the declines were where the evidence

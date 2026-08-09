@@ -443,6 +443,43 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   getter, and the inet crate scope states why the named getter is excluded.
 - **Upstream status:** [noted for reporting](upstream-issues.md#otp-inet-ipv6-multicast-if-read).
 
+## Distribution cookie resolution
+
+### Two `-setcookie` flags are worth less than one
+
+- **Audit:** can the node you are starting receive `-setcookie` from more than
+  one source at once — an inherited `ERL_FLAGS` and its own argv, an args file
+  and a command line — and if it can, are you assuming the first one wins?
+- **What bit us:** `auth:init_setcookie/3` collects every arity-0 and arity-1
+  `-setcookie` occurrence and honours the result only for the exact shape
+  `[[Cookie]]`: one occurrence carrying one value. Any other combination —
+  two of them, *even with identical values* — takes the
+  `_ when is_list(OurCookies)` arm, which OTP's own comment calls legacy
+  behaviour, and falls through to `init_no_setcookie()` and
+  `$HOME/.erlang.cookie`. Nothing is logged. The node comes up with the
+  developer's home cookie, and the failure surfaces one layer away as
+  `Invalid challenge reply` on whichever side rejects the handshake.
+- **Why it is not a contrived input:** `peer` puts `-setcookie` in the child
+  node's argv while the child inherits the parent's `ERL_FLAGS`, so a peer
+  started under any harness that sets the cookie through the environment sees
+  two. That is the ordinary case, not an edge case. It reached DREAM as an
+  *inverted* conformance baseline: `ref_SUITE:external_size` failed on C BEAM
+  and passed on DREAM, which reads as a win and was the opposite.
+- **DREAM behavior:** match the multiplicity rule rather than taking the first
+  occurrence. `CliOverrides::from_vm_args` resolves the node's own cookie
+  through `our_cookie`, which honours exactly one arity-1 occurrence and
+  otherwise reports none; arity-2 occurrences name another node's cookie and
+  are excluded from the count, as OTP excludes them. Accepting a handshake
+  C BEAM rejects is the wrong direction for a divergence to run, which is what
+  first-wins produced.
+- **Mitigation and proof:** four unit tests in `dreamvm-config`'s `vm_args`
+  cover the duplicate, the differing duplicate, the bare arity-0 occurrence,
+  and the per-node cookie that must *not* cancel our own. The corpus driver
+  clears `ERL_FLAGS` in `main/1` — the emulator has already consumed it, so
+  the origin keeps its cookie and no child inherits a second copy.
+- **Upstream status:** intentional legacy behaviour with a comment saying so;
+  the reportable part is that it is silent, not that it exists.
+
 ## Distribution sequential-trace tokens
 
 ### The `_TT` opcode set does not tell you which signals carry a token

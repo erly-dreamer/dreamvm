@@ -85,24 +85,37 @@ records what still diverges, and crate scopes record current behaviour.
 
 ### Unblocked
 
-- [ ] **Modern socket option levels and multihoming entry points.** The option
+Each row names the upstream suite that decides it. A row with an oracle behind
+it is closed by making that suite's cases agree, which is a stronger and
+cheaper gate than a bespoke differential — and one that keeps working when the
+pin moves.
+
+- [ ] **Modern socket option levels and multihoming entry points.** Oracles:
+  `socket_SUITE` (15,780 lines) and `inet_sockopt_SUITE`, both in
+  `lib/kernel/test` and both reachable now that the driver starts
+  distribution. The option
   levels DREAM refuses outright (`{socket, priority|dontroute|oobinline|timestamp|…}`,
   the `{ip,…}` options beyond tos/ttl/recv-enables, `{tcp, congestion|cork|keep*|maxseg|user_timeout}`,
   `{udp,cork}`, modern `{sctp,…}`), and the six entry points raising
   `error:notsup`: `setopt_native/3`, `getopt_native/3`, `bind/3`, `peeloff/2`,
   `socknames/2`, `peernames/2`. The native-option pair is the escape hatch for
   every level above it, so close that first.
-- [ ] **A cookie changed after boot reaches the inbound handshake.** Outbound
+- [ ] **A cookie changed after boot reaches the inbound handshake.** No upstream
+  oracle: OTP's own suites set the cookie before distribution starts, which is
+  why this survived so long. Outbound
   handshakes resolve the cookie per dial; inbound still authenticates against the
   cookie captured at `bind`. Needs an erly `DistListener` per-accept hook, so it
   is cross-repo.
-- [ ] **Long native bodies that still do not yield.** The module parse-and-lower
+- [ ] **Long native bodies that still do not yield.** Oracles: `scheduler_SUITE`
+  and `dirty_bif_SUITE`, both pure Erlang and both in the erts paths the corpus
+  already fetches. The module parse-and-lower
   loop in the `finish_loading` BIF and the fused comprehension filter scan in the
   JIT shim. The seam exists: the gc_bif and plain-BIF opcode paths carry a
   destination register and failure label through a `YieldingBifContinuation`, so
   these are consumers of built machinery. Lock each with a fairness differential
   proving a co-scheduled process makes progress.
-- [ ] **Sequential-trace tokens on distributed spawn** (`DOP_SPAWN_REQUEST_TT`
+- [ ] **Sequential-trace tokens on distributed spawn** — oracle: `seq_trace_SUITE`
+  (`DOP_SPAWN_REQUEST_TT`
   op 30, `DOP_SPAWN_REPLY_TT` op 32). One wire signal is two trace events: the
   sender advances its serial twice and the receiver steps back one for the
   request before restoring. Installing the token without that arithmetic leaves a

@@ -65,17 +65,26 @@ such.
 These get materially more expensive to retrofit once hundreds of baselines
 exist, which is the whole reason they lead.
 
-- [ ] **Suite-level classification.** Per-case classification is reviewable at
+- [x] **Suite-level classification.** Per-case classification is reviewable at
       four divergences and unenforceable at two thousand: the realistic failure
       is someone bulk-stamping `OUT-OF-DOMAIN` to unblock CI, which converts the
       tier's one discipline into a rubber stamp. A whole suite marked
       OUT-OF-DOMAIN with one reason (`driver_SUITE`: ADR 0025) costs one human
       decision, and per-case classification then applies only inside on-target
       suites.
-- [ ] **`UNCLASSIFIED` fails `just integrity`.** Nothing currently enforces the
-      classification discipline that keeps a baseline from becoming the place
-      parity bugs retire. The integrity tier runs in 4.8s and already gates
-      `just gate`.
+
+      Two top-level keys, `suite_classification` and a mandatory
+      `suite_classification_note`, carried across a re-record beside the
+      per-case notes. The note is mandatory because the escape is deliberately
+      coarse: it removes the *whole* suite from per-case review, so applying it
+      to a suite that is mostly on target hides real gaps in the same breath,
+      and the file has to say which boundary makes that trade correct.
+- [x] **`UNCLASSIFIED` fails `just integrity`.**
+      `cargo xtask check-corpus-classification` fails on any divergence still
+      carrying the placeholder a re-record writes, and on any classification
+      outside the register's taxonomy — a private vocabulary in the baselines
+      cannot be audited against the register, which is the point of classifying
+      at all.
 - [x] **Per-suite wall budget, recorded and enforced.** `lists_SUITE` took
       minutes on DREAM because of one BIF at 115×. Sixty-nine more suites will
       contain more of those, and some will look like hangs. nextest's
@@ -193,10 +202,20 @@ orphan literal nobody is ever prompted to bump.
 - [ ] **`gleam-lang/stdlib`.** Do the backlog's `examples/gleam-interop`
       dependency fix first: a stdlib the example cannot link is a corpus that
       will not run.
-- [ ] **Phoenix.** 73 `_test.exs`; its `test_helper.exs` starts `plug_cowboy`,
+- [~] **Phoenix.** 73 `_test.exs`; its `test_helper.exs` starts `plug_cowboy`,
       an HTTP stack DREAM has never run — the acceptance app is
       Bandit/thousand_island. The strongest adoption-readiness argument of any
       candidate.
+
+      **17 of 62 baselined, 281 cases, zero divergences.** Routing, verified
+      routes, presence, tokens, the socket transport and both JSON
+      serialisers, and `Phoenix.ConnTest` all run identically on both engines.
+      That is the adoption argument stated as a measurement rather than a
+      hope. The remainder is runtime, not doubt: each suite gets its own work
+      directory and so recompiles Phoenix's dependency tree from scratch, at
+      roughly twenty minutes a suite against one to three for an OTP or Elixir
+      one. Sharing a build root across suites of the same package is the
+      obvious fix and is worth doing before the other 45.
 - [x] **Ecto: decline the core suite.** Its `test_helper.exs` loads a mock
       adapter; 46 files of query building and changesets, near-zero
       VM-discriminating power. Its real VM surface is `postgrex`, which needs a
@@ -296,13 +315,36 @@ attention. The rule above exists to stop it recurring at the version level.
   runs 7 with **1 divergent**. Those eight are ordinary parity work, now
   visible instead of hidden behind an aborted run.
 
-  Two corrections worth keeping. `ref_SUITE` is in `erts/emulator/test`, not
+  One correction worth keeping: `ref_SUITE` is in `erts/emulator/test`, not
   `lib/stdlib/test` as recorded here — a regen by the wrong path reports "no
-  suite matches" rather than finding it. And `ref_SUITE:external_size` diverges
-  the *other* way: OTP fails where DREAM passes. A case the oracle itself fails
-  is not a DREAM success, it is a signal that the case is not running what it
-  intends, and it should be understood before anyone reads the baseline as a
-  win.
+  suite matches" rather than finding it.
+
+- **RESOLVED: the inverted `ref_SUITE:external_size` was the harness breaking
+  its own oracle.** The case diverged the *other* way — OTP failed where DREAM
+  passed — which is never a win, and it was worth more than the seven ordinary
+  divergences beside it.
+
+  Both halves are recorded as a footgun; in short, `-setcookie` reached every
+  `?CT_PEER()` peer twice, once from the inherited `ERL_FLAGS` and once from
+  `peer`'s own argv, and OTP's `auth:init_setcookie/3` silently discards *any*
+  duplicate and falls back to `$HOME/.erlang.cookie`. C BEAM's peers therefore
+  authenticated with the developer's home cookie and were rejected at the
+  handshake — the oracle failing for a harness reason, across the whole
+  distribution-capable tier rather than this one case. DREAM took the first
+  occurrence instead, so it agreed with its peer and "passed".
+
+  Fixed on both sides: the driver clears `ERL_FLAGS` in `main/1` after the
+  emulator has consumed it, so the value reaches the origin once and no child
+  twice; and `CliOverrides::from_vm_args` now resolves the cookie under OTP's
+  multiplicity rule. `ref_SUITE` re-records at 7 cases on both engines, **0
+  divergent**.
+
+  The generalisation is the reason this sits in the plan rather than only in a
+  commit message: a *symmetric* failure is free only when the symmetry is
+  environmental, and an *asymmetric* one is a finding only when the oracle
+  itself is sound. A baseline where the oracle fails is not evidence about
+  DREAM in either direction, so it deserves a harder look than a divergence
+  that merely runs the expected way.
 
 - **DREAM cannot halt cleanly once `net_kernel` has started under Common Test.**
   `driver wedged after the run queue drained`, with `socket_registry` and `rpc`
