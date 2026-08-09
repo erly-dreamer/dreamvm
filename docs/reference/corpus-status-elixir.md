@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-190 suites, 8442 cases, 8158 agreeing with C BEAM. 149 suites match completely.
+190 suites, 8433 cases, 8148 agreeing with C BEAM. 148 suites match completely.
 
 **Coverage: 190 of 191 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -163,7 +163,7 @@ not DREAM's and is not listed.
 | `io_test.exs` | `lib/mix/test/mix/shell/io_test.exs` | 9 | 7 | 2 |
 | `quiet_test.exs` | `lib/mix/test/mix/shell/quiet_test.exs` | 4 | 4 | 0 |
 | `shell_test.exs` | `lib/mix/test/mix/shell_test.exs` | 2 | 2 | 0 |
-| `lock_test.exs` | `lib/mix/test/mix/sync/lock_test.exs` | 10 | 10 | 0 |
+| `lock_test.exs` | `lib/mix/test/mix/sync/lock_test.exs` | 1 | 0 | 9 |
 | `pubsub_test.exs` | `lib/mix/test/mix/sync/pubsub_test.exs` | 3 | 3 | 0 |
 | `task_test.exs` | `lib/mix/test/mix/task_test.exs` | 20 | 20 | 0 |
 | `app.config_test.exs` | `lib/mix/test/mix/tasks/app.config_test.exs` | 8 | 8 | 0 |
@@ -228,7 +228,22 @@ still needs proof either way.
 
 - **`test blaming annotates badarg on apply`** — UNCLASSIFIED. 
 - **`test blaming annotates undefined function error with module suggestions`** — UNCLASSIFIED. 
-- **`test error_info system_limit on counters`** — UNCLASSIFIED. 
+- **`test error_info system_limit on counters`** — ADDRESS. `counters:new(1 bsl 64, [])` raises `system_limit` on OTP with
+`*** argument 1: counters array size reached a system limit`; DREAM raises
+`badarg` with no explanation, so Elixir's `Exception.format/3` renders a
+different class AND loses the line the test matches.
+
+Two separate defects, both isolated by the `error_info` enumeration (replaying
+every `{Module, Function, Args}` triple the upstream suites cover on both
+engines): the missing `#{module => erl_erts_errors}` marker on the `counters`
+functions OTP implements in Erlang is FIXED and locked by
+`dream_error_info_enumeration_diff`; the `system_limit` CLASS for an oversized
+array is not. `atomics:new/2` shares it, and `atomics_SUITE` / `counters_SUITE`
+carry two more residuals of the same family: `new/2`'s option-list cause
+(`*** argument 2: not a list` / `invalid option in list`), and the `badarith`
+OTP's `sub/3` and `sub_get/3` raise from negating a non-integer decrement
+before `add/3` ever sees it. See the `error_info` row in
+`otp-parity-gaps.md`.
 
 ### `errors_test.exs`
 
@@ -556,40 +571,13 @@ still needs proof either way.
 
 `lib/mix/test/mix/release_test.exs`
 
-- **`test copy_app/2 copies OTP apps`** — ADDRESS. ADDRESS. `copy_app/2` copies an OTP application out of the install tree; under
-DREAM `runtime_tools` is served from the in-binary archive rooted at the virtual
-`/__dream_embedded_otp__`, whose entries are `.beam` bytes rather than a
-directory tree, so the copied application arrives without its `priv/`. The
-assertion that fails is `File.exists?(<release_lib>/runtime_tools-2.4/priv)`.
-- **`test copy_erts/1 copies to directory`** — ADDRESS. ADDRESS. `copy_erts/1` recursively copies `<erts_source>/bin`, and DREAM's
-`erts_source` resolves under the virtual `/__dream_embedded_otp__` root, which
-has no on-disk existence: `File.cp_r!` raises `File.CopyError ... no such file
-or directory`. Building a release that bundles ERTS needs a materialized ERTS
-tree.
-- **`test from_config!/3 + include_erts when anonymous function`** — ADDRESS. ADDRESS. `code:root_dir/0` is not stable across a DREAM run. The suite records
-`@erts_source` from `:code.root_dir()` at module-compile time and gets the
-Elixir install root; `setup_all` then calls `Mix.ensure_application!(:sasl)`,
-which puts the embedded OTP archive on the code path, and every later
-`:code.root_dir()` — including the one inside `Mix.Release.erts_data/1` --
-answers `/__dream_embedded_otp__`. The two disagree and the equality assertion
-fails. In OTP the value is fixed at boot from the `-root` init flag
-(`code_server.erl`: `do_dir(Root, root_dir, _) -> Root`) and never moves; DREAM
-re-derives it from the live code path on every call.
-- **`test from_config!/3 + include_erts when true (default)`** — ADDRESS. ADDRESS. Same unstable `code:root_dir/0` as the `include_erts when anonymous
-function` case above: the expected value was captured before
-`Mix.ensure_application!(:sasl)` moved the derived root to
-`/__dream_embedded_otp__`.
-- **`test from_config!/3 + include_erts with valid path`** — ADDRESS. ADDRESS. `include_erts:` with an explicit path takes `erts_data/1`'s binary
-arm, which requires `File.exists?(erts_source)`. The path the suite passes is
-`code:root_dir()/erts-<vsn>`, and no ERTS tree exists there under DREAM, so mix
-raises `Could not find ERTS system at ...`.
-- **`test from_config!/3 uses the latest version of an app if it is not locked`** — ADDRESS. ADDRESS. The case stages a fake OTP tree by copying `code:root_dir()/erts-<vsn>`
-into a temporary directory. No such directory exists under DREAM, so
-`File.cp_r!` raises before the case reaches what it is actually testing (lock
-resolution).
-- **`test from_config!/3 uses the locked version of an app`** — ADDRESS. ADDRESS. Same staging copy as the `latest version of an app` case above:
-`File.cp_r!(code:root_dir()/erts-<vsn>, ...)` raises because DREAM's root has no
-on-disk ERTS tree.
+- **`test copy_app/2 copies OTP apps`** — UNCLASSIFIED. 
+- **`test copy_erts/1 copies to directory`** — UNCLASSIFIED. 
+- **`test from_config!/3 + include_erts when anonymous function`** — UNCLASSIFIED. 
+- **`test from_config!/3 + include_erts when true (default)`** — UNCLASSIFIED. 
+- **`test from_config!/3 + include_erts with valid path`** — UNCLASSIFIED. 
+- **`test from_config!/3 uses the latest version of an app if it is not locked`** — UNCLASSIFIED. 
+- **`test from_config!/3 uses the locked version of an app`** — UNCLASSIFIED. 
 
 ### `io_test.exs`
 
@@ -597,6 +585,20 @@ on-disk ERTS tree.
 
 - **`test raises when device cannot prompt`** — UNCLASSIFIED. 
 - **`test uses default when device cannot read`** — UNCLASSIFIED. 
+
+### `lock_test.exs`
+
+`lib/mix/test/mix/sync/lock_test.exs`
+
+- **`test blocks until released`** — UNCLASSIFIED. 
+- **`test blocks until released on error`** — UNCLASSIFIED. 
+- **`test blocks until released on exit`** — UNCLASSIFIED. 
+- **`test calls :on_taken when the lock is held by a different process`** — UNCLASSIFIED. 
+- **`test executes functions`** — UNCLASSIFIED. 
+- **`test lock can be acquired multiple times by the same process`** — UNCLASSIFIED. 
+- **`test property test with file access`** — UNCLASSIFIED. 
+- **`test releases lock on error`** — UNCLASSIFIED. 
+- **`test schedules and releases on exit`** — UNCLASSIFIED. 
 
 ### `cmd_test.exs`
 
