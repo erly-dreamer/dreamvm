@@ -644,10 +644,13 @@ The RegionSet work crosses review boundaries in this exact order:
    scan, retirement, reuse, or sharing policy. Atomic `ProcessHeap`
    replacement stays in 5b.
 5. `Production scan and reuse convergence` has three separately reviewed
-   joins. Slice 5a adds the typed full-scan adapter. Slice 5b atomically converts
-   every V1a holder and interior and replaces `LegacyRootsetAdapter`, safe young
-   and old vectors, `HeapRegions`, parallel manifest storage, and the resident
-   mailbox schema. Runtime and public installation use heap copy throughout
+   joins. Slice 5a first installs the representation-neutral category seal,
+   then binds it to owner-qualified `ExecutionWord` slots. The first packet is
+   complete and the authority-bound packet remains open. Slice 5b atomically
+   converts every V1a holder and interior and replaces
+   `LegacyRootsetAdapter`, safe young and old vectors, `HeapRegions`, parallel
+   manifest storage, and the resident mailbox schema. Runtime and public
+   installation use heap copy throughout
    5b and cannot mint or use `AttachedFragment`. Slice 5c adds the complete
    major or explicit full trace, typed quiescence, receiver-exit cleanup,
    retirement and reuse, and density evidence. Only then does it open public
@@ -734,6 +737,26 @@ with the production `RunLease`, which becomes the sole mint without changing
 rejects `Dynamic`; the post-term native vertical opens `Dynamic` under the same
 adapter and production `RunLease`. The version 1 root contract therefore does
 not silently change when generated execution is later admitted.
+
+The first Slice 5a packet implements the representation-neutral category seal
+without claiming the final adapter authority. `RootCategorySeal<Word>` reserves
+one exact flat allocation, receives one mutable provider enumeration, and
+places each slot into a verified category-major range. Dictionary key and value
+pairs are separated into their category ranges. The inbox retains one aggregate
+O(1) declaration: messages fill its range from the front, sequence labels fill
+from the back, and the label subrange is reversed once to preserve provider
+order. Every category has exactly one mutable-slot or typed-zero disposition.
+The typed zero bundle, including temporal native-owner absence, remains alive
+through collection. A failed count, missing zero proof, extra slot, or reserved
+hole rejects the seal before movement.
+
+Production holders remain `Term`. `LegacyRootsetAdapter` is now only the
+`Term`-specific consumer of a verified seal, and `Rootset` reuses the seal's
+allocation without copying its slot list. The remaining Slice 5a packet binds
+the seal to the exclusive collection authority and instantiates its mutable
+side with `ExecutionWord`. It does not add dynamic native roots, graph tracing,
+quiescence, retirement, reuse, or `RegionSetOwner` placement; those remain with
+their named later slices.
 
 ### `fragment-v1`
 

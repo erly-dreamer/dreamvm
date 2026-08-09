@@ -82,7 +82,7 @@ pub(crate) struct TaskDetachedRootAuthority {
 }
 
 impl TaskDetachedRootAuthority {
-    pub(crate) fn acknowledge(&self) {}
+    pub(crate) fn retain(&self) {}
 }
 
 impl<P: SchedulingPolicy> Task<P> {

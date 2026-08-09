@@ -316,6 +316,15 @@ active sequential-trace token, and `ProcessRareState` before exposing the heap,
 inbox, and rare root-bearing fields to the scheduler. These are compile-time
 owner-shape tripwires rather than runtime queue scans.
 
+The scheduler consumes that one aggregate root count directly. During the
+single mutable traversal, message slots fill the aggregate reservation from the
+front and sequence-label slots fill it from the back; only the completed label
+subrange is reversed to recover provider order. This keeps the inbox at one
+O(1) count rather than adding separate message and label scans or hot fields.
+The returned fragment authority is retained in the typed zero-root bundle for
+the full collector borrow instead of being acknowledged and discarded during
+enumeration.
+
 `ProcessTable` mints its detached distribution and timer authorities only
 after an exhaustive table pattern and linked nested-record proofs. This is a
 compile-time owner-shape tripwire rather than a runtime queue scan.

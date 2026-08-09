@@ -57,6 +57,15 @@ The lifecycle unit fixtures instantiate both compile-time admission policies,
 so the exact safe and arena totals remain covered even though workspace test
 dependencies enable the production arena by default.
 
+The first Slice 5a packet now performs that enumeration through the
+representation-neutral category seal documented in
+[term-root-category-seal.md](term-root-category-seal.md). It reserves one flat
+category-major allocation, normalizes interleaved dictionary and inbox
+providers, and retains typed zero authorities through collection. The
+`Term`-specific legacy adapter reuses the verified allocation without copying
+the slot list. Feature-gated counters make its enumeration, placement,
+zero-proof, and inbox split work observable without a quiet host.
+
 The arena tests also perform real moving collections and dereference every
 mutable category afterward. The matrix covers running state, both hibernation
 contracts, the hibernate caller stack and higher-order continuation, shared
@@ -72,16 +81,20 @@ owners. The outer `ProcessKernel` mints running and hibernation authority only
 after proving that the scheduler task does not share its pid with an opaque
 Rust host or native fiber, and refuses taskless GC while either native owner is
 resident. The move-only authority retains shared borrows of both registries
-until the typed inventory scope consumes it, while returning the process table
+in the typed zero bundle through collection, while returning the process table
 as a disjoint mutable borrow. The proof therefore cannot go stale before root
-traversal. `Resume` has an exhaustive raw-term visitor, but an arbitrary host
-value or suspended coroutine stack is not falsely certified as detached.
+traversal or collection. `Resume` has an exhaustive raw-term visitor, but an
+arbitrary host value or suspended coroutine stack is not falsely certified as
+detached.
 
 Reproduce the focused production checks with:
 
 ```bash
 cargo check -p dreamvm-sched --lib --no-default-features --features beam
 cargo test -p dreamvm-sched --features unsafe-arena root_inventory --lib
+cargo test -p dreamvm-sched --features test-observability \
+  --test gc_root_observation
+cargo test -p dreamvm-sched --test root_inventory_ui
 cargo test -p dreamvm-sched native_owner --lib
 cargo test -p dreamvm-process --test offheap_msg_fragment
 ```

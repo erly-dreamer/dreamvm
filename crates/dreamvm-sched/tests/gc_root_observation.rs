@@ -114,6 +114,11 @@ fn explicit_running_process_gc_records_exact_x_y_and_other_slots() {
     let expected_x_extent = 1;
     assert_eq!(roots.max_x_register_extent(), expected_x_extent);
     assert_eq!(roots.max_y_stack_extent(), 2);
+    assert_eq!(roots.category_seal_enumerations(), 1);
+    assert_eq!(roots.category_seal_slots(), expected_x_slots + 2 + 1);
+    assert_eq!(roots.retained_zero_categories(), 11);
+    assert_eq!(roots.inbox_front_slots(), 0);
+    assert_eq!(roots.inbox_back_slots(), 0);
     assert_eq!(
         scheduler.running_process_gc_root_observation(),
         Default::default(),

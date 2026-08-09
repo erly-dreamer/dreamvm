@@ -2682,9 +2682,9 @@ pub struct PublicCallRootAuthority {
 }
 
 impl PublicCallRootAuthority {
-    /// Consume the owner-minted proof at the root-inventory boundary.
+    /// Retain the owner-minted proof through the root-inventory boundary.
     #[doc(hidden)]
-    pub fn acknowledge(self) {}
+    pub fn retain(&self) {}
 }
 
 /// Owner-minted proof that current suspended native statepoints contain no
@@ -2695,9 +2695,9 @@ pub struct NativeStatepointRootAuthority {
 }
 
 impl NativeStatepointRootAuthority {
-    /// Consume the owner-minted proof at the root-inventory boundary.
+    /// Retain the owner-minted proof through the root-inventory boundary.
     #[doc(hidden)]
-    pub fn acknowledge(self) {}
+    pub fn retain(&self) {}
 }
 
 /// Zero-root authorities owned by one interpreter process.

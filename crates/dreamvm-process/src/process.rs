@@ -4170,9 +4170,9 @@ pub struct DetachedProcessRootAuthority {
 }
 
 impl DetachedProcessRootAuthority {
-    /// Consume the owner-minted proof at the inventory boundary.
+    /// Retain the owner-minted proof through the inventory boundary.
     #[doc(hidden)]
-    pub fn acknowledge(self) {}
+    pub fn retain(&self) {}
 }
 
 /// Named proof obligation for migrating opaque parked captures to non-owning
@@ -4203,9 +4203,9 @@ pub struct OpaqueProcessRootAuthority<'roots> {
 }
 
 impl OpaqueProcessRootAuthority<'_> {
-    /// Consume the owner view after classifying both current opaque slots.
+    /// Retain the owner view after classifying both current opaque slots.
     #[doc(hidden)]
-    pub fn acknowledge_current_owning_contract(self) {
+    pub fn retain_current_owning_contract(&self) {
         let Self {
             pending_trap,
             mailbox_await,

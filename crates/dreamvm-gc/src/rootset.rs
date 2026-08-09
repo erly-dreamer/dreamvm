@@ -49,7 +49,11 @@ use dreamvm_term::Term;
 /// The snapshot collector reads these slots; the arena collector rewrites each
 /// tagged pointer in place after relocating its cell.
 pub struct Rootset<'a> {
-    slots: Vec<&'a mut Term>,
+    // `Option<&mut Term>` has the same pointer-sized representation as
+    // `&mut Term`. The complete-slot constructor lets the scheduler's typed
+    // category seal place one mutable enumeration directly into its final
+    // allocation before handing this legacy collector view over.
+    slots: Vec<Option<&'a mut Term>>,
 }
 
 impl<'a> Rootset<'a> {
@@ -60,9 +64,20 @@ impl<'a> Rootset<'a> {
         }
     }
 
+    /// Consume one already complete exact-slot allocation.
+    ///
+    /// This is a workspace-internal migration seam for the scheduler's typed
+    /// root-category seal. It returns `None` if any reserved position was not
+    /// filled, so a count mismatch cannot reach the collector as a shortened
+    /// root set. The allocation is retained without copying the slot list.
+    #[doc(hidden)]
+    pub fn from_complete_slots(slots: Vec<Option<&'a mut Term>>) -> Option<Self> {
+        slots.iter().all(Option::is_some).then_some(Self { slots })
+    }
+
     /// Append a single root slot.
     pub fn push(&mut self, slot: &'a mut Term) {
-        self.slots.push(slot);
+        self.slots.push(Some(slot));
     }
 
     /// Append every slot yielded by an iterator of `&mut Term`.
@@ -70,7 +85,7 @@ impl<'a> Rootset<'a> {
     where
         I: IntoIterator<Item = &'a mut Term>,
     {
-        self.slots.extend(slots);
+        self.slots.extend(slots.into_iter().map(Some));
     }
 
     /// Append every heap-bearing slot from an examined iterator.
@@ -89,7 +104,7 @@ impl<'a> Rootset<'a> {
             .into_iter()
             .filter(|slot| !slot.is_immediate())
             .map(|slot| {
-                self.slots.push(slot);
+                self.slots.push(Some(slot));
             })
             .count()
     }
@@ -110,8 +125,18 @@ impl<'a> Rootset<'a> {
     /// occurrence to at most one `=:=` candidate; it never needs to mutate the
     /// slots. The copying collector uses [`slots_mut`][Rootset::slots_mut]
     /// instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rootset's internal complete-slot invariant is violated.
+    /// Public constructors either append a present slot or reject an incomplete
+    /// sealed allocation.
     pub fn iter(&self) -> impl Iterator<Item = &Term> {
-        self.slots.iter().map(|slot| &**slot)
+        self.slots.iter().map(|slot| {
+            &**slot
+                .as_ref()
+                .expect("a collector rootset contains only complete slots")
+        })
     }
 
     /// Iterate the roots as the `&mut Term` slots they are.
@@ -120,8 +145,17 @@ impl<'a> Rootset<'a> {
     /// evacuating a slot's cell to to-space, the collector overwrites the slot
     /// with the re-tagged to-space pointer through this `&mut`. The snapshot
     /// collector only reads roots through [`iter`](Self::iter).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rootset's internal complete-slot invariant is violated.
+    /// Public constructors either append a present slot or reject an incomplete
+    /// sealed allocation.
     pub fn slots_mut(&mut self) -> impl Iterator<Item = &mut &'a mut Term> {
-        self.slots.iter_mut()
+        self.slots.iter_mut().map(|slot| {
+            slot.as_mut()
+                .expect("a collector rootset contains only complete slots")
+        })
     }
 }
 
@@ -159,5 +193,34 @@ mod tests {
             roots.iter().nth(1).map(Term::view),
             Some(ReprView::Cons(_, _))
         ));
+    }
+
+    #[test]
+    fn complete_slot_constructor_reuses_the_sealed_allocation() {
+        assert_eq!(
+            std::mem::size_of::<Option<&mut Term>>(),
+            std::mem::size_of::<&mut Term>(),
+            "the completeness marker must not widen each root slot"
+        );
+        let mut left = Term::int(1);
+        let mut right = Term::int(2);
+        let slots = vec![Some(&mut left), Some(&mut right)];
+        let allocation = slots.as_ptr();
+
+        let mut roots = Rootset::from_complete_slots(slots).expect("complete slots");
+
+        assert_eq!(roots.slots.as_ptr(), allocation);
+        **roots.slots_mut().next().expect("first slot") = Term::int(3);
+        drop(roots);
+        assert_eq!(left.as_int(), Some(3));
+    }
+
+    #[test]
+    fn incomplete_slot_constructor_fails_closed() {
+        let mut value = Term::int(1);
+        assert!(
+            Rootset::from_complete_slots(vec![Some(&mut value), None]).is_none(),
+            "a reserved hole cannot become a collector rootset"
+        );
     }
 }

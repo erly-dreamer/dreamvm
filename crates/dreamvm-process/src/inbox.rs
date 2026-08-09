@@ -218,6 +218,12 @@ pub struct InboxFragmentRootAuthority {
     _private: (),
 }
 
+impl InboxFragmentRootAuthority {
+    /// Retain the exhaustive inbox proof through collection.
+    #[doc(hidden)]
+    pub fn retain(&self) {}
+}
+
 /// One element of the thread-safe outer staging buffer ([`InboxProducer`]).
 ///
 /// Distinct from [`InboxEntry`] (the inner arrival-ordered deque element)

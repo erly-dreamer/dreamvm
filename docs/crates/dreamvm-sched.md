@@ -965,12 +965,33 @@ declared count disagrees. Immediate X and Y words are excluded by the shared
 admission rule in the arena build, while their full examined extents remain
 diagnostic metadata.
 
+The first Slice 5a packet routes that one mutable enumeration through a generic
+category seal. It reserves one flat allocation, places mutable roots into
+category-major ranges, and exposes the allocation only after exact counts,
+complete filling, and every typed zero disposition agree with the plan.
+Interleaved process dictionary key and value providers are normalized without a
+second traversal.
+The current `Term`-specific `LegacyRootsetAdapter` consumes the verified seal
+and keeps production holder behavior unchanged. The retained zero bundle stays
+beside the mutable slots through collection; native-owner absence is therefore
+a live borrow, not an earlier Boolean observation.
+
 The inbox maintains an exact O(1) count of on-heap message and sequence-token
 slots in the same packed word as its message count. Arena collections reserve
 that mailbox portion once, so a large default on-heap mailbox does not
 repeatedly grow the root vector and no extra word taxes every process. Off-heap
 messages do not inflate the reservation because their fragment terms are not
-process-heap roots.
+process-heap roots. The seal fills messages from the front of that aggregate
+range and labels from the back, then reverses only the label subrange. This
+preserves each category's provider order without a second inbox scan or
+separate message and label pre-counts.
+
+With `test-observability`, stopped-scheduler root snapshots also expose seal
+enumerations, placed slots, retained zero categories, and inbox front and back
+placements. These counters are structural evidence: one ordinary running
+collection contributes one seal enumeration, its placed-slot total equals its
+presented root total, and its zero-proof total reflects the closed category
+matrix. They do not claim graph-trace, quiescence, or retirement completion.
 
 Under `unsafe-arena`, context-in is one audited unsafe call that returns a
 restoration guard. The scheduler holds the guard through dispatch and

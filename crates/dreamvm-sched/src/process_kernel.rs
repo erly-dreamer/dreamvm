@@ -227,7 +227,7 @@ struct NativeOwnerAbsence<'owner> {
 
 #[cfg(feature = "beam")]
 impl NativeOwnerAbsence<'_> {
-    fn acknowledge(self) {
+    fn retain(&self) {
         let Self { rust_hosts, fibers } = self;
         let _: &[Box<dyn dreamvm_rust_process::DriveRustProcess>] = rust_hosts;
         let _: &NativeFiberRegistry = fibers;
@@ -247,8 +247,8 @@ pub(crate) struct TasklessNativeOwnerAuthority<'owner> {
 
 #[cfg(feature = "beam")]
 impl TasklessNativeOwnerAuthority<'_> {
-    pub(crate) fn acknowledge(self) {
-        self.absence.acknowledge();
+    pub(crate) fn retain(&self) {
+        self.absence.retain();
     }
 }
 
@@ -266,8 +266,8 @@ pub(crate) struct TaskNativeOwnerAuthority<'owner> {
 
 #[cfg(feature = "beam")]
 impl<'owner> TaskNativeOwnerAuthority<'owner> {
-    pub(crate) fn acknowledge(self) {
-        self.absence.acknowledge();
+    pub(crate) fn retain(&self) {
+        self.absence.retain();
     }
 
     /// Mint a second move-only proof for the post-collection poison scan.

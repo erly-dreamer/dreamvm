@@ -1,10 +1,11 @@
 //! The scheduler's single process-GC root schema.
 //!
 //! Running, hibernate/0, hibernate/3, and taskless collection select typed
-//! lifecycle scopes and then walk this one schema. The visitor can retain slots
-//! in the collector's [`dreamvm_gc::Rootset`], count them for the safe snapshot
-//! model, or inspect them for the poison diagnostic. No caller maintains a
-//! parallel field list.
+//! lifecycle scopes and then walk this one schema. An immutable plan declares
+//! exact category dispositions before one mutable enumeration fills a
+//! representation-neutral seal. The current collector consumes its verified
+//! `Term` slots through [`dreamvm_gc::Rootset`]; the poison diagnostic reuses the
+//! same provider schema. No caller maintains a parallel field list.
 
 use dreamvm_gc::{ProcessHeap, Rootset};
 use dreamvm_interp::{
@@ -37,111 +38,81 @@ pub(crate) enum RootLifecycle {
     Taskless,
 }
 
-/// Semantic owner of one mutable process-heap term slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-pub(crate) enum RootCategory {
-    XRegister,
-    YStack,
-    ProcessDictionaryKey,
-    ProcessDictionaryValue,
-    CaughtStacktrace,
-    Exception,
-    PendingExceptionClass,
-    PendingExceptionValue,
-    PendingApply,
-    YieldingBif,
-    ActiveSeqTraceLabel,
-    InboxMessage,
-    InboxSeqTraceLabel,
-    DeferredMessage,
-    PendingProcessDictionaryKey,
-    PendingProcessDictionaryValue,
-    IoOption,
-    OpaqueTrapCapture,
-    OpaqueMailboxAwaitCapture,
-    DetachedProcessBoundary,
-    OutboundDistribution,
-    TimerPayload,
-    PublicCall,
-    AttachedFragment,
-    NativeStatepoint,
-    SchedulerTaskBoundary,
-    NativeFiberResume,
-    OpaqueNativeExecutionOwner,
+enum RootCategoryDisposition {
+    MutableSlots,
+    TypedZero,
 }
 
-impl RootCategory {
-    pub(crate) const ALL: [Self; 28] = [
-        Self::XRegister,
-        Self::YStack,
-        Self::ProcessDictionaryKey,
-        Self::ProcessDictionaryValue,
-        Self::CaughtStacktrace,
-        Self::Exception,
-        Self::PendingExceptionClass,
-        Self::PendingExceptionValue,
-        Self::PendingApply,
-        Self::YieldingBif,
-        Self::ActiveSeqTraceLabel,
-        Self::InboxMessage,
-        Self::InboxSeqTraceLabel,
-        Self::DeferredMessage,
-        Self::PendingProcessDictionaryKey,
-        Self::PendingProcessDictionaryValue,
-        Self::IoOption,
-        Self::OpaqueTrapCapture,
-        Self::OpaqueMailboxAwaitCapture,
-        Self::DetachedProcessBoundary,
-        Self::OutboundDistribution,
-        Self::TimerPayload,
-        Self::PublicCall,
-        Self::AttachedFragment,
-        Self::NativeStatepoint,
-        Self::SchedulerTaskBoundary,
-        Self::NativeFiberResume,
-        Self::OpaqueNativeExecutionOwner,
-    ];
-
-    const COUNT: usize = Self::ALL.len();
-
-    const fn index(self) -> usize {
-        self as usize
-    }
-
-    #[cfg(feature = "unsafe-arena")]
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::XRegister => "x_register",
-            Self::YStack => "y_stack",
-            Self::ProcessDictionaryKey => "process_dictionary_key",
-            Self::ProcessDictionaryValue => "process_dictionary_value",
-            Self::CaughtStacktrace => "caught_stacktrace",
-            Self::Exception => "exception",
-            Self::PendingExceptionClass => "pending_exception_class",
-            Self::PendingExceptionValue => "pending_exception_value",
-            Self::PendingApply => "pending_apply",
-            Self::YieldingBif => "yielding_bif",
-            Self::ActiveSeqTraceLabel => "active_seq_trace_label",
-            Self::InboxMessage => "inbox_message",
-            Self::InboxSeqTraceLabel => "inbox_seq_trace_label",
-            Self::DeferredMessage => "deferred_message",
-            Self::PendingProcessDictionaryKey => "pending_process_dictionary_key",
-            Self::PendingProcessDictionaryValue => "pending_process_dictionary_value",
-            Self::IoOption => "io_option",
-            Self::OpaqueTrapCapture => "opaque_trap_capture",
-            Self::OpaqueMailboxAwaitCapture => "opaque_mailbox_await_capture",
-            Self::DetachedProcessBoundary => "detached_process_boundary",
-            Self::OutboundDistribution => "outbound_distribution",
-            Self::TimerPayload => "timer_payload",
-            Self::PublicCall => "public_call",
-            Self::AttachedFragment => "attached_fragment",
-            Self::NativeStatepoint => "native_statepoint",
-            Self::SchedulerTaskBoundary => "scheduler_task_boundary",
-            Self::NativeFiberResume => "native_fiber_resume",
-            Self::OpaqueNativeExecutionOwner => "opaque_native_execution_owner",
+macro_rules! define_root_categories {
+    ($($category:ident => ($disposition:ident, $name:literal)),+ $(,)?) => {
+        /// Semantic owner of one mutable process-heap term slot.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(usize)]
+        pub(crate) enum RootCategory {
+            $($category),+
         }
-    }
+
+        impl RootCategory {
+            // Cardinality and enumeration share this declaration, but COUNT
+            // does not derive from ALL. Adding a category therefore changes
+            // the array type and cannot leave an undersized backing table.
+            const COUNT: usize = 0 $(+ define_root_categories!(@one $category))+;
+
+            pub(crate) const ALL: [Self; Self::COUNT] = [$(Self::$category),+];
+
+            const fn index(self) -> usize {
+                self as usize
+            }
+
+            const fn disposition(self) -> RootCategoryDisposition {
+                match self {
+                    $(Self::$category => RootCategoryDisposition::$disposition),+
+                }
+            }
+
+            #[cfg(feature = "unsafe-arena")]
+            pub(crate) const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$category => $name),+
+                }
+            }
+        }
+    };
+    (@one $category:ident) => {
+        1usize
+    };
+}
+
+define_root_categories! {
+    XRegister => (MutableSlots, "x_register"),
+    YStack => (MutableSlots, "y_stack"),
+    ProcessDictionaryKey => (MutableSlots, "process_dictionary_key"),
+    ProcessDictionaryValue => (MutableSlots, "process_dictionary_value"),
+    CaughtStacktrace => (MutableSlots, "caught_stacktrace"),
+    Exception => (MutableSlots, "exception"),
+    PendingExceptionClass => (MutableSlots, "pending_exception_class"),
+    PendingExceptionValue => (MutableSlots, "pending_exception_value"),
+    PendingApply => (MutableSlots, "pending_apply"),
+    YieldingBif => (MutableSlots, "yielding_bif"),
+    ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
+    InboxMessage => (MutableSlots, "inbox_message"),
+    InboxSeqTraceLabel => (MutableSlots, "inbox_seq_trace_label"),
+    DeferredMessage => (MutableSlots, "deferred_message"),
+    PendingProcessDictionaryKey => (MutableSlots, "pending_process_dictionary_key"),
+    PendingProcessDictionaryValue => (MutableSlots, "pending_process_dictionary_value"),
+    IoOption => (MutableSlots, "io_option"),
+    OpaqueTrapCapture => (TypedZero, "opaque_trap_capture"),
+    OpaqueMailboxAwaitCapture => (TypedZero, "opaque_mailbox_await_capture"),
+    DetachedProcessBoundary => (TypedZero, "detached_process_boundary"),
+    OutboundDistribution => (TypedZero, "outbound_distribution"),
+    TimerPayload => (TypedZero, "timer_payload"),
+    PublicCall => (TypedZero, "public_call"),
+    AttachedFragment => (TypedZero, "attached_fragment"),
+    NativeStatepoint => (TypedZero, "native_statepoint"),
+    SchedulerTaskBoundary => (TypedZero, "scheduler_task_boundary"),
+    NativeFiberResume => (TypedZero, "native_fiber_resume"),
+    OpaqueNativeExecutionOwner => (TypedZero, "opaque_native_execution_owner"),
 }
 
 /// Exact category counts produced by one schema traversal.
@@ -149,6 +120,7 @@ impl RootCategory {
 pub(crate) struct RootCategoryCounts {
     slots: [usize; RootCategory::COUNT],
     zero_contracts: [bool; RootCategory::COUNT],
+    classified: [bool; RootCategory::COUNT],
 }
 
 impl Default for RootCategoryCounts {
@@ -156,24 +128,54 @@ impl Default for RootCategoryCounts {
         Self {
             slots: [0; RootCategory::COUNT],
             zero_contracts: [false; RootCategory::COUNT],
+            classified: [false; RootCategory::COUNT],
         }
     }
 }
 
 impl RootCategoryCounts {
+    fn classify_slots(&mut self, category: RootCategory) {
+        let index = category.index();
+        assert!(
+            !self.classified[index],
+            "process GC root category classified more than once"
+        );
+        self.classified[index] = true;
+    }
+
     fn record(&mut self, category: RootCategory) {
         self.record_n(category, 1);
     }
 
     fn record_n(&mut self, category: RootCategory, amount: usize) {
-        let count = &mut self.slots[category.index()];
+        let index = category.index();
+        assert!(
+            self.classified[index] && !self.zero_contracts[index],
+            "mutable root count requires a classified slot category"
+        );
+        let count = &mut self.slots[index];
         *count = count
             .checked_add(amount)
             .expect("process GC root category count overflow");
     }
 
     fn classify_zero(&mut self, category: RootCategory) {
-        self.zero_contracts[category.index()] = true;
+        let index = category.index();
+        assert!(
+            !self.classified[index],
+            "process GC root category classified more than once"
+        );
+        self.classified[index] = true;
+        self.zero_contracts[index] = true;
+    }
+
+    fn set_slot_count(&mut self, category: RootCategory, amount: usize) {
+        let index = category.index();
+        assert!(
+            self.classified[index] && !self.zero_contracts[index],
+            "mutable root count requires a classified slot category"
+        );
+        self.slots[index] = amount;
     }
 
     pub(crate) const fn get(self, category: RootCategory) -> usize {
@@ -192,6 +194,80 @@ impl RootCategoryCounts {
     pub(crate) const fn has_zero_contract(self, category: RootCategory) -> bool {
         self.zero_contracts[category.index()]
     }
+
+    #[cfg(test)]
+    pub(crate) const fn is_classified(self, category: RootCategory) -> bool {
+        self.classified[category.index()]
+    }
+}
+
+/// Exact category-major subrange in one verified mutable-slot seal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RootCategoryRange {
+    start: usize,
+    len: usize,
+}
+
+impl RootCategoryRange {
+    #[cfg(test)]
+    const fn start(self) -> usize {
+        self.start
+    }
+
+    #[cfg(test)]
+    const fn len(self) -> usize {
+        self.len
+    }
+}
+
+/// Verified category-major ranges for one root enumeration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootCategoryRanges {
+    ranges: [RootCategoryRange; RootCategory::COUNT],
+}
+
+impl RootCategoryRanges {
+    #[cfg(test)]
+    const fn get(self, category: RootCategory) -> RootCategoryRange {
+        self.ranges[category.index()]
+    }
+}
+
+/// Structural work performed by one typed root-category seal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootSealObservation {
+    enumerations: usize,
+    placed_slots: usize,
+    retained_zero_categories: usize,
+    inbox_front_slots: usize,
+    inbox_back_slots: usize,
+}
+
+impl RootSealObservation {
+    #[cfg(any(test, feature = "test-observability"))]
+    pub(crate) const fn enumerations(self) -> usize {
+        self.enumerations
+    }
+
+    #[cfg(any(test, feature = "test-observability"))]
+    pub(crate) const fn placed_slots(self) -> usize {
+        self.placed_slots
+    }
+
+    #[cfg(any(test, feature = "test-observability"))]
+    pub(crate) const fn retained_zero_categories(self) -> usize {
+        self.retained_zero_categories
+    }
+
+    #[cfg(any(test, feature = "test-observability"))]
+    pub(crate) const fn inbox_front_slots(self) -> usize {
+        self.inbox_front_slots
+    }
+
+    #[cfg(any(test, feature = "test-observability"))]
+    pub(crate) const fn inbox_back_slots(self) -> usize {
+        self.inbox_back_slots
+    }
 }
 
 /// Category and examined-extent report from one root traversal.
@@ -201,6 +277,7 @@ pub(crate) struct RootReport {
     counts: RootCategoryCounts,
     x_extent: usize,
     y_extent: usize,
+    seal: RootSealObservation,
 }
 
 impl RootReport {
@@ -223,31 +300,62 @@ impl RootReport {
     pub(crate) const fn y_extent(self) -> usize {
         self.y_extent
     }
+
+    #[cfg(any(test, feature = "test-observability"))]
+    pub(crate) const fn seal(self) -> RootSealObservation {
+        self.seal
+    }
 }
 
-trait RootSink<'roots> {
-    fn root(&mut self, category: RootCategory, slot: &'roots mut Term);
-
-    fn zero(&mut self, category: RootCategory);
+trait RootSink<'roots, Word> {
+    fn root(&mut self, category: RootCategory, slot: &'roots mut Word);
 }
 
-/// Adapter from the semantic inventory to the collector's current root API.
+/// Representation-neutral placement seal for one mutable provider traversal.
 ///
-/// The representation vertical will replace this adapter, not copy the root
-/// list into another collector-specific call site.
+/// The seal reserves one flat slot allocation from immutable declarations,
+/// routes an interleaved provider enumeration into category-major ranges, and
+/// refuses to expose the allocation until every slot and zero disposition is
+/// verified. The current instantiation uses [`Term`]. Slice 5b can instantiate
+/// the same seal with `ExecutionWord` without changing the provider contract.
+struct RootCategorySeal<'roots, Word> {
+    plan: RootCountPlan,
+    slots: Vec<Option<&'roots mut Word>>,
+    starts: [usize; RootCategory::COUNT],
+    observed: [usize; RootCategory::COUNT],
+    inbox_start: usize,
+    inbox_end: usize,
+    error: Option<RootInventoryError>,
+}
+
+struct VerifiedRootCategorySeal<'roots, Word> {
+    slots: Vec<Option<&'roots mut Word>>,
+    ranges: RootCategoryRanges,
+    report: RootReport,
+}
+
+/// Adapter from the verified semantic seal to the collector's current API.
+///
+/// Slice 5b deletes this Term-only consumer. The representation-neutral seal
+/// remains the root inventory's production classification and placement law.
 pub(crate) struct LegacyRootsetAdapter<'roots> {
     roots: Rootset<'roots>,
-    counts: RootCategoryCounts,
-    declared_capacity: usize,
 }
 
 impl<'roots> LegacyRootsetAdapter<'roots> {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            roots: Rootset::with_capacity(capacity),
-            counts: RootCategoryCounts::default(),
-            declared_capacity: capacity,
-        }
+    fn from_verified(
+        seal: VerifiedRootCategorySeal<'roots, Term>,
+    ) -> (Self, RootCategoryRanges, RootReport) {
+        let VerifiedRootCategorySeal {
+            slots,
+            ranges,
+            report,
+        } = seal;
+        let roots = match Rootset::from_complete_slots(slots) {
+            Some(roots) => roots,
+            None => unreachable!("a verified category seal cannot contain an empty slot"),
+        };
+        (Self { roots }, ranges, report)
     }
 
     pub(crate) fn rootset_mut(&mut self) -> &mut Rootset<'roots> {
@@ -260,19 +368,6 @@ impl<'roots> LegacyRootsetAdapter<'roots> {
     }
 }
 
-impl<'roots> RootSink<'roots> for LegacyRootsetAdapter<'roots> {
-    fn root(&mut self, category: RootCategory, slot: &'roots mut Term) {
-        self.counts.record(category);
-        if self.roots.len() < self.declared_capacity {
-            self.roots.push(slot);
-        }
-    }
-
-    fn zero(&mut self, category: RootCategory) {
-        self.counts.classify_zero(category);
-    }
-}
-
 #[cfg(feature = "unsafe-arena")]
 struct DiagnosticSink<'callback> {
     ordinals: [usize; RootCategory::COUNT],
@@ -280,7 +375,7 @@ struct DiagnosticSink<'callback> {
 }
 
 #[cfg(feature = "unsafe-arena")]
-impl<'roots> RootSink<'roots> for DiagnosticSink<'_> {
+impl<'roots> RootSink<'roots, Term> for DiagnosticSink<'_> {
     fn root(&mut self, category: RootCategory, slot: &'roots mut Term) {
         let ordinal = self.ordinals[category.index()];
         self.ordinals[category.index()] = ordinal
@@ -289,7 +384,6 @@ impl<'roots> RootSink<'roots> for DiagnosticSink<'_> {
         (self.callback)(category, ordinal, slot);
     }
 
-    fn zero(&mut self, _category: RootCategory) {}
 }
 
 struct ProcessRootScope<'roots> {
@@ -300,20 +394,20 @@ struct ProcessRootScope<'roots> {
     detached: DetachedProcessRootAuthority,
 }
 
-struct TableZeroSegments {
+struct TableZeroRoots {
     detached: TableDetachedRootAuthority,
     outbound_distribution: OutboundDistributionRootAuthority,
     timer_payloads: TimerRootAuthority,
 }
 
-struct InterpreterZeroSegments<'roots> {
+struct InterpreterZeroRoots<'roots> {
     public_call: PublicCallRootAuthority,
     native_statepoint: NativeStatepointRootAuthority,
     task: &'roots TaskDetachedRootAuthority,
     native_owner: TaskNativeOwnerAuthority<'roots>,
 }
 
-impl From<ProcessTableRootAuthorities> for TableZeroSegments {
+impl From<ProcessTableRootAuthorities> for TableZeroRoots {
     fn from(authorities: ProcessTableRootAuthorities) -> Self {
         let (detached, outbound_distribution, timer_payloads) = authorities.into_parts();
         Self {
@@ -324,7 +418,7 @@ impl From<ProcessTableRootAuthorities> for TableZeroSegments {
     }
 }
 
-impl<'roots> InterpreterZeroSegments<'roots> {
+impl<'roots> InterpreterZeroRoots<'roots> {
     fn new(
         authorities: InterpreterRootAuthorities,
         task: &'roots TaskDetachedRootAuthority,
@@ -340,23 +434,156 @@ impl<'roots> InterpreterZeroSegments<'roots> {
     }
 }
 
+struct ProcessZeroRoots<'roots> {
+    opaque: OpaqueProcessRootAuthority<'roots>,
+    detached: DetachedProcessRootAuthority,
+    attached_fragment: InboxFragmentRootAuthority,
+}
+
+enum ExecutionZeroRoots<'roots> {
+    Interpreter(InterpreterZeroRoots<'roots>),
+    Taskless(TasklessNativeOwnerAuthority<'roots>),
+}
+
+/// Typed zero-root proofs retained for the complete collector borrow.
+///
+/// These values are deliberately not acknowledged and discarded during
+/// enumeration. Their owner borrows remain live beside the mutable slots until
+/// the inventory and collector view are dropped.
+struct RetainedZeroRoots<'roots> {
+    process: ProcessZeroRoots<'roots>,
+    execution: ExecutionZeroRoots<'roots>,
+    table: TableZeroRoots,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootZeroCategorySet {
+    categories: [bool; RootCategory::COUNT],
+}
+
+impl RootZeroCategorySet {
+    fn empty() -> Self {
+        Self {
+            categories: [false; RootCategory::COUNT],
+        }
+    }
+
+    fn insert(&mut self, category: RootCategory) {
+        let present = &mut self.categories[category.index()];
+        assert!(!*present, "zero-root category classified more than once");
+        *present = true;
+    }
+
+    const fn contains(self, category: RootCategory) -> bool {
+        self.categories[category.index()]
+    }
+
+    fn len(self) -> usize {
+        self.categories.iter().filter(|present| **present).count()
+    }
+
+    #[cfg(test)]
+    fn current_contract() -> Self {
+        let mut categories = Self::empty();
+        for category in RootCategory::ALL {
+            if category.disposition() == RootCategoryDisposition::TypedZero {
+                categories.insert(category);
+            }
+        }
+        categories
+    }
+}
+
+impl RetainedZeroRoots<'_> {
+    fn categories(&self) -> RootZeroCategorySet {
+        let mut categories = RootZeroCategorySet::empty();
+        let ProcessZeroRoots {
+            opaque,
+            detached: process_detached,
+            attached_fragment,
+        } = &self.process;
+        let _: &OpaqueProcessRootAuthority<'_> = opaque;
+        let _: &DetachedProcessRootAuthority = process_detached;
+        let _: &InboxFragmentRootAuthority = attached_fragment;
+        opaque.retain_current_owning_contract();
+        process_detached.retain();
+        attached_fragment.retain();
+        categories.insert(RootCategory::OpaqueTrapCapture);
+        categories.insert(RootCategory::OpaqueMailboxAwaitCapture);
+        categories.insert(RootCategory::AttachedFragment);
+
+        match &self.execution {
+            ExecutionZeroRoots::Interpreter(zero) => {
+                let InterpreterZeroRoots {
+                    public_call,
+                    native_statepoint,
+                    task,
+                    native_owner,
+                } = zero;
+                let _: &PublicCallRootAuthority = public_call;
+                let _: &NativeStatepointRootAuthority = native_statepoint;
+                let _: &&TaskDetachedRootAuthority = task;
+                let _: &TaskNativeOwnerAuthority<'_> = native_owner;
+                public_call.retain();
+                native_statepoint.retain();
+                task.retain();
+                native_owner.retain();
+                categories.insert(RootCategory::PublicCall);
+                categories.insert(RootCategory::NativeStatepoint);
+                categories.insert(RootCategory::SchedulerTaskBoundary);
+                categories.insert(RootCategory::NativeFiberResume);
+                categories.insert(RootCategory::OpaqueNativeExecutionOwner);
+            }
+            ExecutionZeroRoots::Taskless(native_owner) => {
+                let _: &TasklessNativeOwnerAuthority<'_> = native_owner;
+                native_owner.retain();
+                // With no interpreter task, public-call, statepoint, and task
+                // storage are impossible by the typed lifecycle variant.
+                categories.insert(RootCategory::PublicCall);
+                categories.insert(RootCategory::NativeStatepoint);
+                categories.insert(RootCategory::SchedulerTaskBoundary);
+                categories.insert(RootCategory::NativeFiberResume);
+                categories.insert(RootCategory::OpaqueNativeExecutionOwner);
+            }
+        }
+
+        let TableZeroRoots {
+            detached: table_detached,
+            outbound_distribution,
+            timer_payloads,
+        } = &self.table;
+        let _: &TableDetachedRootAuthority = table_detached;
+        let _: &OutboundDistributionRootAuthority = outbound_distribution;
+        let _: &TimerRootAuthority = timer_payloads;
+        table_detached.retain();
+        outbound_distribution.retain();
+        timer_payloads.retain();
+        // Both halves of the process/table ownership split are retained before
+        // the detached boundary receives its one category disposition.
+        categories.insert(RootCategory::DetachedProcessBoundary);
+        categories.insert(RootCategory::OutboundDistribution);
+        categories.insert(RootCategory::TimerPayload);
+        categories
+    }
+}
+
 enum ExecutionRoots<'roots> {
     Running {
         interp: &'roots mut InterpreterProcess,
         x_extent: usize,
         y_extent: usize,
-        zero: InterpreterZeroSegments<'roots>,
+        zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate0 {
         interp: &'roots mut InterpreterProcess,
         continuation: HibernateContinuation,
-        zero: InterpreterZeroSegments<'roots>,
+        zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate3 {
         interp: &'roots mut InterpreterProcess,
         continuation: HibernateContinuation,
         arity: usize,
-        zero: InterpreterZeroSegments<'roots>,
+        zero: InterpreterZeroRoots<'roots>,
     },
     Taskless {
         native_owner: TasklessNativeOwnerAuthority<'roots>,
@@ -367,7 +594,7 @@ enum ExecutionRoots<'roots> {
 pub(crate) struct RootScope<'roots> {
     process: ProcessRootScope<'roots>,
     execution: ExecutionRoots<'roots>,
-    table: TableZeroSegments,
+    table: TableZeroRoots,
 }
 
 impl<'roots> RootScope<'roots> {
@@ -379,7 +606,7 @@ impl<'roots> RootScope<'roots> {
         y_extent: usize,
         table: ProcessTableRootAuthorities,
     ) -> (&'roots mut ProcessHeap, Self) {
-        let zero = InterpreterZeroSegments::new(
+        let zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
             &task.detached,
             native_owner,
@@ -408,7 +635,7 @@ impl<'roots> RootScope<'roots> {
         continuation: HibernateContinuation,
         table: ProcessTableRootAuthorities,
     ) -> (&'roots mut ProcessHeap, Self) {
-        let zero = InterpreterZeroSegments::new(
+        let zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
             &task.detached,
             native_owner,
@@ -512,6 +739,8 @@ pub(crate) struct RootCountPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootCountSegment {
     Category(RootCategory),
+    ZeroAuthority(RootCategory),
+    Unclassified(RootCategory),
     Inbox,
     Lifecycle,
     XExtent,
@@ -607,13 +836,23 @@ impl RootCountPlan {
         plan
     }
 
-    const fn new(lifecycle: RootLifecycle, x_extent: usize, y_extent: usize) -> Self {
+    fn new(lifecycle: RootLifecycle, x_extent: usize, y_extent: usize) -> Self {
+        let mut counts = RootCategoryCounts::default();
+        for category in RootCategory::ALL {
+            match category.disposition() {
+                RootCategoryDisposition::MutableSlots => counts.classify_slots(category),
+                RootCategoryDisposition::TypedZero => counts.classify_zero(category),
+            }
+        }
+        assert!(
+            RootCategory::ALL
+                .iter()
+                .all(|category| counts.classified[category.index()]),
+            "every root category must have an explicit slot or zero disposition"
+        );
         Self {
             lifecycle,
-            counts: RootCategoryCounts {
-                slots: [0; RootCategory::COUNT],
-                zero_contracts: [false; RootCategory::COUNT],
-            },
+            counts,
             inbox_roots: 0,
             x_extent,
             y_extent,
@@ -764,6 +1003,13 @@ impl RootCountPlan {
             });
         }
         for category in RootCategory::ALL {
+            if !self.counts.classified[category.index()] {
+                return Err(RootInventoryError {
+                    segment: RootCountSegment::Unclassified(category),
+                    declared: 1,
+                    observed: 0,
+                });
+            }
             if matches!(
                 category,
                 RootCategory::InboxMessage | RootCategory::InboxSeqTraceLabel
@@ -808,9 +1054,244 @@ impl RootCountPlan {
     }
 }
 
+impl<'roots, Word> RootCategorySeal<'roots, Word> {
+    fn new(plan: RootCountPlan) -> Self {
+        let capacity = plan.capacity();
+        let mut starts = [0usize; RootCategory::COUNT];
+        let mut next = 0usize;
+        let mut inbox_start = 0usize;
+        let mut inbox_end = 0usize;
+
+        for category in RootCategory::ALL {
+            starts[category.index()] = next;
+            match category {
+                RootCategory::InboxMessage => {
+                    inbox_start = next;
+                    next = next
+                        .checked_add(plan.inbox_roots)
+                        .expect("process GC root range overflowed");
+                    inbox_end = next;
+                }
+                RootCategory::InboxSeqTraceLabel => {
+                    // The exact split is learned from the inbox's one mutable
+                    // traversal. Its aggregate reservation was consumed by the
+                    // immediately preceding message category.
+                }
+                _ => {
+                    next = next
+                        .checked_add(plan.counts.get(category))
+                        .expect("process GC root range overflowed");
+                }
+            }
+        }
+        assert_eq!(
+            next, capacity,
+            "category ranges must cover the exact root reservation"
+        );
+
+        let mut slots = Vec::with_capacity(capacity);
+        slots.resize_with(capacity, || None);
+        Self {
+            plan,
+            slots,
+            starts,
+            observed: [0; RootCategory::COUNT],
+            inbox_start,
+            inbox_end,
+            error: None,
+        }
+    }
+
+    fn record_error(&mut self, error: RootInventoryError) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
+
+    fn place(&mut self, category: RootCategory, slot: &'roots mut Word) {
+        let category_index = category.index();
+        let observed = self.observed[category_index]
+            .checked_add(1)
+            .expect("process GC root category count overflow");
+        self.observed[category_index] = observed;
+
+        let target = match category {
+            RootCategory::InboxMessage | RootCategory::InboxSeqTraceLabel => {
+                let observed_inbox = self.observed[RootCategory::InboxMessage.index()]
+                    .checked_add(self.observed[RootCategory::InboxSeqTraceLabel.index()])
+                    .expect("inbox root count overflowed");
+                if observed_inbox > self.plan.inbox_roots {
+                    self.record_error(RootInventoryError {
+                        segment: RootCountSegment::Inbox,
+                        declared: self.plan.inbox_roots,
+                        observed: observed_inbox,
+                    });
+                    return;
+                }
+                match category {
+                    RootCategory::InboxMessage => self
+                        .inbox_start
+                        .checked_add(observed - 1)
+                        .expect("inbox message root range overflowed"),
+                    RootCategory::InboxSeqTraceLabel => self
+                        .inbox_end
+                        .checked_sub(observed)
+                        .expect("inbox label root range underflowed"),
+                    _ => unreachable!(),
+                }
+            }
+            _ => {
+                let declared = self.plan.counts.get(category);
+                if self.plan.counts.zero_contracts[category_index] || observed > declared {
+                    self.record_error(RootInventoryError {
+                        segment: RootCountSegment::Category(category),
+                        declared,
+                        observed,
+                    });
+                    return;
+                }
+                self.starts[category_index]
+                    .checked_add(observed - 1)
+                    .expect("process GC root range overflowed")
+            }
+        };
+
+        let Some(destination) = self.slots.get_mut(target) else {
+            self.record_error(RootInventoryError {
+                segment: RootCountSegment::Category(category),
+                declared: self.plan.counts.get(category),
+                observed,
+            });
+            return;
+        };
+        assert!(
+            destination.is_none(),
+            "disjoint root-category ranges cannot alias one slot"
+        );
+        *destination = Some(slot);
+    }
+
+    fn finish(
+        mut self,
+        lifecycle: RootLifecycle,
+        x_extent: usize,
+        y_extent: usize,
+        zero_categories: RootZeroCategorySet,
+    ) -> Result<VerifiedRootCategorySeal<'roots, Word>, RootInventoryError> {
+        // Observed-count setters assume a classified plan. Reject a malformed
+        // disposition before those internal preconditions can fire.
+        if let Some(category) = RootCategory::ALL
+            .into_iter()
+            .find(|category| !self.plan.counts.classified[category.index()])
+        {
+            return Err(RootInventoryError {
+                segment: RootCountSegment::Unclassified(category),
+                declared: 1,
+                observed: 0,
+            });
+        }
+        for category in RootCategory::ALL {
+            let declared_zero = self.plan.counts.zero_contracts[category.index()];
+            let retained_zero = zero_categories.contains(category);
+            if declared_zero != retained_zero {
+                self.record_error(RootInventoryError {
+                    segment: RootCountSegment::ZeroAuthority(category),
+                    declared: usize::from(declared_zero),
+                    observed: usize::from(retained_zero),
+                });
+            }
+        }
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+
+        let mut counts = self.plan.counts;
+        for category in RootCategory::ALL {
+            if category.disposition() == RootCategoryDisposition::MutableSlots {
+                counts.set_slot_count(category, self.observed[category.index()]);
+            }
+        }
+        let seal = RootSealObservation {
+            enumerations: 1,
+            placed_slots: self.observed.iter().copied().try_fold(
+                0usize,
+                |total, count| total.checked_add(count),
+            )
+            .expect("process GC total root count overflow"),
+            retained_zero_categories: zero_categories.len(),
+            inbox_front_slots: self.observed[RootCategory::InboxMessage.index()],
+            inbox_back_slots: self.observed[RootCategory::InboxSeqTraceLabel.index()],
+        };
+        let report = RootReport {
+            lifecycle,
+            counts,
+            x_extent,
+            y_extent,
+            seal,
+        };
+        self.plan.verify(report)?;
+
+        let message_count = self.observed[RootCategory::InboxMessage.index()];
+        let label_count = self.observed[RootCategory::InboxSeqTraceLabel.index()];
+        let label_start = self
+            .inbox_start
+            .checked_add(message_count)
+            .expect("inbox label root range overflowed");
+        debug_assert_eq!(
+            label_start.checked_add(label_count),
+            Some(self.inbox_end)
+        );
+        self.slots[label_start..self.inbox_end].reverse();
+
+        let mut ranges = [RootCategoryRange::default(); RootCategory::COUNT];
+        for category in RootCategory::ALL {
+            ranges[category.index()] = RootCategoryRange {
+                start: self.starts[category.index()],
+                len: self.observed[category.index()],
+            };
+        }
+        ranges[RootCategory::InboxMessage.index()] = RootCategoryRange {
+            start: self.inbox_start,
+            len: message_count,
+        };
+        ranges[RootCategory::InboxSeqTraceLabel.index()] = RootCategoryRange {
+            start: label_start,
+            len: label_count,
+        };
+
+        if let Some(hole) = self.slots.iter().position(Option::is_none) {
+            let category = RootCategory::ALL
+                .into_iter()
+                .find(|category| {
+                    let range = ranges[category.index()];
+                    hole >= range.start && hole < range.start.saturating_add(range.len)
+                })
+                .expect("every reserved root slot belongs to one category range");
+            return Err(RootInventoryError {
+                segment: RootCountSegment::Category(category),
+                declared: self.plan.counts.get(category),
+                observed: self.observed[category.index()],
+            });
+        }
+
+        Ok(VerifiedRootCategorySeal {
+            slots: self.slots,
+            ranges: RootCategoryRanges { ranges },
+            report,
+        })
+    }
+}
+
+impl<'roots, Word> RootSink<'roots, Word> for RootCategorySeal<'roots, Word> {
+    fn root(&mut self, category: RootCategory, slot: &'roots mut Word) {
+        self.place(category, slot);
+    }
+}
+
 /// One root inventory and its legacy collector adapter.
 pub(crate) struct RootInventory<'roots> {
     adapter: LegacyRootsetAdapter<'roots>,
+    _zero_roots: RetainedZeroRoots<'roots>,
     #[cfg(any(test, feature = "test-observability"))]
     report: RootReport,
 }
@@ -836,23 +1317,16 @@ impl<'roots> RootInventory<'roots> {
         plan: RootCountPlan,
     ) -> Result<Self, RootInventoryError> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
-        let capacity = plan.capacity();
-        let mut adapter = LegacyRootsetAdapter::with_capacity(capacity);
-        visit_scope::<HEAP_BEARING_ONLY>(scope, &mut adapter);
-        let report = RootReport {
-            lifecycle,
-            counts: adapter.counts,
-            x_extent,
-            y_extent,
-        };
-        plan.verify(report)?;
-        assert_eq!(
-            adapter.roots.len(),
-            capacity,
-            "verified root inventory must fill its exact declared capacity"
-        );
+        let mut seal = RootCategorySeal::new(plan);
+        let zero_roots = visit_scope::<HEAP_BEARING_ONLY>(scope, &mut seal);
+        let zero_categories = zero_roots.categories();
+        let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
+        let (adapter, _ranges, report) = LegacyRootsetAdapter::from_verified(verified);
+        #[cfg(not(any(test, feature = "test-observability")))]
+        let _ = report;
         Ok(Self {
             adapter,
+            _zero_roots: zero_roots,
             #[cfg(any(test, feature = "test-observability"))]
             report,
         })
@@ -868,7 +1342,7 @@ impl<'roots> RootInventory<'roots> {
             ordinals: [0; RootCategory::COUNT],
             callback: &mut callback,
         };
-        visit_scope::<true>(scope, &mut sink);
+        let _zero_roots = visit_scope::<true>(scope, &mut sink);
     }
 
     pub(crate) fn rootset_mut(&mut self) -> &mut Rootset<'roots> {
@@ -888,15 +1362,15 @@ impl<'roots> RootInventory<'roots> {
 
 fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     scope: RootScope<'roots>,
-    sink: &mut impl RootSink<'roots>,
-) {
+    sink: &mut impl RootSink<'roots, Term>,
+) -> RetainedZeroRoots<'roots> {
     let RootScope {
         process,
         execution,
         table,
     } = scope;
 
-    match execution {
+    let execution = match execution {
         ExecutionRoots::Running {
             interp,
             x_extent,
@@ -911,7 +1385,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                 },
                 sink,
             );
-            classify_interpreter_zero(zero, sink);
+            ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate0 {
             interp,
@@ -924,7 +1398,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                 ExecutionLifecycle::Hibernate0,
                 sink,
             );
-            classify_interpreter_zero(zero, sink);
+            ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate3 {
             interp,
@@ -938,63 +1412,23 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                 ExecutionLifecycle::Hibernate3 { arity },
                 sink,
             );
-            classify_interpreter_zero(zero, sink);
+            ExecutionZeroRoots::Interpreter(zero)
         }
-        ExecutionRoots::Taskless { native_owner } => {
-            // No interpreter object exists in this variant, so public-call and
-            // native-statepoint storage are impossible by type.
-            sink.zero(RootCategory::PublicCall);
-            sink.zero(RootCategory::NativeStatepoint);
-            sink.zero(RootCategory::SchedulerTaskBoundary);
-            native_owner.acknowledge();
-            sink.zero(RootCategory::NativeFiberResume);
-            sink.zero(RootCategory::OpaqueNativeExecutionOwner);
-        }
+        ExecutionRoots::Taskless { native_owner } => ExecutionZeroRoots::Taskless(native_owner),
+    };
+
+    let process = visit_process(process, sink);
+    RetainedZeroRoots {
+        process,
+        execution,
+        table,
     }
-
-    visit_process(process, sink);
-    classify_table_zero(table, sink);
-}
-
-fn classify_interpreter_zero<'roots>(
-    zero: InterpreterZeroSegments<'_>,
-    sink: &mut impl RootSink<'roots>,
-) {
-    let InterpreterZeroSegments {
-        public_call,
-        native_statepoint,
-        task,
-        native_owner,
-    } = zero;
-    public_call.acknowledge();
-    sink.zero(RootCategory::PublicCall);
-    native_statepoint.acknowledge();
-    sink.zero(RootCategory::NativeStatepoint);
-    task.acknowledge();
-    sink.zero(RootCategory::SchedulerTaskBoundary);
-    native_owner.acknowledge();
-    sink.zero(RootCategory::NativeFiberResume);
-    sink.zero(RootCategory::OpaqueNativeExecutionOwner);
-}
-
-fn classify_table_zero<'roots>(zero: TableZeroSegments, sink: &mut impl RootSink<'roots>) {
-    let TableZeroSegments {
-        detached,
-        outbound_distribution,
-        timer_payloads,
-    } = zero;
-    detached.acknowledge();
-    sink.zero(RootCategory::DetachedProcessBoundary);
-    outbound_distribution.acknowledge();
-    sink.zero(RootCategory::OutboundDistribution);
-    timer_payloads.acknowledge();
-    sink.zero(RootCategory::TimerPayload);
 }
 
 fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
     interp: &'roots mut InterpreterProcess,
     lifecycle: ExecutionLifecycle,
-    sink: &mut impl RootSink<'roots>,
+    sink: &mut impl RootSink<'roots, Term>,
 ) {
     let (x_extent, y_extent) = match lifecycle {
         ExecutionLifecycle::Running {
@@ -1089,8 +1523,8 @@ fn admit_execution_slot<const HEAP_BEARING_ONLY: bool>(slot: &Term) -> bool {
 
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
-    sink: &mut impl RootSink<'roots>,
-) {
+    sink: &mut impl RootSink<'roots, Term>,
+) -> ProcessZeroRoots<'roots> {
     let ProcessRootScope {
         inbox,
         active_seq_trace_token,
@@ -1125,23 +1559,11 @@ fn visit_process<'roots>(
         }
     }
 
-    classify_opaque_zero(opaque, sink);
-    detached.acknowledge();
-    consume_fragment_authority(fragment_authority);
-    sink.zero(RootCategory::AttachedFragment);
-}
-
-fn classify_opaque_zero<'roots>(
-    opaque: OpaqueProcessRootAuthority<'_>,
-    sink: &mut impl RootSink<'roots>,
-) {
-    opaque.acknowledge_current_owning_contract();
-    sink.zero(RootCategory::OpaqueTrapCapture);
-    sink.zero(RootCategory::OpaqueMailboxAwaitCapture);
-}
-
-fn consume_fragment_authority(authority: InboxFragmentRootAuthority) {
-    let _ = authority;
+    ProcessZeroRoots {
+        opaque,
+        detached,
+        attached_fragment: fragment_authority,
+    }
 }
 
 #[cfg(test)]
@@ -1156,6 +1578,7 @@ mod tests {
     use dreamvm_ir::{DreamModule, Instruction, Label, LabelOffsets};
     use dreamvm_process::{MsgToken, PendingApplyFun, SeqTraceToken, SpawnOpts};
     use dreamvm_term::{Pid, Term};
+    use proptest::prelude::*;
 
     use super::*;
     use crate::{Pool, Priority, ProcessKernel, Task};
@@ -1385,6 +1808,519 @@ mod tests {
         let (head, tail) = term.as_cons().expect("root remains a cons after collection");
         assert_eq!(head.as_int(), Some(expected));
         assert!(tail.is_nil());
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    fn singleton_value(term: &Term) -> i64 {
+        let (head, tail) = term.as_cons().expect("root remains a cons after collection");
+        assert!(tail.is_nil());
+        head.as_int().expect("singleton head remains an integer")
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    struct LegacyAppendSink<'roots> {
+        roots: Rootset<'roots>,
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    impl<'roots> RootSink<'roots, Term> for LegacyAppendSink<'roots> {
+        fn root(&mut self, _category: RootCategory, slot: &'roots mut Term) {
+            self.roots.push(slot);
+        }
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    struct LegacyReferenceInventory<'roots> {
+        roots: Rootset<'roots>,
+        _zero_roots: RetainedZeroRoots<'roots>,
+    }
+
+    fn synthetic_interleaved_plan(
+        dictionary_entries: usize,
+        inbox_messages: usize,
+        inbox_labels: usize,
+    ) -> RootCountPlan {
+        let mut plan = RootCountPlan::new(RootLifecycle::Running, 0, 0);
+        plan.counts.set_slot_count(
+            RootCategory::ProcessDictionaryKey,
+            dictionary_entries,
+        );
+        plan.counts.set_slot_count(
+            RootCategory::ProcessDictionaryValue,
+            dictionary_entries,
+        );
+        plan.inbox_roots = inbox_messages
+            .checked_add(inbox_labels)
+            .expect("synthetic inbox root count overflowed");
+        plan
+    }
+
+    fn synthetic_words(seal: &VerifiedRootCategorySeal<'_, u64>) -> Vec<u64> {
+        seal.slots
+            .iter()
+            .map(|slot| **slot.as_ref().expect("verified slot"))
+            .collect()
+    }
+
+    #[test]
+    fn category_table_is_an_exact_ordinal_bijection() {
+        assert_eq!(RootCategory::ALL.len(), RootCategory::COUNT);
+        let mut seen = [false; RootCategory::COUNT];
+
+        for category in RootCategory::ALL {
+            let ordinal = category.index();
+            assert!(ordinal < RootCategory::COUNT, "{category:?}");
+            assert!(!seen[ordinal], "duplicate ordinal for {category:?}");
+            seen[ordinal] = true;
+        }
+
+        assert!(seen.into_iter().all(|present| present));
+    }
+
+    #[test]
+    fn every_category_has_one_explicit_slot_or_zero_disposition() {
+        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+
+        for category in RootCategory::ALL {
+            assert!(plan.counts.is_classified(category), "{category:?}");
+            assert_eq!(
+                plan.counts.has_zero_contract(category),
+                category.disposition() == RootCategoryDisposition::TypedZero,
+                "{category:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn category_seal_rejects_a_missing_typed_zero_authority() {
+        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        let seal = RootCategorySeal::<u64>::new(plan);
+        let mut zeros = RootZeroCategorySet::current_contract();
+        zeros.categories[RootCategory::TimerPayload.index()] = false;
+
+        assert_eq!(
+            seal.finish(RootLifecycle::Taskless, 0, 0, zeros).err(),
+            Some(RootInventoryError {
+                segment: RootCountSegment::ZeroAuthority(RootCategory::TimerPayload),
+                declared: 1,
+                observed: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn category_seal_rejects_an_extra_typed_zero_authority() {
+        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        let seal = RootCategorySeal::<u64>::new(plan);
+        let mut zeros = RootZeroCategorySet::current_contract();
+        zeros.categories[RootCategory::XRegister.index()] = true;
+
+        assert_eq!(
+            seal.finish(RootLifecycle::Taskless, 0, 0, zeros).err(),
+            Some(RootInventoryError {
+                segment: RootCountSegment::ZeroAuthority(RootCategory::XRegister),
+                declared: 0,
+                observed: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn category_seal_rejects_an_ordinary_reserved_hole_without_mutation() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.counts.set_slot_count(RootCategory::IoOption, 2);
+        let mut present = 0x11_u64;
+        let absent = 0x12_u64;
+        let original = (present, absent);
+        let mut seal = RootCategorySeal::new(plan);
+        seal.root(RootCategory::IoOption, &mut present);
+
+        let error = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .err();
+
+        assert_eq!(
+            error,
+            Some(RootInventoryError {
+                segment: RootCountSegment::Category(RootCategory::IoOption),
+                declared: 2,
+                observed: 1,
+            })
+        );
+        assert_eq!((present, absent), original);
+    }
+
+    #[test]
+    fn category_seal_rejects_an_unclassified_disposition_without_mutation() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.counts.set_slot_count(RootCategory::IoOption, 1);
+        plan.counts.classified[RootCategory::IoOption.index()] = false;
+        let mut word = 0x21_u64;
+        let original = word;
+        let mut seal = RootCategorySeal::new(plan);
+        seal.root(RootCategory::IoOption, &mut word);
+
+        let error = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .err();
+
+        assert_eq!(
+            error,
+            Some(RootInventoryError {
+                segment: RootCountSegment::Unclassified(RootCategory::IoOption),
+                declared: 1,
+                observed: 0,
+            })
+        );
+        assert_eq!(word, original);
+    }
+
+    #[test]
+    fn category_seal_rejects_an_ordinary_overfill_without_mutation() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.counts.set_slot_count(RootCategory::IoOption, 1);
+        let mut first = 0x31_u64;
+        let mut second = 0x32_u64;
+        let original = (first, second);
+        let mut seal = RootCategorySeal::new(plan);
+        seal.root(RootCategory::IoOption, &mut first);
+        seal.root(RootCategory::IoOption, &mut second);
+
+        let error = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .err();
+
+        assert_eq!(
+            error,
+            Some(RootInventoryError {
+                segment: RootCountSegment::Category(RootCategory::IoOption),
+                declared: 1,
+                observed: 2,
+            })
+        );
+        assert_eq!((first, second), original);
+    }
+
+    #[test]
+    fn category_seal_rejects_inbox_underfill_without_mutation() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.inbox_roots = 3;
+        let mut message = 0x41_u64;
+        let mut label = 0x42_u64;
+        let original = (message, label);
+        let mut seal = RootCategorySeal::new(plan);
+        seal.root(RootCategory::InboxMessage, &mut message);
+        seal.root(RootCategory::InboxSeqTraceLabel, &mut label);
+
+        let error = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .err();
+
+        assert_eq!(
+            error,
+            Some(RootInventoryError {
+                segment: RootCountSegment::Inbox,
+                declared: 3,
+                observed: 2,
+            })
+        );
+        assert_eq!((message, label), original);
+    }
+
+    #[test]
+    fn category_seal_rejects_inbox_overfill_without_mutation() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.inbox_roots = 1;
+        let mut message = 0x51_u64;
+        let mut label = 0x52_u64;
+        let original = (message, label);
+        let mut seal = RootCategorySeal::new(plan);
+        seal.root(RootCategory::InboxMessage, &mut message);
+        seal.root(RootCategory::InboxSeqTraceLabel, &mut label);
+
+        let error = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .err();
+
+        assert_eq!(
+            error,
+            Some(RootInventoryError {
+                segment: RootCountSegment::Inbox,
+                declared: 1,
+                observed: 2,
+            })
+        );
+        assert_eq!((message, label), original);
+    }
+
+    #[test]
+    fn category_seal_accepts_an_empty_inventory() {
+        let plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        let verified = RootCategorySeal::<u64>::new(plan)
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .expect("an empty inventory exactly fills an empty reservation");
+
+        assert!(verified.slots.is_empty());
+        assert_eq!(
+            verified.ranges.get(RootCategory::InboxMessage),
+            RootCategoryRange { start: 0, len: 0 }
+        );
+        assert_eq!(
+            verified
+                .ranges
+                .get(RootCategory::InboxSeqTraceLabel),
+            RootCategoryRange { start: 0, len: 0 }
+        );
+    }
+
+    #[test]
+    fn category_seal_preserves_a_message_only_inbox() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.inbox_roots = 3;
+        let mut messages = [0x61_u64, 0x62, 0x63];
+        let mut seal = RootCategorySeal::new(plan);
+        for message in &mut messages {
+            seal.root(RootCategory::InboxMessage, message);
+        }
+        let verified = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .expect("messages exactly fill the aggregate inbox reservation");
+
+        assert_eq!(synthetic_words(&verified), [0x61, 0x62, 0x63]);
+        assert_eq!(
+            verified.ranges.get(RootCategory::InboxMessage),
+            RootCategoryRange { start: 0, len: 3 }
+        );
+        assert_eq!(
+            verified
+                .ranges
+                .get(RootCategory::InboxSeqTraceLabel),
+            RootCategoryRange { start: 3, len: 0 }
+        );
+    }
+
+    #[test]
+    fn category_seal_reverses_a_label_only_inbox_into_provider_order() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.inbox_roots = 3;
+        let mut labels = [0x71_u64, 0x72, 0x73];
+        let mut seal = RootCategorySeal::new(plan);
+        for label in &mut labels {
+            seal.root(RootCategory::InboxSeqTraceLabel, label);
+        }
+        let verified = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .expect("labels exactly fill the aggregate inbox reservation");
+
+        assert_eq!(synthetic_words(&verified), [0x71, 0x72, 0x73]);
+        assert_eq!(
+            verified.ranges.get(RootCategory::InboxMessage),
+            RootCategoryRange { start: 0, len: 0 }
+        );
+        assert_eq!(
+            verified
+                .ranges
+                .get(RootCategory::InboxSeqTraceLabel),
+            RootCategoryRange { start: 0, len: 3 }
+        );
+    }
+
+    #[test]
+    fn category_seal_splits_an_odd_interleaved_inbox_without_reordering() {
+        let mut plan = RootCountPlan::new(RootLifecycle::Taskless, 0, 0);
+        plan.inbox_roots = 5;
+        let mut message_a = 0x81_u64;
+        let mut message_b = 0x82_u64;
+        let mut message_c = 0x83_u64;
+        let mut label_a = 0x91_u64;
+        let mut label_b = 0x92_u64;
+        let mut seal = RootCategorySeal::new(plan);
+        seal.root(RootCategory::InboxMessage, &mut message_a);
+        seal.root(RootCategory::InboxSeqTraceLabel, &mut label_a);
+        seal.root(RootCategory::InboxMessage, &mut message_b);
+        seal.root(RootCategory::InboxSeqTraceLabel, &mut label_b);
+        seal.root(RootCategory::InboxMessage, &mut message_c);
+        let verified = seal
+            .finish(
+                RootLifecycle::Taskless,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .expect("front and back placement exactly fill an odd reservation");
+
+        assert_eq!(
+            synthetic_words(&verified),
+            [0x81, 0x82, 0x83, 0x91, 0x92]
+        );
+        assert_eq!(
+            verified.ranges.get(RootCategory::InboxMessage),
+            RootCategoryRange { start: 0, len: 3 }
+        );
+        assert_eq!(
+            verified
+                .ranges
+                .get(RootCategory::InboxSeqTraceLabel),
+            RootCategoryRange { start: 3, len: 2 }
+        );
+        assert_eq!(verified.report.seal().inbox_front_slots(), 3);
+        assert_eq!(verified.report.seal().inbox_back_slots(), 2);
+    }
+
+    #[test]
+    fn interleaved_providers_seal_into_exact_category_major_ranges() {
+        let mut dictionary = [(10_u64, 20_u64), (11, 21), (12, 22)];
+        let mut inbox = [(30_u64, Some(40_u64)), (31, None), (32, Some(42))];
+        let plan = synthetic_interleaved_plan(dictionary.len(), inbox.len(), 2);
+        let mut seal = RootCategorySeal::new(plan);
+
+        for (key, value) in &mut dictionary {
+            seal.root(RootCategory::ProcessDictionaryKey, key);
+            seal.root(RootCategory::ProcessDictionaryValue, value);
+        }
+        for (message, label) in &mut inbox {
+            seal.root(RootCategory::InboxMessage, message);
+            if let Some(label) = label {
+                seal.root(RootCategory::InboxSeqTraceLabel, label);
+            }
+        }
+        let verified = seal
+            .finish(
+                RootLifecycle::Running,
+                0,
+                0,
+                RootZeroCategorySet::current_contract(),
+            )
+            .expect("synthetic counts and zero authorities match");
+        let words: Vec<u64> = verified
+            .slots
+            .iter()
+            .map(|slot| **slot.as_ref().expect("verified slot"))
+            .collect();
+
+        assert_eq!(words, [10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 42]);
+        let dictionary_keys = verified
+            .ranges
+            .get(RootCategory::ProcessDictionaryKey);
+        assert_eq!((dictionary_keys.start(), dictionary_keys.len()), (0, 3));
+        let dictionary_values = verified
+            .ranges
+            .get(RootCategory::ProcessDictionaryValue);
+        assert_eq!((dictionary_values.start(), dictionary_values.len()), (3, 3));
+        let inbox_messages = verified.ranges.get(RootCategory::InboxMessage);
+        assert_eq!((inbox_messages.start(), inbox_messages.len()), (6, 3));
+        let inbox_labels = verified
+            .ranges
+            .get(RootCategory::InboxSeqTraceLabel);
+        assert_eq!((inbox_labels.start(), inbox_labels.len()), (9, 2));
+        assert_eq!(verified.report.seal().enumerations(), 1);
+        assert_eq!(verified.report.seal().placed_slots(), 11);
+        assert_eq!(verified.report.seal().retained_zero_categories(), 11);
+        assert_eq!(verified.report.seal().inbox_front_slots(), 3);
+        assert_eq!(verified.report.seal().inbox_back_slots(), 2);
+    }
+
+    proptest! {
+        #[test]
+        fn representation_neutral_seal_preserves_each_category_order(
+            mut dictionary in prop::collection::vec((any::<u16>(), any::<u16>()), 0..32),
+            mut inbox in prop::collection::vec(
+                (any::<u16>(), prop::option::of(any::<u16>())),
+                0..32,
+            ),
+        ) {
+            let dictionary_keys: Vec<_> = dictionary.iter().map(|(key, _)| *key).collect();
+            let dictionary_values: Vec<_> =
+                dictionary.iter().map(|(_, value)| *value).collect();
+            let inbox_messages: Vec<_> = inbox.iter().map(|(message, _)| *message).collect();
+            let inbox_labels: Vec<_> = inbox
+                .iter()
+                .filter_map(|(_, label)| *label)
+                .collect();
+            let plan = synthetic_interleaved_plan(
+                dictionary.len(),
+                inbox.len(),
+                inbox_labels.len(),
+            );
+            let mut seal = RootCategorySeal::new(plan);
+            for (key, value) in &mut dictionary {
+                seal.root(RootCategory::ProcessDictionaryKey, key);
+                seal.root(RootCategory::ProcessDictionaryValue, value);
+            }
+            for (message, label) in &mut inbox {
+                seal.root(RootCategory::InboxMessage, message);
+                if let Some(label) = label {
+                    seal.root(RootCategory::InboxSeqTraceLabel, label);
+                }
+            }
+
+            let verified = seal
+                .finish(
+                    RootLifecycle::Running,
+                    0,
+                    0,
+                    RootZeroCategorySet::current_contract(),
+                )
+                .expect("generated counts and zero authorities match");
+            let observed: Vec<u16> = verified
+                .slots
+                .iter()
+                .map(|slot| **slot.as_ref().expect("verified slot"))
+                .collect();
+            let expected: Vec<u16> = dictionary_keys
+                .into_iter()
+                .chain(dictionary_values)
+                .chain(inbox_messages)
+                .chain(inbox_labels)
+                .collect();
+
+            prop_assert_eq!(observed, expected);
+            prop_assert_eq!(verified.report.seal().enumerations(), 1);
+            prop_assert_eq!(
+                verified.report.seal().placed_slots(),
+                verified.report.counts().total(),
+            );
+        }
     }
 
     #[test]
@@ -1676,6 +2612,146 @@ mod tests {
         assert_singleton(&rare.pending_pdict_writes[0].1, 78);
         assert_singleton(rare.io_opts.get(&io_key).expect("io option"), 79);
         drop(arena);
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn category_major_seal_matches_legacy_append_collection_semantics() {
+        fn collect(use_category_seal: bool) -> Vec<i64> {
+            let mut harness = Harness::new();
+            let arena = {
+                let process = harness
+                    .kernel
+                    .table
+                    .get_mut(&harness.pid)
+                    .expect("resident process");
+                // SAFETY: the guard is dropped before `harness`, every seeded
+                // term belongs to this process heap, and both inventories
+                // retain every admitted mutable slot through collection.
+                unsafe { process.heap.install_arena() }
+            };
+            {
+                let task = harness.pool.get_task_mut(&harness.pid).expect("resident task");
+                task.interp.x_regs[0] = heap_term(101);
+                task.interp.pdict = vec![
+                    (heap_term(102), heap_term(103)),
+                    (heap_term(104), heap_term(105)),
+                ];
+            }
+            {
+                let process = harness
+                    .kernel
+                    .table
+                    .get_mut(&harness.pid)
+                    .expect("resident process");
+                process.flags.seq_trace_token = Some(SeqTraceToken {
+                    label: heap_term(106),
+                    ..SeqTraceToken::default()
+                });
+                process.inbox.push_message(
+                    heap_term(107),
+                    MsgToken::Token(Box::new(SeqTraceToken {
+                        label: heap_term(108),
+                        ..SeqTraceToken::default()
+                    })),
+                );
+                process
+                    .inbox
+                    .push_message(heap_term(109), MsgToken::Undefined);
+            }
+
+            let plan = RootCountPlan::running(
+                harness
+                    .kernel
+                    .table
+                    .get(&harness.pid)
+                    .expect("resident process"),
+                &harness
+                    .pool
+                    .get_task(&harness.pid)
+                    .expect("resident task")
+                    .interp,
+                1,
+                0,
+            );
+            let capacity = plan.capacity();
+            let TaskGcOwnerParts {
+                table,
+                table_authorities,
+                native_owner,
+            } = harness
+                .kernel
+                .split_task_gc_owner(&harness.pid)
+                .expect("interpreter task is the exclusive execution owner");
+            let mut task = harness
+                .pool
+                .split_task_gc_roots(&harness.pid)
+                .expect("resident task");
+            let process = table.get_mut(&harness.pid).expect("resident process");
+            let (heap, scope) = RootScope::split_running(
+                process,
+                &mut task,
+                native_owner,
+                1,
+                0,
+                table_authorities,
+            );
+            if use_category_seal {
+                let mut inventory = RootInventory::collect(scope, plan)
+                    .expect("category seal matches exact declarations");
+                heap.gc_minor_roots(inventory.rootset_mut(), None);
+            } else {
+                let mut sink = LegacyAppendSink {
+                    roots: Rootset::with_capacity(capacity),
+                };
+                let zero_roots = visit_scope::<true>(scope, &mut sink);
+                let mut inventory = LegacyReferenceInventory {
+                    roots: sink.roots,
+                    _zero_roots: zero_roots,
+                };
+                heap.gc_minor_roots(&mut inventory.roots, None);
+            }
+
+            let task = harness
+                .pool
+                .get_task(&harness.pid)
+                .expect("resident task");
+            let process = harness
+                .kernel
+                .table
+                .get(&harness.pid)
+                .expect("resident process");
+            let values = vec![
+                singleton_value(&task.interp.x_regs[0]),
+                singleton_value(&task.interp.pdict[0].0),
+                singleton_value(&task.interp.pdict[0].1),
+                singleton_value(&task.interp.pdict[1].0),
+                singleton_value(&task.interp.pdict[1].1),
+                singleton_value(
+                    &process
+                        .flags
+                        .seq_trace_token
+                        .as_ref()
+                        .expect("active token")
+                        .label,
+                ),
+                singleton_value(&process.inbox.peek_all()[0]),
+                singleton_value(
+                    &process
+                        .inbox
+                        .message_token(0)
+                        .flatten()
+                        .expect("message token")
+                        .label,
+                ),
+                singleton_value(&process.inbox.peek_all()[1]),
+            ];
+            drop(arena);
+            values
+        }
+
+        assert_eq!(collect(true), collect(false));
     }
 
     #[test]

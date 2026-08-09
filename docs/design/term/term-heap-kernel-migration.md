@@ -123,11 +123,14 @@ The production copying collector already proves that the runtime can rewrite
 roots and move process-resident cons cells at a scheduler boundary. It does not
 yet prove a complete moving object heap because boxes remain stable.
 
-The scheduler now builds `Rootset`, currently a `Vec<&mut Term>`, through one
-typed `RootInventory`. Running, `hibernate/0`, `hibernate/3`, and taskless
-collection select lifecycle variants of the same schema. The schema performs
-the X and Y immediate-word admission once before either collector adapter sees
-a slot. Its mutable slots drive collection and the poison diagnostic. An
+The scheduler now builds the current `Rootset<'_>` of mutable `Term` slots
+through one typed `RootInventory`. Its category seal uses one
+completeness-marked allocation and the `Term`-only adapter hands that allocation
+to `Rootset` after rejecting holes. Running, `hibernate/0`, `hibernate/3`, and
+taskless collection select lifecycle variants of the same schema. The schema
+performs the X and Y immediate-word admission once before either collector
+adapter sees a slot. Its mutable slots drive collection and the poison
+diagnostic. An
 immutable exact-count plan covers every typed segment after the arena's
 physical collection gate, or before the safe collector's snapshot prediction.
 The adapter checks its one mutable enumeration against that plan before a
@@ -137,9 +140,9 @@ timer wheel make a newly retained field fail to compile until it is classified.
 The outer process kernel additionally checks its native-fiber and opaque
 Rust-host registries before minting the execution-owner authority required by
 a running or hibernating scope. The move-only authority retains shared borrows
-of those registries until the typed scope consumes it. The same split returns the
-process table as a disjoint mutable borrow, so registry mutation cannot make
-the absence proof stale while collection rewrites process roots.
+of those registries in the typed zero bundle through collection. The same split
+returns the process table as a disjoint mutable borrow, so registry mutation
+cannot make the absence proof stale while collection rewrites process roots.
 
 The collector packet showed that a simple non-moving first-fit heap can retain
 holes and perform poorly even when total free capacity is sufficient. Its
@@ -1203,7 +1206,9 @@ prepared, but it cannot claim authority before its predecessors land.
    embedding, mailbox or public constructor, typed full scan, retirement,
    reuse, or sharing policy. Atomic `ProcessHeap` replacement stays in 5b.
 5. `Production scan and reuse convergence` is split again at review. Slice 5a
-   adds the typed full-scan adapter. Slice 5b atomically replaces
+   first installs the representation-neutral category seal, then binds it to
+   owner-qualified `ExecutionWord` slots. The first packet is complete and the
+   authority-bound packet remains open. Slice 5b atomically replaces
    `LegacyRootsetAdapter`, safe young and old vectors, old `HeapRegions`,
    parallel manifest storage, every V1a holder and interior, and the resident
    mailbox schema. Runtime and public installation use heap copy throughout
@@ -1483,6 +1488,23 @@ cross a thread, or coexist with another mutator. C3 deletes that mint and makes
 the production `RunLease` the sole source of the same adapter authority, with
 no root-schema change.
 
+Slice 5a is split at the authority boundary. Its first packet is implemented:
+the generic `RootCategorySeal<Word>` reserves one flat category-major slot
+allocation from the immutable plan, consumes one mutable enumeration, retains
+one typed bundle for all zero categories, and seals only after every exact
+disposition and slot is verified. Process dictionary pairs are demultiplexed
+into key and value ranges. Inbox messages and labels share the existing
+aggregate O(1) declaration, fill from opposite ends, and preserve category
+order with one final label-range reversal. The current `Term` adapter consumes
+that same allocation without copying the slot list.
+
+The second 5a packet remains open. It must bind the generic seal to the
+non-cloneable collection authority and owner-qualified `ExecutionWord` slots,
+then delete the `Term`-only adapter at the 5b conversion boundary. The first
+packet does not embed `RegionSetOwner`, add graph tracing, open dynamic native
+roots, or grant collection completion, quiescence, retirement, or reuse
+authority.
+
 `RootCategory::NativeStatepoint` is already versioned as the closed choice
 `Zero(NativeStatepointRootAuthority)` or
 `Dynamic(ExecutionWord slots)`. V1a can construct only `Zero` and rejects
@@ -1538,25 +1560,32 @@ inventory consumption, so this is a temporal absence proof rather than a
 zero-sized result of an earlier check. A future type-level detached-capture
 contract may replace that refusal.
 
-The current implementation visits borrowed `Term` segments through
-`LegacyRootsetAdapter`. V1a replaces that bridge with the versioned word
-adapter. The arena build checks physical collection pressure before opening
-mutable root segments, counting roots, or proving native-owner absence, so a
-non-collecting slot performs no registry or root scan. Once admitted,
-immutable field lengths and exact provider count contracts reserve the
-complete root vector in one allocation. The safe compatibility build uses the
+The current implementation visits borrowed `Term` segments through the generic
+category seal, then hands the verified allocation to
+`LegacyRootsetAdapter`. V1a replaces only that `Term` consumer with the
+versioned word adapter. The arena build checks physical collection pressure
+before opening mutable root segments, counting roots, or proving native-owner
+absence, so a non-collecting slot performs no registry or root scan. Once
+admitted, immutable field lengths and exact provider count contracts reserve the
+complete category-major root vector in one allocation. Every mutable provider
+is enumerated once. The safe compatibility build uses the
 same nonmutating plan because it must predict the snapshots it adds to its
 young vector. If GC trace delivery mutates the collecting process, the safe
 path refreshes the plan before the single mutable enumeration. The inbox
 supplies an exact O(1) on-heap root count packed into its existing
 message-count word, which reserves a large default mailbox once without
 over-reserving for detached off-heap fragments or growing the hot process
-record. Neither path clones term owners merely to describe roots.
+record. Message roots fill that aggregate range from the front and label roots
+from the back; one label-range reversal preserves order without a second inbox
+scan. Neither path clones term owners merely to describe roots. Typed zero
+authorities remain alive beside the slots through collection.
 
-C1 slice 5a adds the typed full-scan adapter and its closed categories, but does
-not claim a complete runtime trace or retirement authority. Slice 5b consumes
-it for heap-only collection and holder conversion but cannot attach, retire, or
-reuse a slot. Slice 5c wires the complete major or explicit full trace over
+C1 slice 5a's first packet establishes the representation-neutral full-scan
+seal and closed category dispositions. Its owner-bound `ExecutionWord` packet
+remains open, and neither packet claims a complete runtime trace or retirement
+authority. Slice 5b consumes the completed adapter for heap-only collection and
+holder conversion but cannot attach, retire, or reuse a slot. Slice 5c wires
+the complete major or explicit full trace over
 every declared root, every reachable direct interior, all resident descriptor
 children, attached handles and their `RootGroup` entries, manifest descriptor
 edges, and dynamic native statepoints. It produces typed completion for one
@@ -1929,11 +1958,13 @@ work.
   lazy cold directory that requests no empty backing. Its private guarded
   append-only installer, nonowning capability, borrowed projection, and
   immediate tuple-and-cons scan are complete. It has no public projection or
-  `ProcessHeap` embedding. The typed full-scan adapter and atomic 5b holder
+  `ProcessHeap` embedding. The representation-neutral full-scan seal is
+  complete; its owner-bound `ExecutionWord` adapter and the atomic 5b holder
   conversion remain ordered work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
-  backend have not yet replaced the proof-only owners, `Rootset<&mut Term>`,
-  young and old vectors, old `HeapRegions`, and snapshot control.
+  backend have not yet replaced the proof-only owners, the `Term`-based
+  `Rootset<'_>`, young and old vectors, old `HeapRegions`, and snapshot
+  control.
 - The proof-only structural seal is implemented and proves nonempty typed
   roots, dense normalized segment identity, exact object coverage, complete
   reachability, acyclicity, iterative bounded work, temporary-memory

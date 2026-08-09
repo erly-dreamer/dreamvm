@@ -2250,9 +2250,9 @@ pub struct TableDetachedRootAuthority {
 }
 
 impl TableDetachedRootAuthority {
-    /// Consume the proof at the root-inventory boundary.
+    /// Retain the proof through the root-inventory boundary.
     #[doc(hidden)]
-    pub fn acknowledge(self) {}
+    pub fn retain(&self) {}
 }
 
 /// Owner-minted proof that outbound distribution queues retain no process-heap
@@ -2263,9 +2263,9 @@ pub struct OutboundDistributionRootAuthority {
 }
 
 impl OutboundDistributionRootAuthority {
-    /// Consume the proof at the root-inventory boundary.
+    /// Retain the proof through the root-inventory boundary.
     #[doc(hidden)]
-    pub fn acknowledge(self) {}
+    pub fn retain(&self) {}
 }
 
 /// Zero-root authorities owned by one scheduler's process table.

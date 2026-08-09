@@ -122,6 +122,8 @@ mints the scheduler inventory's sealed zero authority only after exhaustive
 owner-shape checks for the wheel, each live timer, each heap slot, and every
 delivery-kind variant. Minting performs no heap or entry traversal. A new
 retained field therefore fails compilation until its ownership is classified.
+The scheduler keeps the authority in its typed zero-root bundle through
+collection; it is not consumed during mutable root enumeration.
 
 ## Runtime integration
 

@@ -42,8 +42,8 @@ Hostile workloads require a separate process or OS boundary.
 
 ## Selected migration contract
 
-The current `ProcessHeap` and `Rootset<&mut Term>` remain production behavior
-until the feature-gated vertical lands.
+The current `ProcessHeap` and `Rootset<'_>` of mutable `Term` slots remain
+production behavior until the feature-gated vertical lands.
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
 assigns this crate the collection-policy and exclusive-mutation side of
 `region-set-v1` and the collector side of `root-inventory-adapter-v1`.
@@ -105,6 +105,16 @@ root, end the lease, and remove or pin thread-affine attachments before it
 yields a safe-by-type `Send` core. This is a dependency on C3, not a claim that
 C3 integration exists here. The current `LegacyRootsetAdapter` is deleted
 rather than retained as a second owning-root path.
+
+The first Slice 5a packet makes the scheduler's classification seal
+representation-neutral while preserving those production holders. It fills one
+exact `Vec<Option<&mut Term>>`, rejects any unfilled reservation, and hands the
+same allocation to `Rootset` after completeness verification. No second slot
+list or slot-reference copy is introduced. The ordinary `Rootset::push` and
+`extend` APIs remain for existing collector callers, while
+`LegacyRootsetAdapter` is the only consumer of the sealed complete-slot seam.
+The next Slice 5a packet binds the generic seal to owner-qualified
+`ExecutionWord` slots; Slice 5b still owns physical `ProcessHeap` replacement.
 
 Minor, major, full, hibernate, poison, and later native-statepoint paths use
 that same adapter. Version 1 fixes `RootCategory::NativeStatepoint` as

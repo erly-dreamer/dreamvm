@@ -207,6 +207,8 @@ zip = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
+proptest = { workspace = true }
+trybuild = { workspace = true }
 # R3 drive-pass diagnostic bench (benches/drive_pass.rs).
 criterion = { workspace = true }
 

@@ -479,8 +479,12 @@ final lease closes and terminalizes the domain exactly once. The private owner
 core retains that target marker, two direct spaces, and an empty cold directory
 with zero requested backing as one `Send + !Sync` lifetime. Its guarded
 append-only transaction now owns the first focused internal attachment and
-`AttachedUnique` mint. The next ordered packet is 5a, the typed full-scan
-adapter.
+`AttachedUnique` mint. The first 5a packet is now present in `dreamvm-sched`: a
+representation-neutral category seal performs one exact mutable enumeration,
+retains typed zero proofs, and gives the current `Term`-only collector adapter
+the same completed allocation. The remaining 5a packet binds that seal to the
+exclusive collection authority and owner-qualified `ExecutionWord` slots.
+`ProcessHeap` embedding and production holder conversion remain in 5b.
 
 `TermPublicationGuard` borrows both a scheduler lease and a private exclusive
 publication-target witness and remains `!Send + !Sync`. Admission validates

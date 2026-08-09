@@ -3437,12 +3437,18 @@ impl Scheduler {
                                     .total()
                                     .checked_sub(classified_roots)
                                     .expect("running-process root count underflow");
+                                let seal = root_report.seal();
                                 self.gc_root_observation.record_collection(
                                     x_presented_roots,
                                     y_presented_roots,
                                     other_roots,
                                     root_report.x_extent(),
                                     root_report.y_extent(),
+                                    seal.enumerations(),
+                                    seal.placed_slots(),
+                                    seal.retained_zero_categories(),
+                                    seal.inbox_front_slots(),
+                                    seal.inbox_back_slots(),
                                 );
                             }
                             // Capture the pre-collection high-water occupancy for the

@@ -210,7 +210,14 @@ RegionSet convergence uses these review boundaries:
   direct and cold depth at two and three, and perform zero direct-path `Arc`
   operations. Placement remains unselected and still waits for descriptor and
   resident-mailbox evidence.
-- [ ] Slice 5a implements the typed full-scan adapter.
+- [x] Slice 5a packet one implements the representation-neutral category seal:
+  one exact allocation, category-major ranges, one mutable enumeration,
+  aggregate inbox front and back placement, and retained typed zero proofs.
+  Production holders remain `Term` and the legacy adapter consumes the verified
+  allocation without copying its slot list.
+- [ ] Slice 5a packet two binds that seal to the non-cloneable collection
+  authority and owner-qualified `ExecutionWord` slots. It does not pull 5b heap
+  replacement or 5c trace and reuse authority forward.
 - [ ] Slice 5b atomically replaces `LegacyRootsetAdapter`, safe young and old
   vectors, old `HeapRegions`, parallel manifest storage, all V1a holders, and
   the resident mailbox schema. It never retains the owner as an additive

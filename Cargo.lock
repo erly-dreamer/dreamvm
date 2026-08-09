@@ -2461,6 +2461,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "futures-util",
+ "proptest",
  "rcgen",
  "rustls",
  "serde",
@@ -2469,6 +2470,7 @@ dependencies = [
  "tokio-rustls",
  "toml 0.8.23",
  "tracing",
+ "trybuild",
  "zip",
 ]
 

@@ -474,6 +474,15 @@ and pending apply state. `hibernate/3` admits only its arity-sized replacement
 X prefix, dictionary, and caught trace; executable assertions reject exception,
 yielding, pending-apply, and old-stack state at that boundary.
 
+The first Slice 5a packet sends these providers through one
+representation-neutral category seal. Interleaved dictionary keys and values
+land in distinct exact ranges while preserving order, and each mutable provider
+is enumerated once. The public-call and native-statepoint zero authorities,
+together with the scheduler task and native-owner absence proofs, remain in a
+typed bundle until collection ends. This packet does not convert interpreter
+storage from `Term` to `ExecutionWord` or open the dynamic native-statepoint
+arm.
+
 ## Exceptions and stack traces
 
 BEAM exceptions remain values until they cross the process boundary.

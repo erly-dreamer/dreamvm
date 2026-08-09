@@ -200,9 +200,9 @@ pub struct TimerRootAuthority {
 }
 
 impl TimerRootAuthority {
-    /// Consume the owner-minted proof at the root-inventory boundary.
+    /// Retain the owner-minted proof through the root-inventory boundary.
     #[doc(hidden)]
-    pub fn acknowledge(self) {}
+    pub fn retain(&self) {}
 }
 
 /// A heap slot ordered by deadline and insertion sequence.

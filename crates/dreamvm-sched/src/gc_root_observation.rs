@@ -14,6 +14,11 @@ pub struct RunningProcessGcRootSnapshot {
     other_root_slots: u64,
     max_x_register_extent: u64,
     max_y_stack_extent: u64,
+    category_seal_enumerations: u64,
+    category_seal_slots: u64,
+    retained_zero_categories: u64,
+    inbox_front_slots: u64,
+    inbox_back_slots: u64,
 }
 
 impl RunningProcessGcRootSnapshot {
@@ -57,6 +62,31 @@ impl RunningProcessGcRootSnapshot {
         self.max_y_stack_extent
     }
 
+    /// Complete mutable provider enumerations consumed by the category seal.
+    pub const fn category_seal_enumerations(self) -> u64 {
+        self.category_seal_enumerations
+    }
+
+    /// Mutable slots placed into verified category-major ranges.
+    pub const fn category_seal_slots(self) -> u64 {
+        self.category_seal_slots
+    }
+
+    /// Typed zero-root category proofs retained through collection.
+    pub const fn retained_zero_categories(self) -> u64 {
+        self.retained_zero_categories
+    }
+
+    /// Inbox message slots placed from the front of the aggregate range.
+    pub const fn inbox_front_slots(self) -> u64 {
+        self.inbox_front_slots
+    }
+
+    /// Inbox sequence-label slots placed from the back of the aggregate range.
+    pub const fn inbox_back_slots(self) -> u64 {
+        self.inbox_back_slots
+    }
+
     /// Merge another stopped scheduler's snapshot into this aggregate.
     pub fn merge_from(&mut self, other: Self) {
         self.running_process_collections = self
@@ -75,6 +105,21 @@ impl RunningProcessGcRootSnapshot {
             .max_x_register_extent
             .max(other.max_x_register_extent);
         self.max_y_stack_extent = self.max_y_stack_extent.max(other.max_y_stack_extent);
+        self.category_seal_enumerations = self
+            .category_seal_enumerations
+            .saturating_add(other.category_seal_enumerations);
+        self.category_seal_slots = self
+            .category_seal_slots
+            .saturating_add(other.category_seal_slots);
+        self.retained_zero_categories = self
+            .retained_zero_categories
+            .saturating_add(other.retained_zero_categories);
+        self.inbox_front_slots = self
+            .inbox_front_slots
+            .saturating_add(other.inbox_front_slots);
+        self.inbox_back_slots = self
+            .inbox_back_slots
+            .saturating_add(other.inbox_back_slots);
     }
 }
 
@@ -93,12 +138,24 @@ impl RunningProcessGcRootCounters {
         other_slots: usize,
         x_register_extent: usize,
         y_stack_extent: usize,
+        category_seal_enumerations: usize,
+        category_seal_slots: usize,
+        retained_zero_categories: usize,
+        inbox_front_slots: usize,
+        inbox_back_slots: usize,
     ) {
         let x_register_slots = u64::try_from(x_register_slots).unwrap_or(u64::MAX);
         let y_stack_slots = u64::try_from(y_stack_slots).unwrap_or(u64::MAX);
         let other_slots = u64::try_from(other_slots).unwrap_or(u64::MAX);
         let x_register_extent = u64::try_from(x_register_extent).unwrap_or(u64::MAX);
         let y_stack_extent = u64::try_from(y_stack_extent).unwrap_or(u64::MAX);
+        let category_seal_enumerations =
+            u64::try_from(category_seal_enumerations).unwrap_or(u64::MAX);
+        let category_seal_slots = u64::try_from(category_seal_slots).unwrap_or(u64::MAX);
+        let retained_zero_categories =
+            u64::try_from(retained_zero_categories).unwrap_or(u64::MAX);
+        let inbox_front_slots = u64::try_from(inbox_front_slots).unwrap_or(u64::MAX);
+        let inbox_back_slots = u64::try_from(inbox_back_slots).unwrap_or(u64::MAX);
 
         self.snapshot.running_process_collections = self
             .snapshot
@@ -122,6 +179,26 @@ impl RunningProcessGcRootCounters {
             .max(x_register_extent);
         self.snapshot.max_y_stack_extent =
             self.snapshot.max_y_stack_extent.max(y_stack_extent);
+        self.snapshot.category_seal_enumerations = self
+            .snapshot
+            .category_seal_enumerations
+            .saturating_add(category_seal_enumerations);
+        self.snapshot.category_seal_slots = self
+            .snapshot
+            .category_seal_slots
+            .saturating_add(category_seal_slots);
+        self.snapshot.retained_zero_categories = self
+            .snapshot
+            .retained_zero_categories
+            .saturating_add(retained_zero_categories);
+        self.snapshot.inbox_front_slots = self
+            .snapshot
+            .inbox_front_slots
+            .saturating_add(inbox_front_slots);
+        self.snapshot.inbox_back_slots = self
+            .snapshot
+            .inbox_back_slots
+            .saturating_add(inbox_back_slots);
     }
 
     pub(crate) const fn snapshot(&self) -> RunningProcessGcRootSnapshot {
@@ -140,11 +217,11 @@ mod tests {
     #[test]
     fn stopped_scheduler_snapshots_merge_and_take_with_exact_composition() {
         let mut left = RunningProcessGcRootCounters::default();
-        left.record_collection(3, 2, 5, 8, 6);
-        left.record_collection(1, 4, 2, 4, 7);
+        left.record_collection(3, 2, 5, 8, 6, 1, 10, 11, 2, 1);
+        left.record_collection(1, 4, 2, 4, 7, 1, 7, 11, 1, 0);
 
         let mut right = RunningProcessGcRootCounters::default();
-        right.record_collection(8, 1, 3, 12, 3);
+        right.record_collection(8, 1, 3, 12, 3, 1, 12, 11, 4, 2);
 
         let mut merged = left.snapshot();
         merged.merge_from(right.take());
@@ -156,6 +233,11 @@ mod tests {
         assert_eq!(merged.running_process_root_slots(), 12 + 7 + 10);
         assert_eq!(merged.max_x_register_extent(), 12);
         assert_eq!(merged.max_y_stack_extent(), 7);
+        assert_eq!(merged.category_seal_enumerations(), 3);
+        assert_eq!(merged.category_seal_slots(), 29);
+        assert_eq!(merged.retained_zero_categories(), 33);
+        assert_eq!(merged.inbox_front_slots(), 7);
+        assert_eq!(merged.inbox_back_slots(), 3);
         assert_eq!(right.snapshot(), RunningProcessGcRootSnapshot::default());
     }
 }
