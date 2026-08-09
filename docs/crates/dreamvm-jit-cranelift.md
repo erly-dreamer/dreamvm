@@ -21,9 +21,10 @@ are implemented but unreachable from every runtime route. The first P3
 prerequisite now prepares one exact, one-shot object build without creating a
 store. A non-default, pointer-free tool diagnostic consumes that handoff once
 through real object emission, P1 load, P2 seal, and final drop. The xtask
-corpus command uses it to measure representative evidence for later cap
-selection without making the seam runtime-reachable. The VM-local store and
-all of P4 remain unimplemented.
+corpus command supplies the representative evidence behind the selected inert
+byte envelope without making the seam runtime-reachable. Concurrency limits
+remain explicit conservative admission policy rather than measured corpus
+facts. The VM-local store and all of P4 remain unimplemented.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -488,19 +489,22 @@ The implemented store-free prerequisite joins the complete canonical
 persistent-key bytes, closed definition closure, and existing consumer plan in
 one private `PreparedTextArtifactBuild`. It declares exact source-entry,
 definition, rejection, local-binding, recipe, recipe-member, canonical-key,
-and identity-payload dimensions with checked arithmetic. Object, text-map,
-material-map, sealed-metadata, retained, and transient declarations remain
-typed unavailable until a conservative envelope is selected; no production
-budget is guessed. Static emission consumes the prepared value once and cannot
-replan it. The value has no clone, facade export, VM or store owner, map,
-binding, publication, address, or invocation authority.
+and identity-payload dimensions with checked arithmetic. The representative
+pinned-OTP corpus now selects conservative fixed pre-build object, text-map,
+material-map, sealed-metadata, retained, and transient reservations. They are
+upper bounds, not predictions, and allocate nothing. Static emission consumes
+the prepared value once and cannot replan it. The value has no clone, facade
+export, VM or store owner, map, binding, publication, address, or invocation
+authority.
 
 The private budget observation follows that same one-shot value into the real
 object adapter. Its diagnostic-only `WritableBuffer` receives the exact final
 serialized size before attempting output allocation and can reject a supplied
 test bound at that callback. This proves a future hard object-output gate is
-possible, but does not select an envelope or bound Cranelift's earlier internal
-allocations. The accepted diagnostic then passes the unchanged object and
+possible. The callback alone neither selects an envelope nor bounds
+Cranelift's earlier internal allocations; the representative corpus and
+explicit decision select the later fixed reservation. The accepted diagnostic
+then passes the unchanged object and
 manifest through the real P1 draft and P2 seal, copies only pointer-free ledger
 values, and drops the final `Arc<TextArtifact>` before returning. It reports
 exact map, padding, metadata, scratch, transient, target-page, protection,
@@ -526,6 +530,15 @@ to workspace tooling. It is non-default and hidden from the supported API
 surface. It adds no branch, counter, allocation, or lookup to ordinary static
 emission or dynamic JIT compilation. `cargo xtask native-text-corpus` is its
 only workspace consumer.
+
+The complete pinned OTP plus generated-application corpus retains eight typed
+object-emission fallbacks. Six stop at the stable `leaf-y-depth-join` admission
+signature and two reach a Cranelift verifier failure. They have no object or
+physical actuals, make the aggregate corpus high-water unavailable, and remain
+interpreter outcomes. Their exact modules and raw-BEAM identities are durable
+compiler backlog in the
+[production-envelope evidence](../perf/runs/native-text-production-envelope-2026-08-09.md).
+The corpus adapter must not turn these failures into placeholder actuals.
 
 ### Compiler backend boundary
 

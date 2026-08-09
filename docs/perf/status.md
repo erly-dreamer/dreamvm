@@ -145,7 +145,16 @@ conservative coexistence high-water without requiring a quiet host. Missing
 actuals, saturated dependent accounting, or unavailable build, host, or page
 evidence makes that high-water typed unavailable. The committed small golden
 validates the measurement boundary; it is not representative product-corpus
-evidence and selects no production cap.
+evidence. The representative run over the complete pinned OTP installation
+plus one generated application observes 1,356 distinct modules, including 921
+complete native artifact lifecycles, 427 modules with no native definitions,
+and eight typed compiler fallbacks. It selects fixed, zero-allocation
+per-artifact byte
+declarations and VM-local byte reservations. Because the corpus is sequential,
+the concurrency and waiter limits are explicit conservative admission policy,
+not measurements. The P3 store and every publication or invocation route
+remain absent. See
+[the native-text production-envelope evidence](runs/native-text-production-envelope-2026-08-09.md).
 
 The exact counter follow-up is the first large positive shared-code-generation
 result from this cycle. One compiler-produced `counters:add(Ref, 1, 1)`

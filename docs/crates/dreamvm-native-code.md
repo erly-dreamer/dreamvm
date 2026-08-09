@@ -14,11 +14,12 @@ leaving executable mapping ownership in the Cranelift adapter. This crate now
 implements the P2 pointer-free declared schema and closed-graph validator. The
 descriptor is not physical authority; the private adapter owns the concrete
 map-bearing artifact. The checked P3 composition input, exact finalized
-runtime identity, and deliberately unselected count and memory budget plan are
-present as inert values. The private Cranelift diagnostic can now read the
-existing descriptor ledger as pointer-free cap-selection evidence, but adds no
-type or behavior to this crate. P3 store and P4 binding packets remain absent.
-Public AOT status is unchanged.
+runtime identity, evidence-backed fixed pre-build declarations, selected
+VM-local limits, and checked aggregate reservation arithmetic are present as
+inert values. They allocate nothing. The private Cranelift diagnostic supplies
+the pointer-free selection evidence but adds no runtime behavior to this
+crate. P3 store and P4 binding packets remain absent. Public AOT status is
+unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -53,8 +54,12 @@ native code.
   capabilities, helper ABI, and callable BIF ABI. Runtime mismatch is typed and
   yields no plan. Nonzero limit fields make missing and zero values
   unrepresentable, checked cross-capacity relationships reject inconsistent
-  counts, and current composition retains `Unselected` only. Aggregate
-  reservation arithmetic remains future store work and must be checked there.
+  or unreachable counts, and exact composition retains the selected production
+  envelope. Sequential corpus evidence supports the byte bounds; build and
+  waiter counts are conservative admission policy rather than measured facts.
+  Per-artifact object, map, metadata, retained, and transient declarations are
+  checked against distinct aggregate ceilings. `VmNativeTextReservation`
+  proves count and byte additions without allocating or becoming store state.
 - `ArtifactManifest`, its exact versioned canonical encoding, bounded strict
   decoder, finished-object identity, runtime ABI requirements, complete closed
   definition graph, dense catalog ordinals, rejected BEAM entries, typed
@@ -403,8 +408,8 @@ that pointer-free copy, not this crate's private artifact authority.
 - The private text-artifact budget observation is an offline evidence path. It
   adds no work to key construction, lookup, scheduler dispatch, or normal
   artifact emission. The xtask corpus command now measures representative
-  populations; an explicit conservative-envelope decision is still required
-  before `VmNativeTextBudgetPlan::Selected` is constructed.
+  populations. The explicit conservative-envelope decision is retained as
+  inert VM composition state, with no store or runtime behavior.
 
 ## Test strategy
 

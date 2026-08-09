@@ -1148,8 +1148,8 @@ mod tests {
 
         assert!(std::sync::Arc::ptr_eq(&first_plan, &sibling_plan));
         assert_eq!(
-            first_plan.budget(),
-            dreamvm_native_code::VmNativeTextBudgetPlan::Unselected
+            first_plan.limits(),
+            dreamvm_native_code::VmNativeTextLimits::production()
         );
 
         let mut second_seed = SchedulerSeed::with_atom_limit(AtomLimit::default());

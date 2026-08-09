@@ -192,7 +192,9 @@ pub use text_artifact::{
     TextArtifactUnavailableCost,
 };
 pub use vm_text_plan::{
-    PartialRuntimeIdentity, VmNativeTextBudgetPlan, VmNativeTextCapacityLimits,
-    VmNativeTextLimitError, VmNativeTextLimits, VmNativeTextMemoryLimits, VmNativeTextPlan,
-    VmNativeTextPlanError, VmNativeTextPlanExpectation, VmNativeTextPlanInput,
+    PartialRuntimeIdentity, VmNativeTextArtifactLimits, VmNativeTextBudgetDimension,
+    VmNativeTextCapacityLimits, VmNativeTextLimitError, VmNativeTextLimits,
+    VmNativeTextMemoryLimits, VmNativeTextPlan, VmNativeTextPlanError, VmNativeTextPlanExpectation,
+    VmNativeTextPlanInput, VmNativeTextPrebuildDeclaration, VmNativeTextReservation,
+    VmNativeTextReservationError,
 };

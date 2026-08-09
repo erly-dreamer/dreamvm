@@ -5,6 +5,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use crate::{ArtifactDimensionKind, Fingerprint, RuntimeIdentity};
 
+const MIB: u64 = 1024 * 1024;
+
 /// Runtime facts available before the VM's BIF table is finalized.
 ///
 /// The composition root supplies the exact runtime bundle and feature set.
@@ -56,9 +58,9 @@ impl PartialRuntimeIdentity {
 /// Nonzero fixed-capacity limits for a future VM-local text owner.
 ///
 /// The field types make a missing or zero limit unrepresentable. The
-/// constructor checks relationships between capacities, but performs no
-/// aggregate reservation arithmetic. The later store must use checked
-/// arithmetic when it combines counts with byte dimensions.
+/// constructor checks relationships between capacities. The separate inert
+/// reservation witness performs the aggregate arithmetic that a later store
+/// must preserve when it combines counts with byte dimensions.
 ///
 /// No default exists because a silent generic budget would become policy
 /// without workload evidence.
@@ -76,8 +78,9 @@ impl VmNativeTextCapacityLimits {
     ///
     /// # Errors
     ///
-    /// Returns a typed error when in-flight builds exceed entry capacity or
-    /// one build could admit more joiners than the VM-wide joiner capacity.
+    /// Returns a typed error when in-flight builds exceed entry capacity, one
+    /// build could admit more joiners than the VM-wide joiner capacity, or the
+    /// VM-wide joiner capacity cannot be reached through admitted builds.
     pub fn new(
         max_entries: NonZeroUsize,
         max_terminal_outcomes: NonZeroUsize,
@@ -95,6 +98,18 @@ impl VmNativeTextCapacityLimits {
             return Err(VmNativeTextLimitError::PerBuildJoinersExceedTotal {
                 max_joiners_per_build,
                 max_total_joiners,
+            });
+        }
+        let max_reachable_joiners = max_inflight_builds
+            .get()
+            .checked_mul(max_joiners_per_build.get())
+            .ok_or(VmNativeTextLimitError::LimitArithmeticOverflow {
+                dimension: VmNativeTextBudgetDimension::TotalJoiners,
+            })?;
+        if max_total_joiners.get() > max_reachable_joiners {
+            return Err(VmNativeTextLimitError::TotalJoinersExceedReachable {
+                max_total_joiners,
+                max_reachable_joiners,
             });
         }
         Ok(Self {
@@ -132,13 +147,158 @@ impl VmNativeTextCapacityLimits {
     }
 }
 
-/// Nonzero memory ceilings for a future VM-local text owner.
+/// Conservative per-artifact declarations available before object emission.
+///
+/// These are reservation bounds, not predictions. A later store reserves the
+/// declared bytes before starting a build, rejects an actual that exceeds any
+/// declaration, and releases unused reservation after the exact P2 ledger is
+/// known. The declaration allocates nothing by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmNativeTextArtifactLimits {
+    max_object_bytes: NonZeroU64,
+    max_text_mapped_bytes: NonZeroU64,
+    max_material_mapped_bytes: NonZeroU64,
+    max_metadata_bytes: NonZeroU64,
+    max_retained_requested_bytes: NonZeroU64,
+    max_transient_build_bytes: NonZeroU64,
+}
+
+impl VmNativeTextArtifactLimits {
+    /// Construct one checked pre-build artifact envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error unless retained bytes equal the checked sum of
+    /// text, material, and metadata, or when transient bytes cannot contain
+    /// the complete object-output reservation.
+    pub fn new(
+        max_object_bytes: NonZeroU64,
+        max_text_mapped_bytes: NonZeroU64,
+        max_material_mapped_bytes: NonZeroU64,
+        max_metadata_bytes: NonZeroU64,
+        max_retained_requested_bytes: NonZeroU64,
+        max_transient_build_bytes: NonZeroU64,
+    ) -> Result<Self, VmNativeTextLimitError> {
+        let retained = max_text_mapped_bytes
+            .get()
+            .checked_add(max_material_mapped_bytes.get())
+            .and_then(|value| value.checked_add(max_metadata_bytes.get()))
+            .ok_or(VmNativeTextLimitError::LimitArithmeticOverflow {
+                dimension: VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            })?;
+        if retained != max_retained_requested_bytes.get() {
+            return Err(VmNativeTextLimitError::RetainedComponentsMismatch {
+                retained_requested_bytes: max_retained_requested_bytes,
+                component_sum: retained,
+            });
+        }
+        if max_transient_build_bytes < max_object_bytes {
+            return Err(VmNativeTextLimitError::TransientBelowObject {
+                transient_build_bytes: max_transient_build_bytes,
+                object_bytes: max_object_bytes,
+            });
+        }
+        Ok(Self {
+            max_object_bytes,
+            max_text_mapped_bytes,
+            max_material_mapped_bytes,
+            max_metadata_bytes,
+            max_retained_requested_bytes,
+            max_transient_build_bytes,
+        })
+    }
+
+    /// Maximum serialized object bytes for one build.
+    pub const fn max_object_bytes(self) -> NonZeroU64 {
+        self.max_object_bytes
+    }
+
+    /// Maximum executable-text mapping bytes for one artifact.
+    pub const fn max_text_mapped_bytes(self) -> NonZeroU64 {
+        self.max_text_mapped_bytes
+    }
+
+    /// Maximum read-only material mapping bytes for one artifact.
+    pub const fn max_material_mapped_bytes(self) -> NonZeroU64 {
+        self.max_material_mapped_bytes
+    }
+
+    /// Maximum sealed metadata bytes for one artifact.
+    pub const fn max_metadata_bytes(self) -> NonZeroU64 {
+        self.max_metadata_bytes
+    }
+
+    /// Maximum retained requested bytes for one artifact.
+    pub const fn max_retained_requested_bytes(self) -> NonZeroU64 {
+        self.max_retained_requested_bytes
+    }
+
+    /// Maximum transient requested bytes for one build.
+    pub const fn max_transient_build_bytes(self) -> NonZeroU64 {
+        self.max_transient_build_bytes
+    }
+
+    /// Produce the conservative fixed declaration admitted before emission.
+    pub const fn prebuild_declaration(self) -> VmNativeTextPrebuildDeclaration {
+        VmNativeTextPrebuildDeclaration {
+            object_bytes: self.max_object_bytes,
+            text_mapped_bytes: self.max_text_mapped_bytes,
+            material_mapped_bytes: self.max_material_mapped_bytes,
+            metadata_bytes: self.max_metadata_bytes,
+            retained_requested_bytes: self.max_retained_requested_bytes,
+            transient_build_bytes: self.max_transient_build_bytes,
+        }
+    }
+}
+
+/// Exact byte reservation declared before one artifact build begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmNativeTextPrebuildDeclaration {
+    object_bytes: NonZeroU64,
+    text_mapped_bytes: NonZeroU64,
+    material_mapped_bytes: NonZeroU64,
+    metadata_bytes: NonZeroU64,
+    retained_requested_bytes: NonZeroU64,
+    transient_build_bytes: NonZeroU64,
+}
+
+impl VmNativeTextPrebuildDeclaration {
+    /// Serialized object reservation.
+    pub const fn object_bytes(self) -> NonZeroU64 {
+        self.object_bytes
+    }
+
+    /// Executable-text map reservation.
+    pub const fn text_mapped_bytes(self) -> NonZeroU64 {
+        self.text_mapped_bytes
+    }
+
+    /// Read-only material map reservation.
+    pub const fn material_mapped_bytes(self) -> NonZeroU64 {
+        self.material_mapped_bytes
+    }
+
+    /// Sealed metadata reservation.
+    pub const fn metadata_bytes(self) -> NonZeroU64 {
+        self.metadata_bytes
+    }
+
+    /// Complete retained requested-byte reservation.
+    pub const fn retained_requested_bytes(self) -> NonZeroU64 {
+        self.retained_requested_bytes
+    }
+
+    /// Complete transient requested-byte reservation.
+    pub const fn transient_build_bytes(self) -> NonZeroU64 {
+        self.transient_build_bytes
+    }
+}
+
+/// Nonzero aggregate memory ceilings for a future VM-local text owner.
 ///
 /// Every dimension mirrors a physically distinct P2 ledger category. Keeping
 /// them separate prevents a later store from hiding mapped or transient bytes
-/// inside a single undifferentiated cap. This value performs no aggregate
-/// reservation arithmetic. The later store must use checked arithmetic when
-/// it combines byte dimensions.
+/// inside a single undifferentiated cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmNativeTextMemoryLimits {
     max_retained_requested_bytes: NonZeroU64,
@@ -149,21 +309,39 @@ pub struct VmNativeTextMemoryLimits {
 }
 
 impl VmNativeTextMemoryLimits {
-    /// Construct nonzero memory ceilings without selecting policy values.
-    pub const fn new(
+    /// Construct checked nonzero aggregate memory ceilings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error unless retained requested bytes equal the checked
+    /// sum of the separately bounded physical retained dimensions.
+    pub fn new(
         max_retained_requested_bytes: NonZeroU64,
         max_text_mapped_bytes: NonZeroU64,
         max_material_mapped_bytes: NonZeroU64,
         max_metadata_bytes: NonZeroU64,
         max_transient_build_bytes: NonZeroU64,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, VmNativeTextLimitError> {
+        let retained = max_text_mapped_bytes
+            .get()
+            .checked_add(max_material_mapped_bytes.get())
+            .and_then(|value| value.checked_add(max_metadata_bytes.get()))
+            .ok_or(VmNativeTextLimitError::LimitArithmeticOverflow {
+                dimension: VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            })?;
+        if retained != max_retained_requested_bytes.get() {
+            return Err(VmNativeTextLimitError::RetainedComponentsMismatch {
+                retained_requested_bytes: max_retained_requested_bytes,
+                component_sum: retained,
+            });
+        }
+        Ok(Self {
             max_retained_requested_bytes,
             max_text_mapped_bytes,
             max_material_mapped_bytes,
             max_metadata_bytes,
             max_transient_build_bytes,
-        }
+        })
     }
 
     /// Maximum retained requested bytes.
@@ -196,16 +374,63 @@ impl VmNativeTextMemoryLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmNativeTextLimits {
     capacity: VmNativeTextCapacityLimits,
+    artifact: VmNativeTextArtifactLimits,
     memory: VmNativeTextMemoryLimits,
 }
 
 impl VmNativeTextLimits {
     /// Join checked capacity and memory limits.
-    pub const fn new(
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error if any per-artifact reservation exceeds its
+    /// corresponding aggregate VM-local ceiling.
+    pub fn new(
         capacity: VmNativeTextCapacityLimits,
+        artifact: VmNativeTextArtifactLimits,
         memory: VmNativeTextMemoryLimits,
-    ) -> Self {
-        Self { capacity, memory }
+    ) -> Result<Self, VmNativeTextLimitError> {
+        let dimensions = [
+            (
+                VmNativeTextBudgetDimension::TextMappedBytes,
+                artifact.max_text_mapped_bytes.get(),
+                memory.max_text_mapped_bytes.get(),
+            ),
+            (
+                VmNativeTextBudgetDimension::MaterialMappedBytes,
+                artifact.max_material_mapped_bytes.get(),
+                memory.max_material_mapped_bytes.get(),
+            ),
+            (
+                VmNativeTextBudgetDimension::MetadataBytes,
+                artifact.max_metadata_bytes.get(),
+                memory.max_metadata_bytes.get(),
+            ),
+            (
+                VmNativeTextBudgetDimension::RetainedRequestedBytes,
+                artifact.max_retained_requested_bytes.get(),
+                memory.max_retained_requested_bytes.get(),
+            ),
+            (
+                VmNativeTextBudgetDimension::TransientBuildBytes,
+                artifact.max_transient_build_bytes.get(),
+                memory.max_transient_build_bytes.get(),
+            ),
+        ];
+        for (dimension, artifact_limit, aggregate_limit) in dimensions {
+            if artifact_limit > aggregate_limit {
+                return Err(VmNativeTextLimitError::ArtifactExceedsAggregate {
+                    dimension,
+                    artifact_limit,
+                    aggregate_limit,
+                });
+            }
+        }
+        Ok(Self {
+            capacity,
+            artifact,
+            memory,
+        })
     }
 
     /// Fixed-capacity limits.
@@ -213,19 +438,64 @@ impl VmNativeTextLimits {
         self.capacity
     }
 
+    /// Per-artifact pre-build declaration limits.
+    pub const fn artifact(self) -> VmNativeTextArtifactLimits {
+        self.artifact
+    }
+
     /// Memory ceilings.
     pub const fn memory(self) -> VmNativeTextMemoryLimits {
         self.memory
     }
-}
 
-/// Typed budget posture retained by a VM native-text plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VmNativeTextBudgetPlan {
-    /// No evidence-backed capacity or byte policy has been selected.
-    Unselected,
-    /// A future composition root deliberately selected checked limits.
-    Selected(VmNativeTextLimits),
+    /// Evidence-backed, deliberately inactive production envelope.
+    ///
+    /// The limits reserve no memory and grant no store, compiler, mapping,
+    /// binding, publication, or invocation authority.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source-defined production policy contains a zero or an
+    /// invalid nested relationship. Tests pin every selected value.
+    pub fn production() -> Self {
+        let nonzero_usize = |value| NonZeroUsize::new(value).expect("production limit is nonzero");
+        let nonzero_u64 = |value| NonZeroU64::new(value).expect("production limit is nonzero");
+        let max_inflight_builds = nonzero_usize(8);
+        let max_joiners_per_build = nonzero_usize(128);
+        let max_total_joiners = nonzero_usize(
+            max_inflight_builds
+                .get()
+                .checked_mul(max_joiners_per_build.get())
+                .expect("production joiner capacity does not overflow"),
+        );
+        let capacity = VmNativeTextCapacityLimits::new(
+            nonzero_usize(2_048),
+            nonzero_usize(2_048),
+            max_inflight_builds,
+            max_total_joiners,
+            max_joiners_per_build,
+        )
+        .expect("production capacity relationships are valid");
+        let artifact = VmNativeTextArtifactLimits::new(
+            nonzero_u64(4 * MIB),
+            nonzero_u64(2 * MIB),
+            nonzero_u64(MIB),
+            nonzero_u64(MIB),
+            nonzero_u64(4 * MIB),
+            nonzero_u64(8 * MIB),
+        )
+        .expect("production artifact relationships are valid");
+        let memory = VmNativeTextMemoryLimits::new(
+            nonzero_u64(32 * MIB),
+            nonzero_u64(16 * MIB),
+            nonzero_u64(8 * MIB),
+            nonzero_u64(8 * MIB),
+            nonzero_u64(64 * MIB),
+        )
+        .expect("production aggregate relationships are valid");
+        Self::new(capacity, artifact, memory)
+            .expect("production artifact limits fit aggregate limits")
+    }
 }
 
 /// Exact runtime identity plus the dormant budget posture for one VM.
@@ -235,7 +505,7 @@ pub enum VmNativeTextBudgetPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmNativeTextPlan {
     runtime: RuntimeIdentity,
-    budget: VmNativeTextBudgetPlan,
+    limits: VmNativeTextLimits,
 }
 
 impl VmNativeTextPlan {
@@ -244,9 +514,9 @@ impl VmNativeTextPlan {
         &self.runtime
     }
 
-    /// Deliberately selected or unselected budget posture.
-    pub const fn budget(&self) -> VmNativeTextBudgetPlan {
-        self.budget
+    /// Deliberately selected inert production limits.
+    pub const fn limits(&self) -> VmNativeTextLimits {
+        self.limits
     }
 }
 
@@ -299,8 +569,8 @@ pub struct VmNativeTextPlanInput {
 impl VmNativeTextPlanInput {
     /// Complete and verify the identity after the actual BIF table exists.
     ///
-    /// The returned plan is deliberately unbudgeted. A mismatch fails closed,
-    /// leaving the caller without a native-text plan.
+    /// The returned plan carries the selected inert production envelope. A
+    /// mismatch fails closed, leaving the caller without a native-text plan.
     ///
     /// # Errors
     ///
@@ -318,8 +588,247 @@ impl VmNativeTextPlanInput {
         }
         Ok(VmNativeTextPlan {
             runtime,
-            budget: VmNativeTextBudgetPlan::Unselected,
+            limits: VmNativeTextLimits::production(),
         })
+    }
+}
+
+/// Native-text capacity or byte dimension used by checked reservations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmNativeTextBudgetDimension {
+    /// Retained or reserved artifact entry slots.
+    Entries,
+    /// Retained terminal outcome slots.
+    TerminalOutcomes,
+    /// Concurrent build slots.
+    InflightBuilds,
+    /// Waiters across all builds.
+    TotalJoiners,
+    /// Waiters attached to one in-flight build.
+    JoinersPerBuild,
+    /// Serialized object bytes.
+    ObjectBytes,
+    /// Executable-text mapping bytes.
+    TextMappedBytes,
+    /// Read-only material mapping bytes.
+    MaterialMappedBytes,
+    /// Sealed metadata bytes.
+    MetadataBytes,
+    /// Complete retained requested bytes.
+    RetainedRequestedBytes,
+    /// Complete transient requested bytes.
+    TransientBuildBytes,
+}
+
+/// Checked aggregate reservations for a future VM-local owner.
+///
+/// This is an arithmetic witness only. It has no allocator, map, store entry,
+/// waiter, compiler, or runtime hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmNativeTextReservation {
+    entries: usize,
+    terminal_outcomes: usize,
+    inflight_builds: usize,
+    total_joiners: usize,
+    text_mapped_bytes: u64,
+    material_mapped_bytes: u64,
+    metadata_bytes: u64,
+    retained_requested_bytes: u64,
+    transient_build_bytes: u64,
+}
+
+impl VmNativeTextReservation {
+    /// Empty reservation state with zero upfront allocation.
+    pub const fn empty() -> Self {
+        Self {
+            entries: 0,
+            terminal_outcomes: 0,
+            inflight_builds: 0,
+            total_joiners: 0,
+            text_mapped_bytes: 0,
+            material_mapped_bytes: 0,
+            metadata_bytes: 0,
+            retained_requested_bytes: 0,
+            transient_build_bytes: 0,
+        }
+    }
+
+    /// Reserve one entry slot, build slot, joiner population, and declaration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error on arithmetic overflow, a declaration outside the
+    /// per-artifact envelope, or any aggregate count or byte ceiling.
+    pub fn reserve_prebuild(
+        self,
+        limits: VmNativeTextLimits,
+        declaration: VmNativeTextPrebuildDeclaration,
+        joiners: usize,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        check_declaration(limits.artifact, declaration)?;
+        if joiners > limits.capacity.max_joiners_per_build.get() {
+            return Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::JoinersPerBuild,
+                requested: usize_as_u64(joiners, VmNativeTextBudgetDimension::JoinersPerBuild)?,
+                limit: usize_as_u64(
+                    limits.capacity.max_joiners_per_build.get(),
+                    VmNativeTextBudgetDimension::JoinersPerBuild,
+                )?,
+            });
+        }
+        let mut next = self;
+        next.entries = checked_add_usize(self.entries, 1, VmNativeTextBudgetDimension::Entries)?;
+        next.inflight_builds = checked_add_usize(
+            self.inflight_builds,
+            1,
+            VmNativeTextBudgetDimension::InflightBuilds,
+        )?;
+        next.total_joiners = checked_add_usize(
+            self.total_joiners,
+            joiners,
+            VmNativeTextBudgetDimension::TotalJoiners,
+        )?;
+        next.text_mapped_bytes = checked_add_u64(
+            self.text_mapped_bytes,
+            declaration.text_mapped_bytes.get(),
+            VmNativeTextBudgetDimension::TextMappedBytes,
+        )?;
+        next.material_mapped_bytes = checked_add_u64(
+            self.material_mapped_bytes,
+            declaration.material_mapped_bytes.get(),
+            VmNativeTextBudgetDimension::MaterialMappedBytes,
+        )?;
+        next.metadata_bytes = checked_add_u64(
+            self.metadata_bytes,
+            declaration.metadata_bytes.get(),
+            VmNativeTextBudgetDimension::MetadataBytes,
+        )?;
+        next.retained_requested_bytes = checked_add_u64(
+            self.retained_requested_bytes,
+            declaration.retained_requested_bytes.get(),
+            VmNativeTextBudgetDimension::RetainedRequestedBytes,
+        )?;
+        next.transient_build_bytes = checked_add_u64(
+            self.transient_build_bytes,
+            declaration.transient_build_bytes.get(),
+            VmNativeTextBudgetDimension::TransientBuildBytes,
+        )?;
+        check_aggregate(limits, next)?;
+        Ok(next)
+    }
+
+    /// Reserve one terminal-outcome slot without allocating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error on arithmetic overflow or when the selected
+    /// terminal-outcome ceiling is exhausted.
+    pub fn reserve_terminal_outcome(
+        self,
+        limits: VmNativeTextLimits,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        let mut next = self;
+        next.terminal_outcomes = checked_add_usize(
+            self.terminal_outcomes,
+            1,
+            VmNativeTextBudgetDimension::TerminalOutcomes,
+        )?;
+        check_aggregate(limits, next)?;
+        Ok(next)
+    }
+
+    /// Reserve one additional waiter on an already admitted build.
+    ///
+    /// `resulting_build_joiners` is the store-owned population after this
+    /// waiter joins. This arithmetic witness does not own build identity or
+    /// waiter state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error on arithmetic overflow or when the VM-wide or
+    /// per-build joiner ceiling is exhausted.
+    pub fn reserve_joiner(
+        self,
+        limits: VmNativeTextLimits,
+        resulting_build_joiners: NonZeroUsize,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        let next_total = checked_add_usize(
+            self.total_joiners,
+            1,
+            VmNativeTextBudgetDimension::TotalJoiners,
+        )?;
+        if next_total > limits.capacity.max_total_joiners.get() {
+            return Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::TotalJoiners,
+                requested: usize_as_u64(next_total, VmNativeTextBudgetDimension::TotalJoiners)?,
+                limit: usize_as_u64(
+                    limits.capacity.max_total_joiners.get(),
+                    VmNativeTextBudgetDimension::TotalJoiners,
+                )?,
+            });
+        }
+        if resulting_build_joiners > limits.capacity.max_joiners_per_build {
+            return Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::JoinersPerBuild,
+                requested: usize_as_u64(
+                    resulting_build_joiners.get(),
+                    VmNativeTextBudgetDimension::JoinersPerBuild,
+                )?,
+                limit: usize_as_u64(
+                    limits.capacity.max_joiners_per_build.get(),
+                    VmNativeTextBudgetDimension::JoinersPerBuild,
+                )?,
+            });
+        }
+        Ok(Self {
+            total_joiners: next_total,
+            ..self
+        })
+    }
+
+    /// Reserved entry slots.
+    pub const fn entries(self) -> usize {
+        self.entries
+    }
+
+    /// Reserved terminal-outcome slots.
+    pub const fn terminal_outcomes(self) -> usize {
+        self.terminal_outcomes
+    }
+
+    /// Reserved in-flight build slots.
+    pub const fn inflight_builds(self) -> usize {
+        self.inflight_builds
+    }
+
+    /// Reserved waiters across all in-flight builds.
+    pub const fn total_joiners(self) -> usize {
+        self.total_joiners
+    }
+
+    /// Reserved executable-text mapping bytes.
+    pub const fn text_mapped_bytes(self) -> u64 {
+        self.text_mapped_bytes
+    }
+
+    /// Reserved read-only material mapping bytes.
+    pub const fn material_mapped_bytes(self) -> u64 {
+        self.material_mapped_bytes
+    }
+
+    /// Reserved sealed metadata bytes.
+    pub const fn metadata_bytes(self) -> u64 {
+        self.metadata_bytes
+    }
+
+    /// Reserved retained requested bytes.
+    pub const fn retained_requested_bytes(self) -> u64 {
+        self.retained_requested_bytes
+    }
+
+    /// Reserved transient requested bytes.
+    pub const fn transient_build_bytes(self) -> u64 {
+        self.transient_build_bytes
     }
 }
 
@@ -346,6 +855,244 @@ pub enum VmNativeTextLimitError {
         /// Configured VM-wide joiner capacity.
         max_total_joiners: NonZeroUsize,
     },
+    /// The global joiner limit cannot be reached through admitted builds.
+    #[error(
+        "native-text total joiner capacity {max_total_joiners} exceeds reachable capacity {max_reachable_joiners}"
+    )]
+    TotalJoinersExceedReachable {
+        /// Configured VM-wide joiner capacity.
+        max_total_joiners: NonZeroUsize,
+        /// Checked product of in-flight builds and joiners per build.
+        max_reachable_joiners: usize,
+    },
+    /// Limit arithmetic overflowed before a relationship could be checked.
+    #[error("native-text limit arithmetic overflows at {dimension:?}")]
+    LimitArithmeticOverflow {
+        /// Dimension whose limit arithmetic overflowed.
+        dimension: VmNativeTextBudgetDimension,
+    },
+    /// Retained total differs from its physical component sum.
+    #[error(
+        "native-text retained limit {retained_requested_bytes} differs from component sum {component_sum}"
+    )]
+    RetainedComponentsMismatch {
+        /// Configured retained requested-byte limit.
+        retained_requested_bytes: NonZeroU64,
+        /// Checked text, material, and metadata sum.
+        component_sum: u64,
+    },
+    /// Transient bytes cannot contain the serialized object reservation.
+    #[error(
+        "native-text transient limit {transient_build_bytes} is below object limit {object_bytes}"
+    )]
+    TransientBelowObject {
+        /// Configured transient requested-byte limit.
+        transient_build_bytes: NonZeroU64,
+        /// Configured serialized object-byte limit.
+        object_bytes: NonZeroU64,
+    },
+    /// A per-artifact limit cannot fit the aggregate VM-local ceiling.
+    #[error(
+        "native-text artifact limit {artifact_limit} exceeds {dimension:?} aggregate limit {aggregate_limit}"
+    )]
+    ArtifactExceedsAggregate {
+        /// Dimension whose nested limit relationship is invalid.
+        dimension: VmNativeTextBudgetDimension,
+        /// Per-artifact limit.
+        artifact_limit: u64,
+        /// Aggregate VM-local limit.
+        aggregate_limit: u64,
+    },
+}
+
+/// Why an inert aggregate reservation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VmNativeTextReservationError {
+    /// Checked reservation arithmetic overflowed.
+    #[error("native-text reservation arithmetic overflows at {dimension:?}")]
+    ArithmeticOverflow {
+        /// Dimension whose addition overflowed.
+        dimension: VmNativeTextBudgetDimension,
+    },
+    /// One declaration exceeded its per-artifact limit.
+    #[error("native-text declaration {requested} exceeds {dimension:?} artifact limit {limit}")]
+    ArtifactLimitExceeded {
+        /// Refused dimension.
+        dimension: VmNativeTextBudgetDimension,
+        /// Requested bytes.
+        requested: u64,
+        /// Selected per-artifact limit.
+        limit: u64,
+    },
+    /// Aggregate reserved work exceeded the selected VM-local limit.
+    #[error("native-text aggregate reservation {requested} exceeds {dimension:?} limit {limit}")]
+    AggregateLimitExceeded {
+        /// Refused dimension.
+        dimension: VmNativeTextBudgetDimension,
+        /// Requested count or bytes.
+        requested: u64,
+        /// Selected aggregate count or byte limit.
+        limit: u64,
+    },
+}
+
+fn checked_add_usize(
+    left: usize,
+    right: usize,
+    dimension: VmNativeTextBudgetDimension,
+) -> Result<usize, VmNativeTextReservationError> {
+    left.checked_add(right)
+        .ok_or(VmNativeTextReservationError::ArithmeticOverflow { dimension })
+}
+
+fn checked_add_u64(
+    left: u64,
+    right: u64,
+    dimension: VmNativeTextBudgetDimension,
+) -> Result<u64, VmNativeTextReservationError> {
+    left.checked_add(right)
+        .ok_or(VmNativeTextReservationError::ArithmeticOverflow { dimension })
+}
+
+fn usize_as_u64(
+    value: usize,
+    dimension: VmNativeTextBudgetDimension,
+) -> Result<u64, VmNativeTextReservationError> {
+    u64::try_from(value).map_err(|_| VmNativeTextReservationError::ArithmeticOverflow { dimension })
+}
+
+fn check_declaration(
+    limits: VmNativeTextArtifactLimits,
+    declaration: VmNativeTextPrebuildDeclaration,
+) -> Result<(), VmNativeTextReservationError> {
+    let dimensions = [
+        (
+            VmNativeTextBudgetDimension::ObjectBytes,
+            declaration.object_bytes.get(),
+            limits.max_object_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::TextMappedBytes,
+            declaration.text_mapped_bytes.get(),
+            limits.max_text_mapped_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::MaterialMappedBytes,
+            declaration.material_mapped_bytes.get(),
+            limits.max_material_mapped_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::MetadataBytes,
+            declaration.metadata_bytes.get(),
+            limits.max_metadata_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            declaration.retained_requested_bytes.get(),
+            limits.max_retained_requested_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::TransientBuildBytes,
+            declaration.transient_build_bytes.get(),
+            limits.max_transient_build_bytes.get(),
+        ),
+    ];
+    for (dimension, requested, limit) in dimensions {
+        if requested > limit {
+            return Err(VmNativeTextReservationError::ArtifactLimitExceeded {
+                dimension,
+                requested,
+                limit,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_aggregate(
+    limits: VmNativeTextLimits,
+    reservation: VmNativeTextReservation,
+) -> Result<(), VmNativeTextReservationError> {
+    let capacity = limits.capacity;
+    let memory = limits.memory;
+    let dimensions = [
+        (
+            VmNativeTextBudgetDimension::Entries,
+            usize_as_u64(reservation.entries, VmNativeTextBudgetDimension::Entries)?,
+            usize_as_u64(
+                capacity.max_entries.get(),
+                VmNativeTextBudgetDimension::Entries,
+            )?,
+        ),
+        (
+            VmNativeTextBudgetDimension::TerminalOutcomes,
+            usize_as_u64(
+                reservation.terminal_outcomes,
+                VmNativeTextBudgetDimension::TerminalOutcomes,
+            )?,
+            usize_as_u64(
+                capacity.max_terminal_outcomes.get(),
+                VmNativeTextBudgetDimension::TerminalOutcomes,
+            )?,
+        ),
+        (
+            VmNativeTextBudgetDimension::InflightBuilds,
+            usize_as_u64(
+                reservation.inflight_builds,
+                VmNativeTextBudgetDimension::InflightBuilds,
+            )?,
+            usize_as_u64(
+                capacity.max_inflight_builds.get(),
+                VmNativeTextBudgetDimension::InflightBuilds,
+            )?,
+        ),
+        (
+            VmNativeTextBudgetDimension::TotalJoiners,
+            usize_as_u64(
+                reservation.total_joiners,
+                VmNativeTextBudgetDimension::TotalJoiners,
+            )?,
+            usize_as_u64(
+                capacity.max_total_joiners.get(),
+                VmNativeTextBudgetDimension::TotalJoiners,
+            )?,
+        ),
+        (
+            VmNativeTextBudgetDimension::TextMappedBytes,
+            reservation.text_mapped_bytes,
+            memory.max_text_mapped_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::MaterialMappedBytes,
+            reservation.material_mapped_bytes,
+            memory.max_material_mapped_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::MetadataBytes,
+            reservation.metadata_bytes,
+            memory.max_metadata_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            reservation.retained_requested_bytes,
+            memory.max_retained_requested_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::TransientBuildBytes,
+            reservation.transient_build_bytes,
+            memory.max_transient_build_bytes.get(),
+        ),
+    ];
+    for (dimension, requested, limit) in dimensions {
+        if requested > limit {
+            return Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension,
+                requested,
+                limit,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Why exact VM native-text planning remained unavailable.
@@ -410,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn finalization_joins_actual_scheduler_facts_without_selecting_limits() {
+    fn finalization_joins_actual_scheduler_facts_and_selected_limits() {
         let input = input("29", "otp", archives(1), live_features("unsafe-jit"));
         let plan = input
             .finalize(
@@ -421,7 +1168,7 @@ mod tests {
             .expect("exact facts finalize");
 
         assert_eq!(plan.runtime(), &expected());
-        assert_eq!(plan.budget(), VmNativeTextBudgetPlan::Unselected);
+        assert_eq!(plan.limits(), VmNativeTextLimits::production());
     }
 
     #[test]
@@ -505,6 +1252,7 @@ mod tests {
     fn capacity_relationships_are_checked_without_a_default_policy() {
         let one = NonZeroUsize::new(1).expect("nonzero");
         let two = NonZeroUsize::new(2).expect("nonzero");
+        let three = NonZeroUsize::new(3).expect("nonzero");
 
         assert_eq!(
             VmNativeTextCapacityLimits::new(one, one, two, one, one),
@@ -518,6 +1266,193 @@ mod tests {
             Err(VmNativeTextLimitError::PerBuildJoinersExceedTotal {
                 max_joiners_per_build: two,
                 max_total_joiners: one,
+            })
+        );
+        assert_eq!(
+            VmNativeTextCapacityLimits::new(two, one, two, three, one),
+            Err(VmNativeTextLimitError::TotalJoinersExceedReachable {
+                max_total_joiners: three,
+                max_reachable_joiners: 2,
+            })
+        );
+
+        let max = NonZeroUsize::new(usize::MAX).expect("nonzero");
+        assert_eq!(
+            VmNativeTextCapacityLimits::new(max, one, max, max, max),
+            Err(VmNativeTextLimitError::LimitArithmeticOverflow {
+                dimension: VmNativeTextBudgetDimension::TotalJoiners,
+            })
+        );
+    }
+
+    #[test]
+    fn production_envelope_matches_the_evidence_backed_policy() {
+        let limits = VmNativeTextLimits::production();
+        let capacity = limits.capacity();
+        let artifact = limits.artifact();
+        let memory = limits.memory();
+
+        assert_eq!(capacity.max_entries().get(), 2_048);
+        assert_eq!(capacity.max_terminal_outcomes().get(), 2_048);
+        assert_eq!(capacity.max_inflight_builds().get(), 8);
+        assert_eq!(capacity.max_total_joiners().get(), 1_024);
+        assert_eq!(capacity.max_joiners_per_build().get(), 128);
+        assert_eq!(
+            capacity.max_total_joiners().get(),
+            capacity.max_inflight_builds().get() * capacity.max_joiners_per_build().get()
+        );
+        assert_eq!(artifact.max_object_bytes().get(), 4 * MIB);
+        assert_eq!(artifact.max_text_mapped_bytes().get(), 2 * MIB);
+        assert_eq!(artifact.max_material_mapped_bytes().get(), MIB);
+        assert_eq!(artifact.max_metadata_bytes().get(), MIB);
+        assert_eq!(artifact.max_retained_requested_bytes().get(), 4 * MIB);
+        assert_eq!(artifact.max_transient_build_bytes().get(), 8 * MIB);
+        assert_eq!(memory.max_retained_requested_bytes().get(), 32 * MIB);
+        assert_eq!(memory.max_text_mapped_bytes().get(), 16 * MIB);
+        assert_eq!(memory.max_material_mapped_bytes().get(), 8 * MIB);
+        assert_eq!(memory.max_metadata_bytes().get(), 8 * MIB);
+        assert_eq!(memory.max_transient_build_bytes().get(), 64 * MIB);
+    }
+
+    #[test]
+    fn eight_maximum_prebuilds_fill_reachable_aggregate_caps_without_allocating() {
+        let limits = VmNativeTextLimits::production();
+        let declaration = limits.artifact().prebuild_declaration();
+        let mut reservation = VmNativeTextReservation::empty();
+        for _ in 0..8 {
+            reservation = reservation
+                .reserve_prebuild(limits, declaration, 128)
+                .expect("selected concurrent declaration fits");
+        }
+
+        assert_eq!(reservation.entries(), 8);
+        assert_eq!(reservation.terminal_outcomes(), 0);
+        assert_eq!(reservation.inflight_builds(), 8);
+        assert_eq!(reservation.total_joiners(), 1_024);
+        assert_eq!(reservation.text_mapped_bytes(), 16 * MIB);
+        assert_eq!(reservation.material_mapped_bytes(), 8 * MIB);
+        assert_eq!(reservation.metadata_bytes(), 8 * MIB);
+        assert_eq!(reservation.retained_requested_bytes(), 32 * MIB);
+        assert_eq!(reservation.transient_build_bytes(), 64 * MIB);
+        assert_eq!(
+            reservation.reserve_joiner(
+                limits,
+                NonZeroUsize::new(129).expect("nonzero joiner population"),
+            ),
+            Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::TotalJoiners,
+                requested: 1_025,
+                limit: 1_024,
+            })
+        );
+        assert_eq!(
+            reservation.reserve_prebuild(limits, declaration, 128),
+            Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::InflightBuilds,
+                requested: 9,
+                limit: 8,
+            })
+        );
+    }
+
+    #[test]
+    fn reservation_arithmetic_overflow_fails_before_limit_comparison() {
+        let limits = VmNativeTextLimits::production();
+        let declaration = limits.artifact().prebuild_declaration();
+        let reservation = VmNativeTextReservation {
+            transient_build_bytes: u64::MAX,
+            ..VmNativeTextReservation::empty()
+        };
+
+        assert_eq!(
+            reservation.reserve_prebuild(limits, declaration, 0),
+            Err(VmNativeTextReservationError::ArithmeticOverflow {
+                dimension: VmNativeTextBudgetDimension::TransientBuildBytes,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_nested_byte_relationships_are_rejected() {
+        let mib = NonZeroU64::new(MIB).expect("nonzero");
+        let two_mib = NonZeroU64::new(2 * MIB).expect("nonzero");
+        let three_mib = NonZeroU64::new(3 * MIB).expect("nonzero");
+
+        assert_eq!(
+            VmNativeTextArtifactLimits::new(two_mib, mib, mib, mib, two_mib, two_mib),
+            Err(VmNativeTextLimitError::RetainedComponentsMismatch {
+                retained_requested_bytes: two_mib,
+                component_sum: 3 * MIB,
+            })
+        );
+        assert_eq!(
+            VmNativeTextArtifactLimits::new(three_mib, mib, mib, mib, three_mib, two_mib),
+            Err(VmNativeTextLimitError::TransientBelowObject {
+                transient_build_bytes: two_mib,
+                object_bytes: three_mib,
+            })
+        );
+
+        let limits = VmNativeTextLimits::production();
+        let too_small_memory = VmNativeTextMemoryLimits::new(
+            three_mib,
+            mib,
+            mib,
+            mib,
+            NonZeroU64::new(8 * MIB).expect("nonzero"),
+        )
+        .expect("component sum is exact");
+        assert_eq!(
+            VmNativeTextLimits::new(limits.capacity(), limits.artifact(), too_small_memory),
+            Err(VmNativeTextLimitError::ArtifactExceedsAggregate {
+                dimension: VmNativeTextBudgetDimension::TextMappedBytes,
+                artifact_limit: 2 * MIB,
+                aggregate_limit: MIB,
+            })
+        );
+    }
+
+    #[test]
+    fn terminal_and_declaration_refusals_are_typed() {
+        let limits = VmNativeTextLimits::production();
+        let mut reservation = VmNativeTextReservation::empty();
+        for _ in 0..limits.capacity().max_terminal_outcomes().get() {
+            reservation = reservation
+                .reserve_terminal_outcome(limits)
+                .expect("terminal slot fits");
+        }
+        assert_eq!(reservation.terminal_outcomes(), 2_048);
+        assert_eq!(
+            reservation.reserve_terminal_outcome(limits),
+            Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::TerminalOutcomes,
+                requested: 2_049,
+                limit: 2_048,
+            })
+        );
+
+        let artifact = limits.artifact();
+        let declaration = VmNativeTextPrebuildDeclaration {
+            object_bytes: NonZeroU64::new(artifact.max_object_bytes().get() + 1).expect("nonzero"),
+            ..artifact.prebuild_declaration()
+        };
+        assert_eq!(
+            VmNativeTextReservation::empty().reserve_prebuild(limits, declaration, 0),
+            Err(VmNativeTextReservationError::ArtifactLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::ObjectBytes,
+                requested: 4 * MIB + 1,
+                limit: 4 * MIB,
+            })
+        );
+        assert_eq!(
+            VmNativeTextReservation::empty().reserve_joiner(
+                limits,
+                NonZeroUsize::new(129).expect("nonzero joiner population"),
+            ),
+            Err(VmNativeTextReservationError::AggregateLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::JoinersPerBuild,
+                requested: 129,
+                limit: 128,
             })
         );
     }

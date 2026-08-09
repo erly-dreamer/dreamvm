@@ -86,13 +86,15 @@ generated runtime expectation is paired with independently observed live
 code-affecting features and joined to canonical profile and exact archive bytes
 from the selected bundle. It is completed only after the VM's actual
 capability-gated BIF table exists. The shared `Environment` retains the
-resulting exact identity and an explicitly unselected typed budget plan.
-Generic composition, a dense BIF fingerprint failure, or any inexact runtime
-dimension retains no plan. Nonzero budget fields make missing and zero limits
-unrepresentable, but aggregate reservation overflow remains checked work for
-the future store. This value owns no text, compiler, lookup table, build
-coordination, publication route, or invocation authority, so the P3 row
-remains open.
+resulting exact identity and selected inert typed limits. Generic composition,
+a dense BIF fingerprint failure, or any inexact runtime dimension retains no
+plan. Nonzero fields make missing and zero limits unrepresentable. Checked
+constructors enforce nested byte and reachable count relationships, while the
+zero-allocation reservation witness rejects arithmetic overflow and exhausted
+per-artifact or aggregate dimensions. Neither value is store state or owns
+text, a compiler, lookup table, build coordination, a publication route, or
+invocation authority. The VM-local store and its runtime ownership remain
+absent, so the P3 row remains open.
 
 P1 owns each map exactly once by value. The loader inventories every allocated
 section, requires the exact 64-bit little-endian x86_64 ELF target, accepts

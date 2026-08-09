@@ -76,8 +76,11 @@ native-text identity input. Its profile, archive identities, and independently
 observed feature set are already live facts, while capabilities and ABI facts
 remain pending. The seed waits for its actual capability-gated BIF table,
 finalizes the identity with the canonical helper and BIF ABI producers, and
-passes an exact unselected plan to the shared environment. An absent or
-inexact expectation leaves no plan and does not change execution.
+passes an exact plan with selected inert limits to the shared environment.
+Those limits and their checked reservation arithmetic allocate nothing and
+grant no store, compiler, mapping, binding, publication, or invocation
+authority. An absent or inexact expectation leaves no plan and does not change
+execution.
 
 The module store holds each lowered module behind an `Arc`. Every consumer
 wants a shared handle: `Vm::call` assembles a cross-module resolution table of

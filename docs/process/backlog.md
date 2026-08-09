@@ -191,6 +191,16 @@ alone.
   unfinished baked-dispatch cleanup. A2's general tail calls remain the next
   named coverage increment; select work against current measurements and the
   concurrently owned performance program.
+- **Full-corpus object-emission fallbacks.** The representative pinned-OTP
+  native-text corpus leaves `beam_ssa_bool`, `cerl`, `dialyzer_utils`,
+  `pubkey_cert`, `ssh_options`, and `erl_lint` at the stable
+  `leaf-y-depth-join` rejection, while `leex` and `snmp_misc` reach a Cranelift
+  verifier rejection. Preserve typed interpreter fallback and the raw-BEAM
+  identities recorded in the
+  [production-envelope evidence](../perf/runs/native-text-production-envelope-2026-08-09.md).
+  Resolve each family through the ordinary compiler admission and verification
+  contract. Do not make the corpus tool reinterpret a missing object as a
+  physical artifact actual or weaken fail-closed object emission.
 - **Socket differential baselines vs the rebuilt pinned OTP.** The mise
   Erlang installs on the dev host were rebuilt 2026-07-16; the fresh 29.0.1
   `socket` NIF was built WITH SCTP extension support, so live

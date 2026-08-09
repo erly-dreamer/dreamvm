@@ -65,11 +65,11 @@ because it appears in this inventory.
 ## Native text-artifact corpus packet
 
 `cargo xtask native-text-corpus` turns a canonical observed boot plus named
-BEAM populations into the representative, load-agnostic evidence needed
-before P3 cap selection. It reuses `boot-aot-inventory`'s exact transcript,
-reference-manifest, archive, runtime-identity, and linked-ABI resolver. Named
-BEAM roots and relative-path list files extend that population without putting
-host paths in the packet.
+BEAM populations into the representative, load-agnostic evidence used by the
+selected inert P3 byte envelope. It reuses `boot-aot-inventory`'s exact
+transcript, reference-manifest, archive, runtime-identity, and linked-ABI
+resolver. Named BEAM roots and relative-path list files extend that population
+without putting host paths in the packet.
 
 ```console
 cargo xtask native-text-corpus \
@@ -157,15 +157,19 @@ Run the focused evidence with:
 cargo test -p dreamvm-jit-cranelift --lib text_artifact_budget
 ```
 
-No production cap follows from these four rows or from the committed small
-corpus golden. Object, mapped, sealed metadata, retained, and transient
-pre-build declarations remain typed unavailable until a representative
-product corpus and explicit conservative envelopes exist. RSS, allocator
-metadata, reference-count headers, page tables, kernel
-mapping metadata, parser containers, seal-container spare capacity, and shared
-observer allocation remain typed unavailable. The VM plan remains
-`Unselected`; there is no P3 owner, store, singleflight, production hook, P4
-binding, publication, or invocation path.
+These four rows and the committed small corpus golden do not select production
+limits. The representative production-envelope run covers the complete pinned
+OTP installation plus one generated application and selects fixed conservative
+per-artifact declarations and VM-local aggregate byte reservations. The corpus
+is sequential, so the in-flight and waiter limits are conservative admission
+policy rather than measured facts. The exact population, compiler fallbacks,
+unavailable dimensions, and selected values are recorded in
+[the native-text production-envelope run](runs/native-text-production-envelope-2026-08-09.md).
+RSS, allocator metadata, reference-count headers, page tables, kernel mapping
+metadata, parser containers, seal-container spare capacity, and shared observer
+allocation remain typed unavailable. The limits and checked arithmetic are
+inert: there is no P3 owner, store, singleflight, production hook, P4 binding,
+publication, or invocation path.
 
 The harness assembles a production ejected project containing the committed
 `rec_mutual.beam`, then replaces only the ejected main with a measurement

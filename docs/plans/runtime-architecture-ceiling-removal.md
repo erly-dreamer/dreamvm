@@ -46,7 +46,7 @@ shadow proof is never mistaken for a live consumer.
 | Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, scheduler-local boxed resident across every execution kind, non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. | C3-D1 and C3-D2 process-layer precursors are present: one VM-shared `PidDirectory` joins nonwrapping fresh-PID allocation, `+P`, a private generation-stamped cell, liveness, the optional route, a nonwrapping route epoch, coherent exact route resolution, and exact destination activation or source restoration. Production staged delivery now consumes one exact route and the receiver reclassifies its typed wake. The scheduler does not publish `Moving`; movement still uses the compatibility adapter and `MigrationOverride`. Resident flight, final wake ownership, close, reuse, and transfer remain split. | Join the full PID-directory lifecycle, every remaining ingress and control frontier, wake and park protocol, all eligible transfer directions, pinned attachment handling, and native quiescence to one resident owner. |
 | Rust and BEAM process execution | ADR 0045 selects process-owned MFA and fun apply as an active-mode transition of one pid, resident, mailbox, lifecycle, and process-local state owner. Process call and explicit isolated eval remain distinct. | Native MFA and fun apply still create transient helper processes. Async and thread homes still remove mailbox terms through `TaskBridge`. The selected endpoint has no production adoption. | Publish and resume one native parent around interpreted or generated child execution, preserve exact roots, scheduling, cancellation, and code lifetime, adopt every process home, then delete helper and second-mailbox bridges. |
 | Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. | A shared static schema and verifier precursor exist. No production generated path consumes a runtime admission certificate. | Complete one real `gen_server` vertical, including nested and tail calls, same-process re-entry, parent continuation ownership, moving GC, migration, takeover, and Rust interop. |
-| Native code lifetime | A safe loader consumes one closed `ObjectModule` product and moves separate sealed text and material maps by value into a VM-neutral closed `TextArtifact` with exact ledger and typed platform-unwind disposition. One bounded non-evicting store is VM-local and shared by that VM's schedulers. Exact closed-product equality precedes provider-prefix checks, and one-shot `BindingOpen` joins text to one fully committed generation. | ADRs 0042 and 0044 close the product, ownership, and binding contract. Key-v2/manifest-v1 admission and static catalog selection are active. P1 supplies the private inactive safe loader, by-value mapping draft, and real reclaim proof. P2 supplies isolated saturating physical-owner accounting plus the VM-neutral closed artifact and exact ledger without changing content identity. The first store-free P3 prerequisite prepares one exact one-shot artifact build. The second retains exact runtime identity as inert VM composition state with deliberately unselected limits. Production cap selection, mapped-byte declarations, aggregate reservation arithmetic, the P3 VM-local store, P4 generation seal, and binding open are absent. `LegacyPerHookBindingV1` remains. | Implement P3 one VM-local store, then P4 generation publication. Cover every route before deleting per-scheduler compiler text, raw handles, address lookup, and retirement backstops. |
+| Native code lifetime | A safe loader consumes one closed `ObjectModule` product and moves separate sealed text and material maps by value into a VM-neutral closed `TextArtifact` with exact ledger and typed platform-unwind disposition. One bounded non-evicting store is VM-local and shared by that VM's schedulers. Exact closed-product equality precedes provider-prefix checks, and one-shot `BindingOpen` joins text to one fully committed generation. | ADRs 0042 and 0044 close the product, ownership, and binding contract. Key-v2/manifest-v1 admission and static catalog selection are active. P1 supplies the private inactive safe loader, by-value mapping draft, and real reclaim proof. P2 supplies isolated saturating physical-owner accounting plus the VM-neutral closed artifact and exact ledger without changing content identity. Store-free P3 prerequisites prepare one exact one-shot artifact build, retain exact runtime identity as inert VM composition state, capture a representative product corpus, and select fixed declarations with checked aggregate reservation arithmetic. The P3 VM-local store, P4 generation seal, and binding open are absent. `LegacyPerHookBindingV1` remains. | Implement P3 one VM-local store, then P4 generation publication. Cover every route before deleting per-scheduler compiler text, raw handles, address lookup, and retirement backstops. |
 | Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, density packets, and unsafe evidence close correctness and representation gates. | Several precursor packets exist, but no integrated production packet spans the selected term, resident, statepoint, and binding authorities. | Pass the exact checkpoint gate in this plan, then run one full preflight and the quiet-host baseline. |
 
 The execution-word decision tightens the transitional contract described by
@@ -498,12 +498,12 @@ run leases, and consuming owner-granted transfer remain later packets.
   scheduler `Environment`. Generic or inexact composition retains no plan.
   Nonzero count and physical-memory fields make missing and zero limits
   unrepresentable, cross-capacity relationships are checked, no `Default`
-  exists, and the plan remains deliberately unselected. No production cap is
-  selected. Conservative pre-build mapped-byte and metadata-byte declarations,
-  aggregate reservation arithmetic, overflow checks, the VM-local store, and
-  P4 remain absent. This packet adds no store, lookup, singleflight, compiler,
-  map, publication, invocation, cap value, behavior activation, or legacy-hook
-  change.
+  exists, and this prerequisite alone deliberately leaves the plan
+  unselected. Conservative pre-build mapped-byte and metadata-byte
+  declarations, aggregate reservation arithmetic, overflow checks, the
+  VM-local store, and P4 remain absent from this prerequisite. It adds no
+  store, lookup, singleflight, compiler, map, publication, invocation, cap
+  value, behavior activation, or legacy-hook change.
 - [x] P3 corpus-evidence prerequisite: reuse the exact boot population and
   runtime identity resolver, merge sorted named BEAM roots and relative lists,
   and traverse every keyed module through the real prepared build, object
@@ -517,8 +517,21 @@ run leases, and consuming owner-granted transfer remain later packets.
   candidate actuals. Unavailable build, host, or page evidence prohibits an
   exact high-water result. The command is
   feature-gated tooling and supplies no runtime owner, store, cap, binding,
-  publication, or invocation route. Representative product corpus capture and
-  explicit production envelope selection remain before store construction.
+  publication, or invocation route.
+- [x] P3 production-envelope prerequisite: capture the complete pinned OTP
+  installation plus one generated application through the corpus command.
+  Select fixed per-artifact declarations and VM-local byte ceilings from that
+  evidence. Treat in-flight and waiter ceilings as explicit conservative
+  admission policy because the corpus is sequential and measures neither.
+  Derive the reachable total-joiner ceiling from in-flight builds times
+  per-build fan-in, and apply checked zero-allocation reservation arithmetic.
+  Preserve interpreter fallback for the observed object-emission gaps and all
+  future refusals. Keep RSS, allocator, page-table, kernel, parser-container,
+  seal-container, and shared-observer costs explicitly unavailable. The
+  selected values grant no store, allocation, compiler, map, binding,
+  publication, invocation, or legacy-hook authority. The evidence and exact
+  limits are recorded in
+  [the production-envelope run](../perf/runs/native-text-production-envelope-2026-08-09.md).
 - [ ] P3: add one bounded, non-evicting, VM-local text owner rooted once in the
   shared scheduler `Environment` through a lower-layer opaque owner. All
   schedulers in that VM share it. Its key remains VM-neutral and
@@ -559,27 +572,30 @@ run leases, and consuming owner-granted transfer remain later packets.
   every publication route and exact leases cover active and suspended uses.
 
 P1 through P4 remain strictly ordered. The private inactive P1 loader, P2
-closed artifact, both store-free P3 prerequisites, and the offline corpus
-evidence command are now implemented. The
+closed artifact, store-free P3 prerequisites, offline corpus evidence command,
+and inert production envelope are now implemented. The
 earlier C4 A+B product/key/manifest and static-selection slice alone
-establishes none of these ownership packets. P1, P2, and both P3 prerequisites
+establishes none of these ownership packets. P1, P2, and the P3 prerequisites
 use safe APIs, add no Cargo feature, and grant no invocation or publication
 authority. The exact runtime identity exists only as inert VM composition
-state. Production cap selection, conservative pre-build mapped-byte and
-metadata-byte declarations, aggregate reservation arithmetic, the P3 VM-local
-store, and P4 remain later. Production activation requires representative
-lifecycle and performance evidence, a separate decision, feature-off
-interpreter coverage, and fresh ADR 0009 evidence for the unsafe execution
-boundary actually selected. Linked process-image text stays in the legacy
-bridge and cannot become a `TextArtifact` through a raw-pointer wrapper.
+state. Fixed production byte caps, conservative admission count caps,
+pre-build mapped-byte and metadata-byte declarations, and checked aggregate
+reservation arithmetic are inert inputs. The P3 VM-local store and P4 remain
+later. Production activation
+requires representative lifecycle and performance evidence, a separate
+decision, feature-off interpreter coverage, and fresh ADR 0009 evidence for
+the unsafe execution boundary actually selected. Linked process-image text
+stays in the legacy bridge and cannot become a `TextArtifact` through a
+raw-pointer wrapper.
 
 Until P4 supplies a real binding open, the default hook keeps
 `LegacyPerHookBindingV1` and its current per-scheduler compile and map behavior.
 P3 must not run beside that hook and duplicate the same work. Canonical runtime
-identity now exists only as inert VM composition state. Evidence-backed
-production caps, conservative pre-build mapped-byte and metadata-byte
-declarations, and aggregate reservation arithmetic remain P3 prerequisites,
-not current implementation facts. Fun terms retain VM and generation identity,
+identity, evidence-backed byte caps, conservative admission count caps,
+pre-build mapped-byte and metadata-byte declarations, and checked aggregate
+reservation arithmetic exist only as inert VM composition state. They do not
+create a store or change current behavior. Fun terms retain VM and generation
+identity,
 never an `Arc<TextArtifact>`; dormant clone and drop pin neither
 callable-generation nor native binding leases. Invocation acquires the
 callable-generation execution lease universally. Only generated execution
@@ -644,7 +660,7 @@ owned by a deletion row. A growing generic compatibility layer stops the wave.
 | Fragment and public roots | Complete builder, seal, share, attach, integrate, and retire lifecycle; exact root-offset and manifest conservation; exhaustive V1a process and completion carriers; remaining C2 durable owners; large nested HAMTs and deep backlogs; descriptor, persistent-store, backing, cache, snapshot, `Arc`, queue, attachment, and recipe accounting; accepted resident-mailbox size and indirection bound; selective receive; nested escaped subterm; cancellation; stale owner; compile-fail borrow escape | Generic graph-shaped `OffHeapTerm`, repeated cross-home graph materialization, copied call-arena terms | Shadow fragment and borrow evidence exists. The mailbox layout packet accepts a 16-byte value, a common entry bounded at 32 bytes, and zero indirections and placement allocations. Canonical production authority, complete boundary adoption, and the remaining memory ledger are missing. |
 | PID and resident | Loom lifecycle and reuse, fault injection, one-owner conservation, safe transfer proof, local-path counters, process-density slopes | Split process and task owners, duplicate home and route keying, by-value resident transfer | The production process layer joins nonwrapping PID, `+P`, private generation, liveness, route, migration retention, route epochs, coherent exact route resolution, and destination or source movement outcomes. Segmented lifecycle, scheduler movement adoption, reuse, resident, and transfer proof remain missing. |
 | Ingress, wake, transfer | Sender-target ordering across path changes, drain-before-park, close and offline races, no stranded work, FIFO and priority fixtures, balancing counterfactuals | Thief-popped migration, Boolean or duplicate wake meanings, stale scheduler producer lookup | Fresh publication, pre-wiring route fill, process-layer route epochs, exact producer selection, and receiver-classified delivery wakes use one generation-stamped cell. Scheduler movement and raw PID controls still use compatibility routing and `MigrationOverride`. The final arrival and wake frontier, close, transfer adoption, and remaining bridge deletion are missing. |
-| Text and binding | Real independently reclaimable text and material maps observed by the OS; safe closed-object subset validation; nonzero power-of-two target-page and bounded section-alignment admission; isolated-child actual map and section alignment before the first copy or write of any kind; source-definition `code_size`, source-section extent, and mapping-relative text-map bounds for every relocation field; read-write construction followed by read-execute and read-only seal; exact mapping, build-scratch, relocation, metadata, cache, pipeline, and unwind ledger; key-v2/manifest-v1 classification; exact-product-before-prefix validation; load-agnostic counters; feature-off interpreter and fresh activation evidence; bounded VM-local store conservation; separate identical-byte current/old bindings; reload and purge matrix; stale publication; two-VM identity with distinct store and binding isolation; stopped-token density | `LegacyPerHookBindingV1`, per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | ADRs 0042 and 0044 close the contract and the shadow lifetime protocol exists. Static selection and the private inactive P1 safe loader prove raw ELF64 closure, one-to-one relocation consumption, sealing transitions, by-value mapping ownership, fault cleanup, and real OS reclaim. P2 adds isolated saturating physical-owner accounting plus the VM-neutral `TextArtifact`, canonical descriptor, closed relocation graph, exact content ledger, and final-owner reclaim evidence. The first store-free P3 prerequisite adds one exact, move-only prepared-build handoff. The second adds exact runtime identity as inert VM composition state with deliberately unselected limits. Production caps, mapped-byte declarations, aggregate reservation arithmetic, the store, opened bindings, production adoption, and activation evidence remain missing. |
+| Text and binding | Real independently reclaimable text and material maps observed by the OS; safe closed-object subset validation; nonzero power-of-two target-page and bounded section-alignment admission; isolated-child actual map and section alignment before the first copy or write of any kind; source-definition `code_size`, source-section extent, and mapping-relative text-map bounds for every relocation field; read-write construction followed by read-execute and read-only seal; exact mapping, build-scratch, relocation, metadata, cache, pipeline, and unwind ledger; key-v2/manifest-v1 classification; exact-product-before-prefix validation; load-agnostic counters; feature-off interpreter and fresh activation evidence; bounded VM-local store conservation; separate identical-byte current/old bindings; reload and purge matrix; stale publication; two-VM identity with distinct store and binding isolation; stopped-token density | `LegacyPerHookBindingV1`, per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | ADRs 0042 and 0044 close the contract and the shadow lifetime protocol exists. Static selection and the private inactive P1 safe loader prove raw ELF64 closure, one-to-one relocation consumption, sealing transitions, by-value mapping ownership, fault cleanup, and real OS reclaim. P2 adds isolated saturating physical-owner accounting plus the VM-neutral `TextArtifact`, canonical descriptor, closed relocation graph, exact content ledger, and final-owner reclaim evidence. Store-free P3 prerequisites add one exact move-only prepared-build handoff, exact runtime identity, representative corpus evidence, fixed declarations, and checked reservation arithmetic. The store, opened bindings, production adoption, and activation evidence remain missing. |
 | Statepoint and roots | Descriptor mutation rejection, exact dynamic root and spill counters, forced movement, arbitrary inputs, all typed exits, panic and failure injection | Permanent 1,024-word process X widening, broad allocation-extent scanning on admitted code, untyped frame status paths | Static schema precursor exists; runtime certificate and consumer are missing. |
 | Calls and re-entry | Nested and tail call fixtures, parent and child moving GC, yield, migration, exception, tracing, reload and purge while retained | Machine-stack-bound semantic continuation, bespoke recursion and re-entry status, whole-region replay | Detailed protocol is selected; same-process parent continuation is not implemented. |
 | Correctness and density | Independent interpreter state differential, real pinned-OTP differential, 10K and 100K process rows, safe-host increasing counts, one-VM and two-VM memory | Additive shadow owners and fixed per-process native storage | Several component packets exist; the integrated packet is missing. |

@@ -2953,8 +2953,8 @@ mod unit_tests {
 
         assert_eq!(plan.runtime(), &expected);
         assert_eq!(
-            plan.budget(),
-            dreamvm_native_code::VmNativeTextBudgetPlan::Unselected
+            plan.limits(),
+            dreamvm_native_code::VmNativeTextLimits::production()
         );
 
         let mut inexact = expected;
