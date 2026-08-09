@@ -549,7 +549,14 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// Used by the wedge-sentinel scan in `Scheduler::run_one` to detect the
     /// "Runnable but not in queue" invariant violation class.
-    #[cfg(debug_assertions)]
+    ///
+    /// Available under `test` as well as `debug_assertions` because the park
+    /// and unpark tests assert on it directly. Gating it on
+    /// `debug_assertions` alone made `cargo test --release -p dreamvm-sched
+    /// --lib` fail to build, and gating the tests to match would have deleted
+    /// them from release runs rather than fixed anything -- a silent loss of
+    /// coverage in the profile where the scheduler actually ships.
+    #[cfg(any(debug_assertions, test))]
     pub fn is_in_queue(&self, pid: &Pid) -> bool {
         self.in_queue.contains(&pool_key(pid))
     }
