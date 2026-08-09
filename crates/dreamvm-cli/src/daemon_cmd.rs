@@ -7047,7 +7047,7 @@ fn run_erl_shim_flags_scaled(
 ) -> Result<(Scheduler, Option<u8>, ShimSiblings), DaemonError> {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     let n = scheduler_counts.total;
     if n <= 1 {
@@ -7109,7 +7109,7 @@ fn run_erl_shim_flags_scaled(
                     // scheduler `i + 2` (the primary is 1). No-op when unbound.
                     dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
                     loop {
-                        if stop_sib.load(Ordering::Relaxed) {
+                        if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;
                         }
                         // The dormant distribution-owner gate is deliberately
@@ -7171,7 +7171,7 @@ fn run_erl_shim_flags_scaled(
                         }
                         match result {
                             RunResult::Drained => {
-                                if stop_sib.load(Ordering::Relaxed) {
+                                if forced_scheduler_stop_requested(&stop_sib, &sib) {
                                     break;
                                 }
                                 sib.park_for_io_public(10);
@@ -10342,6 +10342,20 @@ async fn wait_sync_nodes(
 /// scheduler inline on that same thread while a Tokio worker task coordinates
 /// signals and the shutdown deadline. Tokio's I/O workers therefore remain free,
 /// and a fiber first-polled by a synchronous boot action never crosses threads.
+fn forced_scheduler_stop_requested(
+    stop: &std::sync::atomic::AtomicBool,
+    scheduler: &Scheduler,
+) -> bool {
+    let requested = stop.load(std::sync::atomic::Ordering::Acquire);
+    if requested {
+        // A forced stop is itself a VM-wide shutdown decision. Seal through
+        // the same authority as orderly teardown before a stop-first loop exit
+        // can bypass the begin-teardown branch.
+        scheduler.begin_vm_shutdown();
+    }
+    requested
+}
+
 async fn drive_scheduler_until_signal(
     scheduler: Scheduler,
     scheduler_counts: SchedulerCounts,
@@ -10499,7 +10513,7 @@ async fn drive_scheduler_until_signal(
             };
 
         'drive: loop {
-            if stop_drive.load(Ordering::Relaxed) {
+            if forced_scheduler_stop_requested(&stop_drive, &scheduler) {
                 finish(None, &mut on_demand, &mut scheduler);
                 break 'drive;
             }
@@ -10510,6 +10524,10 @@ async fn drive_scheduler_until_signal(
             // effective deadline is published before the outer async
             // waiter reads it.
             if begin_teardown_drive.load(Ordering::Relaxed) && !teardown_started {
+                // The async owner has accepted a signal for the whole VM.
+                // Seal VM-wide publication before any scheduler-local drain;
+                // sibling wind-down remains local cleanup under this decision.
+                scheduler.begin_vm_shutdown();
                 if let Some(distribution) = on_demand.as_mut() {
                     handle.block_on(distribution.begin_shutdown());
                 }
@@ -10584,7 +10602,7 @@ async fn drive_scheduler_until_signal(
                 handle.block_on(service_inbound_listener(&mut dist.runtime));
             }
             for _ in 0..1024 {
-                if stop_drive.load(Ordering::Relaxed) {
+                if forced_scheduler_stop_requested(&stop_drive, &scheduler) {
                     finish(None, &mut on_demand, &mut scheduler);
                     break 'drive;
                 }
@@ -10705,7 +10723,7 @@ async fn drive_scheduler_until_signal(
                     // scheduler `i + 2` (the primary is 1). No-op when unbound.
                     dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
                     loop {
-                        if stop_sib.load(Ordering::Relaxed) {
+                        if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;
                         }
                         // `run_one_gated` honours `schedulers_online`: an offline
@@ -10718,7 +10736,7 @@ async fn drive_scheduler_until_signal(
                             // is the wakeup backstop (a missed poke costs one
                             // interval, never a hang).
                             RunResult::Drained => {
-                                if stop_sib.load(Ordering::Relaxed) {
+                                if forced_scheduler_stop_requested(&stop_sib, &sib) {
                                     break;
                                 }
                                 sib.park_for_io_public(10);
@@ -10970,6 +10988,11 @@ fn halt_code_for_exit(code: i32) -> u8 {
 fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Option<u64>) {
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
+
+    // This function is entered only after the runtime owner accepts a clean
+    // signal for the whole VM. Seal publication before applying hooks or
+    // delivering scheduler-local teardown work.
+    scheduler.begin_vm_shutdown();
 
     // Apply kernel env hooks: run shutdown_func (if configured) and update the
     // deadline from shutdown_timeout (if set and no CLI value was provided).
@@ -13373,6 +13396,122 @@ mod tests {
     use super::*;
     use dreamvm_distribution::PeerVerifyMode;
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn forced_sibling_stop_seals_the_vm_domain_before_worker_drop() {
+        use dreamvm_term::{TermPublicationPhase, VmIdentityRuntimeOwner};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let set = dreamvm_sched::SchedulerSet::build(
+            Scheduler::new(
+                dreamvm_atom_table::AtomTable::default(),
+                dreamvm_bif_erlang::BifTable::new(),
+            ),
+            3,
+        );
+        let retained_environment = set.primary().arc_environment();
+        let identity = set.primary().vm_identity_domain().clone();
+        let retained_identity_owner = VmIdentityRuntimeOwner::new(identity.clone());
+        let mut schedulers = set.into_schedulers();
+        let primary = schedulers.remove(0);
+        let observing_sibling = schedulers.remove(0);
+        let remaining_sibling = schedulers.remove(0);
+        assert!(schedulers.is_empty());
+
+        // Prove sibling lease admission works before the race. The replacement
+        // then retires, leaving exactly the three scheduler-set leases live.
+        drop(remaining_sibling.new_sibling(dreamvm_sched::SchedulerId(4)));
+        let open = retained_environment.term_domain_lifecycle_snapshot();
+        assert_eq!(open.phase, TermPublicationPhase::Open);
+        assert_eq!(open.leases_acquired, 4);
+        assert_eq!(open.leases_released, 1);
+        assert_eq!(open.active_leases, 3);
+
+        // Reproduce the old stop-first ordering deterministically: the signal
+        // has requested teardown, but the deadline publisher sets stop before
+        // this responsive sibling reaches another scheduler slot.
+        let begin_teardown = AtomicBool::new(true);
+        let stop = std::sync::Arc::new(AtomicBool::new(true));
+        assert!(begin_teardown.load(Ordering::Relaxed));
+        let observer_stop = std::sync::Arc::clone(&stop);
+        let (sealed_tx, sealed_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let observer = std::thread::spawn(move || {
+            assert!(forced_scheduler_stop_requested(
+                &observer_stop,
+                &observing_sibling
+            ));
+            sealed_tx
+                .send(())
+                .expect("publish sibling seal observation");
+            release_rx.recv().expect("release observing sibling");
+            drop(observing_sibling);
+        });
+        sealed_rx.recv().expect("observe sibling seal");
+
+        let closing = retained_environment.term_domain_lifecycle_snapshot();
+        assert_eq!(closing.phase, TermPublicationPhase::Closing);
+        assert_eq!(closing.close_transitions, 1);
+        assert_eq!(closing.leases_acquired, 4);
+        assert_eq!(closing.leases_released, 1);
+        assert_eq!(closing.active_leases, 3);
+        assert_eq!(closing.terminalizations, 0);
+
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            remaining_sibling.new_sibling(dreamvm_sched::SchedulerId(4))
+        }));
+        let rejection = match rejected {
+            Ok(_) => panic!("forced-stop observation must seal fresh scheduler lease admission"),
+            Err(rejection) => rejection,
+        };
+        let message = rejection
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| rejection.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic");
+        assert!(
+            message.contains("scheduler siblings are constructed only while the VM domain is open"),
+            "term-domain admission must reject the post-seal sibling: {message}"
+        );
+        let after_rejection = retained_environment.term_domain_lifecycle_snapshot();
+        assert_eq!(after_rejection.phase, TermPublicationPhase::Closing);
+        assert_eq!(after_rejection.leases_acquired, 4);
+        assert_eq!(after_rejection.leases_released, 1);
+        assert_eq!(after_rejection.active_leases, 3);
+
+        release_tx.send(()).expect("release observing sibling");
+        observer.join().expect("observing sibling joins");
+        let after_observer_drop = retained_environment.term_domain_lifecycle_snapshot();
+        assert_eq!(after_observer_drop.phase, TermPublicationPhase::Closing);
+        assert_eq!(after_observer_drop.leases_released, 2);
+        assert_eq!(after_observer_drop.active_leases, 2);
+
+        drop(primary);
+        let final_sibling = retained_environment.term_domain_lifecycle_snapshot();
+        assert_eq!(final_sibling.phase, TermPublicationPhase::Closing);
+        assert_eq!(final_sibling.active_leases, 1);
+        assert!(
+            identity.accepts_local_identity(),
+            "the final sibling and retained owner keep identity live"
+        );
+        drop(remaining_sibling);
+        let terminal = retained_environment.term_domain_lifecycle_snapshot();
+        assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(terminal.leases_acquired, 4);
+        assert_eq!(terminal.leases_released, 4);
+        assert_eq!(terminal.active_leases, 0);
+        assert_eq!(terminal.close_transitions, 1);
+        assert_eq!(terminal.terminalizations, 1);
+        assert!(
+            identity.accepts_local_identity(),
+            "term terminalizes before retained identity runtime ownership"
+        );
+
+        drop(retained_identity_owner);
+        assert!(!identity.accepts_local_identity());
+        drop(retained_environment);
+    }
+
     #[test]
     fn serving_steal_requires_an_explicit_true_value() {
         for value in [
@@ -14747,7 +14886,7 @@ mod tests {
             .map(|mut scheduler| {
                 let stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
-                    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    while !forced_scheduler_stop_requested(&stop, &scheduler) {
                         let _ = scheduler.run_one_gated();
                         std::thread::yield_now();
                     }

@@ -419,16 +419,20 @@ attachment opens only at 5c, and V1a completes only at its end. Empty,
 single-root, and tiny backing measurements must pass before that mailbox
 integration.
 
-The first two slices and the term-side lifetime nucleus of slice 3 are
-implemented. One private `TermDomainOwner` starts with the first non-cloneable
+Slices 1 through 3 are implemented under `term-heap-kernel-migration`. One
+private `TermDomainOwner` starts with the first non-cloneable
 `SchedulerTermLease` through a one-shot claim in the VM identity runtime-owner
-group. Cloned and independently acquired runtime owners share that claim, so a
+group. Primary assembly moves that owner into shared `Environment` and retains
+the first lease; every successfully constructed sibling acquires one fresh
+lease. Cloned and independently acquired runtime owners share the claim, so a
 second term domain cannot open for the same `VmIdentityDomain`. Its cold
 coordination state records exact lease and guard accounting, distinct
 nonwrapping `RegionOwnerGeneration` and `TermScopeEpoch` clocks, and open,
-closing, or terminal publication phase. Close idempotently and nonblockingly
-seals new lease, target, epoch, and guard admission. The final lease closes and
-terminalizes the domain exactly once.
+closing, or terminal publication phase. The environment-backed VM-wide
+shutdown authority idempotently and nonblockingly seals new lease, target,
+epoch, and guard admission. Worker-local drain does not seal the domain. The
+final lease closes and terminalizes the domain exactly once. Slice 4 remains
+open and owns the first focused internal attachment and `AttachedUnique` mint.
 
 `TermPublicationGuard` borrows both a scheduler lease and a private exclusive
 publication-target witness and remains `!Send + !Sync`. Admission validates
@@ -437,10 +441,15 @@ target-owned claim. Only a lease can mint the private marker; only exclusive
 mutable access to that marker can advance its scope epoch or derive the live
 witness. The marker is a zero-storage seam for the future `RegionSetOwner`;
 its weak domain stamp and the shared cold lock are coordination metadata, not
-process lookup or storage. Scheduler `Environment` wiring and one lease per
-real scheduler remain the next slice-3 join. No RegionSet, production
-publication target, public carrier, sharing, attachment, projection handle,
-or `AttachedUnique` mint exists yet.
+process lookup or storage. Under `term-heap-kernel-migration`, the primary
+runtime owner now claims this owner before publishing `Environment`, and the
+atomically returned first lease enters the primary scheduler. Every successful
+sibling construction acquires one fresh lease from that shared owner. VM-wide
+shutdown seals admission through the environment while worker-local drain does
+not. Scheduler field order releases all scheduler-owned state and the term
+lease before identity runtime ownership. No RegionSet, production publication
+target, public carrier, sharing, attachment, projection handle, or
+`AttachedUnique` mint exists yet; slice 4 remains next.
 
 The [term and heap migration design](../design/term/term-heap-kernel-migration.md)
 defines the schemas and atomic interpreter-only V1a boundary. The
@@ -774,9 +783,10 @@ contains its audited tagged-pointer kernel.
   exactly-once binary/resource/literal manifest release, and bounded escaped
   subterm retention. All packets remain shadow-only and make no production
   representation selection.
-- `term-heap-kernel-migration` selects the proof-only C1 word authority. It
-  changes no production constructor and is rejected if Cargo also selects
-  either `unsafe-arena` or the internal `legacy-owning-term-abi` requirement.
+- `term-heap-kernel-migration` selects the maintainer-only C1 migration
+  vertical for implemented slices 1 through 3. It changes no production term
+  constructor and is rejected if Cargo also selects either `unsafe-arena` or
+  the internal `legacy-owning-term-abi` requirement.
   Every generated native entry forwards the latter requirement. Safe lowering
   and AOT object inspection remain available. The
   [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)

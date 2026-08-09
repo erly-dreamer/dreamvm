@@ -393,7 +393,11 @@ cold process fields enumerated by `RootInventory`, but never heap ownership.
 During VM teardown, the owning scheduler drops each process and its
 `ProcessHeap` while that scheduler's term-domain lease remains live.
 `TermDomainState` coordinates closure and guard accounting but never owns,
-discovers, or projects this process RegionSet.
+discovers, or projects this process RegionSet. Under the temporary
+`term-heap-kernel-migration` selection, that lease is now a real move-only
+scheduler field. The VM-wide environment seal stops new admission, while a
+sibling's local drain and drop release only that sibling's lease and cannot
+close a still-live scheduler set.
 
 The process stores a `TrapFuture` only under the selected owned-completion
 contract. The `Send` future returns a complete `OwnedTerm` or `OwnedException`,

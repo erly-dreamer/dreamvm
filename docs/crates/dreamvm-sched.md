@@ -147,6 +147,19 @@ term-domain lease. This shared state admits cold `TermPublicationGuard` values,
 but it never owns, discovers, or projects process RegionSets. Each
 `RegionSetOwner` remains inside the scheduler-owned resident's `ProcessHeap`.
 
+Under `term-heap-kernel-migration`, this scheduler join is current. Primary
+construction first creates one identity runtime owner, consumes its one-shot
+term-domain claim, moves the unique owner into `Environment`, and keeps the
+atomically returned lease. Each successfully constructed sibling asks that
+owner for one fresh non-cloneable lease. `Scheduler::begin_vm_shutdown` is the
+single environment-backed admission seal used by VM-global halt, node
+termination, host-runtime shutdown, and CLI signal shutdown. A worker-local
+`begin_shutdown_drain` only drains that scheduler and cannot seal the shared
+domain. The term lease is the scheduler's penultimate field, immediately
+before identity runtime ownership, so scheduler-local state retires first and
+the final lease terminalizes the term domain before final identity ownership
+retires. A retained `Arc<Environment>` owns no scheduler lease.
+
 At multi-scheduler wiring, the scheduler set constructs `InboxDirectory` from
 the primary process table's already-shared `LiveSet` handle. Both facades then
 use one sixteen-shard publication backing. Existing helper processes receive

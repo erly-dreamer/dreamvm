@@ -1222,7 +1222,14 @@ impl Scheduler {
     /// - **Wakeups**: PIDs of processes that received a message this slot. Each
     ///   `Waiting` process is woken by re-enqueueing it on the run queue.
     pub fn run_one(&mut self) -> RunResult {
-        self.run_one_with_same_process_continuation(false)
+        let result = self.run_one_with_same_process_continuation(false);
+        if matches!(
+            &result,
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_)
+        ) {
+            self.begin_vm_shutdown();
+        }
+        result
     }
 
     /// Install all VM-global thread-local registries and return a guard that
@@ -1675,9 +1682,10 @@ impl Scheduler {
                                     .console_input_eof
                                     .swap(false, std::sync::atomic::Ordering::AcqRel)
                             {
-                                self.env
-                                    .halt_cell
-                                    .request(0, crate::environment::HaltKind::Drain);
+                                self.request_global_halt(
+                                    0,
+                                    crate::environment::HaltKind::Drain,
+                                );
                                 self.io.halt_drain = Some(crate::io::HaltDrain {
                                     code: 0,
                                     slots_left: HALT_DRAIN_SLOT_BUDGET,
@@ -2714,7 +2722,7 @@ impl Scheduler {
                 // and kind stand. At N=1 this is the same scheduler that acts on
                 // the request locally, so the cell is published and (next slot)
                 // re-read by self -- a no-op given it has already acted.
-                self.env.halt_cell.request(code, kind);
+                self.request_global_halt(code, kind);
                 if self.io.halt_drain.is_none() {
                     self.io.halt_drain = Some(crate::io::HaltDrain {
                         code,
@@ -5071,6 +5079,7 @@ impl Scheduler {
                 // keep draining so the controller teardown sweep runs; surface
                 // it once the pool empties.
                 RunResult::NodeTerminated(reason) => {
+                    self.begin_vm_shutdown();
                     if node_termination.is_none() {
                         node_termination = Some(reason);
                     }
@@ -5078,7 +5087,10 @@ impl Scheduler {
                 }
                 // init:stop/reboot intercept: propagate immediately; the
                 // calling code (daemon run loop) handles teardown.
-                RunResult::HaltRequested(code) => return RunResult::HaltRequested(code),
+                RunResult::HaltRequested(code) => {
+                    self.begin_vm_shutdown();
+                    return RunResult::HaltRequested(code);
+                }
             }
         }
     }
@@ -5198,6 +5210,7 @@ impl Scheduler {
                 // orderly `terminate/1`); surface it as an exit-class exception
                 // once the pool empties.
                 RunResult::NodeTerminated(reason) => {
+                    self.begin_vm_shutdown();
                     if node_termination.is_none() {
                         node_termination = Some(reason);
                     }
@@ -5205,6 +5218,7 @@ impl Scheduler {
                 }
                 // init:stop/reboot intercept: propagate immediately.
                 RunResult::HaltRequested(code) => {
+                    self.begin_vm_shutdown();
                     return Err(InterpError::Exception(dreamvm_error::Exception::exit(
                         dreamvm_term::Term::int(code as i64),
                     )));
@@ -6366,7 +6380,7 @@ mod native_resume_probe_tests {
             scheduler_quiet(&sched),
             "precondition: idle worker is quiet"
         );
-        sched.env.halt_cell.request(0, crate::environment::HaltKind::Drain);
+        sched.request_global_halt(0, crate::environment::HaltKind::Drain);
         assert!(
             !scheduler_quiet(&sched),
             "a pending halt must break the batch so shutdown drains promptly"

@@ -644,10 +644,16 @@ The RegionSet work crosses review boundaries in this exact order:
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 and 2 and the term-side lifetime nucleus of slice 3 are implemented.
-Scheduler `Environment` and teardown wiring remain open. The current slice
-adds no RegionSet storage, production publication target, public carrier,
-sharing, attachment, projection handle, or `AttachedUnique` mint.
+Slices 1 through 3 are implemented under `term-heap-kernel-migration`. Primary
+assembly consumes the VM runtime-owner group's one-shot term-domain claim,
+moves the unique owner into shared `Environment`, and retains the atomically
+returned first scheduler lease. Every successfully constructed sibling
+acquires one fresh non-cloneable lease. The environment-backed VM-wide
+shutdown authority seals new admission before global halt, terminal run-loop
+results, host shutdown, and CLI signal or forced-stop exits. Worker-local drain
+does not originate that transition. Slice 4 remains open. The implemented
+slices add no RegionSet storage, production publication target, public
+carrier, sharing, attachment, projection handle, or `AttachedUnique` mint.
 
 No slice claims an authority assigned to a later slice. In particular, the
 atomic V1a holder replacement occurs in 5b rather than appearing as another

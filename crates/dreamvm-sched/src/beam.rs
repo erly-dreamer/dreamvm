@@ -1051,6 +1051,16 @@ pub struct Scheduler {
     /// [`Self::drive_ledger`] and exposed through `dreamvm:native_info`.
     drive_ledger: crate::drive_ledger::DriveLedger,
 
+    /// Non-cloneable retention for this scheduler's complete term-storage
+    /// lifetime.
+    ///
+    /// Declared immediately before the identity runtime owner so every earlier
+    /// scheduler-owned process, I/O, environment, and local term store drops
+    /// before this lease. The final lease terminalizes the term domain before
+    /// the final identity owner can terminalize VM identity.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    _term_domain_lease: dreamvm_term::SchedulerTermLease,
+
     /// Shared active-runtime ownership for the VM identity domain.
     ///
     /// Declared last so the last scheduler drops its process, I/O,
@@ -1320,6 +1330,16 @@ impl Scheduler {
                 identity_domain: kernel.table.identity_domain().clone(),
             },
         ));
+        // The identity runtime-owner group can claim exactly one term domain.
+        // Claim before publishing Environment so there is never a shared
+        // environment without its owner, and retain the atomically returned
+        // first lease for this primary scheduler.
+        let identity_runtime_owner =
+            dreamvm_term::VmIdentityRuntimeOwner::new(kernel.table.identity_domain().clone());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (term_domain_owner, term_domain_lease) = identity_runtime_owner
+            .claim_term_domain_owner()
+            .expect("a fresh VM runtime-owner group claims its term domain once");
         let env = Arc::new(Environment::new(
             Arc::clone(&atom_table),
             bif_table,
@@ -1329,6 +1349,8 @@ impl Scheduler {
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
             kernel.table.identity_domain().clone(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            term_domain_owner,
         ));
         let slot_context_cache = SlotContextCache::new(&env);
         let native_resource_domain = env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).native_resource_domain();
@@ -1338,8 +1360,6 @@ impl Scheduler {
         );
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
-        let identity_runtime_owner =
-            dreamvm_term::VmIdentityRuntimeOwner::new(kernel.table.identity_domain().clone());
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
@@ -1415,6 +1435,8 @@ impl Scheduler {
             defer_fiber_polls: false,
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _term_domain_lease: term_domain_lease,
             _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
@@ -1520,7 +1542,15 @@ impl Scheduler {
         let native_resource_domain = Arc::clone(&self.native_resource_domain);
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(false, Arc::clone(&io.sched_inbox_notify));
+        // Clone identity ownership before acquiring the fresh non-cloneable
+        // term lease. If a later construction step unwinds, reverse local-drop
+        // order releases the lease before this runtime-owner clone. Successful
+        // construction preserves the same order in Scheduler's final fields.
         let identity_runtime_owner = self._identity_runtime_owner.clone();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let term_domain_lease = env
+            .acquire_scheduler_term_lease()
+            .expect("scheduler siblings are constructed only while the VM domain is open");
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
             id,
             Arc::clone(&env.code_operations),
@@ -1597,6 +1627,8 @@ impl Scheduler {
             defer_fiber_polls: false,
             pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            _term_domain_lease: term_domain_lease,
             _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
@@ -1939,6 +1971,19 @@ impl Scheduler {
         self.env.boot_mode.set(mode);
     }
 
+    /// Enter the one-way VM-wide shutdown phase.
+    ///
+    /// Runtime owners call this when a host shutdown request becomes
+    /// authoritative. The operation is idempotent and nonblocking. It seals
+    /// new term publication under the migration kernel while each scheduler
+    /// separately drains its local process and native-resource state.
+    /// Scheduler-local [`Self::begin_shutdown_drain`] deliberately does not
+    /// call this method because a sibling worker drain is not itself a VM-wide
+    /// shutdown decision.
+    pub fn begin_vm_shutdown(&self) {
+        self.env.begin_vm_shutdown();
+    }
+
     /// Trigger a VM-wide halt.
     ///
     /// Publishes `code` and `kind` into the shared `Environment` halt cell
@@ -1954,7 +1999,7 @@ impl Scheduler {
     /// rather than defaulted because conflating the two is precisely what let
     /// `erlang:halt` run other processes on past the halt.
     pub fn request_global_halt(&self, code: i32, kind: crate::environment::HaltKind) -> bool {
-        self.env.halt_cell.request(code, kind)
+        self.env.request_global_halt(code, kind)
     }
 
     /// Set the runtime BEAM-scheduler count (`+S`) that

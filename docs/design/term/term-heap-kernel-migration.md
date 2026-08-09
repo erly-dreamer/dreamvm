@@ -1196,24 +1196,27 @@ prepared, but it cannot claim authority before its predecessors land.
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 and 2 are implemented. The term-side lifetime nucleus of slice 3 is
-also implemented, but its scheduler integration remains open. The VM identity
-runtime-owner group permits exactly one private domain claim and returns its
-first non-cloneable scheduler lease atomically. Clones and independently
-acquired runtime owners cannot claim another domain. Close idempotently and
-nonblockingly seals new lease, target, epoch, and guard admission. A guard
-borrows its lease and the exclusive target witness, is `!Send + !Sync`, and
-validates a target-owned claim against the marker's exact weak domain,
-`RegionOwnerGeneration`, and `TermScopeEpoch`. Only a lease mints the private
-marker, and only exclusive mutable marker access advances its checked,
-nonwrapping epoch or derives the witness. The final lease terminalizes exactly
-once and retained handles cannot reopen the domain. The witness is the future
+Slices 1 through 3 are implemented under `term-heap-kernel-migration`. The VM
+identity runtime-owner group permits exactly one private domain claim and
+returns its first non-cloneable scheduler lease atomically. Primary assembly
+moves the unique owner into shared `Environment`; every successfully
+constructed sibling acquires one fresh lease. Clones and independently
+acquired runtime owners cannot claim another domain. The environment's
+VM-wide shutdown authority idempotently and nonblockingly seals new lease,
+target, epoch, and guard admission. Scheduler-local drain does not originate
+that shared transition. A guard borrows its lease and the exclusive target
+witness, is `!Send + !Sync`, and validates a target-owned claim against the
+marker's exact weak domain, `RegionOwnerGeneration`, and `TermScopeEpoch`.
+Only a lease mints the private marker, and only exclusive mutable marker access
+advances its checked, nonwrapping epoch or derives the witness. Each
+scheduler's term lease follows all local state in drop order and immediately
+precedes identity runtime ownership. The final lease terminalizes exactly once
+before final identity ownership retires, and a retained environment or
+identity handle cannot reopen the domain. The witness is the future
 `RegionSetOwner` seam, not storage or a production publication target.
 
-The next slice-3 join puts the owner in `Environment` and one lease in each
-real scheduler teardown path. Until that lands there is no RegionSet storage,
-public carrier, sharing, attachment, projection handle, or `AttachedUnique`
-mint.
+Slice 4 remains next. There is still no RegionSet storage, public carrier,
+sharing, attachment, projection handle, or `AttachedUnique` mint.
 
 The [focused layout packet](../../perf/experiments/term-region-set-layout.md)
 owns the reproducible arithmetic and entry gates. Single-root and tiny backing

@@ -691,6 +691,12 @@ impl SchedulerRuntime {
                             sibling.park_for_io_public(idle_park_ms);
                         }
                     }
+                    // `SchedulerRuntime::stop_and_join` is also used by Drop,
+                    // where there is no explicit graceful-drain request. The
+                    // shared stop flag is authoritative for the whole VM, so
+                    // seal publication before the worker aborts its service.
+                    #[cfg(feature = "beam")]
+                    sibling.begin_vm_shutdown();
                     if let Some(service) = service.take() {
                         service.abort(&mut sibling, &sibling_handle);
                     }
@@ -842,6 +848,12 @@ impl SchedulerRuntime {
                         scheduler.park_for_io_public(idle_park_ms);
                     }
                 }
+                // Cover the ungraceful `stop_and_join` and Drop path. An
+                // explicit shutdown request seals in `drain_for_shutdown` and
+                // returns above; reaching here means the VM-wide stop flag is
+                // the authority transition instead.
+                #[cfg(feature = "beam")]
+                scheduler.begin_vm_shutdown();
                 if let Some(service) = service.take() {
                     service.abort(&mut scheduler, &drive_handle);
                 }
@@ -1082,6 +1094,12 @@ fn drain_for_shutdown(
     requested: Option<Duration>,
     sibling_shutdown_handles: &[SiblingShutdownHandle],
 ) -> ShutdownOutcome {
+    // The primary coordinator has accepted a shutdown request for the whole
+    // VM. Seal VM-wide publication before any per-worker drain begins. Sibling
+    // `begin_shutdown_drain` calls below remain local cleanup and deliberately
+    // do not repeat or originate this authority transition.
+    #[cfg(feature = "beam")]
+    scheduler.begin_vm_shutdown();
     let mut timeout_ms = requested.map(|timeout| {
         let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         if timeout.is_zero() { 0 } else { millis.max(1) }

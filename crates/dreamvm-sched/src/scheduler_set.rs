@@ -572,6 +572,8 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::{AtomLimit, AtomTable};
     use dreamvm_bif_erlang::BifTable;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_term::{TermPublicationPhase, VmIdentityRuntimeOwner};
 
     fn primary() -> Scheduler {
         Scheduler::new(AtomTable::default(), BifTable::new())
@@ -630,6 +632,183 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 3, 4], "ids are assigned in order");
         // The shared environment reports the complete scheduler topology.
         assert_eq!(set.primary().scheduler_count(), 4);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn term_domain_lease_cardinality_matches_constructed_schedulers() {
+        let one = SchedulerSet::build(primary(), 1);
+        let one_env = one.primary().arc_environment();
+        let one_snapshot = one_env.term_domain_lifecycle_snapshot();
+        assert_eq!(one_snapshot.phase, TermPublicationPhase::Open);
+        assert_eq!(one_snapshot.leases_acquired, 1);
+        assert_eq!(one_snapshot.active_leases, 1);
+        drop(one);
+        let one_terminal = one_env.term_domain_lifecycle_snapshot();
+        assert_eq!(one_terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(one_terminal.leases_released, 1);
+        assert_eq!(one_terminal.terminalizations, 1);
+
+        let four = SchedulerSet::build(primary(), 4);
+        let four_env = four.primary().arc_environment();
+        let four_snapshot = four_env.term_domain_lifecycle_snapshot();
+        assert_eq!(four_snapshot.phase, TermPublicationPhase::Open);
+        assert_eq!(four_snapshot.leases_acquired, 4);
+        assert_eq!(four_snapshot.active_leases, 4);
+        drop(four);
+        let four_terminal = four_env.term_domain_lifecycle_snapshot();
+        assert_eq!(four_terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(four_terminal.leases_released, 4);
+        assert_eq!(four_terminal.terminalizations, 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn sibling_drop_releases_only_its_fresh_lease() {
+        let set = SchedulerSet::build(primary(), 4);
+        let env = set.primary().arc_environment();
+        let identity = set.primary().vm_identity_domain().clone();
+        let mut schedulers = set.into_schedulers();
+
+        drop(schedulers.pop().expect("scheduler four exists"));
+        let after_sibling_drop = env.term_domain_lifecycle_snapshot();
+        assert_eq!(after_sibling_drop.phase, TermPublicationPhase::Open);
+        assert_eq!(after_sibling_drop.active_leases, 3);
+        assert_eq!(after_sibling_drop.leases_released, 1);
+        assert!(identity.accepts_local_identity());
+
+        let replacement = schedulers[0].new_sibling(SchedulerId(4));
+        let after_replacement = env.term_domain_lifecycle_snapshot();
+        assert_eq!(after_replacement.active_leases, 4);
+        assert_eq!(after_replacement.leases_acquired, 5);
+        drop(replacement);
+        assert_eq!(env.term_domain_lifecycle_snapshot().active_leases, 3);
+
+        schedulers[0].begin_vm_shutdown();
+        drop(schedulers);
+        let terminal = env.term_domain_lifecycle_snapshot();
+        assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(terminal.terminalizations, 1);
+        assert!(!identity.accepts_local_identity());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn vm_shutdown_seal_is_concurrent_idempotent_and_worker_drain_is_local() {
+        let mut set = SchedulerSet::build(primary(), 4);
+        let env = set.primary().arc_environment();
+
+        set.schedulers[1].begin_shutdown_drain();
+        assert_eq!(
+            env.term_domain_lifecycle_snapshot().phase,
+            TermPublicationPhase::Open,
+            "one worker's local drain is not a VM shutdown decision"
+        );
+
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let env = Arc::clone(&env);
+                std::thread::spawn(move || {
+                    for _ in 0..32 {
+                        env.begin_vm_shutdown();
+                    }
+                })
+            })
+            .collect();
+        for caller in callers {
+            caller.join().expect("shutdown seal caller must not panic");
+        }
+
+        let closing = env.term_domain_lifecycle_snapshot();
+        assert_eq!(closing.phase, TermPublicationPhase::Closing);
+        assert_eq!(closing.close_transitions, 1);
+        assert_eq!(closing.active_leases, 4);
+        drop(set);
+        let terminal = env.term_domain_lifecycle_snapshot();
+        assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(terminal.close_transitions, 1);
+        assert_eq!(terminal.terminalizations, 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn global_halt_publication_enters_the_same_shutdown_authority() {
+        let scheduler = primary();
+        let env = scheduler.arc_environment();
+        assert!(scheduler.request_global_halt(7, crate::environment::HaltKind::Drain));
+        assert!(!scheduler.request_global_halt(
+            9,
+            crate::environment::HaltKind::Immediate
+        ));
+        assert_eq!(env.halt_cell.get(), Some((7, crate::environment::HaltKind::Drain)));
+        let closing = env.term_domain_lifecycle_snapshot();
+        assert_eq!(closing.phase, TermPublicationPhase::Closing);
+        assert_eq!(closing.close_transitions, 1);
+        drop(scheduler);
+        assert_eq!(
+            env.term_domain_lifecycle_snapshot().phase,
+            TermPublicationPhase::Terminal
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn scheduler_set_startup_failures_release_every_acquired_lease() {
+        let invalid_primary = primary();
+        let invalid_env = invalid_primary.arc_environment();
+        let invalid_identity = invalid_primary.vm_identity_domain().clone();
+        let invalid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SchedulerSet::build(invalid_primary, 0)
+        }));
+        assert!(invalid.is_err());
+        let invalid_terminal = invalid_env.term_domain_lifecycle_snapshot();
+        assert_eq!(invalid_terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(invalid_terminal.leases_acquired, 1);
+        assert_eq!(invalid_terminal.leases_released, 1);
+        assert!(!invalid_identity.accepts_local_identity());
+
+        let partial_primary = primary();
+        let partial_env = partial_primary.arc_environment();
+        let partial_identity = partial_primary.vm_identity_domain().clone();
+        let admitted = u32::try_from(partial_primary.process_table().len())
+            .expect("startup process count fits +P");
+        partial_primary
+            .process_table()
+            .set_max_processes(admitted + 1);
+        let partial = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SchedulerSet::build(partial_primary, 3)
+        }));
+        assert!(partial.is_err());
+        let partial_terminal = partial_env.term_domain_lifecycle_snapshot();
+        assert_eq!(partial_terminal.phase, TermPublicationPhase::Terminal);
+        assert_eq!(partial_terminal.leases_acquired, 2);
+        assert_eq!(partial_terminal.leases_released, 2);
+        assert_eq!(partial_terminal.terminalizations, 1);
+        assert!(!partial_identity.accepts_local_identity());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn final_term_lease_terminalizes_before_identity_runtime_ownership() {
+        let set = SchedulerSet::build(primary(), 2);
+        let env = set.primary().arc_environment();
+        let identity = set.primary().vm_identity_domain().clone();
+        let retained_identity_owner = VmIdentityRuntimeOwner::new(identity.clone());
+
+        set.primary().begin_vm_shutdown();
+        drop(set);
+        assert_eq!(
+            env.term_domain_lifecycle_snapshot().phase,
+            TermPublicationPhase::Terminal,
+            "retaining Environment cannot retain the final scheduler lease"
+        );
+        assert!(
+            identity.accepts_local_identity(),
+            "the independent identity owner proves term terminalized first"
+        );
+
+        drop(retained_identity_owner);
+        assert!(!identity.accepts_local_identity());
     }
 
     #[test]

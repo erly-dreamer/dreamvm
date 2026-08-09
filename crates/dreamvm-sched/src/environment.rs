@@ -123,10 +123,15 @@ pub enum HaltKind {
 /// as the "unset" sentinel. We reserve `i64::MIN` as `UNSET`, store the code
 /// zero-extended in the low 32 bits, and carry the kind in bit 32 -- the high
 /// half is otherwise unused, and no encoded value can reach `i64::MIN`.
-/// Load/store/CAS are `Relaxed`: a halt is a one-way latch,
-/// there is no other state to order against it, and the slot-boundary poll on
-/// every scheduler bounds the publication-to-observation latency to one slot
-/// (the same bound the existing dist-inbox / signal-wakeup drains accept).
+/// Load/store/CAS are `Relaxed` for this latch itself. The environment's halt
+/// publisher invokes the VM shutdown authority before publishing here. Under
+/// the term-kernel migration, that call completes the term-domain close
+/// transition under the domain mutex. A caller that needs the phase
+/// synchronizes through that mutex; this atomic transports only the halt pair
+/// and does not substitute for that synchronization. Atomic coherence is
+/// sufficient for first-writer-wins, while the slot-boundary poll on every
+/// scheduler bounds publication-to-observation latency to one slot (the same
+/// bound the existing dist-inbox / signal-wakeup drains accept).
 ///
 /// At **N=1** this cell is published *and* read by the same scheduler that runs
 /// the halt, and that scheduler's local path has already acted on the request
@@ -165,7 +170,7 @@ impl SharedHaltCell {
     /// call set the cell (it was previously unset), `false` if a halt was
     /// already pending (the earlier request stands in full, code and kind --
     /// OTP's first-`init:stop`-wins).
-    pub fn request(&self, code: i32, kind: HaltKind) -> bool {
+    fn request(&self, code: i32, kind: HaltKind) -> bool {
         self.0
             .compare_exchange(
                 Self::UNSET,
@@ -540,6 +545,16 @@ pub struct Environment {
     /// is a no-op until N>1.
     pub halt_cell: SharedHaltCell,
 
+    /// Sole owner of this VM's term-publication domain.
+    ///
+    /// The owner coordinates cold publication admission only. It never owns or
+    /// discovers scheduler-local term storage. Each scheduler's non-cloneable
+    /// lease retains that storage lifetime independently, so a retained
+    /// `Arc<Environment>` cannot keep the domain nonterminal after the final
+    /// scheduler lease retires.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    term_domain_owner: dreamvm_term::TermDomainOwner,
+
     /// Runtime BEAM-scheduler count (`+S`), the single source of truth for
     /// `erlang:system_info(schedulers / schedulers_online)`. Each slot copies
     /// this into `ProcessBifCtx::scheduler_info`.
@@ -610,6 +625,45 @@ impl Environment {
         &self.atom_table
     }
 
+    /// Enter the one-way VM-wide shutdown phase.
+    ///
+    /// This is the shared authority used by external runtime owners, node
+    /// termination, and VM-global halt publication. It deliberately does not
+    /// perform scheduler-local application or native-resource draining: every
+    /// worker owns that work separately. Under the term-kernel migration it
+    /// idempotently seals new term publication and scheduler-lease admission;
+    /// existing scheduler leases drain without blocking this call.
+    pub(crate) fn begin_vm_shutdown(&self) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.term_domain_owner.begin_close();
+    }
+
+    /// Publish one VM-global halt through the shutdown authority.
+    ///
+    /// `SharedHaltCell::request` is private to this module so every halt writer
+    /// must pass this seal before making the halt visible to sibling workers.
+    pub(crate) fn request_global_halt(&self, code: i32, kind: HaltKind) -> bool {
+        self.begin_vm_shutdown();
+        self.halt_cell.request(code, kind)
+    }
+
+    /// Admit one freshly constructed scheduler into this VM's term domain.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn acquire_scheduler_term_lease(
+        &self,
+    ) -> Result<dreamvm_term::SchedulerTermLease, dreamvm_term::SchedulerTermLeaseRejection> {
+        self.term_domain_owner.acquire_scheduler_lease()
+    }
+
+    /// Snapshot cold term-domain lifecycle accounting for migration proofs.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn term_domain_lifecycle_snapshot(
+        &self,
+    ) -> dreamvm_term::TermDomainLifecycleSnapshot {
+        self.term_domain_owner.lifecycle_snapshot()
+    }
+
     /// Construct the VM environment from its constituent parts.
     ///
     /// Called once from `Scheduler::build`. The atom table, BIF tables, and
@@ -640,6 +694,8 @@ impl Environment {
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
         identity_domain: dreamvm_term::VmIdentityDomain,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        term_domain_owner: dreamvm_term::TermDomainOwner,
     ) -> Self {
         // Process-aware BIFs: `ProcessBifTable` collects the entire
         // `ProcessBifRegistration` inventory linked into this binary -- both
@@ -706,6 +762,8 @@ impl Environment {
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
             halt_cell: SharedHaltCell::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            term_domain_owner,
             // Scheduler-set construction replaces this with the configured `+S`.
             scheduler_count: AtomicU32::new(1),
             // Empty until the first cross-table migration registers an entry.

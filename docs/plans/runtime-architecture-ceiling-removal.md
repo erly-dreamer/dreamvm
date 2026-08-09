@@ -158,7 +158,7 @@ RegionSet convergence uses these review boundaries:
   keeps neither domain state nor backing alive. Backing, group, manifest, and
   registration retire as one lifecycle unit, while the cold report remains
   absent.
-- [ ] Slice 3, `VM domain and publication ownership`, implements
+- [x] Slice 3, `VM domain and publication ownership`, implements
   the VM runtime-owner group's one-shot `TermDomainState` claim in
   `Environment`, one non-cloneable term lease per scheduler, and cold
   `TermPublicationGuard`. Closing nonblockingly seals new admission. Every
