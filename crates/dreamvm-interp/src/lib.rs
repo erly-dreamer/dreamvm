@@ -29323,14 +29323,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         false
                     };
                     if !dispatched {
-                        // Phase 4 iter 51: try autoload before declaring badfun.
-                        // External funs whose target module hasn't been
-                        // first-touched by a regular CallExt aren't yet in
-                        // module_table; surfaced by `&Logger.default_formatter/0`
-                        // in `Elixir.Logger.App:add_elixir_handler/1`.
-                        let autoload_possible = self.proc_ctx.is_some()
-                            && !self.process.autoload_already_failed(&closure.module);
-                        if autoload_possible {
+                        // Autoload resolves a module that is not in
+                        // `module_table` yet -- external funs whose target has
+                        // not been first-touched by a regular CallExt, e.g.
+                        // `&Logger.default_formatter/0` in
+                        // `Elixir.Logger.App:add_elixir_handler/1`.
+                        //
+                        // It must be gated on the MODULE being absent, exactly
+                        // as the CallExt arm gates it. A module that is already
+                        // loaded with the target export missing is a settled
+                        // undef: re-loading it cannot make the export appear,
+                        // and `autoload_already_failed` is keyed on the module,
+                        // so a module that loads fine never trips the guard --
+                        // signal, load, re-run this CallFun, miss again, signal
+                        // again, forever. `fun Ref:'__info__'/1` on an Erlang
+                        // module is the shape that found this: it is how
+                        // `elixir_import:import/6` asks a module for its
+                        // macros, and `:lists` answers by not having the
+                        // function, so every `import :lists` in Elixir wedged
+                        // the VM in a livelock rather than raising.
+                        //
+                        // `autoload_already_failed` is called unconditionally
+                        // because it also CLEARS a stale hint left by a
+                        // different module's miss.
+                        let already_failed =
+                            self.process.autoload_already_failed(&closure.module);
+                        let module_present = self
+                            .proc_ctx
+                            .as_ref()
+                            .and_then(|ctx| ctx.module_table.as_ref())
+                            .is_some_and(|mt| mt.get(&closure.module).is_some());
+                        if !module_present && self.proc_ctx.is_some() && !already_failed {
                             let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                                 Term::cons(self.process.x_regs[i].clone(), acc)
                             });
@@ -29344,8 +29367,52 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 dealloc.is_some(),
                             );
                         }
-                        let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
-                        return Err(InterpError::Exception(exc));
+                        // A target that cannot be resolved raises `undef`, not
+                        // `badfun`: the term IS a fun (this arm only runs for
+                        // `fun_label == u32::MAX`), so what failed is the call,
+                        // not the funness. C BEAM answers `error:undef` for all
+                        // three misses -- absent module, absent function, and
+                        // function present but not exported.
+                        //
+                        // The error_handler chain comes first for the same
+                        // reason it does in CallExt: OTP reaches
+                        // `call_error_handler` from a fun call too, so a module
+                        // exporting `'$handle_undefined_function'/2` answers a
+                        // `fun M:F/A` miss on C BEAM and must here as well.
+                        //
+                        // Non-tail only: both helpers push a ReturnFrame that
+                        // resumes at `ip + 1`, which is what a plain `call_fun`
+                        // does and what a `call_fun_last` does not -- the tail
+                        // form still owes its caller a Y-slot deallocate, and a
+                        // pushed frame would return into the frame it was
+                        // supposed to replace. The tail case therefore raises
+                        // undef directly, which is how the Apply and ApplyLast
+                        // arms already treat an unresolvable target.
+                        if dealloc.is_none() {
+                            let dispatched_to_handler = self.try_dispatch_error_handler(
+                                &closure.module,
+                                &closure.function,
+                                arity,
+                            ) || self.try_dispatch_module_undefined_handler(
+                                &closure.module,
+                                &closure.function,
+                                arity,
+                            );
+                            if dispatched_to_handler {
+                                return Ok(DispatchStep::Continue);
+                            }
+                        }
+                        trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Undef);
+                        let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
+                            Term::cons(self.process.x_regs[i].clone(), acc)
+                        });
+                        return Err(InterpError::Exception(
+                            dreamvm_error::Exception::undef_with_mfa_no_interner(
+                                Term::atom_indexed(closure.module.clone()),
+                                Term::atom_indexed(closure.function.clone()),
+                                args_list,
+                            ),
+                        ));
                     }
                 }
             }

@@ -47,36 +47,31 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
-### A hang in `warning_test.exs` blocks re-recording 20 Elixir baselines
+### Re-record the Elixir baselines the `import` livelock was hiding
 
-The clean `corpus-run-all` against the fixed VM reports 192 of 212 suites
-matching, 5 load artifacts, and 20 confirmed divergences, all Elixir. They are
-NOT re-recorded, because the suites do not run to completion.
+The clean `corpus-run-all` reported 192 of 212 suites matching, 5 load
+artifacts, and 20 confirmed divergences, all Elixir. They were not re-recorded
+because the suites did not run to completion.
 
-`warning_test.exs` is the clearest case. It wedges partway with
+The cause is fixed. `fun M:F/A` with a variable module compiles to
+`make_fun/3`, and the `call_fun` arm that dispatches it signalled autoload on
+*any* unresolved target rather than only an absent module. Autoload's
+"already failed" guard is keyed on the module, so a module that loads fine but
+lacks the function never tripped it: signal, load, re-run, miss, signal, in a
+livelock that burned a core and never raised. `elixir_import:import/6` asks a
+module for its macros with `fun Ref:'__info__'/1`, and Erlang modules answer by
+not having it, so **every `import :lists` in Elixir wedged the VM**. The same
+arm also raised `badfun` for an absent module where OTP raises `undef`. Both
+are locked by `dream_external_fun_undef_diff.rs`.
 
-    error: erl shim flag: boot script: driver wedged after the run queue drained
+`warning_test.exs` now runs 117 cases green. The other suites blamed for the
+same cause also run to completion, with ordinary divergences left to record:
+`errors_test` 66/69, `parallel_compiler_test` 23/24, `impl_test` 38 green.
 
-and the number of cases that complete first varies run to run -- 66, then 52,
-then 13 -- because ExUnit shuffles by seed. That variance is the finding: a
-specific test hangs, and how much of the suite survives depends on when the
-shuffle reaches it. A regen today would record whatever that seed happened to
-produce as the expected result, which is the one thing a baseline must never
-do.
-
-This was initially misdiagnosed as the boot driver's slot budget, which was a
-real and separate defect (fixed: the default is now unbounded, see
-`DEFAULT_APPLY_SLOT_BUDGET`). Removing that ceiling did not unblock the suite;
-it only changed which mechanism terminates the hung run, from `ApplyWedged` to
-the `Drained` arm's wall-clock `Wedged`. The hang is the actual blocker and is
-still open.
-
-Next step is to find which test hangs and why -- run the suite with
-`ExUnit.configure(trace: true, seed: 0)` so the order is fixed, and take the
-last `*` line before the wedge. The suites in the divergent list that involve
-compiler warnings and captured output (`errors_test`, `impl_test`,
-`parallel_compiler_test`, `typespec_test`) are the ones most likely to share
-the cause.
+What remains is the recording pass itself: re-run `corpus-run-all` and regen
+the divergent Elixir baselines, each non-pass classified. Do it on a binary
+whose md5 is captured before the run and re-checked after -- rebuilding under a
+running corpus silently invalidates it.
 
 <a id="1-the-interop-buildout"></a>
 
