@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-30 suites, 642 cases, 595 agreeing with C BEAM. 16 suites match completely.
+30 suites, 642 cases, 597 agreeing with C BEAM. 17 suites match completely.
 
 **Coverage: 30 of 263 suites in the fetched corpus have a baseline; 233 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -29,11 +29,11 @@ not DREAM's and is not listed.
 | `fun_SUITE` | 20 | 16 | 4 |
 | `guard_SUITE` | 8 | 7 | 1 |
 | `io_ansi_SUITE` | 8 | 8 | 0 |
-| `list_bif_SUITE` | 11 | 9 | 2 |
+| `list_bif_SUITE` | 11 | 10 | 1 |
 | `lists_SUITE` | 82 | 79 | 3 |
 | `math_SUITE` | 6 | 6 | 0 |
 | `nofrag_SUITE` | 7 | 3 | 4 |
-| `num_bif_SUITE` | 14 | 13 | 1 |
+| `num_bif_SUITE` | 14 | 14 | 0 |
 | `op_SUITE` | 13 | 12 | 1 |
 | `pool_SUITE` | 4 | 4 | 0 |
 | `proplists_SUITE` | 6 | 6 | 0 |
@@ -94,7 +94,6 @@ still needs proof either way.
 
 ### `list_bif_SUITE`
 
-- **`t_list_to_integer`** — ADDRESS. Same bignum conversion difference as num_bif_SUITE:t_string_to_integer, reached through list_to_integer/1,2 instead. Isolate once, close both.
 - **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
 
 ### `lists_SUITE`
@@ -109,10 +108,6 @@ still needs proof either way.
 - **`end_per_suite`** — ADDRESS. Fails as a consequence of the cases before it in this suite, not on its own; re-check once they are closed.
 - **`error_handler_apply`** — ADDRESS. A custom process_flag(error_handler, Mod) handler reached through apply/3. DREAM consults a custom handler only on the non-tail CallExt path, so a tail call or a dynamic apply never reaches it — the same gap noted when '$handle_undefined_function'/2 landed. Installing a handler frame on a tail call has to reconcile with the discarded CP.
 - **`error_handler_fun`** — ADDRESS. As error_handler_apply, reached through a fun call rather than apply/3.
-
-### `num_bif_SUITE`
-
-- **`t_string_to_integer`** — ADDRESS. A very large bignum literal (several hundred digits) does not round-trip through the string conversions the way OTP's does. The rust_panic this case used to sit behind is fixed; what remains is a bignum conversion difference, not yet isolated to which direction or which function.
 
 ### `op_SUITE`
 

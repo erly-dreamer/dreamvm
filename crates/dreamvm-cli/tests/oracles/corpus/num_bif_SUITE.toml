@@ -19,7 +19,7 @@
 
 otp_version = "29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
-budget_secs = 569
+budget_secs = 121
 
 [[suite]]
 name = "num_bif_SUITE"
@@ -53,16 +53,5 @@ name = "num_bif_SUITE"
 "t_round" = "ok"
 "t_string_to_float_risky" = "ok"
 "t_string_to_float_safe" = "ok"
-"t_string_to_integer" = "failed"
+"t_string_to_integer" = "ok"
 "t_trunc_and_friends" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-
-[[suite.divergence]]
-case = "t_string_to_integer"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-A very large bignum literal (several hundred digits) does not round-trip through the string conversions the way OTP's does. The rust_panic this case used to sit behind is fixed; what remains is a bignum conversion difference, not yet isolated to which direction or which function.
-"""

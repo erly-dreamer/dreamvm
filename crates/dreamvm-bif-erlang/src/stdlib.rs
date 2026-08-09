@@ -6950,10 +6950,11 @@ pub fn bif_atom_to_binary_1(atom: Term) -> Result<Term, Exception> {
 ///
 /// - `{Integer, Rest}` -- one or more leading digits parsed; `Rest` is the
 ///   list tail after the integer prefix (possibly empty).
-/// - `'big'` -- the parse would overflow a small integer. DREAM has arbitrary-
-///   precision integers via [`Repr::BigInt`], so this variant is never
-///   returned; the boot path's caller (`string:list_to_integer/1`) handles it
-///   by re-parsing via `binary_to_integer`, a path DREAM does not exercise.
+/// - `'big'` -- the parse would overflow a small integer. Returned exactly as
+///   OTP does, even though DREAM could produce the value directly: the caller
+///   (`string:list_to_integer/1`) answers `big` by re-parsing through
+///   `binary_to_integer`, and THAT is where `system_limit` is enforced. Short-
+///   circuiting it removed the limit from `string:to_integer/1` alone.
 /// - `'no_integer'` -- empty input or first character not a valid digit.
 /// - `'not_a_list'` -- input is not a list.
 /// - `'badarg'` -- `Base` is not an integer in `2..=36`.
@@ -7020,42 +7021,36 @@ pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term,
         return Ok(atom_named("no_integer"));
     }
 
-    // Build the integer. Use i64 path with overflow detection; on overflow
-    // fall back to num_bigint::BigInt.
-    let mut acc_small: Option<i64> = Some(0);
-    let mut acc_big: Option<num_bigint::BigInt> = None;
+    // Build the integer on the i64 path, and hand back the atom `big` the
+    // moment it would not fit.
+    //
+    // DREAM has arbitrary-precision integers, so it CAN produce the value
+    // directly -- and used to, on the reasoning that `big` was therefore
+    // unnecessary. That silently removed a limit. OTP's
+    // `string:list_to_integer/1` responds to `big` by re-parsing through
+    // `binary_to_integer`, which is where `system_limit` comes from
+    // (`lib/stdlib/src/string.erl`), so answering with the value instead
+    // skipped the check: `string:to_integer(lists:duplicate(3_000_000, $9))`
+    // returned a three-million-digit integer where OTP returns
+    // `{error, system_limit}`. `erlang:list_to_integer/1,2` were unaffected --
+    // they carry the limit themselves -- which is why only the `string` entry
+    // point diverged.
+    //
+    // The lesson is narrower than "always be bug-for-bug": an `erts_internal`
+    // helper is half of a contract whose other half is OTP's own Erlang code,
+    // and optimising one side away takes the other side's behaviour with it.
+    let mut acc: i64 = 0;
     for &d in &digits {
-        if let Some(v) = acc_small {
-            let next = v
-                .checked_mul(base_int as i64)
-                .and_then(|m| m.checked_add(d as i64));
-            match next {
-                Some(n) => acc_small = Some(n),
-                None => {
-                    acc_small = None;
-                    let mut big = num_bigint::BigInt::from(v);
-                    big *= base_int;
-                    big += d;
-                    acc_big = Some(big);
-                }
-            }
-        } else if let Some(b) = acc_big.as_mut() {
-            *b *= base_int;
-            *b += d;
-        }
+        let Some(next) = acc
+            .checked_mul(base_int as i64)
+            .and_then(|m| m.checked_add(d as i64))
+        else {
+            return Ok(atom_named("big"));
+        };
+        acc = next;
     }
 
-    let int_term = if let Some(v) = acc_small {
-        let signed = if sign < 0 { -v } else { v };
-        Term::int(signed)
-    } else {
-        let mut big = acc_big.expect("either small or big path is taken");
-        if sign < 0 {
-            big = -big;
-        }
-        Term::bigint_or_int(big)
-    };
-
+    let int_term = Term::int(if sign < 0 { -acc } else { acc });
     Ok(Term::tuple(vec![int_term, rest]))
 }
 
@@ -10568,6 +10563,40 @@ mod phase4_iter_tests {
         assert_eq!(to_float_parts("7.9ee"), (7.9, "ee".to_owned()));
         assert_eq!(to_float_parts("7.9e+"), (7.9, "e+".to_owned()));
         assert_eq!(to_float_parts("7.9e-"), (7.9, "e-".to_owned()));
+    }
+
+    /// The helper answers `big` rather than producing the value, because that
+    /// atom is half of a contract whose other half lives in OTP's Erlang.
+    ///
+    /// `string:list_to_integer/1` responds to `big` by re-parsing through
+    /// `binary_to_integer`, and that is where `system_limit` is enforced. When
+    /// DREAM returned the arbitrary-precision value instead -- which it can --
+    /// the limit disappeared from `string:to_integer/1` alone, while
+    /// `erlang:list_to_integer/1,2` kept theirs.
+    ///
+    /// OTP 29.0.5: `string:to_integer(lists:duplicate(3_000_000, $9))` is
+    /// `{error, system_limit}`.
+    #[test]
+    fn erts_internal_list_to_integer_answers_big_instead_of_a_bignum() {
+        let charlist =
+            |text: &str| list_of_ints(&text.chars().map(|c| c as i64).collect::<Vec<_>>());
+        let base10 = Term::int(10);
+
+        // Fits a small integer: the value and the unconsumed tail.
+        let r =
+            bif_erts_internal_list_to_integer_inner(charlist("42rest"), base10.clone()).unwrap();
+        let ReprView::Tuple(elems) = r.view() else {
+            panic!("expected {{Int, Rest}}, got {r:?}");
+        };
+        assert!(matches!(elems[0].view(), ReprView::Int(42)));
+
+        // Past the small range: the atom, NOT the bignum.
+        let big = "123456789012345678901234567890";
+        let r = bif_erts_internal_list_to_integer_inner(charlist(big), base10).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "big"),
+            "expected the atom `big` so string.erl reaches binary_to_integer, got {r:?}"
+        );
     }
 
     /// A comma is a decimal separator, exactly like a point.

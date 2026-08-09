@@ -19,7 +19,7 @@
 
 otp_version = "29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
-budget_secs = 372
+budget_secs = 120
 
 [[suite]]
 name = "list_bif_SUITE"
@@ -44,22 +44,14 @@ name = "list_bif_SUITE"
 "t_length" = "ok"
 "t_list_to_ext_pidportref" = "failed"
 "t_list_to_float" = "ok"
-"t_list_to_integer" = "failed"
+"t_list_to_integer" = "ok"
 "t_list_to_pid" = "ok"
 "t_list_to_port" = "failed"
 "t_list_to_ref" = "ok"
 "tl_test" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-
-[[suite.divergence]]
-case = "t_list_to_integer"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Same bignum conversion difference as num_bif_SUITE:t_string_to_integer, reached through list_to_integer/1,2 instead. Isolate once, close both.
-"""
+# `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
 case = "t_list_to_port"
