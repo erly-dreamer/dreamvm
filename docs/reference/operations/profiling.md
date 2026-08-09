@@ -11,10 +11,10 @@ see [Operator observability](observability.md).
 
 | Tool | Status | Notes |
 | --- | --- | --- |
-| `tprof` | Supported | Call counts, time, and memory are covered by an OTP differential test. |
+| `tprof` | Supported | Call counts and time match OTP. `:call_memory` counts every call but only totals words allocated by bytecode; see [Allocation totals](#allocation-totals-under-call_memory). |
 | `cprof` | Supported | Call-count reports are covered by an OTP differential test. |
 | `eprof` | Supported | Per-process call counts and time are covered by an OTP differential test. |
-| `fprof` with a tracer process | Supported | The in-memory profile, trace, and analysis pipeline is covered by an OTP differential test. |
+| `fprof` with a tracer process | Supported with a caveat | The trace, profile, and analysis pipeline runs, but the call counts in the report can be too high; see [Call counts in the `fprof` report](#call-counts-in-the-fprof-report). |
 | `fprof:apply/3` and file traces | Not yet supported | These require the `trace_file_drv` linked-in driver. |
 | `dbg` with a process tracer | Supported | Session setup, patterns, and trace delivery are covered end to end. |
 | `recon_trace` and `redbug` | Runtime support available | Their process-tracer path works; the community packages are not bundled with DREAM. |
@@ -61,6 +61,23 @@ intended `pattern` before reading any timing or allocation total.
 
 DREAM verifies the real OTP `tprof.beam` module against the pinned reference VM
 by an OTP differential test.
+
+### Allocation totals under `:call_memory`
+
+The `Calls` column of a `:call_memory` profile is exact. The `Words` column
+counts only heap words allocated by Erlang or Elixir bytecode. Functions that
+build their result inside a built-in function — `integer_to_binary/1`,
+`binary:copy/2`, most of `lists`, `maps`, and `sets` — report zero words on
+DREAM where OTP reports the real total.
+
+Zero-word entries are dropped by `:tprof.analyze/1`, so a profile whose
+allocation happens entirely inside built-ins comes back as an empty table
+rather than a table of zeroes. `Enum.each(1..5, &Integer.to_string/1)` is such
+a workload.
+
+Use `:call_count` or `:call_time` when you need a complete function list, and
+read `:call_memory` totals as a lower bound that covers your own code rather
+than the whole call graph.
 
 ## `cprof`
 
@@ -111,8 +128,28 @@ MyModule.work()
 ```
 
 Consult the OTP `fprof` documentation for the exact process and destination
-options for your workload. An OTP differential test verifies this path,
-including call events, `return_to` events, tracer delivery, and report analysis.
+options for your workload.
+
+### Call counts in the `fprof` report
+
+`fprof` rebuilds its call graph from the trace stream, entering a function on a
+`call` event and leaving it on a `return_to` event. DREAM emits fewer
+`return_to` events than OTP does, most notably on return from a built-in
+function, so `fprof` sometimes fails to leave a function and records the next
+call into it as a second entry. The `CNT` column can therefore be higher than
+the real number of calls — commonly double for a function that calls into
+built-ins.
+
+The function names, the parent/child structure, and the `ACC`/`OWN` timings are
+usable; treat `CNT` as approximate. When you need exact counts, take them from
+`cprof`, `eprof`, or `tprof` with `:call_count`, all of which read per-function
+counters rather than replaying the trace stream.
+
+A second difference is structural rather than a defect: DREAM implements parts
+of `lists`, `sets`, and `maps` natively, so helper functions that exist only as
+Erlang code in OTP have no counterpart here and do not appear as rows. A DREAM
+`fprof` report over standard-library-heavy code is legitimately shorter than
+OTP's.
 
 The file-backed path does not work yet. `fprof:apply/3` forces a file trace
 through `dbg:trace_port(file, ...)`, which opens OTP's `trace_file_drv`
@@ -144,7 +181,8 @@ internal model. This affects allocator reports, not `recon_trace` call tracing.
   tool.
 - Use `cprof` for inexpensive call-count sampling.
 - Use `eprof` when the set of processes being profiled is the useful boundary.
-- Use the tracer-process form of `fprof` when you need its call graph.
+- Use the tracer-process form of `fprof` when you need its call graph, and take
+  exact counts from one of the other three.
 - Use `dbg`, `recon_trace`, or `redbug` for targeted live tracing rather than a
   whole-run profile.
 - Use `:timer.tc/1,2,3` for a small, explicit wall-clock measurement.
