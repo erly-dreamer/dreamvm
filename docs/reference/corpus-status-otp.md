@@ -75,30 +75,30 @@ still needs proof either way.
 
 - **`df`** — OUT-OF-DOMAIN. erts_debug:df/1 disassembles a loaded module to a file in C BEAM's own BEAM assembly listing format. DREAM lowers to its own IR and has no C BEAM instruction stream to print; reproducing the listing is C-BEAM internal observability under ADR 0016.
 - **`stack_check`** — OUT-OF-DOMAIN. Probes C BEAM's stack layout through erts_debug internal state (ADR 0016).
-- **`t_copy_shared`** — ADDRESS. erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing and copies flat, so the shared-structure assertions differ. Recorded in the register alongside the lists:merge term-sharing row -- both are the same absent-sharing question seen from different sides.
+- **`t_copy_shared`** — ADDRESS. erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing and copies flat, so the shared-structure assertions differ. Recorded in the register alongside the lists:merge term-sharing row — both are the same absent-sharing question seen from different sides.
 - **`term_type`** — ADDRESS. erts_debug:term_type/1 reports DREAM's own term classification where the suite expects C BEAM's. Some answers are reproducible from DREAM's representation and some name C BEAM layouts that do not exist here; needs a per-answer comparison before it is split between ADDRESS and OUT-OF-DOMAIN.
 - **`test_size`** — DEFERRED. erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.
 
 ### `fun_SUITE`
 
-- **`fun_to_port`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry -- OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
-- **`ordering`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry -- OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
+- **`fun_to_port`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
+- **`ordering`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
 - **`spurious_badfun`** — ADDRESS. A fun that OTP calls raises {badfun, _} on DREAM. Not yet isolated.
 - **`t_arity`** — ADDRESS. Not yet isolated.
 - **`t_fun_to_list`** — ADDRESS. Fixed in this batch: the external-fun form now quotes atoms that need it, matching OTP's print_atom_name. Re-record to clear.
 
 ### `guard_SUITE`
 
-- **`type_tests`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry -- OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
+- **`type_tests`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
 
 ### `list_bif_SUITE`
 
 - **`t_list_to_integer`** — ADDRESS. Same bignum conversion difference as num_bif_SUITE:t_string_to_integer, reached through list_to_integer/1,2 instead. Isolate once, close both.
-- **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce -- check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
+- **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
 
 ### `lists_SUITE`
 
-- **`error_info`** — ADDRESS. 33 BIF error_info mismatches. Previously blocked entirely by system_info(snifs) raising badarg -- error_info_lib filters that list by module to choose which BIFs to check, so implementing the key turned one opaque failure into 33 located ones. Each needs its own comparison against OTP's error_info map.
+- **`error_info`** — ADDRESS. 33 BIF error_info mismatches. Previously blocked entirely by system_info(snifs) raising badarg — error_info_lib filters that list by module to choose which BIFs to check, so implementing the key turned one opaque failure into 33 located ones. Each needs its own comparison against OTP's error_info map.
 - **`merge`** — ADDRESS. lists:merge/2 copies where OTP returns the argument itself. erts_debug:same/2 is correct here (pointer identity, matching erts_debug_same_2); DREAM simply does not share. Two causes, both open: the merge fast path copies even for a runtime-built list, and module literals are not pooled, so two occurrences of [a,b,c] are physically distinct.
 - **`umerge`** — ADDRESS. Same defect as merge; the suite asserts erts_debug:same(S, lists:umerge([], S)) at lists_SUITE.erl:825.
 
@@ -106,7 +106,7 @@ still needs proof either way.
 
 - **`debug_breakpoint`** — ADDRESS. Not yet isolated.
 - **`end_per_suite`** — ADDRESS. Fails as a consequence of the cases before it in this suite, not on its own; re-check once they are closed.
-- **`error_handler_apply`** — ADDRESS. A custom process_flag(error_handler, Mod) handler reached through apply/3. DREAM consults a custom handler only on the non-tail CallExt path, so a tail call or a dynamic apply never reaches it -- the same gap noted when '$handle_undefined_function'/2 landed. Installing a handler frame on a tail call has to reconcile with the discarded CP.
+- **`error_handler_apply`** — ADDRESS. A custom process_flag(error_handler, Mod) handler reached through apply/3. DREAM consults a custom handler only on the non-tail CallExt path, so a tail call or a dynamic apply never reaches it — the same gap noted when '$handle_undefined_function'/2 landed. Installing a handler frame on a tail call has to reconcile with the discarded CP.
 - **`error_handler_fun`** — ADDRESS. As error_handler_apply, reached through a fun call rather than apply/3.
 
 ### `num_bif_SUITE`
@@ -123,7 +123,7 @@ still needs proof either way.
 
 ### `sofs_SUITE`
 
-- **`doctests`** — ADDRESS. One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames -- before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
+- **`doctests`** — ADDRESS. One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames — before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
 - **`misc`** — ADDRESS. sofs:projection(fun external:foo/1, set([a,b,c])) must raise error:undef with a stacktrace; the suite asserts the {error, undef, [...]} shape at sofs_SUITE.erl:1740. DREAM raises a different exception for a call through an external fun whose module is absent. Related to but distinct from the error_handler hook: this is the external-fun dispatch path, not the module-present-function-missing path.
 
 ### `unicode_SUITE`
@@ -139,5 +139,5 @@ still needs proof either way.
 
 ### `unique_SUITE`
 
-- **`unique_integer_white_box`** — OUT-OF-DOMAIN. Asserts the INTERNAL structure of erlang:unique_integer/1 values -- how the counter is composed from scheduler id and a per-scheduler sequence. OTP documents the value as opaque and only guarantees uniqueness and, with the monotonic modifier, ordering. DREAM satisfies the documented contract; reproducing C BEAM's internal composition is C-BEAM internal observability under ADR 0016.
+- **`unique_integer_white_box`** — OUT-OF-DOMAIN. Asserts the INTERNAL structure of erlang:unique_integer/1 values — how the counter is composed from scheduler id and a per-scheduler sequence. OTP documents the value as opaque and only guarantees uniqueness and, with the monotonic modifier, ordering. DREAM satisfies the documented contract; reproducing C BEAM's internal composition is C-BEAM internal observability under ADR 0016.
 

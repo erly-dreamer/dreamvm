@@ -565,8 +565,17 @@ fn write_baseline(
         body.push_str(&format!("\"{case}\" = \"{}\"\n", verdict.as_str()));
     }
 
-    let divergent: Vec<&String> = dream
+    // The UNION of both engines' case names, not just DREAM's. A case OTP runs
+    // and DREAM never starts is a divergence -- arguably the most serious kind,
+    // because nothing failed and so nothing drew attention. Iterating DREAM's
+    // keys alone made those invisible: `base_test.exs` recorded 291 OTP cases
+    // against 182 DREAM cases and still reported "0 divergent". The rendering
+    // below already had an `absent` arm for exactly this, which never fired.
+    let divergent: Vec<&String> = otp
         .keys()
+        .chain(dream.keys())
+        .collect::<BTreeSet<&String>>()
+        .into_iter()
         .filter(|case| otp.get(*case) != dream.get(*case))
         .collect();
     let path = baseline_path(root, suite);
@@ -581,7 +590,10 @@ fn write_baseline(
         .unwrap_or_default();
 
     if !divergent.is_empty() {
-        body.push_str("\n# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.\n");
+        body.push_str(
+            "\n# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.\n\
+             # `absent` means that engine never ran the case at all.\n",
+        );
         for case in &divergent {
             let (classification, note) = retained
                 .get(*case)
@@ -1168,7 +1180,11 @@ fn render_status(project: &str, suites: &[SuiteStatus]) -> String {
         out.push_str(&format!("### `{}`\n\n", suite.name));
         for (case, classification, note) in &suite.divergences {
             out.push_str(&format!("- **`{case}`** — {classification}. "));
-            out.push_str(note.trim());
+            // Baseline notes are written in the Rust/TOML house style, which
+            // spells an em-dash `--`. This page is markdown and is checked by
+            // `check-doc-style`, so normalise on the way out rather than
+            // constraining how the notes are written.
+            out.push_str(&note.trim().replace(" -- ", " — "));
             out.push('\n');
         }
         out.push('\n');

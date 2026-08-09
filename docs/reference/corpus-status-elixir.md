@@ -9,11 +9,17 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-1 suites, 4 cases, 4 agreeing with C BEAM. 1 suites match completely.
+7 suites, 388 cases, 283 agreeing with C BEAM. 6 suites match completely.
 
 | Suite | Cases | Agreeing | Divergent |
 |---|---:|---:|---:|
+| `access_test.exs` | 93 | 93 | 0 |
 | `atom_test.exs` | 4 | 4 | 0 |
+| `base_test.exs` | 186 | 81 | 105 |
+| `bitwise_test.exs` | 34 | 34 | 0 |
+| `collectable_test.exs` | 3 | 3 | 0 |
+| `float_test.exs` | 47 | 47 | 0 |
+| `function_test.exs` | 21 | 21 | 0 |
 
 ## Divergences
 
@@ -22,4 +28,111 @@ gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN**
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.
 
-None.
+### `base_test.exs`
+
+- **`doctest Base.decode16!/2 (6)`** — UNCLASSIFIED. 
+- **`doctest Base.decode16/2 (3)`** — UNCLASSIFIED. 
+- **`doctest Base.decode16/2 (4)`** — UNCLASSIFIED. 
+- **`doctest Base.decode32!/2 (48)`** — UNCLASSIFIED. 
+- **`doctest Base.decode32!/2 (49)`** — UNCLASSIFIED. 
+- **`doctest Base.decode32!/2 (51)`** — UNCLASSIFIED. 
+- **`doctest Base.decode32/2 (44)`** — UNCLASSIFIED. 
+- **`doctest Base.decode32/2 (45)`** — UNCLASSIFIED. 
+- **`doctest Base.decode32/2 (46)`** — UNCLASSIFIED. 
+- **`doctest Base.decode64!/2 (25)`** — UNCLASSIFIED. 
+- **`doctest Base.decode64/2 (19)`** — UNCLASSIFIED. 
+- **`doctest Base.encode16/2 (1)`** — UNCLASSIFIED. 
+- **`doctest Base.encode32/2 (40)`** — UNCLASSIFIED. 
+- **`doctest Base.encode64/2 (13)`** — UNCLASSIFIED. 
+- **`doctest Base.hex_decode32!/2 (61)`** — UNCLASSIFIED. 
+- **`doctest Base.hex_decode32/2 (58)`** — UNCLASSIFIED. 
+- **`doctest Base.hex_encode32/2 (42)`** — UNCLASSIFIED. 
+- **`doctest Base.hex_encode32/2 (43)`** — UNCLASSIFIED. 
+- **`doctest Base.hex_valid32?/2 (63)`** — UNCLASSIFIED. 
+- **`doctest Base.url_decode64!/2 (32)`** — UNCLASSIFIED. 
+- **`doctest Base.url_decode64/2 (29)`** — UNCLASSIFIED. 
+- **`doctest Base.url_valid64?/2 (37)`** — UNCLASSIFIED. 
+- **`doctest Base.valid16?/2 (10)`** — UNCLASSIFIED. 
+- **`doctest Base.valid16?/2 (12)`** — UNCLASSIFIED. 
+- **`doctest Base.valid32?/2 (52)`** — UNCLASSIFIED. 
+- **`doctest Base.valid32?/2 (53)`** — UNCLASSIFIED. 
+- **`doctest Base.valid32?/2 (54)`** — UNCLASSIFIED. 
+- **`doctest Base.valid64?/2 (26)`** — UNCLASSIFIED. 
+- **`test decode16/1`** — UNCLASSIFIED. 
+- **`test decode32!/1 with no pads`** — UNCLASSIFIED. 
+- **`test decode32!/1 with three pads`** — UNCLASSIFIED. 
+- **`test decode32!/1,2 argument error on non-alphabet character`** — UNCLASSIFIED. 
+- **`test decode32!/2 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test decode32!/2 ignores incorrect padding when :padding is false`** — UNCLASSIFIED. 
+- **`test decode32!/2 with mixed case`** — UNCLASSIFIED. 
+- **`test decode32/1,2 error on non-alphabet character`** — UNCLASSIFIED. 
+- **`test decode32/2 ignores incorrect padding when :padding is false`** — UNCLASSIFIED. 
+- **`test decode32/2 with lowercase`** — UNCLASSIFIED. 
+- **`test decode32/2 with one pad and :padding to false`** — UNCLASSIFIED. 
+- **`test decode64!/1 with no pad`** — UNCLASSIFIED. 
+- **`test decode64!/2 with incorrect padding and ignoring padding`** — UNCLASSIFIED. 
+- **`test decode64!/2 with no pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test decode64/2 with incorrect padding and ignoring padding`** — UNCLASSIFIED. 
+- **`test decode64/2 with one pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test decode64/2 with two pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test encode then decode is identity`** — UNCLASSIFIED. 
+- **`test encode32/1 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test encode32/1 with six pads`** — UNCLASSIFIED. 
+- **`test encode32/2 with lowercase`** — UNCLASSIFIED. 
+- **`test encode32/2 with three pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test encode64/1 with no pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test encode64/1 with one pad`** — UNCLASSIFIED. 
+- **`test hex_decode32!/1 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test hex_decode32!/1 with no pads`** — UNCLASSIFIED. 
+- **`test hex_decode32!/2 ignores incorrect padding when :padding is false`** — UNCLASSIFIED. 
+- **`test hex_decode32!/2 with :mixed case and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_decode32!/2 with four pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_decode32!/2 with lowercase`** — UNCLASSIFIED. 
+- **`test hex_decode32!/2 with no pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_decode32!/2 with six pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_decode32/1 with three pads`** — UNCLASSIFIED. 
+- **`test hex_decode32/2 ignores incorrect padding when :padding is false`** — UNCLASSIFIED. 
+- **`test hex_decode32/2 with :mixed case and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_decode32/2 with lowercase`** — UNCLASSIFIED. 
+- **`test hex_decode32/2 with three pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_encode32/1 with four pads`** — UNCLASSIFIED. 
+- **`test hex_encode32/1 with one pad`** — UNCLASSIFIED. 
+- **`test hex_encode32/2 with no pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_encode32/2 with six pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_valid32?/1 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test hex_valid32?/1 returns false on incorrect padding`** — UNCLASSIFIED. 
+- **`test hex_valid32?/1 with six pads`** — UNCLASSIFIED. 
+- **`test hex_valid32?/2 with :lower case and ignoring padding`** — UNCLASSIFIED. 
+- **`test hex_valid32?/2 with lowercase`** — UNCLASSIFIED. 
+- **`test hex_valid32?/2 with six pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test url_decode64!/1 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test url_decode64!/1 errors on non-alphabet character`** — UNCLASSIFIED. 
+- **`test url_decode64/1 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test url_decode64/1 errors on non-alphabet character`** — UNCLASSIFIED. 
+- **`test url_decode64/1 with no pad`** — UNCLASSIFIED. 
+- **`test url_decode64/1 with two pads`** — UNCLASSIFIED. 
+- **`test url_decode64/2 with no pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test url_decode64/2 with two pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test url_encode64/1 with no pad`** — UNCLASSIFIED. 
+- **`test url_encode64/1 with two pads`** — UNCLASSIFIED. 
+- **`test url_encode64/2 with no pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test url_encode64/2 with one pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test url_valid64?/1 with two pads`** — UNCLASSIFIED. 
+- **`test url_valid64?/2 with no pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test url_valid64?/2 with two pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test valid16?/1`** — UNCLASSIFIED. 
+- **`test valid32?/1 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test valid32?/1 returns false on incorrect padding`** — UNCLASSIFIED. 
+- **`test valid32?/1 with one pad`** — UNCLASSIFIED. 
+- **`test valid32?/2 with four pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test valid32?/2 with no pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test valid32?/2 with one pad and :padding to false`** — UNCLASSIFIED. 
+- **`test valid32?/2 with six pads and ignoring padding`** — UNCLASSIFIED. 
+- **`test valid64?/1 can deal with empty strings`** — UNCLASSIFIED. 
+- **`test valid64?/1 returns false on incorrect padding`** — UNCLASSIFIED. 
+- **`test valid64?/1 returns false on whitespace unless there's ignore: :whitespace`** — UNCLASSIFIED. 
+- **`test valid64?/1 with two pads`** — UNCLASSIFIED. 
+- **`test valid64?/2 with no pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test valid64?/2 with one pad and ignoring padding`** — UNCLASSIFIED. 
+- **`test valid64?/2 with two pads and ignoring padding`** — UNCLASSIFIED. 
+

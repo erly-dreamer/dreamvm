@@ -237,6 +237,44 @@ lookup tables (which panicked at one index and drew from a subtly wrong
 distribution at every other) and a double-applied sign on retries; and `erlang:fun_to_list/1` not quoting
 atoms in the external-fun form.
 
+## Every candidate suite has a baseline, or the gate fails
+
+The manifest's `paths` are already wildcards — cone sparse-checkout roots, so a
+file upstream adds to `lib/stdlib/test` is fetched with no edit. What is
+explicit is the set of suites with a committed baseline, and that is where a new
+upstream suite goes unnoticed. On a bump that matters more than it sounds: the
+question a bump asks is "does DREAM support this version", new features arrive
+in new files, and a suite nobody added answers that question with silence.
+
+- [ ] **Fail when a suite in the fetched corpus has no baseline file.** A set
+      comparison between the corpus and
+      `crates/dreamvm-cli/tests/oracles/corpus/`, both of which already exist:
+      `baselined_suites()` enumerates one and a glob enumerates the other.
+      Removals count too — a suite disappearing upstream means the version moved
+      under us.
+
+There is deliberately no separate inventory, no exclusion list, and no
+"pending" state. Earlier drafts of this design had all three. **The baselines
+already are the inventory**, and a second bookkeeping artifact is precisely the
+thing that goes stale and gets forgotten — the failure this check exists to
+prevent, reintroduced as its own mechanism.
+
+The one case that seemed to need a second state is a suite DREAM currently
+cannot run: the halt wedge, the slot-budget aborts. It does not. That is data
+about the suite, so it belongs in the suite's own baseline with a register
+classification, exactly like any other recorded divergence. "DREAM aborts before
+the suite completes, ADDRESS, blocked by X" is triaged; leaving the suite out of
+the directory is not.
+
+**The up-front cost is runtime, not typing.** Accounting for ~250 suites means
+running each on both engines, and suites in this corpus have already been
+observed to take minutes, wedge, or abort on a slot budget. The first pass will
+surface a batch of harness work rather than an afternoon of annotation.
+
+This is the same defect shape as the `write_baseline` union bug found while
+harvesting Elixir: something absent, nothing failing, so nothing drawing
+attention. The rule above exists to stop it recurring at the version level.
+
 ## Known blockers found while harvesting
 
 - **`binary_module_SUITE` cannot be baselined.** Once
