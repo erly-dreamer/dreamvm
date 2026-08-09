@@ -88,6 +88,7 @@ mod binary_mod;
 mod bitwise;
 pub mod breakpoint;
 mod canonical_bifs;
+mod records_mod;
 pub use canonical_bifs::CANONICAL_BIFS;
 mod checksum;
 mod cmp;

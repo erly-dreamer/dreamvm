@@ -289,7 +289,10 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
     // `erts_internal:*` helpers (iter 48 -- the NIF helpers behind
     // `string:list_to_integer/1`),
     // `string:*` prefix-parse BIFs (`string:list_to_float/1` -- strtod-style
-    // prefix parse; see `crate::stdlib::bif_string_list_to_float_1`).
+    // prefix parse; see `crate::stdlib::bif_string_list_to_float_1`), and
+    // `records:*` native-record accessors (OTP 29 typed records; `records.erl`
+    // declares them as NIF stubs, and `io_lib:write_record/4` needs three of
+    // them to render `#Mod:Name{...}` at all -- see `crate::records_mod`).
     // logger:* and error_logger:* moved to the `dreamvm-logging` backend in
     // v0.5 B3 and are no longer registered here. See `crate::io_format`.
     for entry in BIF_REGISTRY.iter() {
@@ -303,6 +306,7 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "unicode"
                     | "re"
                     | "prim_tty"
+                    | "records"
                     | "erts_internal"
                     | "binary"
                     // ADR 0036: the capability-gated `dreamvm_test` veneer verbs
