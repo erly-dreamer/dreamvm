@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-43 suites, 1033 cases, 975 agreeing with C BEAM. 26 suites match completely.
+43 suites, 1033 cases, 979 agreeing with C BEAM. 26 suites match completely.
 
 **Coverage: 43 of 268 suites in the fetched corpus have a baseline; 225 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -45,7 +45,7 @@ not DREAM's and is not listed.
 | `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 0 |
 | `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 80 | 2 |
 | `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 0 |
-| `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 26 | 8 |
+| `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 30 | 4 |
 | `math_SUITE.erl` | `lib/stdlib/test/math_SUITE.erl` | 6 | 6 | 0 |
 | `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 0 |
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 0 |
@@ -180,14 +180,47 @@ still needs proof either way.
 
 `lib/stdlib/test/maps_SUITE.erl`
 
-- **`t_from_keys_check_trapping`** — ADDRESS. `other_sched_mismatch`: the case asserts the BIF traps and resumes on the same scheduler. DREAM's yielding design differs; needs a decision on whether the assertion is observable contract or C-BEAM scheduler internals.
-- **`t_from_list_check_trapping`** — ADDRESS. As t_from_keys_check_trapping.
-- **`t_iterator_2`** — ADDRESS. Map iteration order. Related to the erts_internal:map_next/3 path already carried as DEFERRED in the register — DREAM's persistent map has different private geometry — but this case compares observable iteration rather than opaque path values, so it needs its own look before being folded into that row.
-- **`t_keys_trapping`** — ADDRESS. As t_from_keys_check_trapping.
-- **`t_merge_opt`** — ADDRESS. Not yet isolated.
-- **`t_order_consistency`** — ADDRESS. Map ordering across mixed-type keys ([{-1,c},{-1.0,a},{0,d},{0.0,b}]); needs comparison against the BEAM term order rules for integer/float keys.
-- **`t_put_opt`** — ADDRESS. Not yet isolated.
-- **`t_values_trapping`** — ADDRESS. As t_from_keys_check_trapping.
+- **`t_from_keys_check_trapping`** — ADDRESS. Observable contract, not C-BEAM scheduler internals — the earlier
+`other_sched_mismatch` reading was wrong. `count_nr_of_yields/2` traces the
+worker with `erlang:trace(self(), true, [running])`, a documented public API,
+and `trace_get_number_of_yields/3` never inspects a scheduler id: it only
+requires each `{trace, P, out, F}` to be followed immediately by
+`{trace, P, in, F}` for the SAME MFA, counting the pairs whose MFA is the
+trapping BIF, and asserts that count > 2. `other_sched_mismatch` is just the
+atom it exits with when some OTHER function's `out` has no matching `in`.
+
+Two independent DREAM defects, both measured against pinned OTP 29.0.5 with
+`erlang:trace/3` on a 100k-element `maps:from_list/1`:
+
+1. The BIF does not yield at all. OTP emits 23 `{maps,from_list,1}` out/in
+   pairs; DREAM emits 0, so the whole conversion runs in one uninterrupted
+   native body and `N > 2` fails. This is the register's existing
+   "Long native bodies that still do not yield" row, and it is
+   scheduler-visible independently of tracing: a `maps:from_keys/2` over a
+   million keys stalls every other process on that scheduler. `maps:keys/1`
+   and `maps:values/1` are the same shape.
+
+2. A terminating process emits a trailing unpaired `out` under the `running`
+   flag. OTP's last `running` event for an exiting process is an `in`:
+   `am_out_exiting` and `am_out_exited` are emitted only under
+   `F_TRACE_SCHED_EXIT`, the separate `exiting` flag
+   (`erl_process.c:10562` and `:14778`), and there is no plain `am_out` on
+   the termination path. DREAM emits `out` there, which alone trips the
+   helper's pairing check. This one is independent of maps and would be
+   better closed as its own scheduler-trace fix with a `running`-flag
+   differential.
+
+Closing this row needs (1); (2) is a real parity defect the same probe
+found and should not be lost with it.
+- **`t_from_list_check_trapping`** — ADDRESS. As t_from_keys_check_trapping: `maps:from_list/1` runs its whole conversion in
+one native body, so the `running` trace carries no `{maps,from_list,1}` out/in
+pair and the `N > 2` assertion fails. This is the case the two defects were
+measured on.
+- **`t_keys_trapping`** — ADDRESS. As t_from_keys_check_trapping, for `maps:keys/1`. The BIF materialises the
+whole key list in one native body, so it contributes no `{maps,keys,1}` out/in
+pair to the `running` trace.
+- **`t_values_trapping`** — ADDRESS. As t_from_keys_check_trapping, for `maps:values/1`. Same shape as
+`maps:keys/1`: the whole value list is built in one uninterrupted native body.
 
 ### `sofs_SUITE.erl`
 

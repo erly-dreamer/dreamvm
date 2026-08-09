@@ -89,15 +89,15 @@ name = "maps_SUITE.erl"
 "t_intersect" = "ok"
 "t_intersect_with" = "ok"
 "t_iterator_1" = "ok"
-"t_iterator_2" = "failed"
+"t_iterator_2" = "ok"
 "t_iterator_valid" = "ok"
 "t_keys_kill_process" = "ok"
 "t_keys_trapping" = "failed"
 "t_map_2" = "ok"
-"t_merge_opt" = "failed"
+"t_merge_opt" = "ok"
 "t_merge_with" = "ok"
-"t_order_consistency" = "failed"
-"t_put_opt" = "failed"
+"t_order_consistency" = "ok"
+"t_put_opt" = "ok"
 "t_size_1" = "ok"
 "t_update_with_3" = "ok"
 "t_update_with_4" = "ok"
@@ -115,7 +115,38 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`other_sched_mismatch`: the case asserts the BIF traps and resumes on the same scheduler. DREAM's yielding design differs; needs a decision on whether the assertion is observable contract or C-BEAM scheduler internals.
+Observable contract, not C-BEAM scheduler internals -- the earlier
+`other_sched_mismatch` reading was wrong. `count_nr_of_yields/2` traces the
+worker with `erlang:trace(self(), true, [running])`, a documented public API,
+and `trace_get_number_of_yields/3` never inspects a scheduler id: it only
+requires each `{trace, P, out, F}` to be followed immediately by
+`{trace, P, in, F}` for the SAME MFA, counting the pairs whose MFA is the
+trapping BIF, and asserts that count > 2. `other_sched_mismatch` is just the
+atom it exits with when some OTHER function's `out` has no matching `in`.
+
+Two independent DREAM defects, both measured against pinned OTP 29.0.5 with
+`erlang:trace/3` on a 100k-element `maps:from_list/1`:
+
+1. The BIF does not yield at all. OTP emits 23 `{maps,from_list,1}` out/in
+   pairs; DREAM emits 0, so the whole conversion runs in one uninterrupted
+   native body and `N > 2` fails. This is the register's existing
+   "Long native bodies that still do not yield" row, and it is
+   scheduler-visible independently of tracing: a `maps:from_keys/2` over a
+   million keys stalls every other process on that scheduler. `maps:keys/1`
+   and `maps:values/1` are the same shape.
+
+2. A terminating process emits a trailing unpaired `out` under the `running`
+   flag. OTP's last `running` event for an exiting process is an `in`:
+   `am_out_exiting` and `am_out_exited` are emitted only under
+   `F_TRACE_SCHED_EXIT`, the separate `exiting` flag
+   (`erl_process.c:10562` and `:14778`), and there is no plain `am_out` on
+   the termination path. DREAM emits `out` there, which alone trips the
+   helper's pairing check. This one is independent of maps and would be
+   better closed as its own scheduler-trace fix with a `running`-flag
+   differential.
+
+Closing this row needs (1); (2) is a real parity defect the same probe
+found and should not be lost with it.
 """
 
 [[suite.divergence]]
@@ -124,16 +155,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-As t_from_keys_check_trapping.
-"""
-
-[[suite.divergence]]
-case = "t_iterator_2"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Map iteration order. Related to the erts_internal:map_next/3 path already carried as DEFERRED in the register -- DREAM's persistent map has different private geometry -- but this case compares observable iteration rather than opaque path values, so it needs its own look before being folded into that row.
+As t_from_keys_check_trapping: `maps:from_list/1` runs its whole conversion in
+one native body, so the `running` trace carries no `{maps,from_list,1}` out/in
+pair and the `N > 2` assertion fails. This is the case the two defects were
+measured on.
 """
 
 [[suite.divergence]]
@@ -142,34 +167,9 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-As t_from_keys_check_trapping.
-"""
-
-[[suite.divergence]]
-case = "t_merge_opt"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "t_order_consistency"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Map ordering across mixed-type keys ([{-1,c},{-1.0,a},{0,d},{0.0,b}]); needs comparison against the BEAM term order rules for integer/float keys.
-"""
-
-[[suite.divergence]]
-case = "t_put_opt"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Not yet isolated.
+As t_from_keys_check_trapping, for `maps:keys/1`. The BIF materialises the
+whole key list in one native body, so it contributes no `{maps,keys,1}` out/in
+pair to the `running` trace.
 """
 
 [[suite.divergence]]
@@ -178,5 +178,6 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-As t_from_keys_check_trapping.
+As t_from_keys_check_trapping, for `maps:values/1`. Same shape as
+`maps:keys/1`: the whole value list is built in one uninterrupted native body.
 """
