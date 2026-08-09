@@ -2807,6 +2807,71 @@ struct ArtifactConsumerPlan {
     rejected_entries: BTreeSet<u32>,
 }
 
+/// Complete persistent identity used to join equivalent prepared builds.
+///
+/// This is private build-time vocabulary. It contains no VM identity, store
+/// identity, map provenance, executable address, binding, or publication
+/// authority.
+#[derive(Debug, PartialEq, Eq)]
+struct PreparedTextArtifactIdentity {
+    canonical_key: Box<[u8]>,
+    definitions: Box<[ArtifactConsumerDefinition]>,
+    rejected_entries: Box<[u32]>,
+}
+
+/// Whether one byte extent is known before object emission and inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedTextArtifactDeclaredBytes {
+    Exact(u64),
+    UnavailableBeforeObjectInspection,
+}
+
+/// Truthful pre-build dimensions for later bounded admission.
+///
+/// Counts and the canonical identity payload are exact. Cranelift text,
+/// material, and sealed-metadata extents do not exist yet and therefore stay
+/// typed unavailable rather than receiving a guessed production budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreparedTextArtifactBuildDeclarations {
+    artifact_count: u64,
+    definition_count: u64,
+    local_binding_count: u64,
+    recipe_member_count: u64,
+    rejected_entry_count: u64,
+    canonical_key_bytes: PreparedTextArtifactDeclaredBytes,
+    identity_heap_payload_bytes: PreparedTextArtifactDeclaredBytes,
+    text_mapped_bytes: PreparedTextArtifactDeclaredBytes,
+    material_mapped_bytes: PreparedTextArtifactDeclaredBytes,
+    sealed_metadata_bytes: PreparedTextArtifactDeclaredBytes,
+}
+
+/// One canonical object build prepared before any backend state is created.
+///
+/// The value is deliberately not `Clone`. Object emission consumes it once,
+/// so a later singleflight store can retain the identity and hand the same
+/// already-planned consumer to its elected builder without replanning.
+#[derive(Debug)]
+struct PreparedTextArtifactBuild {
+    identity: PreparedTextArtifactIdentity,
+    declarations: PreparedTextArtifactBuildDeclarations,
+    consumer: ArtifactConsumerPlan,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum PreparedTextArtifactBuildError {
+    #[cfg(test)]
+    #[error("digest-only test plans cannot prepare persistent artifact builds")]
+    NonPersistentPlan,
+    #[error("prepared artifact identity has an invalid {dimension} declaration")]
+    InvalidDeclaration { dimension: &'static str },
+    #[error("prepared artifact {dimension} declaration overflows u64")]
+    DeclarationOverflow { dimension: &'static str },
+    #[error("prepared artifact identity no longer matches its consumer plan")]
+    ConsumerClosureMismatch,
+    #[error("prepared artifact identity does not match the complete persistent key")]
+    PersistentIdentityMismatch,
+}
+
 /// A backend-local definition and its resolved context bindings.
 #[derive(Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3109,6 +3174,316 @@ impl ArtifactConsumerPlan {
             rejected_entries: plan.rejected_entries.clone(),
         })
     }
+}
+
+impl PreparedTextArtifactIdentity {
+    fn from_consumer(consumer: &ArtifactConsumerPlan, canonical_key: Vec<u8>) -> Self {
+        Self {
+            canonical_key: canonical_key.into_boxed_slice(),
+            definitions: consumer
+                .definitions
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            rejected_entries: consumer
+                .rejected_entries
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+
+    fn matches_consumer(&self, consumer: &ArtifactConsumerPlan, canonical_key: &[u8]) -> bool {
+        self.canonical_key.as_ref() == canonical_key
+            && self.definitions.iter().eq(consumer.definitions.values())
+            && self.rejected_entries.len() == consumer.rejected_entries.len()
+            && self
+                .rejected_entries
+                .iter()
+                .copied()
+                .eq(consumer.rejected_entries.iter().copied())
+    }
+}
+
+impl PreparedTextArtifactBuildDeclarations {
+    fn try_from_identity(
+        identity: &PreparedTextArtifactIdentity,
+    ) -> Result<Self, PreparedTextArtifactBuildError> {
+        if identity.canonical_key.is_empty() {
+            return Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                dimension: "canonical key bytes",
+            });
+        }
+        if identity.definitions.is_empty() {
+            return Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                dimension: "definition count",
+            });
+        }
+        if identity
+            .definitions
+            .windows(2)
+            .any(|pair| pair[0].identity >= pair[1].identity)
+        {
+            return Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                dimension: "definition order",
+            });
+        }
+        if identity
+            .rejected_entries
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                dimension: "rejected entry order",
+            });
+        }
+
+        let canonical_key_bytes =
+            prepared_usize_as_u64(identity.canonical_key.len(), "canonical key bytes")?;
+        let definition_count =
+            prepared_usize_as_u64(identity.definitions.len(), "definition count")?;
+        let rejected_entry_count =
+            prepared_usize_as_u64(identity.rejected_entries.len(), "rejected entry count")?;
+        let definition_array_bytes = prepared_declared_product(
+            definition_count,
+            std::mem::size_of::<ArtifactConsumerDefinition>() as u64,
+            "definition array bytes",
+        )?;
+        let rejected_entry_bytes = prepared_declared_product(
+            rejected_entry_count,
+            std::mem::size_of::<u32>() as u64,
+            "rejected entry bytes",
+        )?;
+
+        let mut local_binding_count = 0_u64;
+        let mut recipe_member_count = 0_u64;
+        let mut nested_identity_bytes = 0_u64;
+        for definition in &identity.definitions {
+            if definition.symbol.is_empty() {
+                return Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                    dimension: "definition symbol bytes",
+                });
+            }
+            for (index, binding) in definition.local_bindings.iter().enumerate() {
+                let expected = u32::try_from(index).map_err(|_| {
+                    PreparedTextArtifactBuildError::DeclarationOverflow {
+                        dimension: "local binding ordinal",
+                    }
+                })?;
+                if binding.ordinal != expected {
+                    return Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                        dimension: "local binding ordinal",
+                    });
+                }
+            }
+            local_binding_count = local_binding_count
+                .checked_add(prepared_usize_as_u64(
+                    definition.local_bindings.len(),
+                    "local binding count",
+                )?)
+                .ok_or(PreparedTextArtifactBuildError::DeclarationOverflow {
+                    dimension: "local binding count",
+                })?;
+            recipe_member_count = recipe_member_count
+                .checked_add(prepared_recipe_member_count(&definition.recipe)?)
+                .ok_or(PreparedTextArtifactBuildError::DeclarationOverflow {
+                    dimension: "recipe member count",
+                })?;
+            nested_identity_bytes = nested_identity_bytes
+                .checked_add(prepared_definition_heap_payload_bytes(definition)?)
+                .ok_or(PreparedTextArtifactBuildError::DeclarationOverflow {
+                    dimension: "nested identity payload bytes",
+                })?;
+        }
+
+        let identity_heap_payload_bytes = prepared_declared_sum(
+            [
+                canonical_key_bytes,
+                definition_array_bytes,
+                rejected_entry_bytes,
+                nested_identity_bytes,
+            ],
+            "identity heap payload bytes",
+        )?;
+
+        Ok(Self {
+            artifact_count: 1,
+            definition_count,
+            local_binding_count,
+            recipe_member_count,
+            rejected_entry_count,
+            canonical_key_bytes: PreparedTextArtifactDeclaredBytes::Exact(canonical_key_bytes),
+            identity_heap_payload_bytes: PreparedTextArtifactDeclaredBytes::Exact(
+                identity_heap_payload_bytes,
+            ),
+            text_mapped_bytes: PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
+            material_mapped_bytes:
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
+            sealed_metadata_bytes:
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection,
+        })
+    }
+}
+
+fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>> {
+    match recipe {
+        ArtifactEmissionRecipe::RecursionBody { members, .. }
+        | ArtifactEmissionRecipe::FusedCall { members, .. }
+        | ArtifactEmissionRecipe::FusedSharedBody { members }
+        | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
+        ArtifactEmissionRecipe::Ordinary { .. }
+        | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
+        | ArtifactEmissionRecipe::TailEntryWrapper { .. }
+        | ArtifactEmissionRecipe::FusedEntryWrapper { .. } => None,
+    }
+}
+
+fn prepared_recipe_member_count(
+    recipe: &ArtifactEmissionRecipe,
+) -> Result<u64, PreparedTextArtifactBuildError> {
+    prepared_usize_as_u64(
+        prepared_recipe_members(recipe).map_or(0, Vec::len),
+        "recipe member count",
+    )
+}
+
+fn prepared_definition_heap_payload_bytes(
+    definition: &ArtifactConsumerDefinition,
+) -> Result<u64, PreparedTextArtifactBuildError> {
+    let symbol_bytes = prepared_usize_as_u64(
+        definition.symbol.capacity(),
+        "definition symbol allocation bytes",
+    )?;
+    let local_binding_capacity = prepared_usize_as_u64(
+        definition.local_bindings.capacity(),
+        "definition local binding allocation count",
+    )?;
+    let local_binding_bytes = prepared_declared_product(
+        local_binding_capacity,
+        std::mem::size_of::<ArtifactLocalBinding>() as u64,
+        "definition local binding allocation bytes",
+    )?;
+    let recipe_members = prepared_recipe_members(&definition.recipe).map_or(0, Vec::capacity);
+    let recipe_member_capacity =
+        prepared_usize_as_u64(recipe_members, "recipe member allocation count")?;
+    let recipe_member_bytes = prepared_declared_product(
+        recipe_member_capacity,
+        std::mem::size_of::<u32>() as u64,
+        "recipe member allocation bytes",
+    )?;
+    prepared_declared_sum(
+        [symbol_bytes, local_binding_bytes, recipe_member_bytes],
+        "definition identity payload bytes",
+    )
+}
+
+impl PreparedTextArtifactBuild {
+    fn try_new(consumer: ArtifactConsumerPlan) -> Result<Self, PreparedTextArtifactBuildError> {
+        let canonical_key = match &consumer.artifact_key {
+            ArtifactPlanKey::Persistent(key) => key.canonical_bytes(),
+            #[cfg(test)]
+            ArtifactPlanKey::TestDigest(_) => {
+                return Err(PreparedTextArtifactBuildError::NonPersistentPlan);
+            }
+        };
+        Self::try_new_with_canonical_key(consumer, canonical_key)
+    }
+
+    #[cfg(test)]
+    fn try_new_for_key(
+        consumer: ArtifactConsumerPlan,
+        key: &PersistentArtifactKey,
+    ) -> Result<Self, PreparedTextArtifactBuildError> {
+        Self::try_new_with_canonical_key(consumer, key.canonical_bytes())
+    }
+
+    fn try_new_with_canonical_key(
+        consumer: ArtifactConsumerPlan,
+        canonical_key: Vec<u8>,
+    ) -> Result<Self, PreparedTextArtifactBuildError> {
+        let identity = PreparedTextArtifactIdentity::from_consumer(&consumer, canonical_key);
+        let declarations = PreparedTextArtifactBuildDeclarations::try_from_identity(&identity)?;
+        Ok(Self {
+            identity,
+            declarations,
+            consumer,
+        })
+    }
+
+    fn into_persistent_consumer(
+        self,
+    ) -> Result<ArtifactConsumerPlan, PreparedTextArtifactBuildError> {
+        let canonical_key = match &self.consumer.artifact_key {
+            ArtifactPlanKey::Persistent(key) => key.canonical_bytes(),
+            #[cfg(test)]
+            ArtifactPlanKey::TestDigest(_) => {
+                return Err(PreparedTextArtifactBuildError::NonPersistentPlan);
+            }
+        };
+        self.into_consumer_for_canonical_key(&canonical_key)
+    }
+
+    fn into_consumer_for_key(
+        self,
+        key: &PersistentArtifactKey,
+    ) -> Result<ArtifactConsumerPlan, PreparedTextArtifactBuildError> {
+        let canonical_key = key.canonical_bytes();
+        self.into_consumer_for_canonical_key(&canonical_key)
+    }
+
+    fn into_consumer_for_canonical_key(
+        self,
+        canonical_key: &[u8],
+    ) -> Result<ArtifactConsumerPlan, PreparedTextArtifactBuildError> {
+        if self.identity.canonical_key.as_ref() != canonical_key {
+            return Err(PreparedTextArtifactBuildError::PersistentIdentityMismatch);
+        }
+        if !self
+            .identity
+            .matches_consumer(&self.consumer, canonical_key)
+        {
+            return Err(PreparedTextArtifactBuildError::ConsumerClosureMismatch);
+        }
+        if PreparedTextArtifactBuildDeclarations::try_from_identity(&self.identity)?
+            != self.declarations
+        {
+            return Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                dimension: "prepared build dimensions",
+            });
+        }
+        Ok(self.consumer)
+    }
+}
+
+fn prepared_usize_as_u64(
+    value: usize,
+    dimension: &'static str,
+) -> Result<u64, PreparedTextArtifactBuildError> {
+    u64::try_from(value)
+        .map_err(|_| PreparedTextArtifactBuildError::DeclarationOverflow { dimension })
+}
+
+fn prepared_declared_product(
+    count: u64,
+    width: u64,
+    dimension: &'static str,
+) -> Result<u64, PreparedTextArtifactBuildError> {
+    count
+        .checked_mul(width)
+        .ok_or(PreparedTextArtifactBuildError::DeclarationOverflow { dimension })
+}
+
+fn prepared_declared_sum<const N: usize>(
+    values: [u64; N],
+    dimension: &'static str,
+) -> Result<u64, PreparedTextArtifactBuildError> {
+    values.into_iter().try_fold(0_u64, |total, value| {
+        total
+            .checked_add(value)
+            .ok_or(PreparedTextArtifactBuildError::DeclarationOverflow { dimension })
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3496,6 +3871,8 @@ enum StaticArtifactEmissionErrorInner {
     Plan(#[from] ArtifactPlanError),
     #[error("artifact consumer projection failed: {0}")]
     Consumer(#[from] ArtifactConsumerError),
+    #[error("artifact build preparation failed: {0}")]
+    Preparation(#[from] PreparedTextArtifactBuildError),
     #[error("artifact object emission failed: {0}")]
     Object(#[from] ArtifactObjectError),
 }
@@ -3541,6 +3918,8 @@ enum ArtifactObjectError {
     SourceMismatch,
     #[error("artifact consumer digest does not match the complete persistent key")]
     ArtifactIdentityMismatch,
+    #[error("artifact build preparation failed: {0}")]
+    Preparation(#[from] PreparedTextArtifactBuildError),
     #[error("artifact key differs from the current provider at {kind:?}")]
     DimensionMismatch { kind: ArtifactDimensionKind },
     #[error(transparent)]
@@ -4712,17 +5091,18 @@ fn artifact_manifest_from_inspection(
     Ok(manifest)
 }
 
-/// Emit one baseline object and complete manifest for a closed module plan.
+/// Emit one baseline object and complete manifest from one prepared build.
 ///
-/// This consumes the canonical recipe and consumer binding projection. It does
-/// not rerun graph planning, select a subset, introduce JIT namespaces, or
-/// accept a lowering inventory that cannot be represented exactly.
-#[cfg_attr(not(test), allow(dead_code))]
-fn emit_artifact_module_product(
-    plan: &ArtifactConsumerPlan,
+/// The prepared value is consumed exactly once. This function does not rerun
+/// graph planning or consumer projection, select a subset, introduce JIT
+/// namespaces, or accept a lowering inventory that cannot be represented
+/// exactly.
+fn emit_prepared_artifact_module_product(
+    prepared: PreparedTextArtifactBuild,
     module: &DreamModule,
     bif_table: &BifTable,
 ) -> Result<StaticModuleArtifact, ArtifactObjectError> {
+    let plan = prepared.into_persistent_consumer()?;
     #[cfg(not(test))]
     let ArtifactPlanKey::Persistent(key) = &plan.artifact_key;
     #[cfg(test)]
@@ -4735,28 +5115,65 @@ fn emit_artifact_module_product(
     if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
         return Err(ArtifactObjectError::SourceMismatch);
     }
-    emit_artifact_module_product_with_key(plan, module, bif_table, key)
+    emit_artifact_module_product_from_plan(&plan, module, bif_table, key, None)
 }
 
+#[cfg(test)]
+fn emit_artifact_module_product(
+    plan: &ArtifactConsumerPlan,
+    module: &DreamModule,
+    bif_table: &BifTable,
+) -> Result<StaticModuleArtifact, ArtifactObjectError> {
+    let key = match &plan.artifact_key {
+        ArtifactPlanKey::Persistent(key) => key,
+        ArtifactPlanKey::TestDigest(_) => {
+            return Err(ArtifactObjectError::NonPersistentPlan);
+        }
+    };
+    if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
+        return Err(ArtifactObjectError::SourceMismatch);
+    }
+    let prepared = PreparedTextArtifactBuild::try_new(plan.clone())?;
+    emit_prepared_artifact_module_product(prepared, module, bif_table)
+}
+
+#[cfg(test)]
 fn emit_artifact_module_product_with_key(
     plan: &ArtifactConsumerPlan,
     module: &DreamModule,
     bif_table: &BifTable,
     key: &PersistentArtifactKey,
 ) -> Result<StaticModuleArtifact, ArtifactObjectError> {
-    emit_artifact_module_product_with_key_and_diagnostics(plan, module, bif_table, key, None)
+    if plan.artifact_key.digest() != key.digest() {
+        return Err(ArtifactObjectError::ArtifactIdentityMismatch);
+    }
+    let prepared = PreparedTextArtifactBuild::try_new_for_key(plan.clone(), key)?;
+    emit_prepared_artifact_module_product_with_key_and_diagnostics(
+        prepared, module, bif_table, key, None,
+    )
 }
 
-fn emit_artifact_module_product_with_key_and_diagnostics(
+fn emit_prepared_artifact_module_product_with_key_and_diagnostics(
+    prepared: PreparedTextArtifactBuild,
+    module: &DreamModule,
+    bif_table: &BifTable,
+    key: &PersistentArtifactKey,
+    diagnostics: Option<&mut NativeDiagnosticBatch>,
+) -> Result<StaticModuleArtifact, ArtifactObjectError> {
+    if prepared.consumer.artifact_key.digest() != key.digest() {
+        return Err(ArtifactObjectError::ArtifactIdentityMismatch);
+    }
+    let plan = prepared.into_consumer_for_key(key)?;
+    emit_artifact_module_product_from_plan(&plan, module, bif_table, key, diagnostics)
+}
+
+fn emit_artifact_module_product_from_plan(
     plan: &ArtifactConsumerPlan,
     module: &DreamModule,
     bif_table: &BifTable,
     key: &PersistentArtifactKey,
     diagnostics: Option<&mut NativeDiagnosticBatch>,
 ) -> Result<StaticModuleArtifact, ArtifactObjectError> {
-    if plan.artifact_key.digest() != key.digest() {
-        return Err(ArtifactObjectError::ArtifactIdentityMismatch);
-    }
     validate_current_static_artifact_key(key, bif_table)?;
     let mut object_module = baseline_object_module(key)?;
     let producer = diagnostics.as_ref().map(|batch| {
@@ -4977,8 +5394,10 @@ pub fn project_static_module_aot(
     } else {
         let plan = ArtifactConsumerPlan::from_plan(&graph)
             .map_err(StaticArtifactEmissionErrorInner::from)?;
+        let prepared = PreparedTextArtifactBuild::try_new(plan)
+            .map_err(StaticArtifactEmissionErrorInner::from)?;
         Some(
-            emit_artifact_module_product(&plan, module, bif_table)
+            emit_prepared_artifact_module_product(prepared, module, bif_table)
                 .map_err(StaticArtifactEmissionErrorInner::from)?,
         )
     };
@@ -5092,7 +5511,9 @@ pub fn emit_static_module_artifact(
     }
     let plan =
         ArtifactConsumerPlan::from_plan(&graph).map_err(StaticArtifactEmissionErrorInner::from)?;
-    emit_artifact_module_product(&plan, module, bif_table)
+    let prepared =
+        PreparedTextArtifactBuild::try_new(plan).map_err(StaticArtifactEmissionErrorInner::from)?;
+    emit_prepared_artifact_module_product(prepared, module, bif_table)
         .map_err(StaticArtifactEmissionErrorInner::from)
         .map_err(StaticArtifactEmissionError::from)
         .map(Some)
@@ -5127,8 +5548,10 @@ pub fn emit_static_module_artifact_with_diagnostics(
     }
     let plan =
         ArtifactConsumerPlan::from_plan(&graph).map_err(StaticArtifactEmissionErrorInner::from)?;
-    emit_artifact_module_product_with_key_and_diagnostics(
-        &plan,
+    let prepared =
+        PreparedTextArtifactBuild::try_new(plan).map_err(StaticArtifactEmissionErrorInner::from)?;
+    emit_prepared_artifact_module_product_with_key_and_diagnostics(
+        prepared,
         module,
         bif_table,
         key,
@@ -22070,6 +22493,595 @@ mod tests {
                 target,
             }) if definition == entry && target == body
         ));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct IndependentPreparedIdentityDimensions {
+        definition_count: u64,
+        local_binding_count: u64,
+        recipe_member_count: u64,
+        rejected_entry_count: u64,
+        canonical_key_bytes: u64,
+        identity_heap_payload_bytes: u64,
+    }
+
+    fn independent_fixture_u64(value: usize, dimension: &str) -> u64 {
+        u64::try_from(value)
+            .unwrap_or_else(|_| panic!("{dimension} must fit u64 in the test fixture"))
+    }
+
+    fn independent_fixture_product(left: u64, right: u64, dimension: &str) -> u64 {
+        left.checked_mul(right)
+            .unwrap_or_else(|| panic!("{dimension} must not overflow in the test fixture"))
+    }
+
+    fn independent_fixture_sum(left: u64, right: u64, dimension: &str) -> u64 {
+        left.checked_add(right)
+            .unwrap_or_else(|| panic!("{dimension} must not overflow in the test fixture"))
+    }
+
+    fn independently_enumerated_identity_dimensions(
+        identity: &PreparedTextArtifactIdentity,
+    ) -> IndependentPreparedIdentityDimensions {
+        let definition_count =
+            independent_fixture_u64(identity.definitions.len(), "definition count");
+        let rejected_entry_count =
+            independent_fixture_u64(identity.rejected_entries.len(), "rejected entry count");
+        let canonical_key_bytes =
+            independent_fixture_u64(identity.canonical_key.len(), "canonical key bytes");
+
+        // Boxed definition storage includes each inline value and its padding.
+        // Nested String and Vec allocations are enumerated separately below.
+        let mut identity_heap_payload_bytes = independent_fixture_sum(
+            canonical_key_bytes,
+            independent_fixture_product(
+                definition_count,
+                independent_fixture_u64(
+                    std::mem::size_of::<ArtifactConsumerDefinition>(),
+                    "definition width",
+                ),
+                "definition array bytes",
+            ),
+            "key and definition bytes",
+        );
+        identity_heap_payload_bytes = independent_fixture_sum(
+            identity_heap_payload_bytes,
+            independent_fixture_product(
+                rejected_entry_count,
+                independent_fixture_u64(std::mem::size_of::<u32>(), "rejected entry width"),
+                "rejected entry bytes",
+            ),
+            "rejected inventory bytes",
+        );
+
+        let mut local_binding_count = 0_u64;
+        let mut recipe_member_count = 0_u64;
+        for definition in &identity.definitions {
+            identity_heap_payload_bytes = independent_fixture_sum(
+                identity_heap_payload_bytes,
+                independent_fixture_u64(definition.symbol.capacity(), "symbol allocation bytes"),
+                "symbol payload bytes",
+            );
+
+            let binding_len =
+                independent_fixture_u64(definition.local_bindings.len(), "local binding count");
+            local_binding_count =
+                independent_fixture_sum(local_binding_count, binding_len, "local binding count");
+            identity_heap_payload_bytes = independent_fixture_sum(
+                identity_heap_payload_bytes,
+                independent_fixture_product(
+                    independent_fixture_u64(
+                        definition.local_bindings.capacity(),
+                        "local binding allocation count",
+                    ),
+                    independent_fixture_u64(
+                        std::mem::size_of::<ArtifactLocalBinding>(),
+                        "local binding width",
+                    ),
+                    "local binding allocation bytes",
+                ),
+                "local binding payload bytes",
+            );
+
+            let recipe_members = match &definition.recipe {
+                ArtifactEmissionRecipe::RecursionBody { members, .. }
+                | ArtifactEmissionRecipe::FusedCall { members, .. }
+                | ArtifactEmissionRecipe::FusedSharedBody { members }
+                | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
+                ArtifactEmissionRecipe::Ordinary { .. }
+                | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
+                | ArtifactEmissionRecipe::TailEntryWrapper { .. }
+                | ArtifactEmissionRecipe::FusedEntryWrapper { .. } => None,
+            };
+            let recipe_member_len =
+                independent_fixture_u64(recipe_members.map_or(0, Vec::len), "recipe member count");
+            recipe_member_count = independent_fixture_sum(
+                recipe_member_count,
+                recipe_member_len,
+                "recipe member count",
+            );
+            identity_heap_payload_bytes = independent_fixture_sum(
+                identity_heap_payload_bytes,
+                independent_fixture_product(
+                    independent_fixture_u64(
+                        recipe_members.map_or(0, Vec::capacity),
+                        "recipe member allocation count",
+                    ),
+                    independent_fixture_u64(std::mem::size_of::<u32>(), "recipe member width"),
+                    "recipe member allocation bytes",
+                ),
+                "recipe member payload bytes",
+            );
+        }
+
+        IndependentPreparedIdentityDimensions {
+            definition_count,
+            local_binding_count,
+            recipe_member_count,
+            rejected_entry_count,
+            canonical_key_bytes,
+            identity_heap_payload_bytes,
+        }
+    }
+
+    struct BaseArtifactGolden {
+        fixture: &'static str,
+        key_bytes: usize,
+        key_sha256: &'static str,
+        object_bytes: usize,
+        object_sha256: &'static str,
+        manifest_bytes: usize,
+        manifest_sha256: &'static str,
+        definition_descriptor_count: usize,
+        definition_descriptor_sha256: &'static str,
+        relocation_count: usize,
+        relocation_sha256: &'static str,
+        rejected_entries: &'static [u32],
+    }
+
+    const PREPARED_BUILD_BASE_GOLDENS: &[BaseArtifactGolden] = &[
+        BaseArtifactGolden {
+            fixture: "arith",
+            key_bytes: 328,
+            key_sha256: "35cd3a359cbb81e7b4ec7c3f297af15d85b96023c9c8e234eca15be7e2097b39",
+            object_bytes: 2_504,
+            object_sha256: "a19f79b1a889b85caf0b6d9c0191b0061fa778e81af705dc07aa32f05ec954f4",
+            manifest_bytes: 668,
+            manifest_sha256: "37eaeed7f0e282ccfd4ce5ed5d0439ff9f30c04e403027d88ed7f9a5a2a60dab",
+            definition_descriptor_count: 5,
+            definition_descriptor_sha256: "b6ed861fb4b4074b8cbf33646da245bf837296ae49456634141642ae972ab419",
+            relocation_count: 0,
+            relocation_sha256: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            rejected_entries: &[12, 14],
+        },
+        BaseArtifactGolden {
+            fixture: "rec_mutual",
+            key_bytes: 328,
+            key_sha256: "681719134201120c69951f180598d634af0b1a2b5aacd78e5767275af3e9e11f",
+            object_bytes: 24_688,
+            object_sha256: "1e3e39914f3a8b6fe7ccf116eb0d0c959c09e7c2f23c9c4f58e372dd030aaa64",
+            manifest_bytes: 1_611,
+            manifest_sha256: "6ea69023f38a800a090aa7eeb1511cedaac2e57759c370f9f143a76c59b950a7",
+            definition_descriptor_count: 19,
+            definition_descriptor_sha256: "d795a2c2b8849f47ef8efbb120d9cab0552a7ea2d96f94bbf02f4c8c821f756f",
+            relocation_count: 13,
+            relocation_sha256: "549cdbce1e822a31b8651ddd96b62392bf7288823b71e7f6a6ce9656396ec4fe",
+            rejected_entries: &[31, 40, 48, 50],
+        },
+        BaseArtifactGolden {
+            fixture: "sieve",
+            key_bytes: 328,
+            key_sha256: "55f19b650e15262970f9258101f97e14d6d65cb911168e9d309538fa6edd1801",
+            object_bytes: 2_152,
+            object_sha256: "f5d433ed35814cded4469f31aeabefe5552f005d2271a593dbd9b91525ab00da",
+            manifest_bytes: 599,
+            manifest_sha256: "05c89f837c131616375e4b70be719661702057f6a25e0c47b7acc1a35653238e",
+            definition_descriptor_count: 2,
+            definition_descriptor_sha256: "2c4e4ce2b4c51c9f32a2e6f2a6ac9502c082d58d0403a93daf6291a6773fafb0",
+            relocation_count: 1,
+            relocation_sha256: "0a4ddd180c5afd2572c35158b165f6185bff62b79b62405221f36e243633a530",
+            rejected_entries: &[2, 8, 10],
+        },
+        BaseArtifactGolden {
+            fixture: "jit_shared_callout_literals",
+            key_bytes: 328,
+            key_sha256: "e1bdd81499ea6464462b923c5b363a8e25df8f494f2f53cf07a77333cd6a8af1",
+            object_bytes: 6_856,
+            object_sha256: "b1264a95a59819a3ae2bb00bee99b07379a9b35dcc25e2041da6b95bf4eec775",
+            manifest_bytes: 1_109,
+            manifest_sha256: "cce80d0661ecb39ba09241d892797054b1038f5b48b40634b4dbb9444429f131",
+            definition_descriptor_count: 5,
+            definition_descriptor_sha256: "25766b3c6a440d89b4ddcfce3a1a65ae0aaffc81a775f973c946f19625dec32d",
+            relocation_count: 3,
+            relocation_sha256: "a5aece57cb6372a7ddde78dd7abd1c5221386b839c086732629fa9823f6dc161",
+            rejected_entries: &[12, 15, 23, 25],
+        },
+    ];
+
+    #[test]
+    fn prepared_artifact_build_matches_independent_base_goldens() {
+        use sha2::{Digest as _, Sha256};
+
+        let digest = |bytes: &[u8]| Fingerprint::new(Sha256::digest(bytes).into());
+        let bif_table = BifTable::new();
+
+        for golden in PREPARED_BUILD_BASE_GOLDENS {
+            let module = lowered_fixture_module(golden.fixture, &bif_table);
+            let key = persistent_test_key(module.metadata.source_identity);
+            let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+                .unwrap_or_else(|error| panic!("{} graph: {error}", golden.fixture));
+            let consumer = ArtifactConsumerPlan::from_plan(&graph)
+                .unwrap_or_else(|error| panic!("{} consumer: {error}", golden.fixture));
+            let prepared = PreparedTextArtifactBuild::try_new(consumer)
+                .unwrap_or_else(|error| panic!("{} preparation: {error}", golden.fixture));
+            let dimensions = independently_enumerated_identity_dimensions(&prepared.identity);
+
+            assert_eq!(
+                prepared.identity.canonical_key.as_ref(),
+                key.canonical_bytes()
+            );
+            assert_eq!(
+                prepared
+                    .identity
+                    .definitions
+                    .iter()
+                    .map(|definition| definition.identity)
+                    .collect::<Vec<_>>(),
+                graph.definitions.keys().copied().collect::<Vec<_>>(),
+                "{} closed definition identity",
+                golden.fixture
+            );
+            assert_eq!(prepared.declarations.artifact_count, 1);
+            assert_eq!(
+                prepared.declarations.definition_count, dimensions.definition_count,
+                "{} definition count",
+                golden.fixture
+            );
+            assert_eq!(
+                prepared.declarations.local_binding_count, dimensions.local_binding_count,
+                "{} local binding count",
+                golden.fixture
+            );
+            assert_eq!(
+                prepared.declarations.recipe_member_count, dimensions.recipe_member_count,
+                "{} recipe member count",
+                golden.fixture
+            );
+            assert_eq!(
+                prepared.declarations.rejected_entry_count, dimensions.rejected_entry_count,
+                "{} rejected entry count",
+                golden.fixture
+            );
+            assert_eq!(
+                prepared.declarations.canonical_key_bytes,
+                PreparedTextArtifactDeclaredBytes::Exact(dimensions.canonical_key_bytes),
+                "{} canonical key bytes",
+                golden.fixture
+            );
+            assert_eq!(
+                prepared.declarations.identity_heap_payload_bytes,
+                PreparedTextArtifactDeclaredBytes::Exact(dimensions.identity_heap_payload_bytes),
+                "{} exact identity payload bytes",
+                golden.fixture
+            );
+            assert_eq!(
+                prepared.declarations.text_mapped_bytes,
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
+            );
+            assert_eq!(
+                prepared.declarations.material_mapped_bytes,
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
+            );
+            assert_eq!(
+                prepared.declarations.sealed_metadata_bytes,
+                PreparedTextArtifactDeclaredBytes::UnavailableBeforeObjectInspection
+            );
+
+            let product = emit_prepared_artifact_module_product(prepared, &module, &bif_table)
+                .unwrap_or_else(|error| panic!("{} prepared emission: {error}", golden.fixture));
+            let key_bytes = key.canonical_bytes();
+            let manifest_bytes = product.manifest().canonical_bytes();
+            let definition_descriptors = format!("{:#?}", product.manifest().definitions());
+            let relocations = format!("{:#?}", product.manifest().relocations());
+
+            assert_eq!(key_bytes.len(), golden.key_bytes, "{} key", golden.fixture);
+            assert_eq!(
+                digest(&key_bytes).to_string(),
+                golden.key_sha256,
+                "{} key",
+                golden.fixture
+            );
+            assert_eq!(
+                product.object().len(),
+                golden.object_bytes,
+                "{} object",
+                golden.fixture
+            );
+            assert_eq!(
+                digest(product.object()).to_string(),
+                golden.object_sha256,
+                "{} object",
+                golden.fixture
+            );
+            assert_eq!(
+                manifest_bytes.len(),
+                golden.manifest_bytes,
+                "{} manifest",
+                golden.fixture
+            );
+            assert_eq!(
+                digest(&manifest_bytes).to_string(),
+                golden.manifest_sha256,
+                "{} manifest",
+                golden.fixture
+            );
+            assert_eq!(
+                product.manifest().definitions().len(),
+                golden.definition_descriptor_count,
+                "{} definition descriptors",
+                golden.fixture
+            );
+            assert_eq!(
+                digest(definition_descriptors.as_bytes()).to_string(),
+                golden.definition_descriptor_sha256,
+                "{} definition descriptors",
+                golden.fixture
+            );
+            assert_eq!(
+                product.manifest().relocations().len(),
+                golden.relocation_count,
+                "{} relocations",
+                golden.fixture
+            );
+            assert_eq!(
+                digest(relocations.as_bytes()).to_string(),
+                golden.relocation_sha256,
+                "{} relocations",
+                golden.fixture
+            );
+            assert_eq!(
+                product.manifest().rejected_entries(),
+                golden.rejected_entries,
+                "{} rejected entries",
+                golden.fixture
+            );
+        }
+    }
+
+    fn prepared_fixture_build(fixture: &str, bif_table: &BifTable) -> PreparedTextArtifactBuild {
+        let module = lowered_fixture_module(fixture, bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, bif_table)
+            .unwrap_or_else(|error| panic!("{fixture} graph: {error}"));
+        let consumer = ArtifactConsumerPlan::from_plan(&graph)
+            .unwrap_or_else(|error| panic!("{fixture} consumer: {error}"));
+        PreparedTextArtifactBuild::try_new(consumer)
+            .unwrap_or_else(|error| panic!("{fixture} preparation: {error}"))
+    }
+
+    fn assert_prepared_rejection_before_consumer_handoff(
+        case: &str,
+        prepared: PreparedTextArtifactBuild,
+        expected: PreparedTextArtifactBuildError,
+    ) {
+        let mut consumer_handoffs = 0_u32;
+        let result = prepared.into_persistent_consumer().inspect(|_consumer| {
+            consumer_handoffs += 1;
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error, expected, "{case}");
+        assert_eq!(
+            consumer_handoffs, 0,
+            "{case} must reject before any emitter can receive a partial consumer"
+        );
+    }
+
+    #[test]
+    fn prepared_artifact_build_rejects_every_corrupted_handoff_before_emission() {
+        let bif_table = BifTable::new();
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        prepared.identity.canonical_key[0] ^= 1;
+        assert_prepared_rejection_before_consumer_handoff(
+            "persistent key",
+            prepared,
+            PreparedTextArtifactBuildError::PersistentIdentityMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .next()
+            .expect("fixture definition")
+            .symbol
+            .push('x');
+        assert_prepared_rejection_before_consumer_handoff(
+            "symbol",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        let definition = prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .next()
+            .expect("fixture definition");
+        definition.linkage = match definition.linkage {
+            ArtifactConsumerLinkage::CatalogEntry => ArtifactConsumerLinkage::InternalBody,
+            ArtifactConsumerLinkage::InternalBody => ArtifactConsumerLinkage::CatalogEntry,
+        };
+        assert_prepared_rejection_before_consumer_handoff(
+            "linkage",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        let definition = prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .next()
+            .expect("fixture definition");
+        definition.calling_convention = match definition.calling_convention {
+            ArtifactCallConvention::Standard => ArtifactCallConvention::Tail,
+            ArtifactCallConvention::Tail => ArtifactCallConvention::Standard,
+        };
+        assert_prepared_rejection_before_consumer_handoff(
+            "calling convention",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .next()
+            .expect("fixture definition")
+            .recipe = ArtifactEmissionRecipe::Ordinary {
+            entry_label: u32::MAX,
+        };
+        assert_prepared_rejection_before_consumer_handoff(
+            "recipe",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        let binding = prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .find_map(|definition| definition.local_bindings.first_mut())
+            .expect("recursive fixture must retain a local binding");
+        binding.ordinal = binding.ordinal.checked_add(1).expect("test ordinal");
+        assert_prepared_rejection_before_consumer_handoff(
+            "local binding ordinal",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        let binding = prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .find_map(|definition| definition.local_bindings.first_mut())
+            .expect("recursive fixture must retain a local binding");
+        binding.target = NativeFunctionIdentity::new(u32::MAX, binding.target.role());
+        assert_prepared_rejection_before_consumer_handoff(
+            "local binding target",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        assert!(prepared.consumer.rejected_entries.insert(u32::MAX));
+        assert_prepared_rejection_before_consumer_handoff(
+            "rejected entry inventory",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        prepared.declarations.artifact_count = 2;
+        assert_prepared_rejection_before_consumer_handoff(
+            "declarations",
+            prepared,
+            PreparedTextArtifactBuildError::InvalidDeclaration {
+                dimension: "prepared build dimensions",
+            },
+        );
+    }
+
+    #[test]
+    fn prepared_artifact_build_preserves_handoff_rejection_order() {
+        let bif_table = BifTable::new();
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        prepared.identity.canonical_key[0] ^= 1;
+        prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .next()
+            .expect("fixture definition")
+            .symbol
+            .push('x');
+        prepared.declarations.artifact_count = 2;
+        assert_prepared_rejection_before_consumer_handoff(
+            "persistent identity precedes closure and declarations",
+            prepared,
+            PreparedTextArtifactBuildError::PersistentIdentityMismatch,
+        );
+
+        let mut prepared = prepared_fixture_build("rec_mutual", &bif_table);
+        prepared
+            .consumer
+            .definitions
+            .values_mut()
+            .next()
+            .expect("fixture definition")
+            .symbol
+            .push('x');
+        prepared.declarations.artifact_count = 2;
+        assert_prepared_rejection_before_consumer_handoff(
+            "consumer closure precedes declarations",
+            prepared,
+            PreparedTextArtifactBuildError::ConsumerClosureMismatch,
+        );
+    }
+
+    #[test]
+    fn prepared_artifact_build_declarations_fail_closed_before_emission() {
+        let bif_table = BifTable::new();
+        let module = lowered_fixture_module("arith", &bif_table);
+        let key = persistent_test_key(module.metadata.source_identity);
+        let graph = ArtifactModulePlan::new(&module, &key, &bif_table)
+            .expect("arithmetic fixture must plan");
+        let mut consumer =
+            ArtifactConsumerPlan::from_plan(&graph).expect("arithmetic consumer must close");
+        consumer.definitions.clear();
+
+        let mut emission_calls = 0_u32;
+        let result = PreparedTextArtifactBuild::try_new(consumer).and_then(|prepared| {
+            emission_calls += 1;
+            emit_prepared_artifact_module_product(prepared, &module, &bif_table).map_err(|error| {
+                match error {
+                    ArtifactObjectError::Preparation(error) => error,
+                    other => panic!("unexpected object error after preparation: {other}"),
+                }
+            })
+        });
+        assert_eq!(
+            result,
+            Err(PreparedTextArtifactBuildError::InvalidDeclaration {
+                dimension: "definition count",
+            })
+        );
+        assert_eq!(
+            emission_calls, 0,
+            "a failed declaration must not hand a partial plan to the emitter"
+        );
+
+        assert_eq!(
+            prepared_declared_product(u64::MAX, 2, "test product"),
+            Err(PreparedTextArtifactBuildError::DeclarationOverflow {
+                dimension: "test product",
+            })
+        );
+        assert_eq!(
+            prepared_declared_sum([u64::MAX, 1], "test sum"),
+            Err(PreparedTextArtifactBuildError::DeclarationOverflow {
+                dimension: "test sum",
+            })
+        );
     }
 
     fn artifact_test_module() -> JITModule {

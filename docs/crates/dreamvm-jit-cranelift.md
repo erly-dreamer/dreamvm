@@ -17,8 +17,9 @@ sealed text owner, generation seal, or binding open.
 the safe closed-object loader, by-value `TextArtifact` maps, bounded VM-local
 store, and P1 through P4 ordering for that continuation. The private P1
 loader, reclaim evidence, owner-local accounting, and P2 closed artifact seal
-are implemented but unreachable from every runtime route. P3 through P4 remain
-unimplemented.
+are implemented but unreachable from every runtime route. The first P3
+prerequisite now prepares one exact, one-shot object build without creating a
+store. The VM-local store and all of P4 remain unimplemented.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -479,6 +480,16 @@ may proceed without invocation. Production publication and invocation wait
 for P4, a later activation decision, and fresh ADR 0009 evidence for the unsafe
 execution boundary actually used.
 
+The implemented store-free prerequisite joins the complete canonical
+persistent-key bytes, closed definition closure, and existing consumer plan in
+one private `PreparedTextArtifactBuild`. It declares exact definition, local
+binding, recipe-member, rejection, and identity-payload dimensions with checked
+arithmetic. Text-map, material-map, and sealed-metadata bytes remain typed
+unavailable until object emission and inspection; no production budget is
+guessed. Static emission consumes the prepared value once and cannot replan it.
+The value has no clone, facade export, VM or store owner, map, binding,
+publication, address, or invocation authority.
+
 ### Compiler backend boundary
 
 Cranelift declaration, definition, wrapper construction, and instruction
@@ -497,6 +508,13 @@ provider tuple before planning. A valid exact module whose plan admits no
 native definitions returns no product and remains interpreter-only; an empty
 plan cannot bypass that closed-schema check, and the backend does not fabricate
 an empty object or manifest.
+
+For a nonempty plan, consumer projection now happens exactly once before the
+private prepared-build value is constructed. The object adapter takes that
+value by move, revalidates its exact key, closure, and checked declarations,
+then consumes the retained consumer plan. This is only a handoff boundary for
+the later P3 singleflight builder. It does not retain a result or introduce a
+second compilation path.
 
 The active adapter remains the long-lived per-hook bridge. ADR 0044's inactive
 adapter emits one complete graph through `ObjectModule`, safely loads the
@@ -1382,8 +1400,10 @@ Fallback is expected rather than exceptional. Important limits include:
   a closed map-owning `TextArtifact`, caller-owned physical-owner accounting
   scopes, and test-only OS reclaim proof now exist. The scopes use one
   consistent saturating snapshot, carry no VM or scalar provenance identity,
-  and do not participate in artifact content equality. There is still no
-  VM-local shared text store or production reachability from ADR 0044;
+  and do not participate in artifact content equality. A private one-shot
+  prepared-build handoff now retains exact persistent identity, closure, and
+  truthful pre-inspection declarations, but there is still no VM-local shared
+  text store or production reachability from ADR 0044;
 - no production producer or consumer for the shared static statepoint
   schema, and therefore no statepoint-based generated admission; and
 - all allocating and folded UTF commands in `bs_match` remain typed unresolved,
@@ -1420,6 +1440,10 @@ ran. The principal tests are:
 - the focused private safe-loader suite for closed raw objects, independently
   scoped accounting conservation and saturation, two-scope isolation, every
   post-map failure terminal, and isolated-child OS reclaim;
+- prepared-build tests pin base-derived canonical-key, object, manifest,
+  definition-descriptor, relocation, and rejection output. They independently
+  enumerate exact identity allocations and prove that key, closure, and
+  declaration corruption rejects before emitter handoff;
 - the focused bit-syntax, Y-tuple, and error-tail equivalence suites;
 - workspace JIT reload, native-activation, trapping-BIF, and stack-headroom
   regressions using real `.beam` fixtures where bytecode execution is involved.
