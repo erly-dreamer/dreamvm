@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 610
+budget_secs = 120
 
 [[suite]]
 name = "release_test.exs"
@@ -183,61 +183,88 @@ name = "release_test.exs"
 case = "test copy_app/2 copies OTP apps"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ADDRESS. `copy_app/2` copies an OTP application out of the install tree; under
+DREAM `runtime_tools` is served from the in-binary archive rooted at the virtual
+`/__dream_embedded_otp__`, whose entries are `.beam` bytes rather than a
+directory tree, so the copied application arrives without its `priv/`. The
+assertion that fails is `File.exists?(<release_lib>/runtime_tools-2.4/priv)`.
 """
 
 [[suite.divergence]]
 case = "test copy_erts/1 copies to directory"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ADDRESS. `copy_erts/1` recursively copies `<erts_source>/bin`, and DREAM's
+`erts_source` resolves under the virtual `/__dream_embedded_otp__` root, which
+has no on-disk existence: `File.cp_r!` raises `File.CopyError ... no such file
+or directory`. Building a release that bundles ERTS needs a materialized ERTS
+tree.
 """
 
 [[suite.divergence]]
 case = "test from_config!/3 + include_erts when anonymous function"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ADDRESS. `code:root_dir/0` is not stable across a DREAM run. The suite records
+`@erts_source` from `:code.root_dir()` at module-compile time and gets the
+Elixir install root; `setup_all` then calls `Mix.ensure_application!(:sasl)`,
+which puts the embedded OTP archive on the code path, and every later
+`:code.root_dir()` -- including the one inside `Mix.Release.erts_data/1` --
+answers `/__dream_embedded_otp__`. The two disagree and the equality assertion
+fails. In OTP the value is fixed at boot from the `-root` init flag
+(`code_server.erl`: `do_dir(Root, root_dir, _) -> Root`) and never moves; DREAM
+re-derives it from the live code path on every call.
 """
 
 [[suite.divergence]]
 case = "test from_config!/3 + include_erts when true (default)"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ADDRESS. Same unstable `code:root_dir/0` as the `include_erts when anonymous
+function` case above: the expected value was captured before
+`Mix.ensure_application!(:sasl)` moved the derived root to
+`/__dream_embedded_otp__`.
 """
 
 [[suite.divergence]]
 case = "test from_config!/3 + include_erts with valid path"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ADDRESS. `include_erts:` with an explicit path takes `erts_data/1`'s binary
+arm, which requires `File.exists?(erts_source)`. The path the suite passes is
+`code:root_dir()/erts-<vsn>`, and no ERTS tree exists there under DREAM, so mix
+raises `Could not find ERTS system at ...`.
 """
 
 [[suite.divergence]]
 case = "test from_config!/3 uses the latest version of an app if it is not locked"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ADDRESS. The case stages a fake OTP tree by copying `code:root_dir()/erts-<vsn>`
+into a temporary directory. No such directory exists under DREAM, so
+`File.cp_r!` raises before the case reaches what it is actually testing (lock
+resolution).
 """
 
 [[suite.divergence]]
 case = "test from_config!/3 uses the locked version of an app"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ADDRESS. Same staging copy as the `latest version of an app` case above:
+`File.cp_r!(code:root_dir()/erts-<vsn>, ...)` raises because DREAM's root has no
+on-disk ERTS tree.
 """

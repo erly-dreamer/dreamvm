@@ -168,6 +168,18 @@ The following differences are confirmed and remain work:
 - **Capability enumeration is the rustls subset.** Cipher, group, signature,
   and version queries must remain explicit about unavailable algorithms. They
   should not claim the full OpenSSL-backed OTP set.
+- **Closing a TLS listen socket does not end an accept already parked on it.**
+  `accept_to_paused` clones the `Arc<TcpListener>` out of the `TlsListenerCell`
+  before awaiting, so `tls_listener_close` empties the cell while the cloned
+  handle keeps the listening descriptor alive: an `ssl:transport_accept/1,2`
+  blocked in another process never returns, where OTP answers `{error, closed}`.
+  This is the same defect `dreamvm-bif-inet` carried on `gen_tcp:accept/1,2`,
+  where it made every contended `Mix.Sync.Lock` acquisition hang; the inet fix
+  pairs the close with a `tokio::sync::Notify` armed before the cell is read,
+  and the TLS cell wants the same shape. It is separated only because
+  `TlsListenerCell` is a public type with an out-of-crate constructor, so the
+  change needs a live `transport_accept` differential of its own rather than
+  riding the inet one.
 
 These items must stay visible in the compatibility matrix and user-facing
 limitations until executable parity tests close them. Returning a loud error

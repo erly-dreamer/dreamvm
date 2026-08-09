@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 1891
+budget_secs = 120
 
 [[suite]]
 name = "lock_test.exs"
@@ -47,88 +47,13 @@ name = "lock_test.exs"
 "test schedules and releases on exit" = "ok"
 
 [suite.dream]
+"test blocks until released" = "ok"
+"test blocks until released on error" = "ok"
+"test blocks until released on exit" = "ok"
+"test calls :on_taken when the lock is held by a different process" = "ok"
+"test executes functions" = "ok"
+"test lock can be acquired multiple times by the same process" = "ok"
+"test property test with file access" = "ok"
+"test releases lock on error" = "ok"
 "test releases lock on exit" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test blocks until released"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test blocks until released on error"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test blocks until released on exit"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test calls :on_taken when the lock is held by a different process"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test executes functions"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test lock can be acquired multiple times by the same process"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test property test with file access"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test releases lock on error"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test schedules and releases on exit"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"test schedules and releases on exit" = "ok"

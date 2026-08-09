@@ -9,9 +9,9 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-170 suites, 7427 cases, 7054 agreeing with C BEAM. 131 suites match completely.
+190 suites, 8442 cases, 8147 agreeing with C BEAM. 147 suites match completely.
 
-**Coverage: 170 of 191 suites in the fetched corpus have a baseline; 21 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 190 of 191 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
@@ -19,7 +19,7 @@ not DREAM's and is not listed.
 | `agent_test.exs` | `lib/elixir/test/elixir/agent_test.exs` | 17 | 17 | 0 |
 | `application_test.exs` | `lib/elixir/test/elixir/application_test.exs` | 7 | 7 | 0 |
 | `atom_test.exs` | `lib/elixir/test/elixir/atom_test.exs` | 4 | 4 | 0 |
-| `base_test.exs` | `lib/elixir/test/elixir/base_test.exs` | 186 | 81 | 105 |
+| `base_test.exs` | `lib/elixir/test/elixir/base_test.exs` | 291 | 291 | 0 |
 | `bitwise_test.exs` | `lib/elixir/test/elixir/bitwise_test.exs` | 34 | 34 | 0 |
 | `date_range_test.exs` | `lib/elixir/test/elixir/calendar/date_range_test.exs` | 18 | 18 | 0 |
 | `date_test.exs` | `lib/elixir/test/elixir/calendar/date_test.exs` | 66 | 66 | 0 |
@@ -41,7 +41,7 @@ not DREAM's and is not listed.
 | `code_identifier_test.exs` | `lib/elixir/test/elixir/code_identifier_test.exs` | 2 | 2 | 0 |
 | `formatted_ast_test.exs` | `lib/elixir/test/elixir/code_normalizer/formatted_ast_test.exs` | 55 | 55 | 0 |
 | `quoted_ast_test.exs` | `lib/elixir/test/elixir/code_normalizer/quoted_ast_test.exs` | 66 | 66 | 0 |
-| `code_test.exs` | `lib/elixir/test/elixir/code_test.exs` | 90 | 85 | 5 |
+| `code_test.exs` | `lib/elixir/test/elixir/code_test.exs` | 90 | 86 | 4 |
 | `collectable_test.exs` | `lib/elixir/test/elixir/collectable_test.exs` | 3 | 3 | 0 |
 | `provider_test.exs` | `lib/elixir/test/elixir/config/provider_test.exs` | 10 | 10 | 0 |
 | `reader_test.exs` | `lib/elixir/test/elixir/config/reader_test.exs` | 7 | 7 | 0 |
@@ -49,7 +49,7 @@ not DREAM's and is not listed.
 | `dynamic_supervisor_test.exs` | `lib/elixir/test/elixir/dynamic_supervisor_test.exs` | 41 | 41 | 0 |
 | `enum_test.exs` | `lib/elixir/test/elixir/enum_test.exs` | 385 | 385 | 0 |
 | `exception_test.exs` | `lib/elixir/test/elixir/exception_test.exs` | 89 | 86 | 3 |
-| `stream_test.exs` | `lib/elixir/test/elixir/file/stream_test.exs` | 186 | 186 | 0 |
+| `stream_test.exs` | `lib/elixir/test/elixir/file/stream_test.exs` | 19 | 19 | 0 |
 | `file_test.exs` | `lib/elixir/test/elixir/file_test.exs` | 163 | 163 | 0 |
 | `float_test.exs` | `lib/elixir/test/elixir/float_test.exs` | 47 | 47 | 0 |
 | `function_test.exs` | `lib/elixir/test/elixir/function_test.exs` | 21 | 21 | 0 |
@@ -68,11 +68,15 @@ not DREAM's and is not listed.
 | `comprehension_test.exs` | `lib/elixir/test/elixir/kernel/comprehension_test.exs` | 52 | 52 | 0 |
 | `defaults_test.exs` | `lib/elixir/test/elixir/kernel/defaults_test.exs` | 5 | 5 | 0 |
 | `deprecated_test.exs` | `lib/elixir/test/elixir/kernel/deprecated_test.exs` | 3 | 3 | 0 |
+| `diagnostics_test.exs` | `lib/elixir/test/elixir/kernel/diagnostics_test.exs` | 54 | 54 | 0 |
+| `dialyzer_test.exs` | `lib/elixir/test/elixir/kernel/dialyzer_test.exs` | 20 | 20 | 0 |
+| `docs_test.exs` | `lib/elixir/test/elixir/kernel/docs_test.exs` | 11 | 11 | 0 |
 | `errors_test.exs` | `lib/elixir/test/elixir/kernel/errors_test.exs` | 63 | 54 | 9 |
 | `expansion_test.exs` | `lib/elixir/test/elixir/kernel/expansion_test.exs` | 179 | 178 | 1 |
 | `fn_test.exs` | `lib/elixir/test/elixir/kernel/fn_test.exs` | 21 | 21 | 0 |
 | `guard_test.exs` | `lib/elixir/test/elixir/kernel/guard_test.exs` | 20 | 20 | 0 |
 | `impl_test.exs` | `lib/elixir/test/elixir/kernel/impl_test.exs` | 38 | 14 | 24 |
+| `import_test.exs` | `lib/elixir/test/elixir/kernel/import_test.exs` | 28 | 28 | 0 |
 | `lexical_tracker_test.exs` | `lib/elixir/test/elixir/kernel/lexical_tracker_test.exs` | 36 | 36 | 0 |
 | `macros_test.exs` | `lib/elixir/test/elixir/kernel/macros_test.exs` | 9 | 9 | 0 |
 | `overridable_test.exs` | `lib/elixir/test/elixir/kernel/overridable_test.exs` | 27 | 27 | 0 |
@@ -91,10 +95,15 @@ not DREAM's and is not listed.
 | `chars_test.exs` | `lib/elixir/test/elixir/list/chars_test.exs` | 4 | 4 | 0 |
 | `list_test.exs` | `lib/elixir/test/elixir/list_test.exs` | 169 | 168 | 1 |
 | `env_test.exs` | `lib/elixir/test/elixir/macro/env_test.exs` | 38 | 38 | 0 |
+| `macro_test.exs` | `lib/elixir/test/elixir/macro_test.exs` | 174 | 174 | 0 |
 | `map_set_test.exs` | `lib/elixir/test/elixir/map_set_test.exs` | 44 | 44 | 0 |
 | `map_test.exs` | `lib/elixir/test/elixir/map_test.exs` | 102 | 102 | 0 |
+| `descr_test.exs` | `lib/elixir/test/elixir/module/types/descr_test.exs` | 147 | 147 | 0 |
+| `expr_test.exs` | `lib/elixir/test/elixir/module/types/expr_test.exs` | 136 | 136 | 0 |
 | `helpers_test.exs` | `lib/elixir/test/elixir/module/types/helpers_test.exs` | 4 | 4 | 0 |
 | `infer_test.exs` | `lib/elixir/test/elixir/module/types/infer_test.exs` | 15 | 15 | 0 |
+| `integration_test.exs` | `lib/elixir/test/elixir/module/types/integration_test.exs` | 52 | 52 | 0 |
+| `map_test.exs` | `lib/elixir/test/elixir/module/types/map_test.exs` | 81 | 81 | 0 |
 | `pattern_test.exs` | `lib/elixir/test/elixir/module/types/pattern_test.exs` | 74 | 74 | 0 |
 | `module_test.exs` | `lib/elixir/test/elixir/module_test.exs` | 67 | 66 | 1 |
 | `option_parser_test.exs` | `lib/elixir/test/elixir/option_parser_test.exs` | 86 | 85 | 1 |
@@ -110,10 +119,13 @@ not DREAM's and is not listed.
 | `duplicate_test.exs` | `lib/elixir/test/elixir/registry/duplicate_test.exs` | 36 | 35 | 1 |
 | `unique_test.exs` | `lib/elixir/test/elixir/registry/unique_test.exs` | 36 | 35 | 1 |
 | `registry_test.exs` | `lib/elixir/test/elixir/registry_test.exs` | 30 | 30 | 0 |
+| `stream_test.exs` | `lib/elixir/test/elixir/stream_test.exs` | 186 | 186 | 0 |
+| `chars_test.exs` | `lib/elixir/test/elixir/string/chars_test.exs` | 19 | 18 | 1 |
 | `string_io_test.exs` | `lib/elixir/test/elixir/string_io_test.exs` | 60 | 60 | 0 |
 | `string_test.exs` | `lib/elixir/test/elixir/string_test.exs` | 272 | 272 | 0 |
 | `supervisor_test.exs` | `lib/elixir/test/elixir/supervisor_test.exs` | 16 | 16 | 0 |
 | `system_test.exs` | `lib/elixir/test/elixir/system_test.exs` | 36 | 35 | 1 |
+| `supervisor_test.exs` | `lib/elixir/test/elixir/task/supervisor_test.exs` | 44 | 44 | 0 |
 | `task_test.exs` | `lib/elixir/test/elixir/task_test.exs` | 160 | 160 | 0 |
 | `tuple_test.exs` | `lib/elixir/test/elixir/tuple_test.exs` | 16 | 16 | 0 |
 | `typespec_test.exs` | `lib/elixir/test/elixir/typespec_test.exs` | 79 | 73 | 6 |
@@ -125,6 +137,8 @@ not DREAM's and is not listed.
 | `capture_log_test.exs` | `lib/ex_unit/test/ex_unit/capture_log_test.exs` | 11 | 11 | 0 |
 | `case_template_test.exs` | `lib/ex_unit/test/ex_unit/case_template_test.exs` | 5 | 5 | 0 |
 | `case_test.exs` | `lib/ex_unit/test/ex_unit/case_test.exs` | 27 | 24 | 3 |
+| `describe_test.exs` | `lib/ex_unit/test/ex_unit/describe_test.exs` | 12 | 12 | 0 |
+| `diff_test.exs` | `lib/ex_unit/test/ex_unit/diff_test.exs` | 45 | 45 | 0 |
 | `doc_test_test.exs` | `lib/ex_unit/test/ex_unit/doc_test_test.exs` | 46 | 46 | 0 |
 | `failures_manifest_test.exs` | `lib/ex_unit/test/ex_unit/failures_manifest_test.exs` | 20 | 20 | 0 |
 | `filters_test.exs` | `lib/ex_unit/test/ex_unit/filters_test.exs` | 28 | 28 | 0 |
@@ -134,6 +148,7 @@ not DREAM's and is not listed.
 | `supervised_test.exs` | `lib/ex_unit/test/ex_unit/supervised_test.exs` | 14 | 14 | 0 |
 | `ex_unit_test.exs` | `lib/ex_unit/test/ex_unit_test.exs` | 50 | 43 | 7 |
 | `aliases_test.exs` | `lib/mix/test/mix/aliases_test.exs` | 7 | 7 | 0 |
+| `cli_test.exs` | `lib/mix/test/mix/cli_test.exs` | 14 | 14 | 0 |
 | `converger_test.exs` | `lib/mix/test/mix/dep/converger_test.exs` | 2 | 2 | 0 |
 | `lock_test.exs` | `lib/mix/test/mix/dep/lock_test.exs` | 5 | 5 | 0 |
 | `dep_test.exs` | `lib/mix/test/mix/dep_test.exs` | 50 | 48 | 2 |
@@ -145,9 +160,12 @@ not DREAM's and is not listed.
 | `release_test.exs` | `lib/mix/test/mix/release_test.exs` | 69 | 62 | 7 |
 | `git_test.exs` | `lib/mix/test/mix/scm/git_test.exs` | 7 | 7 | 0 |
 | `scm_test.exs` | `lib/mix/test/mix/scm_test.exs` | 2 | 2 | 0 |
+| `io_test.exs` | `lib/mix/test/mix/shell/io_test.exs` | 9 | 7 | 2 |
 | `quiet_test.exs` | `lib/mix/test/mix/shell/quiet_test.exs` | 4 | 4 | 0 |
 | `shell_test.exs` | `lib/mix/test/mix/shell_test.exs` | 2 | 2 | 0 |
+| `lock_test.exs` | `lib/mix/test/mix/sync/lock_test.exs` | 10 | 10 | 0 |
 | `pubsub_test.exs` | `lib/mix/test/mix/sync/pubsub_test.exs` | 3 | 3 | 0 |
+| `task_test.exs` | `lib/mix/test/mix/task_test.exs` | 20 | 20 | 0 |
 | `app.config_test.exs` | `lib/mix/test/mix/tasks/app.config_test.exs` | 8 | 8 | 0 |
 | `app.start_test.exs` | `lib/mix/test/mix/tasks/app.start_test.exs` | 8 | 8 | 0 |
 | `app.tree_test.exs` | `lib/mix/test/mix/tasks/app.tree_test.exs` | 8 | 8 | 0 |
@@ -171,12 +189,14 @@ not DREAM's and is not listed.
 | `help_test.exs` | `lib/mix/test/mix/tasks/help_test.exs` | 24 | 24 | 0 |
 | `iex_test.exs` | `lib/mix/test/mix/tasks/iex_test.exs` | 1 | 1 | 0 |
 | `loadconfig_test.exs` | `lib/mix/test/mix/tasks/loadconfig_test.exs` | 5 | 5 | 0 |
+| `local_test.exs` | `lib/mix/test/mix/tasks/local_test.exs` | 1 | 1 | 0 |
 | `new_test.exs` | `lib/mix/test/mix/tasks/new_test.exs` | 10 | 10 | 0 |
-| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 10 | 0 |
-| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 0 |
+| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 8 | 2 |
+| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 7 | 4 |
 | `profile.fprof_test.exs` | `lib/mix/test/mix/tasks/profile.fprof_test.exs` | 9 | 4 | 5 |
-| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 13 | 2 |
+| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 8 | 7 |
 | `release.init_test.exs` | `lib/mix/test/mix/tasks/release.init_test.exs` | 3 | 3 | 0 |
+| `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 14 | 0 | 20 |
 | `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 0 |
 | `source_test.exs` | `lib/mix/test/mix/tasks/source_test.exs` | 10 | 10 | 0 |
 | `test_test.exs` | `lib/mix/test/mix/tasks/test_test.exs` | 40 | 40 | 0 |
@@ -193,116 +213,6 @@ gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN**
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.
 
-### `base_test.exs`
-
-`lib/elixir/test/elixir/base_test.exs`
-
-- **`doctest Base.decode16!/2 (6)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode16/2 (3)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode16/2 (4)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode32!/2 (48)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode32!/2 (49)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode32!/2 (51)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode32/2 (44)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode32/2 (45)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode32/2 (46)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode64!/2 (25)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.decode64/2 (19)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.encode16/2 (1)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.encode32/2 (40)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.encode64/2 (13)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.hex_decode32!/2 (61)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.hex_decode32/2 (58)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.hex_encode32/2 (42)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.hex_encode32/2 (43)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.hex_valid32?/2 (63)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.url_decode64!/2 (32)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.url_decode64/2 (29)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.url_valid64?/2 (37)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.valid16?/2 (10)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.valid16?/2 (12)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.valid32?/2 (52)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.valid32?/2 (53)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.valid32?/2 (54)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`doctest Base.valid64?/2 (26)`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode16/1`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32!/1 with no pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32!/1 with three pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32!/1,2 argument error on non-alphabet character`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32!/2 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32!/2 ignores incorrect padding when :padding is false`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32!/2 with mixed case`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32/1,2 error on non-alphabet character`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32/2 ignores incorrect padding when :padding is false`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32/2 with lowercase`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode32/2 with one pad and :padding to false`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode64!/1 with no pad`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode64!/2 with incorrect padding and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode64!/2 with no pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode64/2 with incorrect padding and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode64/2 with one pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test decode64/2 with two pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test encode then decode is identity`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test encode32/1 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test encode32/1 with six pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test encode32/2 with lowercase`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test encode32/2 with three pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test encode64/1 with no pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test encode64/1 with one pad`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/1 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/1 with no pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/2 ignores incorrect padding when :padding is false`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/2 with :mixed case and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/2 with four pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/2 with lowercase`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/2 with no pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32!/2 with six pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32/1 with three pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32/2 ignores incorrect padding when :padding is false`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32/2 with :mixed case and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32/2 with lowercase`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_decode32/2 with three pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_encode32/1 with four pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_encode32/1 with one pad`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_encode32/2 with no pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_encode32/2 with six pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_valid32?/1 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_valid32?/1 returns false on incorrect padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_valid32?/1 with six pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_valid32?/2 with :lower case and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_valid32?/2 with lowercase`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test hex_valid32?/2 with six pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64!/1 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64!/1 errors on non-alphabet character`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64/1 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64/1 errors on non-alphabet character`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64/1 with no pad`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64/1 with two pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64/2 with no pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_decode64/2 with two pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_encode64/1 with no pad`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_encode64/1 with two pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_encode64/2 with no pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_encode64/2 with one pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_valid64?/1 with two pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_valid64?/2 with no pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test url_valid64?/2 with two pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid16?/1`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid32?/1 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid32?/1 returns false on incorrect padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid32?/1 with one pad`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid32?/2 with four pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid32?/2 with no pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid32?/2 with one pad and :padding to false`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid32?/2 with six pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid64?/1 can deal with empty strings`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid64?/1 returns false on incorrect padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid64?/1 returns false on whitespace unless there's ignore: :whitespace`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid64?/1 with two pads`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid64?/2 with no pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid64?/2 with one pad and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-- **`test valid64?/2 with two pads and ignoring padding`** — ADDRESS. DREAM never starts this case, because the ExUnit RUN ABORTS before reaching it — the cases are not individually failing. Traced in inspect_test.exs: a test failure is reported, Elixir's Logger formatter then crashes (`DEFAULT FORMATTER CRASHED`, `simple_handler_process_dead`), and the run dies with every later case unrun. A plain assertion failure does NOT do this — four tests around a failing one all run on DREAM — so it is specific to certain failure payloads rather than to failing at all. The single aborting failure in that suite is Inspect.NativeRecordTest, which shells out through System.cmd/3. This one mechanism accounts for the large majority of the Elixir tier's divergences, so fixing the abort is worth more than any individual case: the cases behind it have never been evaluated at all, in either direction.
-
 ### `code_test.exs`
 
 `lib/elixir/test/elixir/code_test.exs`
@@ -311,7 +221,6 @@ still needs proof either way.
 - **`test append_paths`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 - **`test prepend_path`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 - **`test prepend_paths`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
-- **`test with_diagnostics/2 captures and logs warnings`** — UNCLASSIFIED. 
 
 ### `exception_test.exs`
 
@@ -579,6 +488,12 @@ still needs proof either way.
 
 - **`test links and unlinks on register/unregister`** — UNCLASSIFIED. 
 
+### `chars_test.exs`
+
+`lib/elixir/test/elixir/string/chars_test.exs`
+
+- **`test port`** — UNCLASSIFIED. 
+
 ### `system_test.exs`
 
 `lib/elixir/test/elixir/system_test.exs`
@@ -641,13 +556,47 @@ still needs proof either way.
 
 `lib/mix/test/mix/release_test.exs`
 
-- **`test copy_app/2 copies OTP apps`** — UNCLASSIFIED. 
-- **`test copy_erts/1 copies to directory`** — UNCLASSIFIED. 
-- **`test from_config!/3 + include_erts when anonymous function`** — UNCLASSIFIED. 
-- **`test from_config!/3 + include_erts when true (default)`** — UNCLASSIFIED. 
-- **`test from_config!/3 + include_erts with valid path`** — UNCLASSIFIED. 
-- **`test from_config!/3 uses the latest version of an app if it is not locked`** — UNCLASSIFIED. 
-- **`test from_config!/3 uses the locked version of an app`** — UNCLASSIFIED. 
+- **`test copy_app/2 copies OTP apps`** — ADDRESS. ADDRESS. `copy_app/2` copies an OTP application out of the install tree; under
+DREAM `runtime_tools` is served from the in-binary archive rooted at the virtual
+`/__dream_embedded_otp__`, whose entries are `.beam` bytes rather than a
+directory tree, so the copied application arrives without its `priv/`. The
+assertion that fails is `File.exists?(<release_lib>/runtime_tools-2.4/priv)`.
+- **`test copy_erts/1 copies to directory`** — ADDRESS. ADDRESS. `copy_erts/1` recursively copies `<erts_source>/bin`, and DREAM's
+`erts_source` resolves under the virtual `/__dream_embedded_otp__` root, which
+has no on-disk existence: `File.cp_r!` raises `File.CopyError ... no such file
+or directory`. Building a release that bundles ERTS needs a materialized ERTS
+tree.
+- **`test from_config!/3 + include_erts when anonymous function`** — ADDRESS. ADDRESS. `code:root_dir/0` is not stable across a DREAM run. The suite records
+`@erts_source` from `:code.root_dir()` at module-compile time and gets the
+Elixir install root; `setup_all` then calls `Mix.ensure_application!(:sasl)`,
+which puts the embedded OTP archive on the code path, and every later
+`:code.root_dir()` — including the one inside `Mix.Release.erts_data/1` --
+answers `/__dream_embedded_otp__`. The two disagree and the equality assertion
+fails. In OTP the value is fixed at boot from the `-root` init flag
+(`code_server.erl`: `do_dir(Root, root_dir, _) -> Root`) and never moves; DREAM
+re-derives it from the live code path on every call.
+- **`test from_config!/3 + include_erts when true (default)`** — ADDRESS. ADDRESS. Same unstable `code:root_dir/0` as the `include_erts when anonymous
+function` case above: the expected value was captured before
+`Mix.ensure_application!(:sasl)` moved the derived root to
+`/__dream_embedded_otp__`.
+- **`test from_config!/3 + include_erts with valid path`** — ADDRESS. ADDRESS. `include_erts:` with an explicit path takes `erts_data/1`'s binary
+arm, which requires `File.exists?(erts_source)`. The path the suite passes is
+`code:root_dir()/erts-<vsn>`, and no ERTS tree exists there under DREAM, so mix
+raises `Could not find ERTS system at ...`.
+- **`test from_config!/3 uses the latest version of an app if it is not locked`** — ADDRESS. ADDRESS. The case stages a fake OTP tree by copying `code:root_dir()/erts-<vsn>`
+into a temporary directory. No such directory exists under DREAM, so
+`File.cp_r!` raises before the case reaches what it is actually testing (lock
+resolution).
+- **`test from_config!/3 uses the locked version of an app`** — ADDRESS. ADDRESS. Same staging copy as the `latest version of an app` case above:
+`File.cp_r!(code:root_dir()/erts-<vsn>, ...)` raises because DREAM's root has no
+on-disk ERTS tree.
+
+### `io_test.exs`
+
+`lib/mix/test/mix/shell/io_test.exs`
+
+- **`test raises when device cannot prompt`** — UNCLASSIFIED. 
+- **`test uses default when device cannot read`** — UNCLASSIFIED. 
 
 ### `cmd_test.exs`
 
@@ -724,275 +673,68 @@ still needs proof either way.
 - **`test generate escript`** — UNCLASSIFIED. 
 - **`test generate escript with priv`** — UNCLASSIFIED. 
 
+### `profile.cprof_test.exs`
+
+`lib/mix/test/mix/tasks/profile.cprof_test.exs`
+
+- **`test profiles evaluated expression`** — UNCLASSIFIED. 
+- **`test profiles the script`** — UNCLASSIFIED. 
+
+### `profile.eprof_test.exs`
+
+`lib/mix/test/mix/tasks/profile.eprof_test.exs`
+
+- **`test profiles evaluated expression`** — UNCLASSIFIED. 
+- **`test profiles evaluated expression in multiple processes`** — UNCLASSIFIED. 
+- **`test profiles the script`** — UNCLASSIFIED. 
+- **`test sorts based on the calls count`** — UNCLASSIFIED. 
+
 ### `profile.fprof_test.exs`
 
 `lib/mix/test/mix/tasks/profile.fprof_test.exs`
 
-- **`test expands callers`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
-
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` — rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
-- **`test profiles evaluated expression`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
-
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` — rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
-- **`test profiles the script`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
-
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` — rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
-- **`test sort options`** — ADDRESS. ADDRESS: DREAM does not emit `return_to` for most returns, so `fprof`'s call
-graph is reconstructed from `call` events alone and its CNT column is wrong.
-
-`fprof` is the only one of Mix's four profilers that reads trace MESSAGES
-rather than per-MFA counters: `fprof:trace/1` installs
-`erlang:trace_pattern({'_','_','_'}, MatchSpec, [local])` plus the `call`,
-`return_to` and `arity` process flags, and `fprof:profile/1` replays the
-resulting stream, pushing on `call` and popping on `return_to`. A missing
-`return_to` therefore does not merely lose a row — it leaves the replayed
-stack unbalanced, and the next `call` is attributed as a re-entry.
-
-Probe (`{'_','_','_'}` `[local]` + `[call, return_to, arity, timestamp]`,
-counting messages for `Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`):
-
-    OTP    {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 10
-    DREAM  {call, MapSet, new, 1} = 5   {return_to, MapSet, new, 1} = 0
-
-    all events: OTP call = 63, return_to = 29
-                DREAM call = 49, return_to = 12
-
-The `call` side is now right for the shapes these cases exercise (the
-fun-entry emit closed the lambda rows: `anonymous fn/3 in Enum.each/2` went
-0 -> 5 and `Enum.reduce_range/5` 5 -> 3, both equal to C BEAM). What remains
-is `return_to`: DREAM arms it only where a call site builds a
-`ReturnTraceMark`, so a return out of a native BIF, and a return to a caller
-whose own entry was not marked, emit nothing. `MapSet.new/1` consequently
-reports CNT 10 where OTP reports 5, which is exactly what these cases assert.
-
-Closing it means arming `return_to` from the callee side the way OTP does --
-`erl_trace.c` emits it on return whenever the RETURNED-TO frame is under a
-`local` breakpoint and the process carries `return_to` — rather than from a
-mark hung at the call site.
-
-Second-order and NOT what these cases assert: DREAM implements parts of
-`lists`, `sets` and `maps` natively, so functions that exist only as BEAM
-locals in OTP have no DREAM counterpart at all (`:lists.seq_loop/4` is a row
-in OTP's output and absent from DREAM's). That changes the row SET of any
-fprof report over stdlib-heavy code and is inherent to a ground-up
-implementation; the assertions here name `MapSet.new/1`, which exists on
-both.
-- **`test writes traces to file`** — ADDRESS. ADDRESS: DREAM has no `trace_file_drv` linked-in driver, so a trace written
-to a file is always empty.
-
-`Mix.Tasks.Profile.Fprof` with `--trace-to-file` calls `fprof:trace([start,
-{file, Name}])`, which builds its port with `dbg:trace_port(file, Filename)`.
-That fun (`lib/runtime_tools/src/dbg.erl:1344`) does
-`erl_ddll:load_driver(code:priv_dir(runtime_tools) ++ "/lib",
-"trace_file_drv")` and then `open_port({spawn, "trace_file_drv n " ++ Name},
-[eof])`. DREAM ships no such driver, `load_driver` fails, and the `spawn`
-port falls through to running an OS command — the run prints
-
-    /bin/sh: line 1: trace_file_drv: command not found
-
-and the trace file is never written, so `fprof:profile/1` answers
-`{error, empty_trace}` and Mix raises `TryClauseError` out of
-`profile.fprof.ex:231`.
-
-Closing it means a native `trace_file_drv` equivalent: the driver's own
-protocol is small (a header plus length-prefixed term binaries, optionally
-wrapped across N files), and the port command string is the documented
-interface. It is the file half of the same driver pair as `trace_ip_drv`,
-which DREAM also lacks.
+- **`test expands callers`** — UNCLASSIFIED. 
+- **`test profiles evaluated expression`** — UNCLASSIFIED. 
+- **`test profiles the script`** — UNCLASSIFIED. 
+- **`test sort options`** — UNCLASSIFIED. 
+- **`test writes traces to file`** — UNCLASSIFIED. 
 
 ### `profile.tprof_test.exs`
 
 `lib/mix/test/mix/tasks/profile.tprof_test.exs`
 
-- **`test filters based on memory`** — ADDRESS. ADDRESS: DREAM's per-process allocated-word counter is fed only by the
-interpreter's data-construction opcodes, so `call_memory` reports 0 words for
-any function whose allocation happens inside a native BIF.
+- **`test filters based on calls count`** — UNCLASSIFIED. 
+- **`test filters based on memory`** — UNCLASSIFIED. 
+- **`test profiles evaluated expression`** — UNCLASSIFIED. 
+- **`test profiles evaluated expression in multiple processes`** — UNCLASSIFIED. 
+- **`test profiles the script`** — UNCLASSIFIED. 
+- **`test sorts based on calls count`** — UNCLASSIFIED. 
+- **`test sorts based on memory usage`** — UNCLASSIFIED. 
 
-`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
-measurement, so a 0-word row is not merely wrong, it disappears — which is
-why the run prints "Profile done over 0 matching functions" rather than a
-short table.
+### `release_test.exs`
 
-Reduced to a probe that runs on both engines, under
-`trace_pattern({T,'_','_'}, true, [call_memory])`:
+`lib/mix/test/mix/tasks/release_test.exs`
 
-    T:build/2  — builds a cons + tuple per step in BYTECODE
-      OTP    {call_memory, [{Pid, 6, 25}]}
-      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
-
-    T:viabif/1 — allocation performed entirely inside erlang:integer_to_binary/1
-      OTP    {call_memory, [{Pid, 1, 3}]}
-      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
-
-The hit COUNT column is exact in both cases; only WORDS is short. The cause
-is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
-`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
-which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
-DREAM has no single BEAM heap pointer to read, so a native BIF that builds
-terms in Rust advances nothing.
-
-The expression these cases profile,
-`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
-entirely inside `erlang:integer_to_binary/1`, so every row it produces is
-0 words and the table comes back empty.
-
-Closing it means charging heap words at DREAM's term-allocation seam rather
-than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
-tuple / binary build is accounted the same way a bytecode one is. That is a
-runtime-wide change gated on `any_call_memory_active()` (the gate already
-exists and already costs one relaxed load), not a change local to this
-suite — which is why it is recorded here rather than done alongside the
-`call_count` / `call_time` fixes that closed the rest of this suite.
-- **`test sorts based on memory usage`** — ADDRESS. ADDRESS: DREAM's per-process allocated-word counter is fed only by the
-interpreter's data-construction opcodes, so `call_memory` reports 0 words for
-any function whose allocation happens inside a native BIF.
-
-`tprof`'s `combine_trace({call_memory, _})` keeps only rows with a non-zero
-measurement, so a 0-word row is not merely wrong, it disappears — which is
-why the run prints "Profile done over 0 matching functions" rather than a
-short table.
-
-Reduced to a probe that runs on both engines, under
-`trace_pattern({T,'_','_'}, true, [call_memory])`:
-
-    T:build/2  — builds a cons + tuple per step in BYTECODE
-      OTP    {call_memory, [{Pid, 6, 25}]}
-      DREAM  {call_memory, [{Pid, 6, 25}]}      <- exact, count and words
-
-    T:viabif/1 — allocation performed entirely inside erlang:integer_to_binary/1
-      OTP    {call_memory, [{Pid, 1, 3}]}
-      DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
-
-The hit COUNT column is exact in both cases; only WORDS is short. The cause
-is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
-`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
-which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
-DREAM has no single BEAM heap pointer to read, so a native BIF that builds
-terms in Rust advances nothing.
-
-The expression these cases profile,
-`Enum.each(1..5, &String.Chars.Integer.to_string/1)`, allocates almost
-entirely inside `erlang:integer_to_binary/1`, so every row it produces is
-0 words and the table comes back empty.
-
-Closing it means charging heap words at DREAM's term-allocation seam rather
-than at the interpreter's construction opcodes, so a Rust-side `Term::cons` /
-tuple / binary build is accounted the same way a bytecode one is. That is a
-runtime-wide change gated on `any_call_memory_active()` (the gate already
-exists and already costs one relaxed load), not a change local to this
-suite — which is why it is recorded here rather than done alongside the
-`call_count` / `call_time` fixes that closed the rest of this suite.
+- **`test assembles a bootable release with ERTS`** — UNCLASSIFIED. 
+- **`test assembles a bootable release without distribution`** — UNCLASSIFIED. 
+- **`test assembles a rebootable release with runtime configuration`** — UNCLASSIFIED. 
+- **`test assembles a release without ERTS and with custom options`** — UNCLASSIFIED. 
+- **`test customize custom overlays`** — UNCLASSIFIED. 
+- **`test customize env, vm.args and overlays templates`** — UNCLASSIFIED. 
+- **`test customize env, vm.args and overlays templates with custom rel_templates_path`** — UNCLASSIFIED. 
+- **`test customize include_executables_for and strip_beams`** — UNCLASSIFIED. 
+- **`test customize steps`** — UNCLASSIFIED. 
+- **`test does not validate compile_env if opted out`** — UNCLASSIFIED. 
+- **`test executes rpc instructions`** — UNCLASSIFIED. 
+- **`test requires confirmation if release already exists unless overwriting`** — UNCLASSIFIED. 
+- **`test runs eval and version commands`** — UNCLASSIFIED. 
+- **`test runs in daemon mode`** — UNCLASSIFIED. 
+- **`test tar with default options`** — UNCLASSIFIED. 
+- **`test tar without ERTS and custom path`** — UNCLASSIFIED. 
+- **`test tar without ERTS when a previous build included ERTS`** — UNCLASSIFIED. 
+- **`test validates compile_env`** — UNCLASSIFIED. 
+- **`test works properly with a relative symlink to release`** — UNCLASSIFIED. 
+- **`test works properly with an absolute symlink to release`** — UNCLASSIFIED. 
 
 ### `xref_test.exs`
 

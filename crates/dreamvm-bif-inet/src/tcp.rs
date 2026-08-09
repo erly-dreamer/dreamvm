@@ -3264,9 +3264,9 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                 let kernel_result = if let Some(ref fd) = socket_fd_opt {
                     inet_apply_kernel_opt(cell_h, fd.as_ref())
                 } else if let Some(ref listener) = listener_cell
-                    && let Some(l) = listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                    && let Some(l) = listener.kind()
                 {
-                    inet_apply_kernel_opt(cell_h, l)
+                    inet_apply_kernel_opt(cell_h, &l)
                 } else {
                     Ok(())
                 };
@@ -3322,10 +3322,9 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                         let result = if let Some(ref fd) = socket_fd_opt {
                             crate::raw_sockopt::raw_setsockopt(fd.as_ref(), level, optname, &val)
                         } else if let Some(ref listener) = listener_cell
-                            && let Some(l) =
-                                listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                            && let Some(l) = listener.kind()
                         {
-                            crate::raw_sockopt::raw_setsockopt(l, level, optname, &val)
+                            crate::raw_sockopt::raw_setsockopt(&l, level, optname, &val)
                         } else {
                             // No live fd (dead/closed socket): OTP returns einval.
                             return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
@@ -4488,9 +4487,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                         && let Some(lres) = lookup_listener(r)
                     {
                         lres.with_value(|ls| {
-                            let cell = ls.clone_inner();
-                            let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.as_ref().and_then(|l| {
+                            ls.kernel_listener().as_ref().and_then(|l| {
                                 crate::raw_sockopt::raw_getsockopt(l, level, optname, size).ok()
                             })
                         })
@@ -11935,6 +11932,64 @@ mod tests {
 
         let r = t_accept_2(lref, int(100)).expect("accept must not raise");
         assert_eq!(expect_error_atom(r), "closed");
+    }
+
+    /// Closing a listen socket must end an accept that is ALREADY parked on it,
+    /// with `{error, closed}` (oracle: `{error,closed}`).
+    ///
+    /// The close-then-accept order above is the easy half. The half that
+    /// matters is accept-then-close, because `listener_accept` clones the
+    /// listener `Arc` out of the cell before awaiting: emptying the cell leaves
+    /// that clone -- and the listening descriptor -- alive, so without an
+    /// explicit wakeup the accept parks forever on an fd no BEAM process can
+    /// reach any more.
+    ///
+    /// `Mix.Sync.Lock` is built directly on the OTP behaviour. Its lock holder
+    /// parks an `accept_loop` process on the listen socket and, on unlock,
+    /// closes that socket from another process; the acceptor's `{error, closed}`
+    /// is what ends `accept_loop`, and *that process exiting* is what closes the
+    /// accepted sockets every waiting process is blocked reading. With the
+    /// accept parked forever the whole chain stalls, and `mix/sync/lock_test.exs`
+    /// stopped at the first case that contended for a lock.
+    #[test]
+    fn closing_a_listener_ends_an_accept_already_parked_on_it() {
+        let rt = rt();
+        let listener = rt
+            .block_on(async {
+                TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
+            })
+            .expect("bind ephemeral listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let state = ListenerState::new(
+            ListenerKind::Tcp(std::sync::Arc::new(listener)),
+            Endpoint::Inet(addr),
+            None,
+            crate::resource::SoftOpts::default(),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        );
+        let cell = state.clone_inner();
+
+        let parked = {
+            let cell = cell.clone();
+            rt.spawn(async move { listener_accept(&cell).await.map(|_| ()) })
+        };
+        // Let the accept reach its park before the close lands.
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        listener_close(&cell);
+
+        let outcome = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), parked).await
+            })
+            .expect("a parked accept must not survive its listener's close")
+            .expect("the accept task must not panic");
+        let error = outcome.expect_err("a closed listener cannot yield a connection");
+        assert_eq!(
+            error_reason_of(io_error_term(&error)),
+            "closed",
+            "an accept ended by close reports `closed`, as OTP's does"
+        );
     }
 
     /// `gen_tcp:send/2` on a socket the caller already closed returns

@@ -484,7 +484,29 @@ fn unsupported_for_sctp() -> std::io::Error {
 /// Wrapping an `Arc<...Listener>` (rather than the listener directly) means
 /// `listener_accept` never has to hold the std mutex across an async call:
 /// it clones the `Arc`, releases the mutex, and drives `accept` on the clone.
-pub(crate) type ListenerCell = Arc<std::sync::Mutex<Option<ListenerKind>>>;
+///
+/// That clone is also why the cell carries `closed`. An accept parked on the
+/// cloned `Arc` keeps the listening descriptor open on its own, so emptying the
+/// cell does not end it: without a wakeup, `gen_tcp:close/1` on a listen socket
+/// leaves every `gen_tcp:accept/1` blocked in another process parked forever,
+/// where OTP returns `{error, closed}` to each of them. [`SocketInner`] carries
+/// the same signal for the connected-socket read path and for the same reason.
+pub(crate) struct ListenerShared {
+    /// The live descriptor; `None` once the listener has been closed.
+    kind: std::sync::Mutex<Option<ListenerKind>>,
+    /// Wakes every accept parked on this listener when it is closed.
+    closed: tokio::sync::Notify,
+}
+
+impl ListenerShared {
+    /// Clone the live descriptor out from under the mutex, or `None` if the
+    /// listener has been closed. Never held across an `.await`.
+    pub(crate) fn kind(&self) -> Option<ListenerKind> {
+        self.kind.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+pub(crate) type ListenerCell = Arc<ListenerShared>;
 
 /// Resource state for a bound-and-listening TCP socket.
 ///
@@ -592,7 +614,10 @@ impl ListenerState {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         Self {
-            inner: Arc::new(std::sync::Mutex::new(Some(listener))),
+            inner: Arc::new(ListenerShared {
+                kind: std::sync::Mutex::new(Some(listener)),
+                closed: tokio::sync::Notify::new(),
+            }),
             local_addr,
             owner: std::sync::Mutex::new(owner),
             async_ref: std::sync::atomic::AtomicU16::new(0),
@@ -700,9 +725,23 @@ impl ListenerState {
     /// `getopts` omits those, which is what OTP's `inet_fill_opts` does for the
     /// same descriptor.
     pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
-        let listener = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        listener.map(|kind| read_kernel_opts(&kind))
+        self.inner.kind().map(|kind| read_kernel_opts(&kind))
     }
+
+    /// The live listening descriptor, for a synchronous `getsockopt` read.
+    /// `None` once the listener has been closed.
+    pub(crate) fn kernel_listener(&self) -> Option<ListenerKind> {
+        self.inner.kind()
+    }
+}
+
+/// The error a closed listener reports to an accept, in flight or not.
+///
+/// `UnexpectedEof` is what [`crate::tcp`]'s `io_error_term` maps to the atom
+/// `closed`, which is what OTP's `gen_tcp:accept/1,2` answers on a listen
+/// socket that was closed under it (`prim_inet:accept` over a dead port).
+fn listener_closed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "listener is closed")
 }
 
 /// Drive an accept on a cloned `ListenerCell`.
@@ -713,28 +752,51 @@ impl ListenerState {
 /// [`AcceptedStream`] tagged by address family; the peer address is discarded
 /// (a connected socket recovers it via `getpeername` in [`SocketState::new`]).
 ///
+/// Races [`listener_close`] against the accept: the cloned `Arc` holds the
+/// listening descriptor open independently of the cell, so emptying the cell
+/// would otherwise leave this accept parked on a live fd that no BEAM process
+/// can ever reach. OTP wakes every blocked acceptor with `{error, closed}`
+/// instead, and `Mix.Sync.Lock` depends on exactly that: its lock holder's
+/// `accept_loop` process exits when the listen socket closes, and *that exit*
+/// is what closes the accepted sockets a waiting process is blocked reading.
+///
+/// The close signal is armed before the cell is read, so a close landing
+/// between the read and the `select!` is still observed rather than missed.
+///
 /// OTP: `gen_tcp:accept/1,2`.
 pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std::io::Error> {
+    let closed = cell.closed.notified();
+    tokio::pin!(closed);
+    // Register interest first: `notify_waiters` only reaches waiters already
+    // registered when it runs.
+    closed.as_mut().enable();
+
     // Briefly lock to clone the Arc; drop the guard before any await.
-    let kind: Option<ListenerKind> = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    match kind {
-        Some(ListenerKind::Tcp(l)) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
-        Some(ListenerKind::Unix(l)) => l.accept().await.map(|(s, _)| AcceptedStream::Unix(s)),
-        None => Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            "listener is closed",
-        )),
+    let Some(kind) = cell.kind() else {
+        return Err(listener_closed_error());
+    };
+    tokio::select! {
+        accepted = async {
+            match &kind {
+                ListenerKind::Tcp(l) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
+                ListenerKind::Unix(l) => l.accept().await.map(|(s, _)| AcceptedStream::Unix(s)),
+            }
+        } => accepted,
+        () = &mut closed => Err(listener_closed_error()),
     }
 }
 
 /// Close a listener synchronously via a cloned `ListenerCell`.
 ///
-/// Takes the `Arc<TcpListener>` out of the cell; when the last `Arc` clone
-/// releases, the OS listening fd is closed. This is synchronous (no `.await`).
+/// Takes the `Arc<TcpListener>` out of the cell and wakes every accept parked
+/// on it; when the last `Arc` clone releases, the OS listening fd is closed.
+/// This is synchronous (no `.await`). Idempotent: closing twice empties an
+/// already-empty cell and wakes nobody.
 ///
 /// OTP: `gen_tcp:close/1`.
 pub fn listener_close(cell: &ListenerCell) {
-    let _ = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _ = cell.kind.lock().unwrap_or_else(|e| e.into_inner()).take();
+    cell.closed.notify_waiters();
 }
 
 // ---------------------------------------------------------------------------
