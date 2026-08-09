@@ -119,8 +119,8 @@ impl CliOverrides {
     ///   literal `${VAR}`).
     /// - `-setcookie` -> [`CliOverrides::cookie`], under OTP's multiplicity
     ///   rule rather than first-wins: a single arity-1 occurrence sets the
-///   cookie and any other combination behaves as though the flag were
-///   absent, exactly as `auth:init_setcookie/3` does.
+    ///   cookie and any other combination behaves as though the flag were
+    ///   absent, exactly as `auth:init_setcookie/3` does.
     /// - `-mode interactive | embedded` -> [`CliOverrides::boot_mode`]. Unknown
     ///   values are stored as `None` (the resolver will use the default); the
     ///   caller is responsible for surfacing the error if needed (the raw
