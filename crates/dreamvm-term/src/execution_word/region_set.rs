@@ -53,6 +53,15 @@ pub use storage_kernel::{
     RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
     RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
 };
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+pub use storage_kernel::{
+    RegionSetB4EvidenceInput, RegionSetB4EvidenceRun, RegionSetB4ObservationScope,
+    RegionSetStorageEvidenceAllocation, RegionSetStorageEvidenceAllocationFailure,
+    RegionSetStorageEvidenceAllocatorSnapshot, RegionSetStorageEvidenceAuthority,
+    RegionSetStorageEvidenceFailure, RegionSetStorageEvidenceFaultPoint,
+    RegionSetStorageEvidenceInputKind, RegionSetStorageEvidenceRejection,
+    RegionSetStorageGrowthReport,
+};
 
 /// Non-authoritative identity of one RegionSet root-scan admission.
 ///

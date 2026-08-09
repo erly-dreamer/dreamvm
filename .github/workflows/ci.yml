@@ -173,6 +173,134 @@ jobs:
           cargo +nightly miri test -p dreamvm-term cons_pool
         working-directory: ${{ github.workspace }}
 
+  # ADR 0046 permits one direct, default-off raw allocation kernel only for
+  # the B4 versus B5 evidence tournament. This lane currently covers B4. It
+  # deliberately does not forward the feature into a facade, runtime, or
+  # release composition and does not treat this evidence as candidate
+  # selection.
+  region-set-storage-evidence:
+    name: RegionSet B4 evidence kernel (dreamvm-term)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out dreamvm
+        uses: actions/checkout@v4
+
+      - name: Check out erly as sibling path dep
+        run: |
+          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
+            echo "ERROR: repository variable ERLY_REPO_URL is not set."
+            exit 1
+          fi
+          git clone --depth 1 \
+            "${{ vars.ERLY_REPO_URL }}" \
+            "${{ github.workspace }}/../erly"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # This date pin is the B4 Miri evidence toolchain. Updating it is an
+      # explicit reviewable change rather than silent movement with nightly.
+      - name: Install pinned Rust nightly + miri
+        uses: dtolnay/rust-toolchain@nightly-2026-01-19
+        with:
+          components: miri
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ github.workspace }} -> target"
+
+      - name: Check direct feature isolation and rejected compositions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t manifests < <(
+            find . -name Cargo.toml -type f -exec \
+              grep -lF 'unsafe-region-set-storage-tournament' {} + | sort
+          )
+          test "${#manifests[@]}" -eq 1
+          test "${manifests[0]}" = "./crates/dreamvm-term/Cargo.toml"
+
+          cargo +stable tree -p dreamvm-term --no-default-features \
+            --features unsafe-region-set-storage-tournament \
+            -e features -i dreamvm-term --edges normal,build \
+            | grep -o 'dreamvm-term feature "[^"]*"' \
+            | sort -u > /tmp/region-set-tournament-features
+          grep -Fqx \
+            'dreamvm-term feature "unsafe-region-set-storage-tournament"' \
+            /tmp/region-set-tournament-features
+          grep -Fqx \
+            'dreamvm-term feature "term-heap-kernel-migration"' \
+            /tmp/region-set-tournament-features
+          ! grep -Fq 'dreamvm-term feature "unsafe-arena"' \
+            /tmp/region-set-tournament-features
+          ! grep -Fq 'dreamvm-term feature "legacy-owning-term-abi"' \
+            /tmp/region-set-tournament-features
+
+          if cargo +stable check -p dreamvm-term --no-default-features \
+            --features unsafe-region-set-storage-tournament,unsafe-arena \
+            > /tmp/region-set-arena.log 2>&1; then
+            echo "ERROR: tournament and unsafe-arena compiled together"
+            exit 1
+          fi
+          grep -Fq \
+            '`unsafe-region-set-storage-tournament` cannot coexist with the production `unsafe-arena` heap authority' \
+            /tmp/region-set-arena.log
+
+          if cargo +stable check -p dreamvm-term --no-default-features \
+            --features unsafe-region-set-storage-tournament,legacy-owning-term-abi \
+            > /tmp/region-set-legacy.log 2>&1; then
+            echo "ERROR: tournament and legacy owning ABI compiled together"
+            exit 1
+          fi
+          grep -Fq \
+            '`unsafe-region-set-storage-tournament` cannot coexist with the production legacy owning `Term` ABI' \
+            /tmp/region-set-legacy.log
+        working-directory: ${{ github.workspace }}
+
+      - name: Clippy, semantic oracle, faults, and allocator cross-check
+        run: |
+          cargo +stable clippy -p dreamvm-term --all-targets \
+            --no-default-features \
+            --features unsafe-region-set-storage-tournament -- -D warnings
+          cargo +stable test -p dreamvm-term --lib --no-default-features \
+            --features unsafe-region-set-storage-tournament storage_kernel
+          cargo +stable test -p dreamvm-term --no-default-features \
+            --features unsafe-region-set-storage-tournament \
+            --test region_set_storage_allocations
+          cargo +stable test -p dreamvm-term --no-default-features \
+            --features unsafe-region-set-storage-tournament \
+            --test region_set_storage_ui
+        working-directory: ${{ github.workspace }}
+
+      - name: Miri lifecycle, partial initialization, and teardown
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          tests=(
+            execution_word::region_set::storage_kernel::tests::b4_miri_lifecycle_growth_and_retirement_use_the_live_core
+            execution_word::region_set::storage_kernel::tests::b4_miri_build_fault_matrix_covers_every_progress_boundary
+            execution_word::region_set::storage_kernel::tests::b4_miri_growth_fault_matrix_preserves_live_core_state
+            execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_swap_failures_restore_old_core_and_retire_candidate
+            execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_empty_first_growth_commits_one_backing_pointer
+            execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_observer_unwind_runs_private_owner_guard
+          )
+          for test_name in "${tests[@]}"; do
+            cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+              --no-default-features \
+              --features unsafe-region-set-storage-tournament \
+              "${test_name}" -- --exact
+          done
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-ignore-leaks" \
+            cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+              --no-default-features \
+              --features unsafe-region-set-storage-tournament \
+              execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_corrupt_descriptor_clears_core_and_quarantines_backing \
+              -- --exact
+        working-directory: ${{ github.workspace }}
+
   # ADR 0009 section 5 + ADR 0024: `unsafe-jit` is DEFAULT-ON as of the v0.7
   # perf program, so `preflight` above now builds/tests the JIT surface as the
   # default. This job keeps the OPT-OUT (pure-interpreter) build covered --

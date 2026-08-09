@@ -314,8 +314,13 @@ owner callback. It retains a separate 32-byte core plus unified backing as B4,
 the falsification control, and a 32-byte header coallocated with all sections
 as B5, the leading hypothesis. Safe checked layout, dense-versus-packed
 exact-start equivalence, and stopped-relocation transaction observations are
-implemented. They select no kernel and prove no raw pointer provenance or
-deallocation.
+implemented. The direct ADR 0046 evidence feature additionally implements only
+B4's first real allocation lifetime in one audited raw module. It proves
+checked construction, higher-ranked copied projection, stopped growth through
+the live core, descriptor-based deallocation reconstruction, fail-closed
+corruption quarantine, deterministic fault conservation, and pinned Miri
+teardown for that control. It still selects no kernel; B5 and the joined
+runtime and benchmark rows remain open.
 
 The policy result rejects an ADR 0009 representation fork because no safe
 physical fallback satisfies the production structural bounds. ADR 0046 now
@@ -936,6 +941,21 @@ contains its audited tagged-pointer kernel.
   tuple-and-cons scan remain private and thread-bound. `ProcessHeap` receives
   the owner only through the atomic 5b replacement, never through an optional
   or parallel sidecar.
+- `unsafe-region-set-storage-tournament` is the direct, default-off ADR 0046
+  evidence feature. It implies `term-heap-kernel-migration`, is not forwarded
+  by another crate, and rejects both `unsafe-arena` and
+  `legacy-owning-term-abi`. Its current B4 owner core and unified backing are
+  private, doc-hidden, and unreachable from production constructors, process
+  storage, collectors, mailboxes, facades, and the public SDK. All raw
+  allocation, provenance, projection, growth, and deallocation operations live
+  in `execution_word/region_set/storage_kernel_raw.rs`; a higher-ranked safe
+  callback lends the private one-word owner and returns copied values and
+  reports without exposing an address, raw layout, backing reference, or owned
+  handle. Detected descriptor corruption clears the core and quarantines the
+  still-live backing without claiming deallocation. B5, attachment
+  publication, roots, collection, density,
+  allocator usable-size observation, representative workloads, and selection
+  remain open.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
@@ -1183,6 +1203,22 @@ cargo test -p dreamvm-term --no-default-features \
 cargo test -p dreamvm-term --no-default-features \
   --features term-heap-kernel-migration \
   --test term_domain_ui
+cargo test -p dreamvm-term --lib --no-default-features \
+  --features unsafe-region-set-storage-tournament storage_kernel
+cargo test -p dreamvm-term --no-default-features \
+  --features unsafe-region-set-storage-tournament \
+  --test region_set_storage_allocations
+cargo test -p dreamvm-term --no-default-features \
+  --features unsafe-region-set-storage-tournament \
+  --test region_set_storage_ui
+MIRIFLAGS=-Zmiri-strict-provenance \
+  cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+    --no-default-features \
+    --features unsafe-region-set-storage-tournament \
+    execution_word::region_set::storage_kernel::tests::b4_miri_lifecycle_growth_and_retirement_use_the_live_core \
+    -- --exact
+# CI repeats the pinned command for every named B4 Miri group in the
+# experiment document.
 cargo test -p dreamvm-term --doc
 ```
 
@@ -1191,6 +1227,14 @@ exact-locus rejection, and dynamic-native rejection tests under the same
 migration-only feature graph. It asserts that both reusable test facades retain
 their ordinary arena defaults while their scheduler dev-dependency edges keep
 those defaults disabled for this composition.
+
+The RegionSet evidence Miri lane is pinned to `nightly-2026-01-19`; changing
+that pin is an explicit CI and documentation update. The allocator integration
+cross-checks only calls and requested `Layout::size()` bytes. It makes no claim
+about allocator headers, usable size, reserved virtual memory, PSS, or RSS.
+The detected-corruption Miri group alone uses `-Zmiri-ignore-leaks` because its
+specified fail-closed result quarantines the untrusted backing. Every ordinary
+lifecycle group retains Miri leak checking.
 
 The ordering differential lives in `tests/term_ordering_differential.rs`; the
 representation oracle lives in `tests/golden_vectors.rs`; property tests cover

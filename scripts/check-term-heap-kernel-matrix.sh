@@ -113,6 +113,37 @@ reject_line \
     "${scratch}/migration-features" \
     'dreamvm-term feature "legacy-owning-term-abi"'
 
+# ADR 0046's evidence kernel is direct-crate only. Its sole manifest entry
+# implies the safe migration composition and cannot be forwarded by another
+# workspace crate.
+mapfile -t tournament_manifests < <(
+    find . -name Cargo.toml -type f -exec \
+        grep -lF 'unsafe-region-set-storage-tournament' {} + | sort
+)
+if [[ "${#tournament_manifests[@]}" -ne 1 ]] || \
+    [[ "${tournament_manifests[0]}" != "./crates/dreamvm-term/Cargo.toml" ]]; then
+    fail "the RegionSet storage tournament feature must have one direct manifest owner"
+fi
+cargo check -p dreamvm-term --no-default-features \
+    --features unsafe-region-set-storage-tournament
+cargo tree -p dreamvm-term --no-default-features \
+    --features unsafe-region-set-storage-tournament \
+    -e features -i dreamvm-term --edges normal,build \
+    | grep -o 'dreamvm-term feature "[^"]*"' \
+    | sort -u >"${scratch}/region-set-tournament-features"
+require_line \
+    "${scratch}/region-set-tournament-features" \
+    'dreamvm-term feature "unsafe-region-set-storage-tournament"'
+require_line \
+    "${scratch}/region-set-tournament-features" \
+    'dreamvm-term feature "term-heap-kernel-migration"'
+reject_line \
+    "${scratch}/region-set-tournament-features" \
+    'dreamvm-term feature "unsafe-arena"'
+reject_line \
+    "${scratch}/region-set-tournament-features" \
+    'dreamvm-term feature "legacy-owning-term-abi"'
+
 # Include dev edges because these are the exact edges used to compile the
 # scheduler's feature-only unit tests. Neither test facade may silently restore
 # a legacy term authority in this composition.
@@ -151,6 +182,14 @@ cargo test -p dreamvm-term --no-default-features \
     --features term-heap-kernel-migration --test execution_word_ui
 cargo test -p dreamvm-term --no-default-features \
     --features term-heap-kernel-migration --test root_scan_identity_ui
+cargo test -p dreamvm-term --no-default-features \
+    --features unsafe-region-set-storage-tournament --lib storage_kernel
+cargo test -p dreamvm-term --no-default-features \
+    --features unsafe-region-set-storage-tournament \
+    --test region_set_storage_allocations
+cargo test -p dreamvm-term --no-default-features \
+    --features unsafe-region-set-storage-tournament \
+    --test region_set_storage_ui
 cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration --lib \
     root_inventory::tests::owner_bound
@@ -168,6 +207,17 @@ expect_failure \
     '`term-heap-kernel-migration` and the legacy `unsafe-arena` heap authority cannot coexist' \
     cargo check -p dreamvm-term --no-default-features \
     --features term-heap-kernel-migration,unsafe-arena
+
+expect_failure \
+    region_set_tournament_with_old_arena \
+    '`unsafe-region-set-storage-tournament` cannot coexist with the production `unsafe-arena` heap authority' \
+    cargo check -p dreamvm-term --no-default-features \
+    --features unsafe-region-set-storage-tournament,unsafe-arena
+expect_failure \
+    region_set_tournament_with_legacy_abi \
+    '`unsafe-region-set-storage-tournament` cannot coexist with the production legacy owning `Term` ABI' \
+    cargo check -p dreamvm-term --no-default-features \
+    --features unsafe-region-set-storage-tournament,legacy-owning-term-abi
 
 native_diagnostic='`term-heap-kernel-migration` cannot coexist with the legacy owning `Term` ABI required by generated-native entry'
 expect_failure \

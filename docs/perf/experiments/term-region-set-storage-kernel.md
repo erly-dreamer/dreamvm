@@ -1,9 +1,9 @@
 # Compact RegionSet storage-kernel tournament
 
-Status: joined authority and backing tournament complete, ADR 0046 authorizes
-one evidence-only raw tournament, A1+B5 retained as the leading hypothesis,
-A1+B4 retained as its falsification control, no production representation
-selected
+Status: joined authority and backing tournament complete, ADR 0046 accepted,
+the first A1+B4 raw evidence packet implemented as the falsification control,
+A1+B5 still unimplemented as the leading hypothesis, no production
+representation selected
 
 ## Outcome
 
@@ -24,11 +24,13 @@ different allocation organizations under one authority mechanism:
   hypothesis. An inhabited owner still has one allocation.
 
 Both backing candidates require allocation-layout and provenance operations
-that safe Rust cannot supply. This packet writes no unsafe code, creates no
-production constructor, and changes no process, heap, collector, mailbox, or
-publication path. It implements only safe checked layout planning, paired
-exact-start observations, and semantic transaction tests behind
-`term-heap-kernel-migration`.
+that safe Rust cannot supply. The default migration packet still contains
+only safe checked layout planning, paired exact-start observations, and
+semantic transaction tests. The separate, direct
+`unsafe-region-set-storage-tournament` feature now implements the first B4
+evidence lifetime in one audited raw module. It creates no production
+constructor and changes no process, heap, collector, mailbox, or publication
+path. B5 is not implemented in this packet.
 
 Machine-readable candidate reports use four evidence states. `Proved` means
 concrete code in this packet or an existing authority path mechanically
@@ -99,7 +101,7 @@ proof callback or grant a production mint.
 | B1 | Standard `Vec`, boxed slice, or `SmallVec` owners | at least 96 bytes for three `Vec` owners | yes for `Vec` reserve | no across implicit growth | yes | reject layout, depth, and relocation |
 | B2 | Third-party thin vectors | 48 bytes for three handles | no | no across implicit reallocation | yes | reject fallibility, stability, local audit, and core size |
 | B3 | Three local one-word owners | 48 bytes | unproven | unproven | projected | reject joined 40-byte core bound |
-| B4 | Full marker plus separate unified backing | 32 bytes | unproven | unproven | projected by checked layout only | retained control |
+| B4 | Full marker plus separate unified backing | 32 bytes | proved by the first raw evidence packet | proved between stopped relocations | projected beyond the exercised semantic envelope | retained control |
 | B5 | Full marker coallocated with all sections | 32-byte empty header | unproven | unproven | projected by checked layout only | retained leader, not selected |
 | B6 | Fixed or chained segmented backing | shape dependent | yes | only within blocks | no arbitrary contiguous object or bounded chain lookup | reject |
 | B7 | Huge virtual reservation | shape dependent | OS dependent | yes | yes | reject density, portability, and independent policy |
@@ -109,12 +111,14 @@ representation. The full marker plus three pointers is 48 bytes before any
 backing. B4 and B5 instead need only one backing organization and retain the
 full marker in 32 bytes.
 
-For B4 and B5, the report marks only zero empty requested backing and
-independent logical descriptor geometry as proved. Arbitrary contiguous
-storage, lazy physical cold allocation, and bounded implemented projection are
-projected. Typed fallible growth, stable addresses, and locally auditable
-ownership are unproven. Independent physical growth is disproved by the
-unified organization: growing any section requires a stopped relocation of the
+For B5, the report still marks only zero empty requested backing and
+independent logical descriptor geometry as proved. The B4 report additionally
+marks typed fallible growth, stable direct projection between stopped
+relocations, bounded projection depth, and locally auditable ownership as
+proved when the evidence feature is selected. Arbitrary contiguous storage
+beyond the exercised semantic envelope and lazy physical cold allocation stay
+projected. Independent physical growth is disproved for both unified
+organizations: growing any section requires a stopped relocation of the
 combined backing. The contract requires independent logical young and old
 semantics, not a false claim that their bytes grow independently.
 
@@ -207,9 +211,90 @@ The observation kernel proves properties that do not require raw pointers:
   order. The authority receipt contains no backing address and remains
   unchanged.
 
-This is a semantic oracle, not pointer-provenance evidence. It does not prove
-that a future raw allocation is constructed, projected, grown, or dropped
-soundly.
+This safe oracle is not pointer-provenance evidence by itself. The B4 packet
+below exercises the same geometry and value laws through its raw allocation;
+B5 and the remaining joined behaviors still need equivalent evidence.
+
+## First B4 raw evidence packet
+
+The direct, default-off evidence feature now instantiates B4 without making it
+a production owner. The complete live ownership handle is one niche-encoded
+pointer to the actual 32-byte core. That core contains the real
+`PublicationTargetMarker` and its sole backing pointer. No live shadow plan,
+layout, or backing owner exists. Geometry, projection, growth source, and final
+teardown begin by loading that core field.
+
+An inhabited owner allocates a separate unified backing with a fully
+initialized 48-byte descriptor, packed exact-start indexes, young and old
+direct words, and cold slots. The descriptor uses an exact format signature
+and B4 discriminant. It pair-ranks the young, old, and cold length-capacity
+pairs into one canonical 256-bit geometry encoding and retains requested
+allocation bytes. Direct coordinates use two 100-bit ranks and cold uses one
+56-bit rank, which covers their exact semantic maxima. Alignment is fixed by
+the section types and re-derived by the safe planner. Retirement copies the
+descriptor reached through the core, decodes it canonically, reconstructs the
+exact layout with that planner, clears `core.backing`, and only then drops and
+deallocates with the reconstructed layout.
+
+The descriptor's CRC-24 over canonical geometry and requested bytes is an
+address-independent corruption diagnostic, not the safety argument for
+deallocation. Soundness rests on private safe construction, no mutation after
+publication, and exact decode plus planner reconstruction. A detected corrupt
+descriptor is fail-closed: the core pointer is cleared, the backing is left
+intentionally unreclaimed, quarantine and live requested bytes stay explicit,
+and no deallocation is claimed. Explicit teardown reports the rejection;
+ordinary drop fails loudly unless it is already unwinding.
+
+The only safe access is a higher-ranked observation callback borrowing the
+private thin owner. It returns copied inert values and reports. Compile-fail
+tests prove that the scope cannot become `'static` and is neither `Send` nor
+`Sync`. A separate source and public-item audit verifies that the feature
+exports the borrowed scope and copied observation types, but no owned evidence
+handle. No pointer, address integer, raw layout, backing reference, or
+production authority leaves the audited module.
+
+Stopped growth keeps the old allocation live while the transient replacement
+copies values and exact-start metadata through repeated core observations and
+initializes new word, start, and cold capacity. All planning, allocation,
+initialization, descriptor validation, and old-layout reconstruction finish
+before commit. A normal successful evidence commit publishes the prepared
+allocation with one write to `core.backing`, immediately re-observes the exact
+pointer as an implementation invariant, and then completes infallibly by
+retiring the predecoded old backing. Test-only missed and null writes restore
+the old valid core before retiring their candidate. The marker is minted only
+after all fallible build preparation succeeds, so a marker-mint rejection
+retires both prepared allocations without advancing either authority clock.
+
+Generated deterministic matrices cover planning, typed allocation-shim
+refusal, descriptor initialization, every young and old word progress
+boundary, every packed-start byte boundary, every cold-slot progress boundary,
+prepublication, and pre-swap for both build and growth. They also cover
+empty-first growth, marker failure, exact, missed, and null swaps, observer
+unwind, and exact signature, candidate, checksum, geometry, requested-byte,
+and noncanonical descriptor corruption. Native properties compare the raw
+result with the existing safe planner and packed-index oracle.
+
+The internal ledger separates allocator attempts, refusals, calls, requested
+bytes, and live allocations from measured candidate core, current backing,
+and stopped-overlap bytes. Work counters distinguish fresh initialization from
+live copying, actual core loads, descriptor and payload reads, pointer
+resolutions, marker activity, swaps, and descriptor-based retirement. A
+separate `stats_alloc` observer agrees exactly for normal allocation and
+retirement. Its unwind observation confirms both candidate allocations retire;
+panic machinery can add unrelated allocator activity. None of these values
+claims allocator headers, usable size, reserved virtual memory, PSS, or RSS.
+
+The Miri CI lane is pinned to `nightly-2026-01-19`, rustc commit
+`0a3cd3b6b6e1fa8fd3c75c1d13d2e22e64273f49`, and Miri `0.1.0`
+from that toolchain. Strict-provenance runs name the lifecycle, exhaustive
+build fault, exhaustive growth fault, swap restoration, empty-first growth,
+corrupt-descriptor quarantine, and observer-unwind groups explicitly.
+
+This is deliberately incomplete B4 evidence. It does not implement B5,
+attachment publication or slot reuse, roots or interior rewrites, collection,
+cross-owner projection, density observations, allocator usable-size
+observation, representative workloads, or a candidate-selection benchmark.
+It therefore cannot close the joined matrix or justify selection.
 
 ## Preliminary exact-start cost
 
@@ -247,7 +332,7 @@ foundation-representation policy class to separate RegionSet ownership in two
 stages. Only its evidence stage is active: one default-off direct-crate feature
 may compile the real B4 and B5 candidates under one audited module and shared
 harness. It has no facade forwarding, runtime consumer, production
-constructor, or public API and is ineligible for release or default
+constructor, or public production API and is ineligible for release or default
 enablement. The later selection stage remains blocked.
 
 ## Mandatory admission matrix
@@ -270,18 +355,25 @@ kernel, not a parallel mock. The benchmark gate must include complete
 operations and representative workloads, not only the exact-start
 microbenchmark above.
 
+The first B4 packet closes only the lifecycle subset it implements. Rows that
+require B5, published attachments, roots, collection, density, usable-size
+observation, or representative workloads remain open. In particular, the
+requested-byte `stats_alloc` cross-check is not allocator-usable-size evidence.
+
 ## Next implementation boundary
 
-ADR 0046 authorizes the next change as an evidence-only raw tournament, not a
-Slice 5b conversion. One default-off direct
-`dreamvm-term/unsafe-region-set-storage-tournament` feature implements B4 first
-as the falsification control, then B5 in the same audited module against the
-identical descriptor, index, fault, and benchmark harness. It cannot enter a
-production composition or create a production owner. B5 can be selected only
-by a later ADR after the complete matrix closes. That later decision also owns
-whether neutral structural necessity can satisfy or amend ADR 0009's
-production measurement bar. A failed B5 leaves B4 available for comparison; a
-failed B4 does not make B5 correct by default.
+ADR 0046 authorizes an evidence-only raw tournament, not a Slice 5b conversion.
+The default-off direct
+`dreamvm-term/unsafe-region-set-storage-tournament` feature now implements the
+first B4 lifecycle packet as the falsification control. The next implementation
+boundary is B5 in the same audited module, followed by the shared attachment,
+root, collection, density, usable-size, and benchmark evidence that neither
+candidate yet has. The feature cannot enter a production composition or create
+a production owner. B5 can be selected only by a later ADR after the complete
+matrix closes. That later decision also owns whether neutral structural
+necessity can satisfy or amend ADR 0009's production measurement bar. A failed
+B5 leaves B4 available for comparison; a failed B4 does not make B5 correct by
+default.
 
 If neither candidate clears the evidence, the raw feature and module are
 deleted, production stays unchanged, and the 40-byte placement bound reopens
@@ -309,3 +401,50 @@ mise exec -- cargo bench -p dreamvm-term --no-default-features \
 Both commands leave production term storage unchanged. The layout and property
 evidence is load independent. Criterion time is supporting evidence only until
 a quiet-host checkpoint is warranted.
+
+Run the real B4 lifecycle, fault, property, and requested-byte packet:
+
+```console
+mise exec -- cargo test -p dreamvm-term --lib --no-default-features \
+  --features unsafe-region-set-storage-tournament storage_kernel
+mise exec -- cargo test -p dreamvm-term --no-default-features \
+  --features unsafe-region-set-storage-tournament \
+  --test region_set_storage_allocations
+mise exec -- cargo test -p dreamvm-term --no-default-features \
+  --features unsafe-region-set-storage-tournament \
+  --test region_set_storage_ui
+```
+
+Run the pinned Miri subset used by CI:
+
+```bash
+tests=(
+  execution_word::region_set::storage_kernel::tests::b4_miri_lifecycle_growth_and_retirement_use_the_live_core
+  execution_word::region_set::storage_kernel::tests::b4_miri_build_fault_matrix_covers_every_progress_boundary
+  execution_word::region_set::storage_kernel::tests::b4_miri_growth_fault_matrix_preserves_live_core_state
+  execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_swap_failures_restore_old_core_and_retire_candidate
+  execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_empty_first_growth_commits_one_backing_pointer
+  execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_observer_unwind_runs_private_owner_guard
+)
+for test_name in "${tests[@]}"; do
+  MIRIFLAGS=-Zmiri-strict-provenance \
+    cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+      --no-default-features \
+      --features unsafe-region-set-storage-tournament \
+      "${test_name}" -- --exact
+done
+MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-ignore-leaks" \
+  cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+    --no-default-features \
+    --features unsafe-region-set-storage-tournament \
+    execution_word::region_set::storage_kernel::storage_kernel_raw::tests::b4_miri_corrupt_descriptor_clears_core_and_quarantines_backing \
+    -- --exact
+```
+
+Only the corruption invocation disables Miri's process-exit leak check. That
+test proves the fail-closed terminal whose contract intentionally leaves the
+untrusted allocation live and records it as quarantined. Every ordinary
+lifecycle group retains leak checking.
+
+These commands produce no B4 versus B5 selection result and no representative
+benchmark result.

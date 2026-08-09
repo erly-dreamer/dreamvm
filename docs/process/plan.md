@@ -168,7 +168,13 @@ is the falsification control. B5, a 32-byte header coallocated with all backing
 sections, is the leading hypothesis. Both request 40 empty bytes including the
 `ProcessHeap` handle. Safe checked layouts, exact-start equivalence, and a
 failure-conserving stopped-relocation oracle are implemented under the
-migration feature; no raw allocation or constructor exists.
+migration feature. The direct, default-off ADR 0046 evidence feature now adds
+the first real B4 lifecycle packet: one thin handle to the live core, checked
+owner and unified-backing allocation, canonical descriptor reconstruction,
+higher-ranked copied projection, prevalidated one-write stopped growth,
+fail-closed corruption quarantine, generated preparation faults, exact
+requested-byte conservation, and pinned strict-provenance Miri coverage. It is
+not a production constructor and B5 does not exist yet.
 
 The policy ruling rejects an ADR 0009 representation fork because every safe
 physical fallback violates mandatory structure and would invalidate common
@@ -181,6 +187,13 @@ the tournament fails. A later ADR alone may select a candidate after the full
 Miri, property, fault, allocator, density, relocation, projection, and workload
 matrix closes. Selection, atomic holder replacement, and the default flip
 remain separate later boundaries.
+
+The implemented B4 subset does not silently close rows it cannot exercise.
+B5, attachment reuse and stale generations, cross-domain projection, root and
+interior rewrites, collection, density, allocator usable-size observation,
+representative workloads, and selection evidence remain open joined gates.
+They are not recorded as B4 failures merely because their owners do not exist
+in the first control packet.
 
 The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
 owns the dependency waves, evidence and deletion matrix, and exact checkpoint.

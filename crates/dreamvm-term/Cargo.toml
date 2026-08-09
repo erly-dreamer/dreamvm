@@ -26,6 +26,10 @@ term-address-tournament = []
 # Constructors remain on the legacy representation until the atomic V1a
 # vertical crosses them.
 term-heap-kernel-migration = []
+# ADR 0046 evidence-only raw RegionSet storage tournament. This direct-crate
+# feature is intentionally not forwarded by any facade or runtime composition.
+# Its B4 and later B5 candidates remain non-production evidence.
+unsafe-region-set-storage-tournament = ["term-heap-kernel-migration"]
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification
 # convergence point, so it rejects this witness when the temporary migration

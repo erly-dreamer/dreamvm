@@ -44,6 +44,15 @@ pub use region_set::{
     RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
     RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
 };
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+pub use region_set::{
+    RegionSetB4EvidenceInput, RegionSetB4EvidenceRun, RegionSetB4ObservationScope,
+    RegionSetStorageEvidenceAllocation, RegionSetStorageEvidenceAllocationFailure,
+    RegionSetStorageEvidenceAllocatorSnapshot, RegionSetStorageEvidenceAuthority,
+    RegionSetStorageEvidenceFailure, RegionSetStorageEvidenceFaultPoint,
+    RegionSetStorageEvidenceInputKind, RegionSetStorageEvidenceRejection,
+    RegionSetStorageGrowthReport,
+};
 pub use structural_fragment::{
     CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,
     FragmentObjectStart, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,

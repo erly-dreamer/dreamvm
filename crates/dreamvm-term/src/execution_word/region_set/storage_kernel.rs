@@ -1,20 +1,36 @@
 //! Inactive compact RegionSet storage-kernel tournament.
 //!
 //! This module measures authority and backing organizations without creating
-//! a production owner or performing raw allocation. The retained candidates
-//! require a custom allocation kernel, so this packet stops at checked layout
-//! planning, a safe exact-start observation, and failure-conserving semantic
-//! tests.
+//! a production owner. The default build stops at checked layout planning, a
+//! safe exact-start observation, and failure-conserving semantic tests. ADR
+//! 0046's direct, default-off evidence feature additionally instantiates only
+//! B4 in the locally audited raw module below.
 
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+use core::marker::PhantomData;
 use core::mem::size_of;
 use std::alloc::Layout;
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+use std::rc::Rc;
 
 use super::super::term_domain::PublicationTargetMarker;
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+use super::super::term_domain::{SchedulerTermLease, TermDomainClockRejection};
 use super::super::{
     ExecutionWordProof, MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS,
     ObjectStorageWord,
 };
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+use super::super::{RegionOwnerGeneration, TermScopeEpoch};
 use super::AttachmentSlotState;
+
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[allow(
+    unsafe_code,
+    reason = "ADR 0046 confines the raw RegionSet evidence kernel to this module"
+)]
+#[path = "storage_kernel_raw.rs"]
+mod storage_kernel_raw;
 
 /// Tournament disposition of an authority or storage organization.
 #[doc(hidden)]
@@ -384,6 +400,509 @@ pub struct RegionSetStartIndexObservation {
     packed: Vec<u8>,
 }
 
+/// Which real allocation boundary the B4 evidence kernel reached.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionSetStorageEvidenceAllocation {
+    /// The 32-byte marker and backing-pointer core.
+    OwnerCore,
+    /// The separate unified descriptor and section backing.
+    UnifiedBacking,
+}
+
+/// Why the checked allocation shim returned a typed allocation failure.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionSetStorageEvidenceAllocationFailure {
+    /// Deterministic refusal injected inside the allocation shim.
+    InjectedShimRefusal,
+    /// The system allocator returned null for a nonzero checked layout.
+    SystemAllocatorNull,
+}
+
+/// Which borrowed B4 input disagreed with its checked logical length.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionSetStorageEvidenceInputKind {
+    /// Inert direct words.
+    Words,
+    /// Exact-start shapes paired with those words.
+    Starts,
+}
+
+/// Deterministic prepublication or pre-swap failure point.
+///
+/// Progress values count completed elements or packed index bytes. Zero fails
+/// before the first write and the section length fails after its final write.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionSetStorageEvidenceFaultPoint {
+    /// Fail before checked layout planning.
+    Plan,
+    /// Fail before the owner-core allocator call.
+    OwnerAllocation,
+    /// Fail before the unified-backing allocator call.
+    StorageAllocation,
+    /// Fail after the checked in-allocation descriptor is initialized.
+    DescriptorInitialization,
+    /// Fail after this many young words are initialized.
+    YoungWordInitialization {
+        /// Completed word count.
+        completed: usize,
+    },
+    /// Fail after this many packed young-start bytes are initialized.
+    YoungStartInitialization {
+        /// Completed packed-byte count.
+        completed: usize,
+    },
+    /// Fail after this many old words are initialized.
+    OldWordInitialization {
+        /// Completed word count.
+        completed: usize,
+    },
+    /// Fail after this many packed old-start bytes are initialized.
+    OldStartInitialization {
+        /// Completed packed-byte count.
+        completed: usize,
+    },
+    /// Fail after this many cold slots are initialized.
+    ColdSlotInitialization {
+        /// Completed slot count.
+        completed: usize,
+    },
+    /// Fail after a complete backing exists but before marker mint and owner
+    /// publication.
+    BeforePublication,
+    /// Fail after a complete stopped-growth replacement exists but before its
+    /// one pointer swap.
+    BeforeSwap,
+}
+
+/// Typed terminal from the B4 evidence-only storage lifecycle.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionSetStorageEvidenceRejection {
+    /// The approved safe planner rejected the request.
+    Layout(RegionSetStorageKernelRejection),
+    /// One input slice does not match the corresponding live length.
+    InputLengthMismatch {
+        /// Logical section whose input is inconsistent.
+        section: RegionSetStorageSection,
+        /// Input family that is inconsistent.
+        input: RegionSetStorageEvidenceInputKind,
+        /// Exact live length from the geometry.
+        expected: usize,
+        /// Supplied slice length.
+        actual: usize,
+    },
+    /// Stopped growth attempted to change a live logical length.
+    LiveLengthChanged {
+        /// Logical section whose live length changed.
+        section: RegionSetStorageSection,
+        /// Current live length.
+        current: usize,
+        /// Requested live length.
+        requested: usize,
+    },
+    /// Stopped growth attempted to shrink a physical capacity.
+    CapacityShrink {
+        /// Logical section whose capacity shrank.
+        section: RegionSetStorageSection,
+        /// Current capacity.
+        current: usize,
+        /// Requested capacity.
+        requested: usize,
+    },
+    /// Stopped growth requested no larger section.
+    NoCapacityGrowth,
+    /// A fault point does not exist for this operation or checked geometry.
+    InvalidFaultPoint {
+        /// Rejected injection point.
+        fault: RegionSetStorageEvidenceFaultPoint,
+    },
+    /// Deterministic evidence fault fired at its named boundary.
+    InjectedFault {
+        /// Injected boundary.
+        fault: RegionSetStorageEvidenceFaultPoint,
+    },
+    /// The real allocator returned null for a nonzero checked layout.
+    AllocationFailure {
+        /// Allocation boundary that failed.
+        allocation: RegionSetStorageEvidenceAllocation,
+        /// Exact requested layout passed to the allocator.
+        layout: RegionSetAllocationLayout,
+        /// Exact terminal observed by the allocation shim.
+        failure: RegionSetStorageEvidenceAllocationFailure,
+    },
+    /// The exact term-domain owner or scope clock rejected marker minting.
+    TermDomain(TermDomainClockRejection),
+    /// The in-allocation descriptor signature is not the B4 evidence format.
+    DescriptorSignatureMismatch,
+    /// The descriptor names another storage candidate.
+    DescriptorCandidateMismatch {
+        /// Raw candidate byte found in the descriptor.
+        found: u8,
+    },
+    /// The initialized descriptor bytes do not match their address-independent
+    /// canonical checksum.
+    DescriptorChecksumMismatch,
+    /// Canonical geometry or alignment could not be encoded in the descriptor.
+    DescriptorEncoding,
+    /// Reconstructed descriptor geometry no longer passes the safe planner.
+    DescriptorGeometry(RegionSetStorageKernelRejection),
+    /// Descriptor reconstruction did not reproduce the allocated layout.
+    DeallocationLayoutMismatch {
+        /// Layout used for the successful allocation.
+        allocated: RegionSetAllocationLayout,
+        /// Layout reconstructed from the checked descriptor.
+        reconstructed: RegionSetAllocationLayout,
+    },
+    /// A growth commit did not make the prepared backing observable through
+    /// the 32-byte core.
+    CoreBackingCommitMismatch {
+        /// Whether the prepared replacement was inhabited.
+        expected_inhabited: bool,
+        /// Whether the core resolved an inhabited backing.
+        observed_inhabited: bool,
+        /// Whether the core named the exact prepared replacement.
+        prepared_observed: bool,
+    },
+    /// The current B4 packet can preserve only its own pristine vacant cold
+    /// slots; no attachment publication authority exists in this feature.
+    ColdSlotNotVacant {
+        /// Zero-based slot whose state was not the evidence-only vacant form.
+        index: usize,
+    },
+    /// Exact allocation or work accounting could not advance without wrap.
+    AccountingOverflow,
+}
+
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+impl From<RegionSetStorageKernelRejection> for RegionSetStorageEvidenceRejection {
+    fn from(rejection: RegionSetStorageKernelRejection) -> Self {
+        Self::Layout(rejection)
+    }
+}
+
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+impl From<TermDomainClockRejection> for RegionSetStorageEvidenceRejection {
+    fn from(rejection: TermDomainClockRejection) -> Self {
+        Self::TermDomain(rejection)
+    }
+}
+
+/// Exact requested-byte and work ledger for one B4 evidence lifetime.
+///
+/// The allocator fields record calls and `Layout::size()` values presented to
+/// the global allocator. They do not claim allocator headers, usable size,
+/// reserved virtual memory, or RSS. The latter two fields remain `None` until
+/// a platform-specific observer can report them without inference.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegionSetStorageEvidenceAllocatorSnapshot {
+    /// Calls presented to the evidence allocation shim, including refusals.
+    pub allocation_attempts: usize,
+    /// Deterministic shim refusals or null system-allocation terminals.
+    pub allocation_refusals: usize,
+    /// Successful allocator calls.
+    pub allocation_calls: usize,
+    /// Completed deallocator calls.
+    pub deallocation_calls: usize,
+    /// Sum of requested bytes passed to successful allocator calls.
+    pub requested_bytes_allocated: usize,
+    /// Sum of requested bytes passed to completed deallocator calls.
+    pub requested_bytes_deallocated: usize,
+    /// Currently live raw allocations.
+    pub live_allocations: usize,
+    /// Currently live requested bytes.
+    pub live_requested_bytes: usize,
+    /// Maximum simultaneous raw allocation count.
+    pub peak_live_allocations: usize,
+    /// Maximum simultaneous requested bytes.
+    pub peak_live_requested_bytes: usize,
+    /// Measured bytes in the actual live B4 owner-core representation.
+    pub candidate_owner_core_bytes: usize,
+    /// Measured bytes in the first published backing, or zero for empty.
+    pub candidate_initial_backing_bytes: usize,
+    /// Measured backing bytes currently reachable through the core.
+    pub candidate_current_backing_bytes: usize,
+    /// Peak measured owner plus backing bytes, including stopped overlap.
+    pub candidate_peak_live_requested_bytes: usize,
+    /// Destination word slots initialized in fresh allocation storage.
+    pub destination_word_initializations: usize,
+    /// Word values initialized without reading a prior live backing.
+    pub fresh_word_value_initializations: usize,
+    /// Live word values copied from the backing reached through the core.
+    pub live_word_copies: usize,
+    /// Packed start-index bytes initialized in fresh allocation storage.
+    pub destination_start_byte_initializations: usize,
+    /// Start shapes initialized without reading a prior live backing.
+    pub fresh_start_shape_initializations: usize,
+    /// Live start shapes copied from the backing reached through the core.
+    pub live_start_shape_copies: usize,
+    /// Destination cold slots initialized in fresh allocation storage.
+    pub destination_cold_slot_initializations: usize,
+    /// Cold slots initialized without reading a prior live backing.
+    pub fresh_cold_slot_initializations: usize,
+    /// Live cold-slot cursors copied from the backing reached through the core.
+    pub live_cold_slot_copies: usize,
+    /// Safe observation calls made through the nonescaping scope.
+    pub observation_calls: usize,
+    /// Loads of the current backing field from the 32-byte core.
+    pub core_backing_loads: usize,
+    /// Validated descriptor reads from current or retiring backing.
+    pub descriptor_reads: usize,
+    /// Word, start-byte, or cold-slot payload reads.
+    pub payload_reads: usize,
+    /// Direct word-pointer resolutions, including both stability probes.
+    pub pointer_resolutions: usize,
+    /// Stopped growth operations attempted after geometry validation.
+    pub growth_operations: usize,
+    /// Normal successful evidence core backing-pointer commits.
+    pub core_pointer_swaps: usize,
+    /// Real publication markers minted after preparation.
+    pub marker_mints: usize,
+    /// Marker claims checked against a scheduler lease.
+    pub marker_claims: usize,
+    /// Minted weak markers dropped during explicit evidence retirement.
+    pub marker_weak_drops: usize,
+    /// Strong or weak reference-count retains/releases on direct projection.
+    /// Marker pointer comparison does not change a reference count.
+    pub direct_path_arc_retain_release_operations: usize,
+    /// Successful descriptor-to-deallocation-layout reconstructions.
+    pub deallocation_layout_reconstructions: usize,
+    /// Backings intentionally left unreclaimed after invariant corruption.
+    pub quarantined_allocations: usize,
+    /// Harness-observed requested bytes intentionally left unreclaimed.
+    pub quarantined_requested_bytes: usize,
+    /// Platform-observed usable bytes, unavailable in this portable packet.
+    pub allocator_usable_bytes: Option<usize>,
+    /// Platform-observed reserved bytes, unavailable in this portable packet.
+    pub allocator_reserved_bytes: Option<usize>,
+    /// Whether work counters remain exact rather than saturated.
+    pub work_accounting_exact: bool,
+}
+
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+impl RegionSetStorageEvidenceAllocatorSnapshot {
+    /// Whether every successful allocation has one matching deallocation and
+    /// requested-byte conservation is exact.
+    #[must_use]
+    pub const fn is_fully_retired(self) -> bool {
+        self.allocation_calls == self.deallocation_calls
+            && self.requested_bytes_allocated == self.requested_bytes_deallocated
+            && self.live_allocations == 0
+            && self.live_requested_bytes == 0
+            && self.quarantined_allocations == 0
+            && self.quarantined_requested_bytes == 0
+    }
+}
+
+/// Borrowed initialization values for one B4 evidence owner.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct RegionSetB4EvidenceInput<'input> {
+    /// Checked logical lengths and capacities.
+    pub geometry: RegionSetStorageGeometry,
+    /// Live young direct words.
+    pub young_words: &'input [ObjectStorageWord],
+    /// Exact-start shapes paired with live young words.
+    pub young_starts: &'input [RegionSetObservedStartShape],
+    /// Live old direct words.
+    pub old_words: &'input [ObjectStorageWord],
+    /// Exact-start shapes paired with live old words.
+    pub old_starts: &'input [RegionSetObservedStartShape],
+}
+
+/// Exact owner and lexical-scope identity retained across stopped B4 growth.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSetStorageEvidenceAuthority {
+    /// Nonzero RegionSet owner generation.
+    pub owner_generation: RegionOwnerGeneration,
+    /// Independent nonzero lexical scope epoch.
+    pub scope_epoch: TermScopeEpoch,
+}
+
+/// Construction failure plus the fully retired raw-allocation ledger.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSetStorageEvidenceFailure {
+    /// Typed rejection that stopped publication.
+    pub rejection: RegionSetStorageEvidenceRejection,
+    /// Allocation ledger after every prepared owner has been retired.
+    pub allocator: RegionSetStorageEvidenceAllocatorSnapshot,
+}
+
+/// Successful stopped-growth observation without exposing either address.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSetStorageGrowthReport {
+    /// Logical geometry before growth.
+    pub previous: RegionSetStorageGeometry,
+    /// Logical geometry after growth.
+    pub replacement: RegionSetStorageGeometry,
+    /// Whether two simultaneously live allocations proved physical relocation.
+    pub backing_relocated: bool,
+    /// Ledger after the old backing retired.
+    pub allocator: RegionSetStorageEvidenceAllocatorSnapshot,
+}
+
+/// Nonescaping observation scope for one real B4 evidence lifetime.
+///
+/// This scope borrows the private one-word owner handle. Its methods return
+/// copied inert values and reports only. It exposes no pointer, address
+/// integer, backing-qualified borrow, raw layout, or production authority.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+pub struct RegionSetB4ObservationScope<'scope> {
+    raw: &'scope mut storage_kernel_raw::B4Session,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Copied observer result paired with the ledger after owner retirement.
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSetB4EvidenceRun<Observation> {
+    /// Copied value returned by the nonescaping observer.
+    pub observation: Observation,
+    /// Cold evidence ledger after the private owner retired.
+    pub allocator: RegionSetStorageEvidenceAllocatorSnapshot,
+}
+
+#[cfg(feature = "unsafe-region-set-storage-tournament")]
+impl RegionSetB4ObservationScope<'_> {
+    /// Current logical geometry reconstructed from the checked descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor or reconstruction rejection before observing
+    /// backing contents.
+    pub fn geometry(
+        &mut self,
+    ) -> Result<RegionSetStorageGeometry, RegionSetStorageEvidenceRejection> {
+        self.raw.geometry()
+    }
+
+    /// Current exact requested-byte and work ledger.
+    #[must_use]
+    pub fn allocator_snapshot(&self) -> RegionSetStorageEvidenceAllocatorSnapshot {
+        self.raw.allocator_snapshot()
+    }
+
+    /// Revalidate this core against one exact scheduler term-domain lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns a term-domain mismatch when `lease` belongs to another domain.
+    pub fn authority(
+        &mut self,
+        lease: &SchedulerTermLease,
+    ) -> Result<RegionSetStorageEvidenceAuthority, TermDomainClockRejection> {
+        self.raw.authority(lease)
+    }
+
+    /// Copy one live young word without exposing its backing address.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor or reconstruction rejection before reading payload.
+    pub fn young_word(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<ObjectStorageWord>, RegionSetStorageEvidenceRejection> {
+        self.raw.young_word(index)
+    }
+
+    /// Copy one live young exact-start shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor or reconstruction rejection before reading payload.
+    pub fn young_start(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<RegionSetObservedStartShape>, RegionSetStorageEvidenceRejection> {
+        self.raw.young_start(index)
+    }
+
+    /// Copy one live old word without exposing its backing address.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor or reconstruction rejection before reading payload.
+    pub fn old_word(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<ObjectStorageWord>, RegionSetStorageEvidenceRejection> {
+        self.raw.old_word(index)
+    }
+
+    /// Copy one live old exact-start shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor or reconstruction rejection before reading payload.
+    pub fn old_start(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<RegionSetObservedStartShape>, RegionSetStorageEvidenceRejection> {
+        self.raw.old_start(index)
+    }
+
+    /// Whether one live cold slot remains in the evidence-only vacant state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor, reconstruction, or occupied-slot rejection.
+    pub fn cold_slot_is_vacant(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<bool>, RegionSetStorageEvidenceRejection> {
+        self.raw.cold_slot_is_vacant(index)
+    }
+
+    /// Verify that two immediate projections resolve through the same live
+    /// allocation without returning either address.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor or reconstruction rejection before comparison.
+    pub fn young_projection_is_stable(
+        &mut self,
+        index: usize,
+    ) -> Result<bool, RegionSetStorageEvidenceRejection> {
+        self.raw.young_projection_is_stable(index)
+    }
+
+    /// Replace the unified backing while stopped, preserving live values,
+    /// exact-start states, vacant cold-slot generations, and marker identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed geometry, allocation, injected-fault, descriptor, or
+    /// accounting rejection before the single pointer swap. Failure leaves the
+    /// original owner unchanged.
+    pub fn grow_stopped(
+        &mut self,
+        geometry: RegionSetStorageGeometry,
+        fault: Option<RegionSetStorageEvidenceFaultPoint>,
+    ) -> Result<RegionSetStorageGrowthReport, RegionSetStorageEvidenceRejection> {
+        self.raw.grow_stopped(geometry, fault)
+    }
+}
+
 impl RegionSetStartIndexObservation {
     /// Number of indexed direct words.
     #[must_use]
@@ -539,14 +1058,33 @@ impl ExecutionWordProof {
                 owner_core_bytes: Some(size_of::<UnifiedBoxedCoreLayout>()),
                 zero_empty_backing: RegionSetKernelEvidence::Proved,
                 arbitrary_contiguous_object: RegionSetKernelEvidence::Projected,
-                typed_fallible_growth: RegionSetKernelEvidence::Unproven,
-                stable_direct_addresses: RegionSetKernelEvidence::Unproven,
+                typed_fallible_growth: if cfg!(feature = "unsafe-region-set-storage-tournament") {
+                    RegionSetKernelEvidence::Proved
+                } else {
+                    RegionSetKernelEvidence::Unproven
+                },
+                stable_direct_addresses: if cfg!(feature = "unsafe-region-set-storage-tournament") {
+                    RegionSetKernelEvidence::Proved
+                } else {
+                    RegionSetKernelEvidence::Unproven
+                },
                 independent_logical_geometry: RegionSetKernelEvidence::Proved,
                 independent_physical_growth: RegionSetKernelEvidence::Disproved,
                 lazy_cold_storage: RegionSetKernelEvidence::Projected,
-                bounded_projection_depth: RegionSetKernelEvidence::Projected,
+                bounded_projection_depth: if cfg!(feature = "unsafe-region-set-storage-tournament")
+                {
+                    RegionSetKernelEvidence::Proved
+                } else {
+                    RegionSetKernelEvidence::Projected
+                },
                 safe_rust: RegionSetKernelEvidence::Disproved,
-                locally_auditable_ownership: RegionSetKernelEvidence::Unproven,
+                locally_auditable_ownership: if cfg!(
+                    feature = "unsafe-region-set-storage-tournament"
+                ) {
+                    RegionSetKernelEvidence::Proved
+                } else {
+                    RegionSetKernelEvidence::Unproven
+                },
                 disposition: RegionSetKernelDisposition::RetainedControl,
             },
             RegionSetStorageCandidateReport {
@@ -610,6 +1148,44 @@ impl ExecutionWordProof {
         geometry: RegionSetStorageGeometry,
     ) -> Result<RegionSetStorageLayoutPlan, RegionSetStorageKernelRejection> {
         plan_storage_layout(candidate, geometry)
+    }
+
+    /// Lend one real B4 allocation lifetime to a nonescaping observer.
+    ///
+    /// The higher-ranked callback cannot return the borrowed scope or anything
+    /// tied to its owner. Only a copied observation leaves, after the private
+    /// owner has retired. Unwinding the callback invokes the same private owner
+    /// guard before the panic continues. This feature-only seam cannot enter a
+    /// process, collector, mailbox, facade, or release composition.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed safe-planner, input, allocation, term-domain,
+    /// descriptor, accounting, or deterministic-fault terminal. Every failure
+    /// includes the fully retired requested-byte ledger.
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the evidence failure carries its complete allocation and work ledger without allocating"
+    )]
+    pub fn with_region_set_b4_evidence<Observation: Copy>(
+        &self,
+        lease: &SchedulerTermLease,
+        input: RegionSetB4EvidenceInput<'_>,
+        fault: Option<RegionSetStorageEvidenceFaultPoint>,
+        observe: impl for<'scope> FnOnce(RegionSetB4ObservationScope<'scope>) -> Observation,
+    ) -> Result<RegionSetB4EvidenceRun<Observation>, RegionSetStorageEvidenceFailure> {
+        storage_kernel_raw::B4Session::build(lease, input, fault).map(|mut raw| {
+            let observation = observe(RegionSetB4ObservationScope {
+                raw: &mut raw,
+                _thread_bound: PhantomData,
+            });
+            let allocator = raw.retire();
+            RegionSetB4EvidenceRun {
+                observation,
+                allocator,
+            }
+        })
     }
 
     /// Build paired safe exact-start indexes for load-independent comparison.
@@ -878,6 +1454,10 @@ const _: () = assert!(size_of::<RegionSetStorageDescriptorLayout>() == 48);
 mod tests {
     use super::*;
     use crate::execution_word::execution_word_proof;
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    use crate::{
+        TermDomainClockRejection, TermPublicationPhase, VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
     use proptest::prelude::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1029,23 +1609,39 @@ mod tests {
                 RegionSetKernelEvidence::Projected
             );
             assert_eq!(
-                retained.typed_fallible_growth,
-                RegionSetKernelEvidence::Unproven
-            );
-            assert_eq!(
-                retained.stable_direct_addresses,
-                RegionSetKernelEvidence::Unproven
-            );
-            assert_eq!(
                 retained.independent_physical_growth,
                 RegionSetKernelEvidence::Disproved
             );
             assert_eq!(retained.safe_rust, RegionSetKernelEvidence::Disproved);
-            assert_eq!(
-                retained.locally_auditable_ownership,
-                RegionSetKernelEvidence::Unproven
-            );
         }
+        let b4_raw = if cfg!(feature = "unsafe-region-set-storage-tournament") {
+            RegionSetKernelEvidence::Proved
+        } else {
+            RegionSetKernelEvidence::Unproven
+        };
+        assert_eq!(unified.typed_fallible_growth, b4_raw);
+        assert_eq!(unified.stable_direct_addresses, b4_raw);
+        assert_eq!(unified.locally_auditable_ownership, b4_raw);
+        assert_eq!(
+            unified.bounded_projection_depth,
+            if cfg!(feature = "unsafe-region-set-storage-tournament") {
+                RegionSetKernelEvidence::Proved
+            } else {
+                RegionSetKernelEvidence::Projected
+            }
+        );
+        assert_eq!(
+            coallocated.typed_fallible_growth,
+            RegionSetKernelEvidence::Unproven
+        );
+        assert_eq!(
+            coallocated.stable_direct_addresses,
+            RegionSetKernelEvidence::Unproven
+        );
+        assert_eq!(
+            coallocated.locally_auditable_ownership,
+            RegionSetKernelEvidence::Unproven
+        );
 
         for rejected in reports.iter().filter(|report| {
             !matches!(
@@ -1425,6 +2021,539 @@ mod tests {
         assert_eq!(moved.old, original.old);
         assert_eq!(moved.cold, original.cold);
         assert_eq!(moved.receipt, original.receipt);
+    }
+
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    fn assert_live_requested_byte_conservation(
+        allocator: RegionSetStorageEvidenceAllocatorSnapshot,
+        live_allocations: usize,
+        live_requested_bytes: usize,
+    ) {
+        assert!(allocator.work_accounting_exact);
+        assert_eq!(
+            allocator
+                .allocation_calls
+                .checked_sub(allocator.deallocation_calls),
+            Some(live_allocations)
+        );
+        assert_eq!(allocator.live_allocations, live_allocations);
+        assert_eq!(
+            allocator
+                .requested_bytes_allocated
+                .checked_sub(allocator.requested_bytes_deallocated),
+            Some(live_requested_bytes)
+        );
+        assert_eq!(allocator.live_requested_bytes, live_requested_bytes);
+        assert_eq!(allocator.allocator_usable_bytes, None);
+        assert_eq!(allocator.allocator_reserved_bytes, None);
+    }
+
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    #[test]
+    fn b4_miri_lifecycle_growth_and_retirement_use_the_live_core() {
+        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let foreign_runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_foreign_term_owner, foreign_lease) =
+            foreign_runtime_owner.claim_term_domain_owner().unwrap();
+        let proof = execution_word_proof();
+        let young_words = [proof.object_word(11), proof.object_word(22)];
+        let young_starts = [
+            RegionSetObservedStartShape::Boxed,
+            RegionSetObservedStartShape::NotStart,
+        ];
+        let old_words = [proof.object_word(33), proof.object_word(44)];
+        let old_starts = [
+            RegionSetObservedStartShape::Cons,
+            RegionSetObservedStartShape::NotStart,
+        ];
+        let geometry = RegionSetStorageGeometry {
+            young_len: 2,
+            young_capacity: 3,
+            old_len: 2,
+            old_capacity: 3,
+            cold_len: 2,
+            cold_capacity: 3,
+        };
+        let grown = RegionSetStorageGeometry {
+            young_capacity: 7,
+            old_capacity: 5,
+            cold_capacity: 6,
+            ..geometry
+        };
+        let initial_plan = proof
+            .plan_region_set_storage(RegionSetStorageCandidate::UnifiedBoxedCore, geometry)
+            .unwrap();
+        let grown_plan = proof
+            .plan_region_set_storage(RegionSetStorageCandidate::UnifiedBoxedCore, grown)
+            .unwrap();
+        let before = lease.lifecycle_snapshot();
+        let run = proof
+            .with_region_set_b4_evidence(
+                &lease,
+                RegionSetB4EvidenceInput {
+                    geometry,
+                    young_words: &young_words,
+                    young_starts: &young_starts,
+                    old_words: &old_words,
+                    old_starts: &old_starts,
+                },
+                None,
+                |mut storage| {
+                    let authority = storage.authority(&lease).unwrap();
+                    assert_eq!(
+                        storage.authority(&foreign_lease),
+                        Err(TermDomainClockRejection::DomainMismatch)
+                    );
+                    assert_eq!(storage.geometry(), Ok(geometry));
+                    for (index, expected) in young_words.iter().copied().enumerate() {
+                        assert_eq!(storage.young_word(index), Ok(Some(expected)));
+                        assert_eq!(storage.young_start(index), Ok(Some(young_starts[index])));
+                        assert_eq!(storage.young_projection_is_stable(index), Ok(true));
+                    }
+                    for (index, expected) in old_words.iter().copied().enumerate() {
+                        assert_eq!(storage.old_word(index), Ok(Some(expected)));
+                        assert_eq!(storage.old_start(index), Ok(Some(old_starts[index])));
+                    }
+                    for index in 0..geometry.cold_len {
+                        assert_eq!(storage.cold_slot_is_vacant(index), Ok(Some(true)));
+                    }
+                    let report = storage.grow_stopped(grown, None).unwrap();
+                    assert_eq!(report.previous, geometry);
+                    assert_eq!(report.replacement, grown);
+                    assert!(report.backing_relocated);
+                    assert_eq!(storage.authority(&lease).unwrap(), authority);
+                    assert_eq!(storage.geometry(), Ok(grown));
+                    for (index, expected) in young_words.iter().copied().enumerate() {
+                        assert_eq!(storage.young_word(index), Ok(Some(expected)));
+                        assert_eq!(storage.young_start(index), Ok(Some(young_starts[index])));
+                    }
+                    for (index, expected) in old_words.iter().copied().enumerate() {
+                        assert_eq!(storage.old_word(index), Ok(Some(expected)));
+                        assert_eq!(storage.old_start(index), Ok(Some(old_starts[index])));
+                    }
+                    let live = storage.allocator_snapshot();
+                    assert_live_requested_byte_conservation(
+                        live,
+                        2,
+                        grown_plan.total_requested_bytes,
+                    );
+                    assert_eq!(live.candidate_owner_core_bytes, 32);
+                    assert_eq!(
+                        live.candidate_initial_backing_bytes,
+                        initial_plan.storage_allocation.unwrap().bytes
+                    );
+                    assert_eq!(
+                        live.candidate_current_backing_bytes,
+                        grown_plan.storage_allocation.unwrap().bytes
+                    );
+                    assert_eq!(
+                        live.candidate_peak_live_requested_bytes,
+                        32 + initial_plan.storage_allocation.unwrap().bytes
+                            + grown_plan.storage_allocation.unwrap().bytes
+                    );
+                    assert_eq!(live.core_pointer_swaps, 1);
+                    assert_eq!(live.destination_word_initializations, 18);
+                    assert_eq!(live.fresh_word_value_initializations, 14);
+                    assert_eq!(live.live_word_copies, 4);
+                    assert_eq!(live.destination_start_byte_initializations, 6);
+                    assert_eq!(live.fresh_start_shape_initializations, 14);
+                    assert_eq!(live.live_start_shape_copies, 4);
+                    assert_eq!(live.destination_cold_slot_initializations, 9);
+                    assert_eq!(live.fresh_cold_slot_initializations, 6);
+                    assert_eq!(live.live_cold_slot_copies, 3);
+                    assert!(live.core_backing_loads > 0);
+                    assert!(live.descriptor_reads > 0);
+                    assert!(live.payload_reads > 0);
+                    assert!(live.pointer_resolutions > 0);
+                    (authority, report)
+                },
+            )
+            .unwrap();
+        assert!(run.allocator.is_fully_retired());
+        assert_eq!(run.allocator.allocation_calls, 3);
+        assert_eq!(run.allocator.deallocation_calls, 3);
+        assert_eq!(run.allocator.deallocation_layout_reconstructions, 2);
+        assert_eq!(run.allocator.marker_mints, 1);
+        assert_eq!(run.allocator.marker_weak_drops, 1);
+        assert_eq!(run.allocator.direct_path_arc_retain_release_operations, 0);
+        let after = lease.lifecycle_snapshot();
+        assert_eq!(
+            after.region_owner_generations_issued,
+            before.region_owner_generations_issued + 1
+        );
+        assert_eq!(
+            after.term_scope_epochs_issued,
+            before.term_scope_epochs_issued + 1
+        );
+    }
+
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    #[test]
+    fn b4_miri_build_fault_matrix_covers_every_progress_boundary() {
+        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let proof = execution_word_proof();
+        let young_words = [proof.object_word(1), proof.object_word(2)];
+        let starts = [
+            RegionSetObservedStartShape::Boxed,
+            RegionSetObservedStartShape::Cons,
+        ];
+        let old_words = [proof.object_word(3), proof.object_word(4)];
+        let geometry = RegionSetStorageGeometry {
+            young_len: 2,
+            young_capacity: 5,
+            old_len: 2,
+            old_capacity: 4,
+            cold_len: 2,
+            cold_capacity: 4,
+        };
+        let input = RegionSetB4EvidenceInput {
+            geometry,
+            young_words: &young_words,
+            young_starts: &starts,
+            old_words: &old_words,
+            old_starts: &starts,
+        };
+        let plan = proof
+            .plan_region_set_storage(RegionSetStorageCandidate::UnifiedBoxedCore, geometry)
+            .unwrap();
+        let mut faults = vec![
+            RegionSetStorageEvidenceFaultPoint::Plan,
+            RegionSetStorageEvidenceFaultPoint::OwnerAllocation,
+            RegionSetStorageEvidenceFaultPoint::StorageAllocation,
+            RegionSetStorageEvidenceFaultPoint::DescriptorInitialization,
+        ];
+        faults.extend((0..=geometry.young_capacity).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::YoungWordInitialization { completed }
+        }));
+        faults.extend((0..=plan.young_starts.unwrap().bytes).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::YoungStartInitialization { completed }
+        }));
+        faults.extend((0..=geometry.old_capacity).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::OldWordInitialization { completed }
+        }));
+        faults.extend((0..=plan.old_starts.unwrap().bytes).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::OldStartInitialization { completed }
+        }));
+        faults.extend((0..=geometry.cold_capacity).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::ColdSlotInitialization { completed }
+        }));
+        faults.push(RegionSetStorageEvidenceFaultPoint::BeforePublication);
+
+        let before = lease.lifecycle_snapshot();
+        for fault in faults {
+            let failure = proof
+                .with_region_set_b4_evidence(&lease, input, Some(fault), |_| ())
+                .unwrap_err();
+            match fault {
+                RegionSetStorageEvidenceFaultPoint::OwnerAllocation => assert!(matches!(
+                    failure.rejection,
+                    RegionSetStorageEvidenceRejection::AllocationFailure {
+                        allocation: RegionSetStorageEvidenceAllocation::OwnerCore,
+                        failure: RegionSetStorageEvidenceAllocationFailure::InjectedShimRefusal,
+                        ..
+                    }
+                )),
+                RegionSetStorageEvidenceFaultPoint::StorageAllocation => assert!(matches!(
+                    failure.rejection,
+                    RegionSetStorageEvidenceRejection::AllocationFailure {
+                        allocation: RegionSetStorageEvidenceAllocation::UnifiedBacking,
+                        failure: RegionSetStorageEvidenceAllocationFailure::InjectedShimRefusal,
+                        ..
+                    }
+                )),
+                _ => assert_eq!(
+                    failure.rejection,
+                    RegionSetStorageEvidenceRejection::InjectedFault { fault }
+                ),
+            }
+            assert!(failure.allocator.is_fully_retired(), "fault: {fault:?}");
+            assert!(failure.allocator.work_accounting_exact, "fault: {fault:?}");
+            assert_eq!(failure.allocator.marker_mints, 0, "fault: {fault:?}");
+            assert_eq!(lease.lifecycle_snapshot(), before, "fault: {fault:?}");
+        }
+    }
+
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    #[test]
+    fn b4_miri_growth_fault_matrix_preserves_live_core_state() {
+        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let proof = execution_word_proof();
+        let young_words = [proof.object_word(101), proof.object_word(102)];
+        let young_starts = [
+            RegionSetObservedStartShape::Boxed,
+            RegionSetObservedStartShape::NotStart,
+        ];
+        let old_words = [proof.object_word(201), proof.object_word(202)];
+        let old_starts = [
+            RegionSetObservedStartShape::Cons,
+            RegionSetObservedStartShape::NotStart,
+        ];
+        let initial = RegionSetStorageGeometry {
+            young_len: 2,
+            young_capacity: 2,
+            old_len: 2,
+            old_capacity: 2,
+            cold_len: 2,
+            cold_capacity: 2,
+        };
+        let grown = RegionSetStorageGeometry {
+            young_capacity: 5,
+            old_capacity: 5,
+            cold_capacity: 5,
+            ..initial
+        };
+        let plan = proof
+            .plan_region_set_storage(RegionSetStorageCandidate::UnifiedBoxedCore, grown)
+            .unwrap();
+        let mut faults = vec![
+            RegionSetStorageEvidenceFaultPoint::Plan,
+            RegionSetStorageEvidenceFaultPoint::StorageAllocation,
+            RegionSetStorageEvidenceFaultPoint::DescriptorInitialization,
+        ];
+        faults.extend((0..=grown.young_capacity).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::YoungWordInitialization { completed }
+        }));
+        faults.extend((0..=plan.young_starts.unwrap().bytes).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::YoungStartInitialization { completed }
+        }));
+        faults.extend((0..=grown.old_capacity).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::OldWordInitialization { completed }
+        }));
+        faults.extend((0..=plan.old_starts.unwrap().bytes).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::OldStartInitialization { completed }
+        }));
+        faults.extend((0..=grown.cold_capacity).map(|completed| {
+            RegionSetStorageEvidenceFaultPoint::ColdSlotInitialization { completed }
+        }));
+        faults.push(RegionSetStorageEvidenceFaultPoint::BeforeSwap);
+
+        for fault in faults {
+            let run = proof
+                .with_region_set_b4_evidence(
+                    &lease,
+                    RegionSetB4EvidenceInput {
+                        geometry: initial,
+                        young_words: &young_words,
+                        young_starts: &young_starts,
+                        old_words: &old_words,
+                        old_starts: &old_starts,
+                    },
+                    None,
+                    |mut storage| {
+                        let authority = storage.authority(&lease).unwrap();
+                        let rejection = storage.grow_stopped(grown, Some(fault)).unwrap_err();
+                        assert_eq!(storage.geometry(), Ok(initial));
+                        assert_eq!(storage.authority(&lease).unwrap(), authority);
+                        for (index, expected) in young_words.iter().copied().enumerate() {
+                            assert_eq!(storage.young_word(index), Ok(Some(expected)));
+                            assert_eq!(storage.young_start(index), Ok(Some(young_starts[index])));
+                        }
+                        for (index, expected) in old_words.iter().copied().enumerate() {
+                            assert_eq!(storage.old_word(index), Ok(Some(expected)));
+                            assert_eq!(storage.old_start(index), Ok(Some(old_starts[index])));
+                        }
+                        assert_eq!(storage.allocator_snapshot().core_pointer_swaps, 0);
+                        rejection
+                    },
+                )
+                .unwrap();
+            match fault {
+                RegionSetStorageEvidenceFaultPoint::StorageAllocation => assert!(matches!(
+                    run.observation,
+                    RegionSetStorageEvidenceRejection::AllocationFailure {
+                        allocation: RegionSetStorageEvidenceAllocation::UnifiedBacking,
+                        failure: RegionSetStorageEvidenceAllocationFailure::InjectedShimRefusal,
+                        ..
+                    }
+                )),
+                _ => assert_eq!(
+                    run.observation,
+                    RegionSetStorageEvidenceRejection::InjectedFault { fault }
+                ),
+            }
+            assert!(run.allocator.is_fully_retired(), "fault: {fault:?}");
+            assert_eq!(run.allocator.core_pointer_swaps, 0, "fault: {fault:?}");
+        }
+    }
+
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    #[test]
+    fn b4_marker_failure_and_safe_rejections_allocate_or_retire_exactly() {
+        let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let proof = execution_word_proof();
+        let word = [proof.object_word(7)];
+        let start = [RegionSetObservedStartShape::Boxed];
+        let geometry = RegionSetStorageGeometry {
+            young_len: 1,
+            young_capacity: 2,
+            old_len: 1,
+            old_capacity: 2,
+            cold_len: 1,
+            cold_capacity: 2,
+        };
+        term_owner.begin_close();
+        let before = lease.lifecycle_snapshot();
+        assert_eq!(before.phase, TermPublicationPhase::Closing);
+        let failure = proof
+            .with_region_set_b4_evidence(
+                &lease,
+                RegionSetB4EvidenceInput {
+                    geometry,
+                    young_words: &word,
+                    young_starts: &start,
+                    old_words: &word,
+                    old_starts: &start,
+                },
+                None,
+                |_| (),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetStorageEvidenceRejection::TermDomain(TermDomainClockRejection::Closing)
+        );
+        assert!(failure.allocator.is_fully_retired());
+        assert_eq!(failure.allocator.allocation_calls, 2);
+        assert_eq!(failure.allocator.deallocation_calls, 2);
+        assert_eq!(failure.allocator.marker_mints, 0);
+        assert_eq!(lease.lifecycle_snapshot(), before);
+
+        let too_large = proof
+            .with_region_set_b4_evidence(
+                &lease,
+                RegionSetB4EvidenceInput {
+                    geometry: RegionSetStorageGeometry {
+                        young_capacity: MAX_PROCESS_HEAP_WORDS as usize + 1,
+                        ..RegionSetStorageGeometry::default()
+                    },
+                    young_words: &[],
+                    young_starts: &[],
+                    old_words: &[],
+                    old_starts: &[],
+                },
+                None,
+                |_| (),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            too_large.rejection,
+            RegionSetStorageEvidenceRejection::Layout(
+                RegionSetStorageKernelRejection::SemanticLimitExceeded { .. }
+            )
+        ));
+        assert_eq!(too_large.allocator.allocation_attempts, 0);
+
+        let mismatch = proof
+            .with_region_set_b4_evidence(
+                &lease,
+                RegionSetB4EvidenceInput {
+                    geometry: RegionSetStorageGeometry {
+                        young_len: 1,
+                        young_capacity: 1,
+                        ..RegionSetStorageGeometry::default()
+                    },
+                    young_words: &[],
+                    young_starts: &[],
+                    old_words: &[],
+                    old_starts: &[],
+                },
+                None,
+                |_| (),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            mismatch.rejection,
+            RegionSetStorageEvidenceRejection::InputLengthMismatch { .. }
+        ));
+        assert_eq!(mismatch.allocator.allocation_attempts, 0);
+    }
+
+    #[cfg(feature = "unsafe-region-set-storage-tournament")]
+    proptest! {
+        #[test]
+        fn b4_raw_storage_matches_safe_planner_and_exact_start_oracle(
+            young_raw in proptest::collection::vec(any::<u64>(), 0..16),
+            old_raw in proptest::collection::vec(any::<u64>(), 0..16),
+            young_spare in 0_usize..8,
+            old_spare in 0_usize..8,
+            cold_len in 0_usize..16,
+            cold_spare in 0_usize..8,
+        ) {
+            let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let (_term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+            let proof = execution_word_proof();
+            let young_words: Vec<_> = young_raw
+                .iter()
+                .copied()
+                .map(|raw| proof.object_word(raw))
+                .collect();
+            let old_words: Vec<_> = old_raw
+                .iter()
+                .copied()
+                .map(|raw| proof.object_word(raw))
+                .collect();
+            let shape = |raw: u64| match raw % 3 {
+                0 => RegionSetObservedStartShape::NotStart,
+                1 => RegionSetObservedStartShape::Boxed,
+                _ => RegionSetObservedStartShape::Cons,
+            };
+            let young_starts: Vec<_> = young_raw.iter().copied().map(shape).collect();
+            let old_starts: Vec<_> = old_raw.iter().copied().map(shape).collect();
+            let geometry = RegionSetStorageGeometry {
+                young_len: young_words.len(),
+                young_capacity: young_words.len() + young_spare,
+                old_len: old_words.len(),
+                old_capacity: old_words.len() + old_spare,
+                cold_len,
+                cold_capacity: cold_len + cold_spare,
+            };
+            let young_oracle = proof.observe_region_set_start_index(&young_starts).unwrap();
+            let old_oracle = proof.observe_region_set_start_index(&old_starts).unwrap();
+            let run = proof
+                .with_region_set_b4_evidence(
+                    &lease,
+                    RegionSetB4EvidenceInput {
+                        geometry,
+                        young_words: &young_words,
+                        young_starts: &young_starts,
+                        old_words: &old_words,
+                        old_starts: &old_starts,
+                    },
+                    None,
+                    |mut storage| {
+                        assert_eq!(storage.geometry(), Ok(geometry));
+                        for (index, raw) in young_raw.iter().copied().enumerate() {
+                            assert_eq!(
+                                storage.young_word(index).unwrap().map(|word| proof.object_bits(word)),
+                                Some(raw)
+                            );
+                            assert_eq!(
+                                storage.young_start(index).unwrap(),
+                                young_oracle.packed_shape(index)
+                            );
+                        }
+                        for (index, raw) in old_raw.iter().copied().enumerate() {
+                            assert_eq!(
+                                storage.old_word(index).unwrap().map(|word| proof.object_bits(word)),
+                                Some(raw)
+                            );
+                            assert_eq!(
+                                storage.old_start(index).unwrap(),
+                                old_oracle.packed_shape(index)
+                            );
+                        }
+                        for index in 0..cold_len {
+                            assert_eq!(storage.cold_slot_is_vacant(index), Ok(Some(true)));
+                        }
+                    },
+                )
+                .unwrap();
+            prop_assert!(run.allocator.is_fully_retired());
+        }
     }
 
     proptest! {
