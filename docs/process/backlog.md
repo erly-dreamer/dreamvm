@@ -47,37 +47,36 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
-### The boot driver's slot budget aborts long-running scripts
+### A hang in `warning_test.exs` blocks re-recording 20 Elixir baselines
 
-`elixir`/`escript` run the user's work as one `apply` directive under
-`BootExecutor`, and `drive_until_exit` bounds it with `for slot in 0..budget`
-where `DEFAULT_APPLY_SLOT_BUDGET` is 1 000 000. That counts TOTAL productive
-slots, so a script that legitimately computes for long enough is killed with
+The clean `corpus-run-all` against the fixed VM reports 192 of 212 suites
+matching, 5 load artifacts, and 20 confirmed divergences, all Elixir. They are
+NOT re-recorded, because the suites do not run to completion.
 
-    error: erl shim flag: boot script:
-           apply dreamvm_boot_driver:run/1 exceeded slot budget (1000000)
+`warning_test.exs` is the clearest case. It wedges partway with
 
-The constant's own doc says it is "a liveness bound, not an expected amount of
-application work" -- which is the right intent and not what the code measures.
-OTP has no such cap: `erl -eval` runs until it finishes or is killed.
+    error: erl shim flag: boot script: driver wedged after the run queue drained
 
-Reproducer: `elixir/lib/elixir/test/elixir/kernel/warning_test.exs` on DREAM.
-It aborts after 66 of 117 cases. The committed baseline has all 117, so this
-is reachable now precisely BECAUSE the `standard_error` capture fix landed:
-those tests used to fail immediately on an empty capture and now do their real
-work, which costs slots.
+and the number of cases that complete first varies run to run -- 66, then 52,
+then 13 -- because ExUnit shuffles by seed. That variance is the finding: a
+specific test hangs, and how much of the suite survives depends on when the
+shuffle reaches it. A regen today would record whatever that seed happened to
+produce as the expected result, which is the one thing a baseline must never
+do.
 
-The no-progress cases are already covered separately and do not need this
-counter: `RunResult::Drained` has its own wall-clock budgets
-(`RETRY_SLEEP_BUDGET_MS`, `MSCHEDULER_WAIT_BUDGET_MS`) and returns `Wedged`,
-and a supervised restart loop is caught by `DEFAULT_SPAWN_LOOP_CAP`. What the
-total-slot cap uniquely catches is an infinite BEAM loop that is genuinely
-running -- which OTP does not catch either, and which a user is entitled to
-write. Closing this means making the bound measure lack of progress rather
-than amount of work, in `dreamvm-sched`'s boot controller.
+This was initially misdiagnosed as the boot driver's slot budget, which was a
+real and separate defect (fixed: the default is now unbounded, see
+`DEFAULT_APPLY_SLOT_BUDGET`). Removing that ceiling did not unblock the suite;
+it only changed which mechanism terminates the hung run, from `ApplyWedged` to
+the `Drained` arm's wall-clock `Wedged`. The hang is the actual blocker and is
+still open.
 
-Blocks re-recording these baselines: a regen taken today would bake a
-truncated 66-case run in as the expected result.
+Next step is to find which test hangs and why -- run the suite with
+`ExUnit.configure(trace: true, seed: 0)` so the order is fixed, and take the
+last `*` line before the wedge. The suites in the divergent list that involve
+compiler warnings and captured output (`errors_test`, `impl_test`,
+`parallel_compiler_test`, `typespec_test`) are the ones most likely to share
+the cause.
 
 <a id="1-the-interop-buildout"></a>
 

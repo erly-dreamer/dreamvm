@@ -221,9 +221,28 @@ pub enum BootExecError {
 // ---------------------------------------------------------------------------
 
 /// Default cap on `run_one` slots an individual `apply` directive may consume
-/// before the executor surfaces [`BootExecError::ApplyWedged`]. This is a
-/// liveness bound, not an expected amount of application work.
-pub const DEFAULT_APPLY_SLOT_BUDGET: usize = 1_000_000;
+/// before the executor surfaces [`BootExecError::ApplyWedged`].
+///
+/// Unbounded by default, because `elixir` and `escript` hand the user's ENTIRE
+/// program to one `apply` directive. A finite default is therefore a ceiling on
+/// how much a user program may compute, which OTP does not impose -- `erl
+/// -eval` runs until it finishes. The previous 1 000 000 was documented as "a
+/// liveness bound, not an expected amount of application work", which is the
+/// right intent, but total slots is not a measure of liveness: it killed
+/// `warning_test.exs` at 66 of 117 cases once the `standard_error` capture fix
+/// let those tests do their real work rather than failing instantly.
+///
+/// Liveness is bounded by mechanisms that actually measure it, and they stay:
+/// the `Drained` arm of [`drive_until_exit`] gives every idle reason
+/// (autoload, hosted ingress, cross-scheduler, trap-waiting, ports, timers) its
+/// own wall-clock budget and returns [`DriveOutcome::Wedged`], and
+/// `DEFAULT_SPAWN_LOOP_CAP` catches restart storms.
+///
+/// What no longer self-terminates is a genuinely-running infinite loop, which
+/// OTP does not terminate either. Embedders that drive untrusted bytecode and
+/// need that backstop set an explicit bound with
+/// [`BootExecutor::with_apply_slot_budget`]; the tests here do exactly that.
+pub const DEFAULT_APPLY_SLOT_BUDGET: usize = usize::MAX;
 
 /// Default cap on the live process-table count during a boot script. A
 /// typical kernel + Elixir + logger boot reaches roughly 30-40 processes.
