@@ -11,6 +11,8 @@ not DREAM's and is not listed.
 
 7 suites, 388 cases, 283 agreeing with C BEAM. 6 suites match completely.
 
+**Coverage: 7 of 179 suites in the fetched corpus have a baseline; 172 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+
 | Suite | Cases | Agreeing | Divergent |
 |---|---:|---:|---:|
 | `access_test.exs` | 93 | 93 | 0 |

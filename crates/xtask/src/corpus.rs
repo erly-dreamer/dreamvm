@@ -1035,6 +1035,10 @@ struct SuiteStatus {
 /// something a reader has to notice.
 pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
     let root = workspace_root()?;
+    // Coverage belongs on the page, not only behind a command. The count of
+    // suites WITHOUT a baseline is the number most easily lost track of, and a
+    // page that reports only what has been run overstates what is known.
+    let candidates = candidate_suites(&root).unwrap_or_default();
     let mut by_project: BTreeMap<&'static str, Vec<SuiteStatus>> = BTreeMap::new();
     for suite in baselined_suites(&root)? {
         let status = read_suite_status(&root, &suite)?;
@@ -1047,7 +1051,8 @@ pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
     let mut stale = Vec::new();
     for (project, mut suites) in by_project {
         suites.sort_by(|a, b| a.name.cmp(&b.name));
-        let rendered = render_status(project, &suites);
+        let available = candidates.get(project).map_or(0, Vec::len);
+        let rendered = render_status(project, &suites, available);
         let path = root
             .join(STATUS_DIR)
             .join(format!("corpus-status-{project}.md"));
@@ -1121,7 +1126,7 @@ fn read_suite_status(root: &Path, suite: &str) -> Result<SuiteStatus, String> {
     })
 }
 
-fn render_status(project: &str, suites: &[SuiteStatus]) -> String {
+fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> String {
     let label = match project {
         "otp" => "Erlang/OTP",
         "elixir" => "Elixir",
@@ -1150,6 +1155,15 @@ fn render_status(project: &str, suites: &[SuiteStatus]) -> String {
          {clean} suites match completely.\n\n",
         suites.len()
     ));
+    if available > suites.len() {
+        out.push_str(&format!(
+            "**Coverage: {} of {available} suites in the fetched corpus have a baseline; \
+             {} do not.** A suite without one has not been run against DREAM at all, so \
+             nothing above speaks for it either way.\n\n",
+            suites.len(),
+            available - suites.len()
+        ));
+    }
 
     out.push_str("| Suite | Cases | Agreeing | Divergent |\n|---|---:|---:|---:|\n");
     for suite in suites {
@@ -1190,4 +1204,132 @@ fn render_status(project: &str, suites: &[SuiteStatus]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Every suite the fetched corpus offers, by project.
+///
+/// The candidate set is discovered from the corpus rather than listed: the
+/// manifest's `paths` are sparse-checkout roots, so a file upstream adds to an
+/// existing directory arrives with no edit here. What has to be checked is that
+/// each one is accounted for.
+fn candidate_suites(root: &Path) -> Result<BTreeMap<&'static str, Vec<String>>, String> {
+    let matrix = OtpMatrix::load(root)?;
+    let mut found: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    for corpus in &matrix.corpora {
+        let Ok(checkout) = crate::upstream_corpus::materialize(root, corpus) else {
+            continue;
+        };
+        let project: &'static str = if corpus.name == "elixir" {
+            "elixir"
+        } else {
+            "otp"
+        };
+        let (suffix, strip): (&str, &str) = match project {
+            "elixir" => ("_test.exs", ""),
+            _ => ("_SUITE.erl", ".erl"),
+        };
+        let mut names = Vec::new();
+        collect_matching(&checkout, suffix, strip, &mut names)?;
+        names.sort();
+        names.dedup();
+        found.entry(project).or_default().extend(names);
+    }
+    for names in found.values_mut() {
+        names.sort();
+        names.dedup();
+    }
+    Ok(found)
+}
+
+fn collect_matching(
+    dir: &Path,
+    suffix: &str,
+    strip: &str,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            // `_data` directories hold a suite's fixtures, including
+            // deliberately-broken suites that Common Test runs *at* rather than
+            // runs. They are inputs, not candidates.
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with("_data") || name == ".git" {
+                continue;
+            }
+            collect_matching(&path, suffix, strip, out)?;
+            continue;
+        }
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        if file.ends_with(suffix) {
+            out.push(file.strip_suffix(strip).unwrap_or(file).to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// `cargo xtask corpus-coverage [--check]` -- every candidate suite has a
+/// baseline.
+///
+/// One set comparison between the fetched corpus and the committed baselines,
+/// both of which already exist. There is deliberately no inventory file, no
+/// exclusion list and no "pending" state: the baselines ARE the inventory, and
+/// a second bookkeeping artifact is exactly the thing that goes stale and gets
+/// forgotten -- the failure this check exists to prevent.
+///
+/// A suite DREAM cannot currently run is not a special case. That is data about
+/// the suite, so it belongs in the suite's own baseline with a register
+/// classification, exactly like any other recorded divergence.
+pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
+    let root = workspace_root()?;
+    let baselined: BTreeSet<String> = baselined_suites(&root)?.into_iter().collect();
+    let candidates = candidate_suites(&root)?;
+
+    let mut missing_total = 0usize;
+    let mut report = String::new();
+    for (project, names) in &candidates {
+        let missing: Vec<&String> = names.iter().filter(|n| !baselined.contains(*n)).collect();
+        missing_total += missing.len();
+        report.push_str(&format!(
+            "  {project}: {} of {} suites baselined, {} without one\n",
+            names.len() - missing.len(),
+            names.len(),
+            missing.len()
+        ));
+    }
+    // A baseline whose suite is no longer in the corpus is the other direction:
+    // the version moved under us.
+    let all_candidates: BTreeSet<&String> = candidates.values().flatten().collect();
+    let orphaned: Vec<&String> = baselined
+        .iter()
+        .filter(|name| !all_candidates.contains(name))
+        .collect();
+
+    eprint!("corpus coverage:\n{report}");
+    if !orphaned.is_empty() {
+        eprintln!(
+            "  orphaned baselines (suite gone from the corpus): {}",
+            orphaned
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if check && (missing_total > 0 || !orphaned.is_empty()) {
+        return Err(format!(
+            "{missing_total} corpus suite(s) have no baseline and {} baseline(s) name a suite the \
+             corpus no longer has. Record each with `cargo xtask corpus regen <suite>`; a suite \
+             DREAM cannot run is recorded with a classification, not left out.",
+            orphaned.len()
+        ));
+    }
+    Ok(())
 }

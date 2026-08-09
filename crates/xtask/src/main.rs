@@ -382,6 +382,10 @@ fn main() {
             exit_on_err(ecosystem::cmd_ecosystem(action.as_deref(), name.as_deref()))
         }
         Some("check-ecosystem-anchors") => exit_on_err(ecosystem::check_anchors()),
+        Some("corpus-coverage") => {
+            let check = args.next().as_deref() == Some("--check");
+            exit_on_err(corpus::cmd_corpus_coverage(check))
+        }
         Some("corpus-status") => {
             let check = args.next().as_deref() == Some("--check");
             exit_on_err(corpus::cmd_corpus_status(check))
@@ -538,6 +542,7 @@ fn usage() {
     );
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
     eprintln!("  corpus-status [--check]  regenerate the per-language status pages");
+    eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
     eprintln!("  ecosystem <run|list|refresh> [pkg]  run an ecosystem package's own suite");
     eprintln!("  check-ecosystem-anchors  ecosystem tags agree with the versions they track");
     eprintln!(
