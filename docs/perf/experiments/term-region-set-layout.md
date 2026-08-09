@@ -43,13 +43,14 @@ candidates model 48-byte and 64-byte owners. Each process result is computed as
 `current Process - current ProcessHeap + replacement ProcessHeap`, so none is
 an additive sidecar estimate.
 
-The values do not select a physical owner. Before mailbox integration, the
-implementation packet must measure empty, one-root, and tiny tuple or cons
-backings, attachment-page occupancy, descriptor-page occupancy, and the size
-and maximum indirection of both resident mailbox arms. A lazy owner may be the
-right pre-C3 representation because the current process record moves by value.
-An inline owner remains a post-C3 candidate once a boxed resident makes its
-address stable.
+The values do not select a physical owner. The concrete
+[owner-placement candidates](term-region-set-placement-candidates.md) test the
+current semantic components against the pre-C3 bounds and reject both measured
+arrangements. Before mailbox integration, the implementation packet must also
+measure empty, one-root, and tiny tuple or cons backings, attachment-page
+occupancy, descriptor-page occupancy, and the size and maximum indirection of
+both resident mailbox arms. An inline owner remains a post-C3 candidate once a
+boxed resident makes its address stable.
 
 Reproduce the assertions with:
 
@@ -66,21 +67,19 @@ cargo run -q -p dreamvm-process \
 The current private proof owner remains 128 bytes on the pinned 64-bit
 toolchain: 24 bytes for its publication marker, 32 bytes for each of two
 direct-space owners, and 40 bytes for the cold directory. It is a nonselected
-semantic prototype. Inline replacement would make `Process` 864 bytes. One
-128-byte placement box behind the required thin eight-byte inline handle keeps
-`ProcessHeap` at 32 bytes and `Process` at 744 bytes, but makes the empty
-requested total 872 bytes and adds one placement allocation. Splitting direct
-and cold state makes the inline process 808 bytes and leaves the same 872-byte
-requested total. Those totals add modeled inline bytes and requested
-out-of-line placement bytes. They are not allocator-rounded resident or RSS
-measurements.
+semantic prototype. Boxing it behind the required thin eight-byte handle keeps
+the replacement `ProcessHeap` at 32 bytes and its inline process model at 744
+bytes, but makes the empty requested process total 872 bytes. A concrete lazy
+split requests only 32 empty placement bytes and totals 776 bytes per process,
+but adds one structural allocation and one direct and cold dereference when
+inhabited. The linked placement packet records the exact layouts, depths,
+allocation counts, and 10,000 and 100,000 process totals.
 
-The 32-byte `ProcessHeap` and 744-byte `Process` target therefore requires one
-thin eight-byte inline handle. If empty requested total must also stay at or
-below the current 784-byte `Process`, the allocation behind that handle may
-request at most 40 bytes. The current 128-byte owner fails that stricter
-density gate. Slice 4 proves semantics and accounting; it does not select owner
-placement, direct-index encoding, or page geometry.
+The 32-byte `ProcessHeap` and 744-byte inline process target therefore still
+requires one thin eight-byte handle whose placement requests at most 40 empty
+bytes. Neither measured arrangement passes all bounds. Slice 4 proves semantics
+and accounting; it does not select owner placement, direct-index encoding, or
+page geometry.
 
 The owner report is a structural ledger of requested live owner backing. An
 empty owner reports zero direct or cold backing bytes and zero live backing
@@ -153,7 +152,8 @@ zero empty backing bytes for 10,000 owners. At 100,000 owners it records
 12,800,000 inline bytes and zero empty backing bytes. These checked linear
 totals are evidence about the present prototype, not a placement selection.
 
-Physical selection remains stopped until one candidate proves all of these:
+The first concrete placement tournament rejected both candidates. Physical
+selection remains stopped until one candidate proves all of these:
 
 - zero empty direct and cold backing allocations;
 - at most one owner-placement allocation;

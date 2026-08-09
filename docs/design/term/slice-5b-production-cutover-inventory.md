@@ -18,11 +18,15 @@ authorize a sidecar, a mixed holder process, or an attached mailbox path.
 
 Two physical choices still block the cut:
 
-- The current 128-byte `RegionSetOwner` is a semantic prototype. The selected
-  placement requires one eight-byte `ProcessHeap` handle, no more than 40
-  requested empty out-of-line bytes, zero empty direct or cold backing, no more
-  than one placement allocation, direct and cold access depths no greater than
-  two and three, and zero direct-path `Arc` operations.
+- The current 128-byte `RegionSetOwner` is a semantic prototype. The first
+  concrete [placement tournament](../../perf/experiments/term-region-set-placement-candidates.md)
+  rejected boxing that owner because it requests 128 empty placement bytes. It
+  rejected a 32-byte lazy split because inhabited state needs a second
+  structural allocation and raises direct and cold depths to three and four.
+  The selected placement still requires one eight-byte `ProcessHeap` handle,
+  no more than 40 requested empty out-of-line bytes, zero empty direct or cold
+  backing, no more than one placement allocation, direct and cold access depths
+  no greater than two and three, and zero direct-path `Arc` operations.
 - The resident mailbox has no selected physical representation. Its logical
   form is `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`, but
   `AttachedFragmentRoot` does not exist and no measured size or maximum

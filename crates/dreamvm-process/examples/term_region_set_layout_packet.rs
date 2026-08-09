@@ -5,6 +5,8 @@ use std::ptr::NonNull;
 
 use dreamvm_gc::ProcessHeap;
 use dreamvm_process::Process;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetPlacementCandidate, execution_word_proof};
 
 const WORD_BYTES: usize = 8;
 const SEGMENT_INDEX_BITS: u32 = 9;
@@ -76,6 +78,57 @@ fn pack_coordinate(segment_index: u64, local_word_offset: u64) -> u64 {
     (segment_index << LOCAL_WORD_OFFSET_BITS) | local_word_offset
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn assert_concrete_owner_placement_candidates() {
+    let inline_process_bytes = replacement_process_bytes(size_of::<LazyReplacementHeapModel>());
+    assert_eq!(inline_process_bytes, 744);
+
+    for report in execution_word_proof().region_set_placement_candidate_reports() {
+        let empty_process_requested_bytes = inline_process_bytes
+            .checked_add(report.empty_placement_requested_bytes)
+            .unwrap();
+        let density_10k = empty_process_requested_bytes.checked_mul(10_000).unwrap();
+        let density_100k = empty_process_requested_bytes.checked_mul(100_000).unwrap();
+
+        match report.candidate {
+            RegionSetPlacementCandidate::BoxedSemanticPrototype => {
+                assert_eq!(empty_process_requested_bytes, 872);
+                assert_eq!(density_10k, 8_720_000);
+                assert_eq!(density_100k, 87_200_000);
+            }
+            RegionSetPlacementCandidate::LazySplitSemanticPrototype => {
+                assert_eq!(empty_process_requested_bytes, 776);
+                assert_eq!(density_10k, 7_760_000);
+                assert_eq!(density_100k, 77_600_000);
+            }
+        }
+
+        assert!(!report.satisfies_slice_5b_bounds());
+        println!(
+            "term-region-set-placement-v1 candidate={:?} inline_handle={} \
+             empty_placement={} empty_process={} density_10k={} density_100k={} \
+             empty_direct_backing={} empty_cold_backing={} empty_allocations={} \
+             inhabited_allocations={} direct_depth={} cold_slot_depth={} \
+             cold_payload_depth={} direct_arc_ops={} selected={}",
+            report.candidate,
+            report.inline_handle_bytes,
+            report.empty_placement_requested_bytes,
+            empty_process_requested_bytes,
+            density_10k,
+            density_100k,
+            report.empty_direct_backing_requested_bytes,
+            report.empty_cold_backing_requested_bytes,
+            report.empty_placement_allocations,
+            report.inhabited_placement_allocations,
+            report.direct_indirection_depth,
+            report.cold_slot_indirection_depth,
+            report.cold_payload_indirection_depth,
+            report.direct_path_arc_operations,
+            report.satisfies_slice_5b_bounds(),
+        );
+    }
+}
+
 fn main() {
     assert_eq!(WORD_BYTES, size_of::<usize>());
     assert_eq!(align_of::<ProcessHeap>(), WORD_BYTES);
@@ -126,6 +179,9 @@ fn main() {
             assert_eq!(last + 1, pack_coordinate(segment_index + 1, 0));
         }
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    assert_concrete_owner_placement_candidates();
 
     println!(
         "term-region-set-layout-v1 feature={} current_heap={} current_process={} \

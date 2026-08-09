@@ -163,6 +163,108 @@ pub struct RegionSetOwner {
     cold: ColdAttachmentDirectory,
 }
 
+/// Identity of one inactive safe owner-placement candidate.
+///
+/// These candidates exist only to make the Slice 5b placement decision
+/// reproducible. Neither candidate is a production `ProcessHeap` authority.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionSetPlacementCandidate {
+    /// Box the current semantic prototype without changing its internals.
+    BoxedSemanticPrototype,
+    /// Box a marker plus a lazy box containing the current direct and cold
+    /// semantic components.
+    LazySplitSemanticPrototype,
+}
+
+/// Exact requested-layout evidence for one inactive placement candidate.
+///
+/// Indirection depths count pointer dereferences from the thin owner handle in
+/// `ProcessHeap` through the final direct word backing or cold slot page. The
+/// cold payload depth includes the payload box after the slot page. Allocation
+/// counts include only structural owner-placement boxes, not direct word
+/// backing, attachment pages, or attached payloads.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionSetPlacementCandidateReport {
+    /// Candidate measured by this report.
+    pub candidate: RegionSetPlacementCandidate,
+    /// Bytes retained inline by `ProcessHeap` for the owner handle.
+    pub inline_handle_bytes: usize,
+    /// Requested empty bytes behind the inline handle.
+    pub empty_placement_requested_bytes: usize,
+    /// Requested empty backing bytes for direct spaces.
+    pub empty_direct_backing_requested_bytes: usize,
+    /// Requested empty backing bytes for cold slots.
+    pub empty_cold_backing_requested_bytes: usize,
+    /// Structural owner-placement allocations in an empty process.
+    pub empty_placement_allocations: usize,
+    /// Structural owner-placement allocations after lazy state is present.
+    pub inhabited_placement_allocations: usize,
+    /// Direct-word pointer dereferences from the inline handle.
+    pub direct_indirection_depth: usize,
+    /// Cold-slot pointer dereferences from the inline handle.
+    pub cold_slot_indirection_depth: usize,
+    /// Cold-payload pointer dereferences from the inline handle.
+    pub cold_payload_indirection_depth: usize,
+    /// `Arc` operations performed by direct projection.
+    pub direct_path_arc_operations: usize,
+}
+
+impl RegionSetPlacementCandidateReport {
+    /// Requested owner bytes per empty process, including the inline handle.
+    #[must_use]
+    pub fn empty_owner_requested_bytes(self) -> Option<usize> {
+        self.inline_handle_bytes
+            .checked_add(self.empty_placement_requested_bytes)
+    }
+
+    /// Checked empty-owner requested bytes for `processes` processes.
+    #[must_use]
+    pub fn empty_owner_requested_bytes_for(self, processes: usize) -> Option<usize> {
+        self.empty_owner_requested_bytes()?.checked_mul(processes)
+    }
+
+    /// Whether this candidate satisfies every selected Slice 5b owner bound.
+    #[must_use]
+    pub const fn satisfies_slice_5b_bounds(self) -> bool {
+        self.inline_handle_bytes == 8
+            && self.empty_placement_requested_bytes <= 40
+            && self.empty_direct_backing_requested_bytes == 0
+            && self.empty_cold_backing_requested_bytes == 0
+            && self.empty_placement_allocations <= 1
+            && self.inhabited_placement_allocations <= 1
+            && self.direct_indirection_depth <= 2
+            && self.cold_slot_indirection_depth <= 3
+            && self.direct_path_arc_operations == 0
+    }
+}
+
+/// Inactive candidate that boxes the complete current semantic owner.
+#[repr(transparent)]
+struct BoxedSemanticRegionSetPlacement {
+    owner: Box<RegionSetOwner>,
+}
+
+/// Inactive candidate with a small always-present core and lazy semantic state.
+#[repr(transparent)]
+struct LazySplitRegionSetPlacement {
+    core: Box<LazySplitRegionSetPlacementCore>,
+}
+
+#[repr(C)]
+struct LazySplitRegionSetPlacementCore {
+    marker: PublicationTargetMarker,
+    storage: Option<Box<LazySplitRegionSetStorage>>,
+}
+
+#[repr(C)]
+struct LazySplitRegionSetStorage {
+    young: DirectProcessSpace,
+    old: DirectProcessSpace,
+    cold: ColdAttachmentDirectory,
+}
+
 impl RegionSetOwner {
     fn from_prototypes(
         lease: &SchedulerTermLease,
@@ -487,6 +589,45 @@ fn map_external_root_rejection(
 }
 
 impl ExecutionWordProof {
+    /// Measure the inactive safe owner-placement candidates for Slice 5b.
+    ///
+    /// The report derives requested layout bytes from the concrete candidate
+    /// compositions above. Depths and `Arc` operations are structural audits
+    /// of their direct and cold projection paths. This method constructs no
+    /// owner and grants no production authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn region_set_placement_candidate_reports(&self) -> [RegionSetPlacementCandidateReport; 2] {
+        [
+            RegionSetPlacementCandidateReport {
+                candidate: RegionSetPlacementCandidate::BoxedSemanticPrototype,
+                inline_handle_bytes: size_of::<BoxedSemanticRegionSetPlacement>(),
+                empty_placement_requested_bytes: size_of::<RegionSetOwner>(),
+                empty_direct_backing_requested_bytes: 0,
+                empty_cold_backing_requested_bytes: 0,
+                empty_placement_allocations: 1,
+                inhabited_placement_allocations: 1,
+                direct_indirection_depth: 2,
+                cold_slot_indirection_depth: 3,
+                cold_payload_indirection_depth: 4,
+                direct_path_arc_operations: 0,
+            },
+            RegionSetPlacementCandidateReport {
+                candidate: RegionSetPlacementCandidate::LazySplitSemanticPrototype,
+                inline_handle_bytes: size_of::<LazySplitRegionSetPlacement>(),
+                empty_placement_requested_bytes: size_of::<LazySplitRegionSetPlacementCore>(),
+                empty_direct_backing_requested_bytes: 0,
+                empty_cold_backing_requested_bytes: 0,
+                empty_placement_allocations: 1,
+                inhabited_placement_allocations: 2,
+                direct_indirection_depth: 3,
+                cold_slot_indirection_depth: 4,
+                cold_payload_indirection_depth: 5,
+                direct_path_arc_operations: 0,
+            },
+        ]
+    }
+
     /// Run a migration proof with one empty RegionSet owner.
     ///
     /// The owner exists only inside the higher-ranked callback, cannot escape,
@@ -2528,6 +2669,115 @@ mod tests {
         drop(attached);
         assert_eq!(context.fragment_domain.lifecycle_snapshot().retirements, 1);
         assert_eq!(context.manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn region_set_placement_bounds_independently_reject_each_allocation_limit() {
+        let passing = RegionSetPlacementCandidateReport {
+            candidate: RegionSetPlacementCandidate::BoxedSemanticPrototype,
+            inline_handle_bytes: 8,
+            empty_placement_requested_bytes: 40,
+            empty_direct_backing_requested_bytes: 0,
+            empty_cold_backing_requested_bytes: 0,
+            empty_placement_allocations: 1,
+            inhabited_placement_allocations: 1,
+            direct_indirection_depth: 2,
+            cold_slot_indirection_depth: 3,
+            cold_payload_indirection_depth: 4,
+            direct_path_arc_operations: 0,
+        };
+        assert!(passing.satisfies_slice_5b_bounds());
+
+        let excess_empty_allocations = RegionSetPlacementCandidateReport {
+            empty_placement_allocations: 2,
+            ..passing
+        };
+        assert_eq!(excess_empty_allocations.inhabited_placement_allocations, 1);
+        assert!(!excess_empty_allocations.satisfies_slice_5b_bounds());
+
+        let excess_inhabited_allocations = RegionSetPlacementCandidateReport {
+            inhabited_placement_allocations: 2,
+            ..passing
+        };
+        assert_eq!(excess_inhabited_allocations.empty_placement_allocations, 1);
+        assert!(!excess_inhabited_allocations.satisfies_slice_5b_bounds());
+    }
+
+    #[test]
+    fn region_set_placement_candidates_expose_the_exact_remaining_tradeoff() {
+        let (_runtime_owner, _term_owner, lease) = domain();
+        let boxed = BoxedSemanticRegionSetPlacement {
+            owner: Box::new(RegionSetOwner::empty(&lease, geometry(2)).unwrap()),
+        };
+        let boxed_backing = boxed.owner.allocation_report().unwrap();
+        assert_eq!(boxed_backing.direct_requested_bytes, 0);
+        assert_eq!(boxed_backing.cold_requested_bytes, 0);
+        assert_eq!(boxed_backing.requested_allocations, 0);
+
+        let lazy = LazySplitRegionSetPlacement {
+            core: Box::new(LazySplitRegionSetPlacementCore {
+                marker: lease.mint_publication_target_marker().unwrap(),
+                storage: None,
+            }),
+        };
+        assert!(lazy.core.storage.is_none());
+
+        assert_eq!(size_of::<BoxedSemanticRegionSetPlacement>(), 8);
+        assert_eq!(size_of::<LazySplitRegionSetPlacement>(), 8);
+        assert_eq!(size_of::<LazySplitRegionSetPlacementCore>(), 32);
+        assert_eq!(size_of::<LazySplitRegionSetStorage>(), 104);
+
+        let [boxed_report, lazy_report] =
+            execution_word_proof().region_set_placement_candidate_reports();
+        assert_eq!(
+            boxed_report.candidate,
+            RegionSetPlacementCandidate::BoxedSemanticPrototype
+        );
+        assert_eq!(boxed_report.inline_handle_bytes, 8);
+        assert_eq!(boxed_report.empty_placement_requested_bytes, 128);
+        assert_eq!(boxed_report.empty_direct_backing_requested_bytes, 0);
+        assert_eq!(boxed_report.empty_cold_backing_requested_bytes, 0);
+        assert_eq!(boxed_report.empty_placement_allocations, 1);
+        assert_eq!(boxed_report.inhabited_placement_allocations, 1);
+        assert_eq!(boxed_report.direct_indirection_depth, 2);
+        assert_eq!(boxed_report.cold_slot_indirection_depth, 3);
+        assert_eq!(boxed_report.cold_payload_indirection_depth, 4);
+        assert_eq!(boxed_report.direct_path_arc_operations, 0);
+        assert_eq!(boxed_report.empty_owner_requested_bytes(), Some(136));
+        assert_eq!(
+            boxed_report.empty_owner_requested_bytes_for(10_000),
+            Some(1_360_000)
+        );
+        assert_eq!(
+            boxed_report.empty_owner_requested_bytes_for(100_000),
+            Some(13_600_000)
+        );
+        assert!(!boxed_report.satisfies_slice_5b_bounds());
+
+        assert_eq!(
+            lazy_report.candidate,
+            RegionSetPlacementCandidate::LazySplitSemanticPrototype
+        );
+        assert_eq!(lazy_report.inline_handle_bytes, 8);
+        assert_eq!(lazy_report.empty_placement_requested_bytes, 32);
+        assert_eq!(lazy_report.empty_direct_backing_requested_bytes, 0);
+        assert_eq!(lazy_report.empty_cold_backing_requested_bytes, 0);
+        assert_eq!(lazy_report.empty_placement_allocations, 1);
+        assert_eq!(lazy_report.inhabited_placement_allocations, 2);
+        assert_eq!(lazy_report.direct_indirection_depth, 3);
+        assert_eq!(lazy_report.cold_slot_indirection_depth, 4);
+        assert_eq!(lazy_report.cold_payload_indirection_depth, 5);
+        assert_eq!(lazy_report.direct_path_arc_operations, 0);
+        assert_eq!(lazy_report.empty_owner_requested_bytes(), Some(40));
+        assert_eq!(
+            lazy_report.empty_owner_requested_bytes_for(10_000),
+            Some(400_000)
+        );
+        assert_eq!(
+            lazy_report.empty_owner_requested_bytes_for(100_000),
+            Some(4_000_000)
+        );
+        assert!(!lazy_report.satisfies_slice_5b_bounds());
     }
 
     #[test]
