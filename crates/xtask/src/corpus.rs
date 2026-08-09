@@ -991,20 +991,7 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::corpus_name;
 
-    #[test]
-    fn a_suite_is_attributed_to_its_own_upstream_project() {
-        // The routing decision and the baseline's corpus stamp must agree,
-        // because they are the same question asked twice.
-        assert_eq!(corpus_name("lists_SUITE"), "otp");
-        assert_eq!(corpus_name("gen_tcp_misc_SUITE"), "otp");
-        assert_eq!(corpus_name("atom_test.exs"), "elixir");
-        assert_eq!(corpus_name("atom_test"), "elixir");
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Generated status documents
@@ -1332,4 +1319,19 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::corpus_name;
+
+    #[test]
+    fn a_suite_is_attributed_to_its_own_upstream_project() {
+        // The routing decision and the baseline's corpus stamp must agree,
+        // because they are the same question asked twice.
+        assert_eq!(corpus_name("lists_SUITE"), "otp");
+        assert_eq!(corpus_name("gen_tcp_misc_SUITE"), "otp");
+        assert_eq!(corpus_name("atom_test.exs"), "elixir");
+        assert_eq!(corpus_name("atom_test"), "elixir");
+    }
 }

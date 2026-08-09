@@ -103,12 +103,16 @@ integrity: _guard-cargo-target
 # Explicitly triggered: never part of `gate` or `preflight`. These suites are
 # heavier than the corpus tier and several bind ports, so they run on their own
 # cadence. With no PKG, runs every package in `ecosystem-matrix.toml`.
-ecosystem PKG="": _guard-cargo-target
-    cargo xtask ecosystem run {{PKG}}
+# With SEL, runs only that part of the package -- for `exunit-mix` a test path
+# with an optional `:line`, exactly as `mix test` takes it. Whole-package runs
+# are minutes long and rebuild native crates, so chasing one failure should not
+# mean re-running everything.
+ecosystem PKG="" SEL="": _guard-cargo-target
+    cargo xtask ecosystem run {{PKG}} {{SEL}}
 
-# List the ecosystem packages and where they come from.
-ecosystem-list:
-    cargo xtask ecosystem list
+# List the ecosystem packages; with PKG, list what a selector can name inside it.
+ecosystem-list PKG="":
+    cargo xtask ecosystem list {{PKG}}
 
 corpus SUITE="lists_SUITE": _guard-cargo-target
     cargo xtask corpus run {{SUITE}}

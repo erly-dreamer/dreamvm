@@ -174,12 +174,35 @@ pub(crate) fn check_anchors() -> Result<(), String> {
     ))
 }
 
-/// `cargo xtask ecosystem <run|list|refresh> [package]`.
-pub(crate) fn cmd_ecosystem(action: Option<&str>, name: Option<&str>) -> Result<(), String> {
+/// `cargo xtask ecosystem <run|list|refresh> [package] [selector]`.
+///
+/// `selector` narrows the run WITHIN a package and is passed to that package's
+/// runner in its own vocabulary -- for `exunit-mix` a test path, optionally
+/// with `:line`, exactly as `mix test` takes it. Chasing one failure should not
+/// mean re-running everything.
+///
+/// It narrows which TESTS run, not which code compiles: `mix test` builds the
+/// project first, and for a package with native crates that is the dominant
+/// cost. Narrowing that further would mean editing the upstream project's
+/// `mix.exs`, which defeats the point of running its suite unmodified.
+pub(crate) fn cmd_ecosystem(
+    action: Option<&str>,
+    name: Option<&str>,
+    selector: Option<&str>,
+) -> Result<(), String> {
     let root = workspace_root()?;
     let packages = load(&root)?;
     match action {
         Some("list") => {
+            // With a package named, list what can be selected inside it rather
+            // than repeating the one-line summary.
+            if let Some(wanted) = name {
+                let package = packages
+                    .iter()
+                    .find(|p| p.name == wanted)
+                    .ok_or_else(|| format!("no ecosystem package named {wanted:?}"))?;
+                return list_selectors(&root, package);
+            }
             for package in &packages {
                 eprintln!(
                     "{:<12} {} @ {} ({}, {})",
@@ -203,13 +226,20 @@ pub(crate) fn cmd_ecosystem(action: Option<&str>, name: Option<&str>) -> Result<
                     name.unwrap_or("")
                 ));
             }
+            if selected.len() > 1 && selector.is_some() {
+                return Err(
+                    "a selector narrows one package; name the package too, e.g. \
+                     `cargo xtask ecosystem run rustler test/atom_test.exs`"
+                        .to_owned(),
+                );
+            }
             for package in selected {
-                run_package(&root, package)?;
+                run_package(&root, package, selector)?;
             }
             Ok(())
         }
         Some("refresh") => refresh(&root, &packages),
-        _ => Err("usage: cargo xtask ecosystem <run|list|refresh> [package]".to_owned()),
+        _ => Err("usage: cargo xtask ecosystem <run|list|refresh> [package] [selector]".to_owned()),
     }
 }
 
@@ -237,8 +267,61 @@ fn refresh(root: &Path, packages: &[Package]) -> Result<(), String> {
     Ok(())
 }
 
+/// List what a package offers to select, in its runner's vocabulary.
+fn list_selectors(root: &Path, package: &Package) -> Result<(), String> {
+    let checkout = crate::upstream_corpus::materialize_repo(
+        root,
+        &package.name,
+        &package.repo,
+        &package.commit,
+        &package.paths,
+    )?;
+    let project = package
+        .paths
+        .first()
+        .map(|first| checkout.join(first))
+        .unwrap_or_else(|| checkout.clone());
+    let tests = project.join("test");
+    let mut found = Vec::new();
+    collect_test_files(&tests, &tests, &mut found);
+    found.sort();
+    if found.is_empty() {
+        eprintln!("{}: no test files under {}", package.name, tests.display());
+        return Ok(());
+    }
+    eprintln!(
+        "{}: {} selectable test file(s); pass one to `ecosystem run {}`",
+        package.name,
+        found.len(),
+        package.name
+    );
+    for file in found {
+        eprintln!("  test/{file}");
+    }
+    Ok(())
+}
+
+fn collect_test_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_test_files(root, &path, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("exs") {
+            continue;
+        }
+        if let Ok(relative) = path.strip_prefix(root) {
+            out.push(relative.to_string_lossy().into_owned());
+        }
+    }
+}
+
 /// Fetch a package and drive its suite on both engines.
-fn run_package(root: &Path, package: &Package) -> Result<(), String> {
+fn run_package(root: &Path, package: &Package, selector: Option<&str>) -> Result<(), String> {
     let checkout = crate::upstream_corpus::materialize_repo(
         root,
         &package.name,
@@ -247,7 +330,7 @@ fn run_package(root: &Path, package: &Package) -> Result<(), String> {
         &package.paths,
     )?;
     match package.runner.as_str() {
-        "exunit-mix" => run_exunit_mix(root, package, &checkout),
+        "exunit-mix" => run_exunit_mix(root, package, &checkout, selector),
         other => Err(format!(
             "package {}: unknown runner {other:?}; add it to `run_package`",
             package.name
@@ -261,7 +344,12 @@ fn run_package(root: &Path, package: &Package) -> Result<(), String> {
 /// entries, read by a human. Promoting one to `baselined` means recording
 /// per-case verdicts the way the corpus tier does, which is worth doing only
 /// once a package has a measured stability record.
-fn run_exunit_mix(root: &Path, package: &Package, checkout: &Path) -> Result<(), String> {
+fn run_exunit_mix(
+    root: &Path,
+    package: &Package,
+    checkout: &Path,
+    selector: Option<&str>,
+) -> Result<(), String> {
     let project = package
         .paths
         .first()
@@ -307,6 +395,11 @@ fn run_exunit_mix(root: &Path, package: &Package, checkout: &Path) -> Result<(),
             c.args(["mix", "test"]);
             c
         };
+        // `mix test <path[:line]>` -- the runner's own vocabulary, passed
+        // through rather than reinvented, so anything `mix test` accepts works.
+        if let Some(selector) = selector {
+            command.arg(selector);
+        }
         let output = command
             .current_dir(&project)
             .env("MIX_ENV", "test")

@@ -379,7 +379,12 @@ fn main() {
         Some("ecosystem") => {
             let action = args.next();
             let name = args.next();
-            exit_on_err(ecosystem::cmd_ecosystem(action.as_deref(), name.as_deref()))
+            let selector = args.next();
+            exit_on_err(ecosystem::cmd_ecosystem(
+                action.as_deref(),
+                name.as_deref(),
+                selector.as_deref(),
+            ))
         }
         Some("check-ecosystem-anchors") => exit_on_err(ecosystem::check_anchors()),
         Some("corpus-coverage") => {
@@ -543,7 +548,10 @@ fn usage() {
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
     eprintln!("  corpus-status [--check]  regenerate the per-language status pages");
     eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
-    eprintln!("  ecosystem <run|list|refresh> [pkg]  run an ecosystem package's own suite");
+    eprintln!(
+        "  ecosystem <run|list|refresh> [pkg] [selector]  run an ecosystem package's own suite; \
+         `list <pkg>` shows what a selector can name"
+    );
     eprintln!("  check-ecosystem-anchors  ecosystem tags agree with the versions they track");
     eprintln!(
         "  check-compat-matrix   cross-check docs/reference/beam-compat-matrix.md against the BIF \
