@@ -587,13 +587,14 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
-- **`dreamvm-sched`'s lib tests do not compile in release mode.** Two tests in
-  `run_loop/mod.rs` call `Pool::is_in_queue`, which is `#[cfg(debug_assertions)]`,
-  so `cargo test --release -p dreamvm-sched --lib` fails to build. Preflight runs
-  nextest in debug, which is why this has never gated: it is invisible until
-  someone runs the workspace tests in release. Either the helper or the tests
-  need to stop being conditional. Cheap to fix; held only so it does not collide
-  with the in-flight scheduler rearchitecture in the same file.
+- **Two `process_kernel` HTTP-builder tests are red, and they are not ours.**
+  `on_heap_http_builder_inserts_its_owner_cells_without_a_second_copy` asserts
+  512 young-heap words and gets 0;
+  `off_heap_taskless_http_builder_never_enters_process_heap_or_roots` fails
+  beside it. Verified by checking out `origin/main` alone and running them
+  there, so this is the in-flight runtime-architecture work rather than a
+  rebase artifact or a parity change — worth knowing before anyone re-derives
+  it. They fail identically in debug and release, so preflight sees them.
 
 - **Cross-crate inventory pins live outside the crate that moves them.** The
   facade registry census (`crates/dreamvm/tests/bif_cost_metadata.rs`) and the

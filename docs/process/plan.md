@@ -280,9 +280,47 @@ recorded budget. See the
 
 ## Last completed
 
-**The audrey audit corpus, worked out.** 448 findings across 48 files, in
-eleven chunks. What the pass was actually worth is not the count: roughly
-half of every file declined, and the declines were where the evidence
+**The conformance corpus found the defects it was built to find.** The tier
+went from two suites to 43 OTP suites, 170 Elixir files and an ecosystem tier,
+and the parity work that followed came from what it reported rather than from a
+hand-authored list of suspicions.
+
+The one worth remembering is the cheapest to state and was the most expensive
+to reach. Twenty Elixir baselines could not be recorded because their suites
+wedged partway, at a case count that moved with the ExUnit seed. That variance
+was the finding: a specific test hung, and how much of the suite survived
+depended on when the shuffle reached it. It was `unused import`, and under it
+was a VM defect — `fun M:F/A` with a variable module compiles to `make_fun/3`,
+and that dispatch arm signalled autoload for any unresolved target instead of
+only an absent module. Autoload's guard is keyed on the module, so a module
+that loads fine but lacks the function never trips it: signal, load, re-run,
+miss, signal, forever. `elixir_import` asks a module for its macros with
+`fun Ref:'__info__'/1`, so **every `import :lists` in Elixir wedged the VM**.
+
+Two methodological notes that paid for themselves:
+
+- **A hang is a no-reply, not a wrong answer.** The first diagnosis blamed the
+  boot driver's slot budget, which was a real and separate defect worth fixing
+  on its own terms — it capped how much work a user program could do, and
+  `elixir`/`escript` hand a whole program to one `apply` directive. Removing it
+  changed only *which mechanism terminated the hung run*. The suite still
+  wedged. A fix that changes the symptom and not the outcome has not been
+  verified against the observable.
+- **The reduction has to keep the real shape.** `fun lists:'__info__'/1`
+  written literally does not reproduce it — the compiler folds a literal module
+  into a different path — and neither does `apply(F, Args)`, which routes
+  through an already-correct arm. Three probes passed before one failed, and
+  each passing probe was evidence about the shape rather than about the bug.
+
+Also closed here: the same arm raised `badfun` where OTP raises `undef` and
+skipped `'$handle_undefined_function'/2`, which OTP reaches from fun calls; and
+removing the slot ceiling unblocked `binary_module_SUITE` and `ref_SUITE`,
+both of which had been recorded as unbaselineable for a cause that did not
+exist.
+
+**Before that: the audrey audit corpus, worked out.** 448 findings across 48
+files, in eleven chunks. What the pass was actually worth is not the count:
+roughly half of every file declined, and the declines were where the evidence
 lived. Three separate premise classes accounted for most of them, each
 killed once rather than thirteen times, and several findings were
 *backwards*, proposing rewrites that measured 2.3x and 4.1x slower than
