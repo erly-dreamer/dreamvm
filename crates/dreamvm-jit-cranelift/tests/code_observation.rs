@@ -438,7 +438,10 @@ fn scheduler_hooks_report_duplicate_source_work_and_live_cache_ownership() {
     let module = Arc::new(module);
     let bif_table = Arc::new(BifTable::new());
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
-    let hooks = [leaf_jit_factory(), leaf_jit_factory()];
+    let hooks = [
+        leaf_jit_factory().expect("the Cranelift leaf JIT must be available in its own backend test"),
+        leaf_jit_factory().expect("the Cranelift leaf JIT must be available in its own backend test"),
+    ];
     let mut x_regs = vec![Term::nil(); 1024];
 
     for hook in &hooks {

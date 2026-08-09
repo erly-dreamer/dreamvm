@@ -462,7 +462,8 @@ fn typed_recursion_stack_shortfall_arms_the_canonical_request() {
         bif_table.as_ref(),
     ));
     let fib = atom_table.intern("fib").expect("intern fib");
-    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory()
+        .expect("the Cranelift leaf JIT must be available in its own backend test");
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut x_regs = vec![Term::nil(); 1024];
 
@@ -2689,7 +2690,8 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
     let run = atom_table.intern("run").expect("intern run");
 
-    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory()
+        .expect("the Cranelift leaf JIT must be available in its own backend test");
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut x_regs = vec![Term::nil(); 1024];
 
@@ -3259,7 +3261,8 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
     let add = atom_table.intern("add").expect("intern add");
 
-    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory()
+        .expect("the Cranelift leaf JIT must be available in its own backend test");
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut x_regs = vec![Term::nil(); 1024];
     let expected = Term::float(4.0);
@@ -3328,7 +3331,8 @@ fn live_leaf_deopt_returns_to_the_running_interpreter() {
     let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
     let module = Arc::new(load_module(bytes, &atom_table, bif_table.as_ref()));
     let add = atom_table.intern("add").expect("intern add");
-    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory()
+        .expect("the Cranelift leaf JIT must be available in its own backend test");
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut x_regs = vec![Term::nil(); 1024];
 

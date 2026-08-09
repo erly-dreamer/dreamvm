@@ -1872,7 +1872,13 @@ fn record_read_and_put_record_both_compile() {
 fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     let table = AtomTable::default();
     let bif = Arc::new(BifTable::new());
-    let jit = dreamvm_jit_cranelift::leaf_jit_factory();
+    // The factory reports an unavailable backend as `None` so the interpreter
+    // can degrade instead of dying. This test is the Cranelift backend's own
+    // equivalence check, built with `unsafe-jit`, so `None` here means the
+    // backend failed to initialise on this host -- which is the thing under
+    // test, not a reason to skip.
+    let jit = dreamvm_jit_cranelift::leaf_jit_factory()
+        .expect("the Cranelift leaf JIT must be available in its own equivalence test");
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 
     // A JIT-able leaf: `konst/0 -> 42` (Move literal + Return).
