@@ -22317,26 +22317,30 @@ mod tests {
 
         // Pin the complete private graph and consumer projection, not only
         // their definition counts. A backend-seam refactor must consume the
-        // same recipes, bindings, symbols, and rejection inventory.
+        // same recipes, bindings, symbols, and rejection inventory. ADR 0042
+        // makes the exact BIF ABI part of the key, and the complete key digest
+        // namespaces object symbols. A corrected BIF inventory therefore
+        // changes the graph, object, and manifest pins while the structural
+        // and material assertions below must remain stable.
         assert_eq!(
             digest(format!("{graph:#?}").as_bytes()).to_string(),
-            "8935138960b459b432de84e1dce48d077c4e633359577c7481690a949f35a604"
+            "3f7e3e92e7a2b4d15521f6f982c9144603cb70b9c10a20665103bd6dff7e2873"
         );
         assert_eq!(
             digest(format!("{plan:#?}").as_bytes()).to_string(),
-            "7cceb8318c7a720b5d812ba56ef3d176bbdf56206d39115e338dffccda0de800"
+            "bacdba2e68d84816979f05e6c3cf2d8633aaa81a380db26336ef1c989996fc16"
         );
 
         assert_eq!(product.object().len(), 6_856);
         assert_eq!(
             digest(product.object()).to_string(),
-            "b1264a95a59819a3ae2bb00bee99b07379a9b35dcc25e2041da6b95bf4eec775"
+            "291c182420bba6e4f62aeb6681b78987dd6d679ac6b480ec7f79122b221fc927"
         );
         let manifest = product.manifest().canonical_bytes();
         assert_eq!(manifest.len(), 1_109);
         assert_eq!(
             digest(&manifest).to_string(),
-            "cce80d0661ecb39ba09241d892797054b1038f5b48b40634b4dbb9444429f131"
+            "6bb434f76aebe3285e9fec96b3d3983ca196aa79a9fa62ccb395f190d233a323"
         );
 
         let materials = product
@@ -23270,15 +23274,22 @@ mod tests {
         rejected_entries: &'static [u32],
     }
 
+    // ADR 0042 binds each artifact key to the exact BIF ABI, and canonical
+    // object symbols include that key digest. A BIF inventory correction must
+    // therefore refresh key, object, and manifest pins together. Definition,
+    // relocation, rejection, and size pins independently prevent blessing a
+    // compiler-shape drift as if it were only an ABI identity change. The
+    // manifest assertion separately keeps the LegacyOwningAbi12 frame at
+    // its existing 272-byte layout while the BIF identity changes.
     const PREPARED_BUILD_BASE_GOLDENS: &[BaseArtifactGolden] = &[
         BaseArtifactGolden {
             fixture: "arith",
             key_bytes: 328,
-            key_sha256: "35cd3a359cbb81e7b4ec7c3f297af15d85b96023c9c8e234eca15be7e2097b39",
+            key_sha256: "9ba67236465e538c3a0e4984fd6a208fe62ead875ff0f49a47ba434d119db3ca",
             object_bytes: 2_504,
-            object_sha256: "a19f79b1a889b85caf0b6d9c0191b0061fa778e81af705dc07aa32f05ec954f4",
+            object_sha256: "074501eba3f18aed423ece20c57a32eeb8186ca1853206c25c91b3f4bb20d515",
             manifest_bytes: 668,
-            manifest_sha256: "37eaeed7f0e282ccfd4ce5ed5d0439ff9f30c04e403027d88ed7f9a5a2a60dab",
+            manifest_sha256: "afa0aa6b0fa48bfcfe705d00ff80cc5e615f425a75a10a131824933cee0d8cd6",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "b6ed861fb4b4074b8cbf33646da245bf837296ae49456634141642ae972ab419",
             relocation_count: 0,
@@ -23288,11 +23299,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "rec_mutual",
             key_bytes: 328,
-            key_sha256: "681719134201120c69951f180598d634af0b1a2b5aacd78e5767275af3e9e11f",
+            key_sha256: "2fcf8c4209cdf34c0179f1ef3dd07030edaaae625f29211f3c64b2d825d6d875",
             object_bytes: 24_688,
-            object_sha256: "1e3e39914f3a8b6fe7ccf116eb0d0c959c09e7c2f23c9c4f58e372dd030aaa64",
+            object_sha256: "a8b9a298b510cb731b7a462391ff0cc0c3abc3c93f27f5b9c9e7670d135e20ea",
             manifest_bytes: 1_611,
-            manifest_sha256: "6ea69023f38a800a090aa7eeb1511cedaac2e57759c370f9f143a76c59b950a7",
+            manifest_sha256: "941f3f163ab04a91ee531494f0ed665866bc2cd332eed697155ae8026ba7003e",
             definition_descriptor_count: 19,
             definition_descriptor_sha256: "d795a2c2b8849f47ef8efbb120d9cab0552a7ea2d96f94bbf02f4c8c821f756f",
             relocation_count: 13,
@@ -23302,11 +23313,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "sieve",
             key_bytes: 328,
-            key_sha256: "55f19b650e15262970f9258101f97e14d6d65cb911168e9d309538fa6edd1801",
+            key_sha256: "4d08d785735ccde8841ea63d0308dab938acabb6a277d7b7c9ea89234a3b051c",
             object_bytes: 2_152,
-            object_sha256: "f5d433ed35814cded4469f31aeabefe5552f005d2271a593dbd9b91525ab00da",
+            object_sha256: "591282f49bc74ed197c5f7521c7646dcde623abf49d470a978d05e7f5153482a",
             manifest_bytes: 599,
-            manifest_sha256: "05c89f837c131616375e4b70be719661702057f6a25e0c47b7acc1a35653238e",
+            manifest_sha256: "26390397bf527e2513a5d25c66acdd7ddaa67c2e7532d56ee468e259317e76c4",
             definition_descriptor_count: 2,
             definition_descriptor_sha256: "2c4e4ce2b4c51c9f32a2e6f2a6ac9502c082d58d0403a93daf6291a6773fafb0",
             relocation_count: 1,
@@ -23316,11 +23327,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "jit_shared_callout_literals",
             key_bytes: 328,
-            key_sha256: "e1bdd81499ea6464462b923c5b363a8e25df8f494f2f53cf07a77333cd6a8af1",
+            key_sha256: "a06d3607a828fcbdc1c978425295e6db74a50fc7d82b4baacd4cebf25d469134",
             object_bytes: 6_856,
-            object_sha256: "b1264a95a59819a3ae2bb00bee99b07379a9b35dcc25e2041da6b95bf4eec775",
+            object_sha256: "291c182420bba6e4f62aeb6681b78987dd6d679ac6b480ec7f79122b221fc927",
             manifest_bytes: 1_109,
-            manifest_sha256: "cce80d0661ecb39ba09241d892797054b1038f5b48b40634b4dbb9444429f131",
+            manifest_sha256: "6bb434f76aebe3285e9fec96b3d3983ca196aa79a9fa62ccb395f190d233a323",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "25766b3c6a440d89b4ddcfce3a1a65ae0aaffc81a775f973c946f19625dec32d",
             relocation_count: 3,
@@ -23437,6 +23448,13 @@ mod tests {
             let manifest_bytes = product.manifest().canonical_bytes();
             let definition_descriptors = format!("{:#?}", product.manifest().definitions());
             let relocations = format!("{:#?}", product.manifest().relocations());
+
+            assert_eq!(
+                product.manifest().abi().native_frame().minimum_layout,
+                AbiLayout::new(272, 8),
+                "{} legacy native-frame ABI",
+                golden.fixture
+            );
 
             assert_eq!(key_bytes.len(), golden.key_bytes, "{} key", golden.fixture);
             assert_eq!(
