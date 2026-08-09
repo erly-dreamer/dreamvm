@@ -80,7 +80,7 @@ name = "bs_construct_SUITE.erl"
 "copy_writable_binary" = "ok"
 "dynamic" = "ok"
 "end_per_suite" = "ok"
-"error_info" = "failed"
+"error_info" = "ok"
 "floats" = "ok"
 "fp16" = "ok"
 "heap_binary_unit" = "ok"
@@ -93,7 +93,7 @@ name = "bs_construct_SUITE.erl"
 "mem_leak" = "ok"
 "not_used" = "ok"
 "otp_7422" = "ok"
-"reductions" = "failed"
+"reductions" = "ok"
 "system_limit" = "ok"
 "test1" = "ok"
 "test2" = "ok"
@@ -113,23 +113,22 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Raises the internal message "missing binary in erts_bs_private_append" as a BEAM error, so an off-heap append path is reached in a state it does not expect.
-"""
+NOT an append defect, despite the CT reason line. "missing binary in
+erts_bs_private_append" is a literal the SUITE prints when the spawned worker
+dies with `{badmatch,[{binary,[]}]}`; DREAM never emits that text. The worker
+dies at bs_construct_SUITE.erl:1075, on the FIRST assertion, `[{binary,
+[{_,128,1}]}] = process_info(Self, [binary])`, which runs before any append
+happens; the off-heap append path is never entered at all.
 
-[[suite.divergence]]
-case = "error_info"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Part of the 33 BIF error_info mismatches already in the register; this suite covers the bit-syntax BIFs' share.
-"""
-
-[[suite.divergence]]
-case = "reductions"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-if_clause: the case asserts bit-syntax construction charges reductions in proportion to size, and DREAM's accounting lands in no expected branch.
+What actually diverges is `process_info(Pid, binary)`: DREAM answers `[]` for
+every process. OTP walks `MSO(rp)` and `rp->wrt_bins` (`erl_bif_info.c`,
+ERTS_PI_IX_BINARY) and reports `{Ptr, Size, RefCount}` per off-heap binary.
+DREAM's large binaries are `Arc<[u8]>`, which has a faithful analogue for all
+three fields, so the gap is the TRAVERSAL, not the representation: answering
+this key means walking a process's live terms (heap, mailbox, dictionary,
+registers), and DREAM exposes no such whole-process walk (`term_roots_mut`
+covers continuations only). Building one lands inside the process- and
+heap-residency contracts the runtime architecture program is re-plumbing, so it
+is sequenced behind that work rather than racing it. The same `[]` answer is
+noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 """

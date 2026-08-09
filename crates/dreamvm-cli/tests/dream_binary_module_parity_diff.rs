@@ -1,0 +1,255 @@
+//! Differential: the `binary` module's argument validation and EEP-54
+//! `error_info`, DREAM vs the pinned OTP 29.
+//!
+//! Three defects, all surfaced by `binary_module_SUITE` once that suite became
+//! reachable:
+//!
+//! 1. **A compiled pattern's `bm`/`ac` tag was not checked against the
+//!    automaton it names.** `binary:compile_pattern/1` returns `{bm, Ref}` for
+//!    one pattern and `{ac, Ref}` for several. DREAM runs both through one
+//!    Aho-Corasick engine, so it accepted `{bm, AcRef}` and matched happily;
+//!    OTP compares the tag against the magic binary's destructor
+//!    (`cleanup_my_data_bm` vs `cleanup_my_data_ac`,
+//!    `erts/emulator/beam/erl_bif_binary.c` `get_binary_match_data`) and raises
+//!    `badarg`. The tag is part of the VALUE even where it is not part of the
+//!    algorithm.
+//!
+//! 2. **Nine `binary` functions raised a bare `badarg`.** OTP implements
+//!    `bin_to_list/1,2,3`, `join/2`, `replace/3,4`, `encode_hex/1,2`, and
+//!    `decode_hex/1` in Erlang (`lib/stdlib/src/binary.erl`), where they call
+//!    `badarg_with_info/1` to attach `#{module => erl_stdlib_errors}`. That
+//!    marker is all `erl_stdlib_errors:format_error/2` needs to compute the
+//!    `*** argument N: ...` lines from the MFA and args. DREAM implements them
+//!    natively, so nothing supplied the marker and every argument explanation
+//!    silently disappeared while the class and reason stayed correct.
+//!
+//! 3. **`binary:replace/4` lost the `badopt` cause.** The `*** argument 4:
+//!    invalid options` line is only produced when the error_info carries
+//!    `cause => badopt`, OR when the first three arguments are all valid
+//!    (`erl_stdlib_errors:format_binary_error/3`). DREAM validated the subject
+//!    before the options, so a call wrong in both -- which the suite asserts
+//!    explains arguments 1 AND 4 -- never reached the option parse.
+//!
+//! ## Why this shape
+//!
+//! The `error_info` half is driven as an ENUMERATION rather than a hand-picked
+//! sample: the probe replays every `binary:*` call `binary_module_SUITE`'s own
+//! `error_info/1` list covers and prints, per call, whether the raised
+//! exception carries the marker. Fixing one map and declaring the row closed is
+//! exactly the failure mode this shape prevents -- 27 of the 70 calls diverged,
+//! and it took the whole list to see that they fell into exactly nine
+//! functions.
+//!
+//! Rendering goes through `erl_error:format_exception/4` rather than comparing
+//! the map directly, because the map is the input to the behaviour users see;
+//! a marker that is present but names the wrong formatter would still read as
+//! equal at the map level.
+
+mod support;
+
+use support::{otp_root, tempdir};
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The probe. Every line prints one verdict; nothing else is compared.
+const PROBE_SRC: &str = r#"-module(dream_binary_module_probe).
+-export([main/0]).
+
+%% Every `binary:*` call binary_module_SUITE:error_info/1 covers.
+error_info_cases() ->
+    [{at, [[no,binary], bad_pos]},
+     {at, [<<77:7>>, -1]},
+     {bin_to_list, [{no,binary}]},
+     {bin_to_list, [<<1:1>>]},
+     {bin_to_list, [<<3:3>>, bad_pos_len]},
+     {bin_to_list, [<<"abc">>, {0, 99}]},
+     {bin_to_list, [<<1,2,3>>, {1,4}]},
+     {bin_to_list, [<<1,2,3>>, 1, 4]},
+     {bin_to_list, [<<1,2,3>>, a, b]},
+     {bin_to_list, [<<1,2,3>>, a, 0]},
+     {bin_to_list, [<<1,2,3>>, 1, -10]},
+     {compile_pattern, [42]},
+     {copy, [no_binary]},
+     {copy, [no_binary, -42]},
+     {copy, [<<1:1>>, no_integer]},
+     {decode_unsigned, [<<1:1>>]},
+     {decode_unsigned, [<<0,42>>, middle]},
+     {encode_unsigned, [abc]},
+     {encode_unsigned, [42, middle]},
+     {encode_unsigned, [abc, big]},
+     {first, [<<1:1>>]},
+     {first, [<<>>]},
+     {last, [<<1:1>>]},
+     {last, [<<>>]},
+     {join, [no_list, <<>>]},
+     {join, [[a|b], <<>>]},
+     {join, [[a], <<>>]},
+     {join, [[], <<1:7>>]},
+     {join, [[], bad_separator]},
+     {list_to_bin, [<<1,2,3>>]},
+     {list_to_bin, [{1,2,3}]},
+     {longest_common_prefix, [abc]},
+     {longest_common_suffix, [abc]},
+     {match, [<<1:1>>, no_pattern]},
+     {match, [<<"abc">>, no_pattern]},
+     {match, [<<"abc">>, <<"a">>, [{scope,{2,-8}}]]},
+     {match, [<<"abc">>, <<"a">>, [bad_option]]},
+     {matches, [<<1:1>>, no_pattern]},
+     {matches, [<<"abc">>, no_pattern]},
+     {matches, [<<"abc">>, <<"a">>, [{scope,{0,-1}}]]},
+     {matches, [<<"abc">>, <<"a">>, [bad_option]]},
+     {part, [<<3:3>>, bad_pos_len]},
+     {part, [<<"abc">>, {0, 99}]},
+     {part, [<<1,2,3>>, {1,4}]},
+     {part, [<<1,2,3>>, 1, 4]},
+     {part, [<<1,2,3>>, a, b]},
+     {part, [<<1,2,3>>, a, 0]},
+     {part, [<<1,2,3>>, 1, -10]},
+     {referenced_byte_size, [a]},
+     {replace, [<<"xyz">>, <<"x">>, <<1:1>>]},
+     {replace, [<<"xyz",1:1>>, <<"x">>, <<"y">>]},
+     {replace, [<<"xyz">>, <<"x">>, <<1:1>>, []]},
+     {replace, [<<"xyz",1:1>>, <<"x">>, <<"y">>, []]},
+     {replace, [<<"xyz",1:1>>, <<"x">>, <<"y">>, [bad_option]]},
+     {replace, [<<"xyz">>, <<"x">>, <<"y">>, [{scope, notatuple}]]},
+     {split, [<<1:15>>, <<"a">>]},
+     {split, [<<1:15>>, <<"a">>, []]},
+     {split, [<<1,2,3>>, <<"2">>, [bad_option]]},
+     {encode_hex, [{no,binary}]},
+     {encode_hex, [{no,binary}, lowercase]},
+     {encode_hex, [<<"foobar">>, othercase]},
+     {decode_hex, [{no,binary}]},
+     {decode_hex, [<<"A">>]},
+     {decode_hex, [<<"AZ">>]}].
+
+%% The rendered exception, which is what a user sees and what carries the
+%% `*** argument N: ...` lines the error_info marker unlocks.
+render(F, Args) ->
+    R = try apply(binary, F, Args) of
+            V -> io_lib:format("ok ~p", [V])
+        catch error:Reason:Stk ->
+            erl_error:format_exception(error, Reason, prune(Stk), #{})
+        end,
+    io:format("~p/~p -> ~ts~n",
+              [F, length(Args), re:replace(iolist_to_binary(R), "\n\\s*", " ", [global])]).
+
+%% Keep only the faulting `binary` frame: the frames below it are the probe's
+%% own and differ in incidental line numbers between runs.
+prune([{binary,_,_,_} = Top|_]) -> [Top];
+prune(Stk) -> Stk.
+
+%% A `cp()` must be used under the tag it was minted with.
+compiled_pattern_tags() ->
+    {bm, BM} = binary:compile_pattern([<<1,2,3>>]),
+    {ac, AC} = binary:compile_pattern([<<1,2,3>>, <<4,5>>]),
+    Try = fun(Fun) -> try Fun() of V -> V catch C:E -> {C, class(E)} end end,
+    io:format("bm_own    -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {bm,BM}, [{scope,{0,3}}]) end)]),
+    io:format("ac_own    -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {ac,AC}, [{scope,{0,3}}]) end)]),
+    io:format("bm_holds_ac -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {bm,AC}, [{scope,{0,1}}]) end)]),
+    io:format("ac_holds_bm -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {ac,BM}, [{scope,{0,1}}]) end)]),
+    io:format("split_mismatch -> ~p~n", [Try(fun() -> binary:split(<<1,2,3>>, {bm,AC}) end)]),
+    io:format("matches_mismatch -> ~p~n", [Try(fun() -> binary:matches(<<1,2,3>>, {ac,BM}) end)]),
+    %% A magic ref that is not a compiled pattern at all stays badarg.
+    MS = ets:match_spec_compile([{'_',[],['$_']}]),
+    io:format("bm_holds_ms -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, {bm,MS}, [{scope,{0,1}}]) end)]).
+
+class({R,_}) -> R;
+class(R) -> R.
+
+main() ->
+    compiled_pattern_tags(),
+    [render(F, Args) || {F, Args} <- error_info_cases()],
+    io:format("done~n"),
+    halt(0).
+"#;
+
+fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
+    let path = dir.join(format!("{name}.erl"));
+    std::fs::write(&path, source).expect("write probe source");
+    let status = Command::new(erlc)
+        .arg("-o")
+        .arg(dir)
+        .arg(&path)
+        .status()
+        .expect("run erlc");
+    assert!(status.success(), "the pinned erlc must compile {name}.erl");
+}
+
+fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
+    let mut command = Command::new(binary);
+    if dream {
+        command.arg("erl");
+    }
+    let out = command
+        .args(["-noshell", "-pa"])
+        .arg(dir)
+        .args(["-eval", "dream_binary_module_probe:main()."])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("run probe");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Keep only the probe's own verdict lines, so incidental banner differences
+/// between the engines cannot fail the comparison.
+///
+/// No normalisation beyond that is needed, and deliberately so: the probe never
+/// prints a term whose text varies run to run. The `error_info` list drops the
+/// suite's `{bm, make_ref()}` entries, whose rendering embeds a fresh
+/// `#Ref<...>` every run, and the tag-mismatch checks report only the exception
+/// class. A scrubber would be a place for a real divergence to hide.
+fn verdicts(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.contains("->"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn dream_binary_module_validation_and_error_info_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("binary-module-parity");
+    let erlc = otp_root.join("bin").join("erlc");
+    compile(&erlc, &dir, "dream_binary_module_probe", PROBE_SRC);
+
+    let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
+    let oracle_verdicts = verdicts(&oracle);
+
+    // State the oracle's own claim explicitly, so a future OTP that stopped
+    // rejecting the mismatched tag or stopped attaching the stdlib marker fails
+    // here rather than quietly turning the comparison into a tautology.
+    for expected in [
+        "bm_own    -> {0,3}",
+        "ac_own    -> {0,3}",
+        "bm_holds_ac -> {error,badarg}",
+        "ac_holds_bm -> {error,badarg}",
+        "split_mismatch -> {error,badarg}",
+        "matches_mismatch -> {error,badarg}",
+        "bm_holds_ms -> {error,badarg}",
+        "*** argument 1: not a binary",
+        "*** argument 4: invalid options",
+    ] {
+        assert!(
+            oracle_verdicts.contains(expected),
+            "the pinned OTP oracle must report {expected:?}; it said:\n{oracle_verdicts}"
+        );
+    }
+
+    let dream = run(support::dream_bin(), true, &otp_root, &dir);
+    assert_eq!(
+        verdicts(&dream),
+        oracle_verdicts,
+        "DREAM's `binary` validation and error_info must match OTP.\n\
+         DREAM raw output:\n{dream}"
+    );
+}

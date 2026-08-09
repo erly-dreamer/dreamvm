@@ -3436,6 +3436,21 @@ fn bif_format_module(module: &str) -> Option<&'static str> {
 /// 29.0.5's own sources rather than written by hand, so it can be re-derived
 /// when the pin moves.
 const ERLANG_IMPL_ERROR_INFO: &[(&str, &str, u32)] = &[
+    // `binary.erl`'s `badarg_with_info/1` and `error_with_info/2` call sites:
+    // the nine `binary` functions OTP implements in Erlang rather than as
+    // `bif.tab` entries. `binary_module_SUITE:error_info` covers 70 calls
+    // across the module; these nine accounted for all 27 that rendered without
+    // their `*** argument N: ...` lines, and `binary_module_SUITE:doctests`
+    // fails on the `decode_hex/1` and `bin_to_list/3` shells of the same gap.
+    ("binary", "bin_to_list", 1),
+    ("binary", "bin_to_list", 2),
+    ("binary", "bin_to_list", 3),
+    ("binary", "decode_hex", 1),
+    ("binary", "encode_hex", 1),
+    ("binary", "encode_hex", 2),
+    ("binary", "join", 2),
+    ("binary", "replace", 3),
+    ("binary", "replace", 4),
     ("maps", "filter", 2),
     ("maps", "filtermap", 2),
     ("maps", "fold", 3),

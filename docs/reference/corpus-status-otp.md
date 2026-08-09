@@ -15,7 +15,7 @@ not DREAM's and is not listed.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
-| `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 30 | 3 |
+| `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 1 |
 | `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 5 | 5 |
 | `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 16 | 4 |
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 7 | 1 |
@@ -33,7 +33,7 @@ not DREAM's and is not listed.
 | `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 0 |
 | `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 0 |
 | `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 0 |
-| `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 14 | 7 |
+| `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 16 | 5 |
 | `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 57 | 57 | 0 |
 | `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 0 |
 | `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 0 |
@@ -70,9 +70,24 @@ still needs proof either way.
 
 `erts/emulator/test/bs_construct_SUITE.erl`
 
-- **`bs_append_offheap`** — ADDRESS. Raises the internal message "missing binary in erts_bs_private_append" as a BEAM error, so an off-heap append path is reached in a state it does not expect.
-- **`error_info`** — ADDRESS. Part of the 33 BIF error_info mismatches already in the register; this suite covers the bit-syntax BIFs' share.
-- **`reductions`** — ADDRESS. if_clause: the case asserts bit-syntax construction charges reductions in proportion to size, and DREAM's accounting lands in no expected branch.
+- **`bs_append_offheap`** — ADDRESS. NOT an append defect, despite the CT reason line. "missing binary in
+erts_bs_private_append" is a literal the SUITE prints when the spawned worker
+dies with `{badmatch,[{binary,[]}]}`; DREAM never emits that text. The worker
+dies at bs_construct_SUITE.erl:1075, on the FIRST assertion, `[{binary,
+[{_,128,1}]}] = process_info(Self, [binary])`, which runs before any append
+happens; the off-heap append path is never entered at all.
+
+What actually diverges is `process_info(Pid, binary)`: DREAM answers `[]` for
+every process. OTP walks `MSO(rp)` and `rp->wrt_bins` (`erl_bif_info.c`,
+ERTS_PI_IX_BINARY) and reports `{Ptr, Size, RefCount}` per off-heap binary.
+DREAM's large binaries are `Arc<[u8]>`, which has a faithful analogue for all
+three fields, so the gap is the TRAVERSAL, not the representation: answering
+this key means walking a process's live terms (heap, mailbox, dictionary,
+registers), and DREAM exposes no such whole-process walk (`term_roots_mut`
+covers continuations only). Building one lands inside the process- and
+heap-residency contracts the runtime architecture program is re-plumbing, so it
+is sequenced behind that work rather than racing it. The same `[]` answer is
+noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 
 ### `erts_debug_SUITE.erl`
 
@@ -161,13 +176,68 @@ still needs proof either way.
 
 `lib/stdlib/test/binary_module_SUITE.erl`
 
-- **`badargs`** — UNCLASSIFIED. 
-- **`copy`** — UNCLASSIFIED. 
-- **`doctests`** — UNCLASSIFIED. 
-- **`error_info`** — UNCLASSIFIED. 
-- **`interesting`** — UNCLASSIFIED. 
-- **`longest_common_trap`** — UNCLASSIFIED. 
-- **`random_ref_comp`** — UNCLASSIFIED. 
+- **`copy`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+(binary_module_SUITE.erl:831). Everything the case tests BEFORE that line
+already agrees with OTP: `binary:copy/1,2` badargs, the `random_copy(3000)`
+comparison against `binref`, the huge-count `system_limit`. The run dies on the
+knob, not on a copy result.
+
+The knob is not missing by oversight. In C BEAM it lowers the trap threshold in
+the `binary` NIFs so `binary:copy/2` yields mid-copy and the suite can then kill
+a process inside one (`kill_copy_loop/1`). DREAM's `binary` BIFs are flat
+`cost = 1` straight-line Rust with no trap loop at all (there is not one
+`BifReturn::Trap` in `dreamvm-bif-erlang/src/binary_mod.rs`), so there is no
+loop for a limit to bound. Accepting the key and ignoring it would turn the case
+green while testing nothing, which is the mock-that-passes-while-reality-is-
+broken anti-pattern; the honest `undef` is what `erts_debug.rs` already gives
+every other unmodelled key.
+
+Closing this means the underlying gap first: `binary:copy/2`, `binary:match`,
+and `longest_common_{prefix,suffix}` need size-proportional reduction charging
+and a trap boundary, so a large call yields instead of holding its scheduler.
+That is the same defect class as `bs_construct_SUITE:reductions`, which this
+lane fixed for bit-syntax construction. Once those trap, `binary_loop_limit` has
+something real to set.
+- **`doctests`** — ADDRESS. One remaining doctest, `binary:replace/4` with a FUN replacement:
+
+    binary:replace(<<"abcde">>, [<<"b">>, <<"d">>],
+                   fun(M) -> <<$[, M/binary, $]>> end, [])
+
+OTP answers `<<"a[b]cde">>`; DREAM raises `badarg`. Same root cause as
+`interesting`; see that entry for why closing it needs the higher-order BIF
+protocol rather than a change inside `binary:replace`.
+
+The other two doctest failures this case used to carry (`binary:decode_hex/1`
+on odd input and `binary:bin_to_list/3` out of range) are gone: they were the
+missing `erl_stdlib_errors` error_info marker on the nine `binary` functions OTP
+implements in Erlang, now supplied.
+- **`interesting`** — ADDRESS. `binary:replace(Subject, Pattern, Fun, Options)` with a fun replacement raises
+`badarg` at binary_module_SUITE.erl:535 where OTP calls the fun once per match.
+The rest of the case (every `binary:*` result compared against the `binref`
+reference implementation) agrees.
+
+Not a deferral for want of a consumer, which the parity register forbids as a
+reason. It needs `binary:replace` to become a higher-order BIF: calling a fun
+requires a `BifProcess`, which the plain `#[bif]` macro form does not hand to
+the body. `BifProcess::apply_fun` would suffice (at most one call per match),
+but reaching it means either the `NativeOutcome::ApplyFunCall` protocol, whose
+resume arm lives in `dreamvm-interp`'s dispatch loop, or a new macro form. OTP
+has it easier: its `replace/4` is pure Erlang over the `binary:matches` NIF, so
+the fun call happens in BEAM code. The same reasoning is recorded at the
+implementation in `dreamvm-bif-erlang/src/binary_mod.rs`.
+- **`longest_common_trap`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+(binary_module_SUITE.erl:279), on the case's second line. The case is a pure
+whitebox trap-forcing test (its own comment is "Whitebox test to force special
+trap conditions in longest_common_{prefix,suffix}"), so with no trap loop in
+DREAM's `binary` BIFs there is nothing for it to force. Same root cause and same
+closing condition as `copy`: size-proportional charging and a trap boundary in
+the `binary` BIFs first, the debug knob second.
+- **`random_ref_comp`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+(binary_module_SUITE.erl:1022). The case had already logged 6787 successful
+comparisons of `binary:match`/`matches`/`split`/`replace` against the `binref`
+reference implementation by then, so the differential content of the case
+passes; what fails is re-running it under a lowered trap limit. Same root cause and same
+closing condition as `copy` and `longest_common_trap`.
 
 ### `lists_SUITE.erl`
 

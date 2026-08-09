@@ -69,6 +69,21 @@ pub enum ValueFail {
     /// A fixed-size segment requesting more bits than the source holds.
     /// `Error` atom: `short`.
     Short,
+    /// A `/float` segment whose bit width is not 16, 32, or 64. `Error` atom:
+    /// `invalid`.
+    ///
+    /// The offending term OTP names here is the BIT COUNT, not the segment
+    /// value: `erts_bs_put_float` ends its width dispatch with
+    /// `c_p->fvalue = am_invalid; return make_small(num_bits);`. The caller
+    /// substitutes it, because the builder does not own the cause tuple.
+    Invalid,
+    /// A `/float` segment whose value is a number that has no `f64`
+    /// representation -- a bignum past the double range. `Error` atom:
+    /// `no_float` (OTP's `big_to_double` failure, `am_no_float`).
+    ///
+    /// Distinct from [`ValueFail::Type`]: the value IS a number, so "expected
+    /// a float or an integer" would misdescribe it.
+    NoFloat,
 }
 
 /// Endianness for an integer/float/utf16/utf32 construction segment.
@@ -558,7 +573,7 @@ impl BinaryBuilder {
             // `<<(1 bsl 1023):32/float>>` = <<127,128,0,0>>); that narrowing is
             // handled below by `as f32` / `f64_to_f16_bits`, which saturate.
             ReprView::BigInt(n) => {
-                crate::bigint_to_f64(n).ok_or(BuildError::Badarg(ValueFail::Type))?
+                crate::bigint_to_f64(n).ok_or(BuildError::Badarg(ValueFail::NoFloat))?
             }
             _ => return Err(BuildError::Badarg(ValueFail::Type)),
         };
@@ -589,7 +604,9 @@ impl BinaryBuilder {
                     bits.to_be_bytes().to_vec()
                 }
             }
-            _ => return Err(BuildError::Badarg(ValueFail::Type)),
+            // Not 16, 32, or 64 bits. OTP calls this `invalid` and names the
+            // width rather than the value; see [`ValueFail::Invalid`].
+            _ => return Err(BuildError::Badarg(ValueFail::Invalid)),
         };
         self.push_binary(&Term::binary(bytes), None, 1)
     }
@@ -1118,6 +1135,10 @@ mod tests {
     /// OTP source: `erts/emulator/beam/big.c:1925` (`big_to_double` returns -1
     /// when the running double goes non-finite) -> `erl_bits.c`
     /// `erts_bs_put_float` `is_big` arm sets `am_no_float` -> `error:badarg`.
+    ///
+    /// The `Error` atom is `no_float`, not `type`: the value IS a number, and
+    /// OTP renders "the value ... is outside the range expressible as a float"
+    /// rather than "expected a float or an integer".
     #[test]
     fn float_bignum_f64_overflow_is_badarg() {
         // 1 bsl 1024 overflows the f64 range -> badarg in every float width.
@@ -1130,7 +1151,7 @@ mod tests {
                     width,
                     BuildFlags::default()
                 ),
-                Err(BuildError::Badarg(ValueFail::Type)),
+                Err(BuildError::Badarg(ValueFail::NoFloat)),
                 "<<(1 bsl 1024):{width}/float>> must be badarg, not infinity"
             );
         }
@@ -1143,7 +1164,7 @@ mod tests {
                 64,
                 BuildFlags::default()
             ),
-            Err(BuildError::Badarg(ValueFail::Type)),
+            Err(BuildError::Badarg(ValueFail::NoFloat)),
             "<<-(1 bsl 1024):64/float>> must be badarg"
         );
     }

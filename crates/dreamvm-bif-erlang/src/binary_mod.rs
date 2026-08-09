@@ -70,6 +70,18 @@ struct CompiledPattern {
     /// Pattern byte lengths indexed by AC pattern id.  Required to emit
     /// `{Start, Length}` pairs that match OTP's output shape.
     pat_lens: Vec<usize>,
+    /// The tag `compile_pattern/1` paired this automaton with: `"bm"` for one
+    /// pattern, `"ac"` for two or more.
+    ///
+    /// DREAM runs both through the same Aho-Corasick engine, so the tag has no
+    /// effect on matching -- but it is still part of the VALUE, and OTP checks
+    /// it. `erl_bif_binary.c`'s `get_binary_match_data` rejects the pair when
+    /// the tag disagrees with the magic binary's destructor (`cleanup_my_data_bm`
+    /// vs `cleanup_my_data_ac`), so `binary:match(Subject, {bm, AcRef})` is
+    /// `badarg` on C BEAM even though the referenced automaton is perfectly
+    /// usable. Recording which tag was minted is what lets `parse_pattern` make
+    /// the same call.
+    tag: &'static str,
 }
 
 impl CompiledPattern {
@@ -77,13 +89,17 @@ impl CompiledPattern {
     ///
     /// Returns `None` only when the AC builder itself errors (pathological
     /// input; callers have already validated non-emptiness).
-    fn build(patterns: &[&[u8]]) -> Option<Arc<Self>> {
+    ///
+    /// `tag` is the `bm`/`ac` label the resulting `cp()` will wear, derived by
+    /// the caller from the pattern count exactly as OTP's
+    /// `do_binary_match_compile` does (`words == 1` -> `am_bm`).
+    fn build(patterns: &[&[u8]], tag: &'static str) -> Option<Arc<Self>> {
         let pat_lens: Vec<usize> = patterns.iter().map(|p| p.len()).collect();
         let ac = AhoCorasickBuilder::new()
             .match_kind(MatchKind::LeftmostLongest)
             .build(patterns)
             .ok()?;
-        Some(Arc::new(Self { ac, pat_lens }))
+        Some(Arc::new(Self { ac, pat_lens, tag }))
     }
 
     /// Find matches in `haystack`, returning `(start, length)` pairs.
@@ -145,6 +161,14 @@ fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
             let cp = items[1]
                 .magic_payload()?
                 .downcast_arc::<CompiledPattern>()?;
+            // The tag has to be the one this automaton was minted with. OTP
+            // compares the tag against the magic binary's destructor, so
+            // `{bm, AcRef}` and `{ac, BmRef}` are `badarg` there even though
+            // each half is individually valid; accepting them was a divergence
+            // DREAM could afford only because both tags share one engine here.
+            if tag != cp.tag {
+                return None;
+            }
             Some(PatternArg::Compiled(cp))
         }
         _ => None,
@@ -202,7 +226,10 @@ fn find_matches(haystack: &[u8], arg: &PatternArg, global: bool) -> Vec<(usize, 
                 return Vec::new();
             }
             let slices: Vec<&[u8]> = pats.iter().map(|p| p.as_slice()).collect();
-            match CompiledPattern::build(&slices) {
+            // A throw-away automaton is never handed back to Erlang, so its tag
+            // is unobservable; label it the way `compile_pattern/1` would.
+            let tag = if slices.len() == 1 { "bm" } else { "ac" };
+            match CompiledPattern::build(&slices, tag) {
                 Some(cp) => cp.find_matches(haystack, global),
                 None => Vec::new(),
             }
@@ -258,7 +285,7 @@ pub fn bif_binary_compile_pattern_1(
 ) -> Result<Term, Exception> {
     let (tag, raw_pats) = normalise_compile_pattern_arg(&pattern)?;
     let slices: Vec<&[u8]> = raw_pats.iter().map(|p| p.as_slice()).collect();
-    let cp = CompiledPattern::build(&slices).ok_or_else(Exception::badarg_no_interner)?;
+    let cp = CompiledPattern::build(&slices, tag).ok_or_else(Exception::badarg_no_interner)?;
     Ok(Term::tuple(vec![
         atom_named(tag),
         crate::magic_ref::mint_magic_ref(env, MagicPayload::new(cp)),
@@ -397,12 +424,16 @@ fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool, Option<(i64, i6
                         };
                         scope = Some((pos, len));
                     }
-                    ReprView::Tuple(_) => return Err(Exception::badarg_no_interner()),
-                    _ => return Err(Exception::badarg_no_interner()),
+                    // Any other tuple, and any non-atom non-tuple element,
+                    // falls through `get_opts_replace`'s clauses to its
+                    // `throw(badopt)` catch-all.
+                    ReprView::Tuple(_) => return Err(badopt()),
+                    _ => return Err(badopt()),
                 }
                 cur = tail;
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            // An improper list: also no matching clause.
+            _ => return Err(badopt()),
         }
     }
 }
@@ -1040,17 +1071,24 @@ fn replace_inner(
     replacement: &Term,
     options: &Term,
 ) -> Result<Term, Exception> {
-    let bytes = match subject.view() {
+    // Argument order follows `binary.erl`'s `replace/4` body, because the order
+    // decides WHICH failure's `error_info` survives when more than one argument
+    // is wrong. OTP checks the replacement's type, then runs
+    // `get_opts_replace/2`, and only then calls `binary:matches/3` -- which is
+    // where the subject and pattern are validated. Validating the subject first
+    // cost the `badopt` cause on
+    // `binary:replace(<<"xyz",1:1>>, <<"x">>, <<"y">>, [bad_option])`.
+    let repl_bytes = match replacement.view() {
         ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let repl_bytes = match replacement.view() {
+    let opts = parse_replace_opts(options)?;
+    let bytes = match subject.view() {
         ReprView::Binary(b) => b,
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
     validate_non_empty(&arg)?;
-    let opts = parse_replace_opts(options)?;
 
     // `{insert_replaced, _}` splits the replacement into fragments at the given
     // (sorted) byte offsets; the matched subject bytes are spliced between them.
@@ -1138,7 +1176,32 @@ struct ReplaceOpts {
     insert: Vec<i64>,
 }
 
-/// Parse `binary:replace/4` options. Unknown options are `badarg`.
+/// `badarg` carrying OTP's `badopt` cause, for an option list whose SHAPE
+/// `binary.erl`'s `get_opts_replace/2` does not recognise.
+///
+/// The cause is load-bearing, not decoration:
+/// `erl_stdlib_errors:format_binary_error(replace, [_,_,_,_], Cause)` only adds
+/// the `*** argument 4: invalid options` line when `Cause` is `badopt`, OR when
+/// the first three arguments are all valid. So a call that is wrong in BOTH the
+/// subject and the options -- `binary:replace(<<"xyz",1:1>>, <<"x">>, <<"y">>,
+/// [bad_option])`, which `binary_module_SUITE:error_info` asserts explains
+/// arguments 1 AND 4 -- loses the argument-4 line entirely without it.
+fn badopt() -> Exception {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
+        (atom("cause"), atom("badopt")),
+        (atom("module"), atom("erl_stdlib_errors")),
+    ]))
+}
+
+/// Parse `binary:replace/4` options.
+///
+/// An option whose shape `get_opts_replace/2` does not match is [`badopt`]; an
+/// option it DOES match but whose payload is invalid is a plain `badarg`,
+/// because OTP accepts those shapes here and only rejects them further in
+/// (`binary:matches` for a bad `{scope, {A, B}}`, `splitat` for a bad
+/// `{insert_replaced, N}`).
 fn parse_replace_opts(options: &Term) -> Result<ReplaceOpts, Exception> {
     let mut opts = ReplaceOpts {
         global: false,
@@ -1154,18 +1217,23 @@ fn parse_replace_opts(options: &Term) -> Result<ReplaceOpts, Exception> {
                 match head.view() {
                     ReprView::Atom(a) => match a.atom().as_str() {
                         "global" => opts.global = true,
-                        _ => return Err(Exception::badarg_no_interner()),
+                        // An atom `get_opts_replace/2` has no clause for.
+                        _ => return Err(badopt()),
                     },
                     // {scope, {Pos, Len}}: restrict the match window.
                     ReprView::Tuple(elems)
                         if elems.len() == 2
                             && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "scope") =>
                     {
+                        // `get_opts_replace` matches `{scope, {A, B}}` and
+                        // nothing else, so a non-pair payload is a shape it
+                        // rejects (badopt) while a pair with bad CONTENTS is
+                        // accepted here and fails later in `binary:matches`.
                         let ReprView::Tuple(sc) = elems[1].view() else {
-                            return Err(Exception::badarg_no_interner());
+                            return Err(badopt());
                         };
                         if sc.len() != 2 {
-                            return Err(Exception::badarg_no_interner());
+                            return Err(badopt());
                         }
                         let (ReprView::Int(pos), ReprView::Int(len)) = (sc[0].view(), sc[1].view())
                         else {
