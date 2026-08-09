@@ -1,7 +1,7 @@
 //! Immutable runtime content selected for one DREAM VM.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Read, Seek};
 use std::str::FromStr;
@@ -37,6 +37,28 @@ impl RuntimeProfile {
 impl fmt::Display for RuntimeProfile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+/// Canonical code-affecting provenance of one assembled runtime bundle.
+///
+/// Application archives and an optional boot image do not alter the runtime
+/// provider contract. The exact compressed OTP and Elixir archive bytes do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeBundleProvenance {
+    profile: RuntimeProfile,
+    runtime_archives: BTreeMap<String, [u8; 32]>,
+}
+
+impl RuntimeBundleProvenance {
+    /// Stable runtime-profile spelling.
+    pub const fn profile(&self) -> RuntimeProfile {
+        self.profile
+    }
+
+    /// Ordered SHA-256 identities of the exact selected runtime archives.
+    pub const fn runtime_archives(&self) -> &BTreeMap<String, [u8; 32]> {
+        &self.runtime_archives
     }
 }
 
@@ -269,6 +291,21 @@ impl RuntimeBundle {
         self.profile
     }
 
+    /// Produce canonical code-affecting provenance from this exact bundle.
+    pub fn provenance(&self) -> RuntimeBundleProvenance {
+        let mut runtime_archives = BTreeMap::new();
+        if let Some(otp) = &self.otp {
+            runtime_archives.insert("otp".to_owned(), otp.sha256_bytes());
+        }
+        if let Some(elixir) = &self.elixir {
+            runtime_archives.insert("elixir".to_owned(), elixir.sha256_bytes());
+        }
+        RuntimeBundleProvenance {
+            profile: self.profile,
+            runtime_archives,
+        }
+    }
+
     /// Immutable assembled application payloads.
     pub fn applications(&self) -> &ApplicationBundle {
         &self.applications
@@ -495,6 +532,38 @@ mod tests {
             RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty()).unwrap();
         assert!(elixir.has_otp());
         assert!(elixir.has_elixir());
+    }
+
+    #[test]
+    fn provenance_uses_exact_runtime_archives_and_excludes_other_payloads() {
+        let otp_zip = zip("lib/kernel-1/ebin/kernel.beam", b"OTP");
+        let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
+        let bundle =
+            RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty()).unwrap();
+        let provenance = bundle.provenance();
+
+        assert_eq!(provenance.profile(), RuntimeProfile::Elixir);
+        assert_eq!(
+            provenance.runtime_archives(),
+            &BTreeMap::from([
+                (
+                    "elixir".to_owned(),
+                    bundle.elixir_archive().unwrap().sha256_bytes(),
+                ),
+                (
+                    "otp".to_owned(),
+                    bundle.otp_archive().unwrap().sha256_bytes(),
+                ),
+            ])
+        );
+        assert_eq!(bundle.clone().provenance(), provenance);
+    }
+
+    #[test]
+    fn minimal_bundle_provenance_has_no_fabricated_archive() {
+        let provenance = RuntimeBundle::minimal(ApplicationBundle::empty()).provenance();
+        assert_eq!(provenance.profile(), RuntimeProfile::Minimal);
+        assert!(provenance.runtime_archives().is_empty());
     }
 
     #[test]

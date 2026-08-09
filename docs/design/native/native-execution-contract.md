@@ -81,6 +81,19 @@ and actual maps. It moves both maps and the final-owner terminal into one outer
 patched-byte mismatch without returning a partial value. P3 remains the first
 VM-local authority.
 
+VM composition now provides the narrow prerequisite for that authority. A
+generated runtime expectation is paired with independently observed live
+code-affecting features and joined to canonical profile and exact archive bytes
+from the selected bundle. It is completed only after the VM's actual
+capability-gated BIF table exists. The shared `Environment` retains the
+resulting exact identity and an explicitly unselected typed budget plan.
+Generic composition, a dense BIF fingerprint failure, or any inexact runtime
+dimension retains no plan. Nonzero budget fields make missing and zero limits
+unrepresentable, but aggregate reservation overflow remains checked work for
+the future store. This value owns no text, compiler, lookup table, build
+coordination, publication route, or invocation authority, so the P3 row
+remains open.
+
 P1 owns each map exactly once by value. The loader inventories every allocated
 section, requires the exact 64-bit little-endian x86_64 ELF target, accepts
 only `.text*` text and `.rodata*` read-only material, and rejects writable,

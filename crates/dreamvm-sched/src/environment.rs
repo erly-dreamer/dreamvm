@@ -306,6 +306,13 @@ impl BifDispatch {
 /// and registries use `Arc` so scheduler slots can cheaply capture owned
 /// handles without borrowing the environment for the duration of a slot.
 pub struct Environment {
+    /// Exact dormant native-text plan owned by this VM.
+    ///
+    /// No store or execution path consumes it yet. Keeping the plan here makes
+    /// VM ownership and scheduler-sibling sharing explicit before P3 adds the
+    /// lower-layer opaque owner.
+    native_text_plan: Option<Arc<dreamvm_native_code::VmNativeTextPlan>>,
+
     // -----------------------------------------------------------------------
     // Atom table
     // -----------------------------------------------------------------------
@@ -616,6 +623,13 @@ pub struct Environment {
 }
 
 impl Environment {
+    /// Borrow this VM's exact dormant native-text plan, when composition could
+    /// prove one.
+    #[doc(hidden)]
+    pub fn native_text_plan(&self) -> Option<&Arc<dreamvm_native_code::VmNativeTextPlan>> {
+        self.native_text_plan.as_ref()
+    }
+
     /// Borrow the atom table shared between the Scheduler and ProcessTable.
     ///
     /// Same accessor shape as `Scheduler::atom_table`; tests and helpers
@@ -684,6 +698,7 @@ impl Environment {
     // would only obscure their ownership and add another assembly type.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        native_text_plan: Option<Arc<dreamvm_native_code::VmNativeTextPlan>>,
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         dispatch_table: Arc<
@@ -727,6 +742,7 @@ impl Environment {
             .unwrap_or_else(|_| panic!("logging backend installed twice during VM construction"));
 
         Self {
+            native_text_plan,
             atom_table,
             bifs,
             ets_registry: Arc::new(RwLock::new(ets_registry)),

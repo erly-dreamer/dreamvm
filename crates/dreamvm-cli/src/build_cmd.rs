@@ -1238,7 +1238,7 @@ pub fn generate_main_rs(
         ManifestRuntimeProfile::Elixir => "Elixir",
     };
     let run_call = format!(
-        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    dreamvm_cli::run_with_bundle(bundle)"
+        "{applications};\n    let bundle = dreamvm_cli::compiled_runtime_bundle(\n        dreamvm_cli::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    dreamvm_cli::run_with_bundle_and_runtime_identity(bundle, runtime_identity)"
     );
     let application_bundle_sha256 = match application_bundle_sha256 {
         Some(digest) => format!("Some({digest:?}.to_string())"),
@@ -1264,9 +1264,10 @@ pub fn generate_main_rs(
          \n\
          {uses}\n\
          fn main() -> std::process::ExitCode {{\n\
+         \x20   let runtime_identity = aot::runtime_identity();\n\
          \x20   if let Err(error) = dreamvm_cli::register_static_artifacts(\n\
          \x20       aot::linked_artifacts(),\n\
-         \x20       aot::runtime_identity(),\n\
+         \x20       runtime_identity.clone(),\n\
          \x20   ) {{\n\
          \x20       eprintln!(\"dreamvm: invalid linked static artifact: {{error}}\");\n\
          \x20       return std::process::ExitCode::FAILURE;\n\
@@ -4586,7 +4587,9 @@ mod tests {
         ));
         // Delegation to the shared entry point closes the generated main.
         assert!(main.contains("RuntimeProfile::Elixir"));
-        assert!(main.contains("dreamvm_cli::run_with_bundle(bundle)"));
+        assert!(main.contains(
+            "dreamvm_cli::run_with_bundle_and_runtime_identity(bundle, runtime_identity)"
+        ));
         assert!(main.contains("runtime_profile: \"elixir\".to_string()"));
     }
 

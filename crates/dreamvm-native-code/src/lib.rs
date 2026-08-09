@@ -115,6 +115,7 @@ mod runtime_observability;
 mod symbol;
 mod target;
 mod text_artifact;
+mod vm_text_plan;
 
 pub use abi::{
     ABI_MAGIC, AbiCompatibilityError, AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion,
@@ -189,4 +190,9 @@ pub use text_artifact::{
     TextArtifactPlatformUnwindDisposition, TextArtifactRelocation, TextArtifactRelocationOrdinal,
     TextArtifactSection, TextArtifactSectionOrdinal, TextArtifactSourceMapDisposition,
     TextArtifactUnavailableCost,
+};
+pub use vm_text_plan::{
+    PartialRuntimeIdentity, VmNativeTextBudgetPlan, VmNativeTextCapacityLimits,
+    VmNativeTextLimitError, VmNativeTextLimits, VmNativeTextMemoryLimits, VmNativeTextPlan,
+    VmNativeTextPlanError, VmNativeTextPlanExpectation, VmNativeTextPlanInput,
 };

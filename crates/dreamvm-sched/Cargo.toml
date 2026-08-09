@@ -27,6 +27,7 @@ beam = [
     "dep:dreamvm-ir",
     "dep:dreamvm-loader",
     "dep:dreamvm-logging",
+    "dep:dreamvm-native-code",
     "dep:dreamvm-nif",
     "dep:dreamvm-persistent-term",
     "dep:dreamvm-port",
@@ -140,6 +141,7 @@ dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl", optional = true }
 # handler is available as soon as `logger_server` starts. Same layer (7);
 # same-layer DAG, no cycle (dreamvm-logging does not depend on dreamvm-sched).
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
+dreamvm-native-code = { path = "../dreamvm-native-code", optional = true }
 dreamvm-timer = { path = "../dreamvm-timer" }
 # ADR 0015 C2: the scheduler drains the HostOp channel a DreamSubstrateTx
 # (the tokio host task, built in C3) pushes onto. dreamvm-sched names

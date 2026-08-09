@@ -227,6 +227,61 @@ pub struct RuntimeIdentity {
     pub bif_abi: Fingerprint,
 }
 
+impl RuntimeIdentity {
+    /// Return the first canonical runtime axis that differs from `selected`.
+    ///
+    /// Runtime composition uses this narrower comparison before a VM retains
+    /// a native-text plan. Artifact admission delegates to the same ordering,
+    /// so the two boundaries cannot disagree about which runtime dimension is
+    /// inexact.
+    pub fn first_mismatch(&self, selected: &Self) -> Option<ArtifactDimensionKind> {
+        macro_rules! differs {
+            ($left:expr, $right:expr, $kind:expr) => {
+                if $left != $right {
+                    return Some($kind);
+                }
+            };
+        }
+
+        differs!(
+            self.otp_release,
+            selected.otp_release,
+            ArtifactDimensionKind::RuntimeOtpRelease
+        );
+        differs!(
+            self.runtime_profile,
+            selected.runtime_profile,
+            ArtifactDimensionKind::RuntimeProfile
+        );
+        differs!(
+            self.runtime_archives,
+            selected.runtime_archives,
+            ArtifactDimensionKind::RuntimeArchives
+        );
+        differs!(
+            self.features,
+            selected.features,
+            ArtifactDimensionKind::RuntimeFeatures
+        );
+        differs!(
+            self.capabilities,
+            selected.capabilities,
+            ArtifactDimensionKind::RuntimeCapabilities
+        );
+        differs!(
+            self.helper_abi,
+            selected.helper_abi,
+            ArtifactDimensionKind::RuntimeHelperAbi
+        );
+        differs!(
+            self.bif_abi,
+            selected.bif_abi,
+            ArtifactDimensionKind::RuntimeBifAbi
+        );
+        None
+    }
+}
+
 /// Every value dimension that may alter emitted code or its runtime contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactDimensions {
@@ -457,42 +512,7 @@ impl ArtifactDimensions {
             selected.codegen.use_colocated_libcalls,
             ArtifactDimensionKind::CodegenColocatedLibcalls
         );
-        differs!(
-            self.runtime.otp_release,
-            selected.runtime.otp_release,
-            ArtifactDimensionKind::RuntimeOtpRelease
-        );
-        differs!(
-            self.runtime.runtime_profile,
-            selected.runtime.runtime_profile,
-            ArtifactDimensionKind::RuntimeProfile
-        );
-        differs!(
-            self.runtime.runtime_archives,
-            selected.runtime.runtime_archives,
-            ArtifactDimensionKind::RuntimeArchives
-        );
-        differs!(
-            self.runtime.features,
-            selected.runtime.features,
-            ArtifactDimensionKind::RuntimeFeatures
-        );
-        differs!(
-            self.runtime.capabilities,
-            selected.runtime.capabilities,
-            ArtifactDimensionKind::RuntimeCapabilities
-        );
-        differs!(
-            self.runtime.helper_abi,
-            selected.runtime.helper_abi,
-            ArtifactDimensionKind::RuntimeHelperAbi
-        );
-        differs!(
-            self.runtime.bif_abi,
-            selected.runtime.bif_abi,
-            ArtifactDimensionKind::RuntimeBifAbi
-        );
-        None
+        self.runtime.first_mismatch(&selected.runtime)
     }
 }
 

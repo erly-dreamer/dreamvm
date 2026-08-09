@@ -71,6 +71,14 @@ seed, so embedded startup does not create and discard a synchronous VM or its
 runtime. Schedulers built from one seed share its atom table, its modules, and
 its logging state, and clone its code path and optional environment.
 
+Generated composition may additionally give the seed a bundle-bound
+native-text identity input. Its profile, archive identities, and independently
+observed feature set are already live facts, while capabilities and ABI facts
+remain pending. The seed waits for its actual capability-gated BIF table,
+finalizes the identity with the canonical helper and BIF ABI producers, and
+passes an exact unselected plan to the shared environment. An absent or
+inexact expectation leaves no plan and does not change execution.
+
 The module store holds each lowered module behind an `Arc`. Every consumer
 wants a shared handle: `Vm::call` assembles a cross-module resolution table of
 `Arc<DreamModule>` on each call, scheduler construction registers one handle

@@ -1187,6 +1187,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-mailbox",
+ "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-process",
  "dreamvm-resources",
@@ -2198,6 +2199,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "sha2",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -2441,6 +2443,7 @@ dependencies = [
  "dreamvm-logging",
  "dreamvm-mailbox",
  "dreamvm-messaging",
+ "dreamvm-native-code",
  "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-persistent-term",

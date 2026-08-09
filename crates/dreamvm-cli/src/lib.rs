@@ -258,12 +258,21 @@ fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
-fn run_as_escript(user_args: Vec<String>, bundle: RuntimeBundle) -> ExitCode {
+fn run_as_escript_with_native_text_plan(
+    user_args: Vec<String>,
+    bundle: RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
+) -> ExitCode {
     if split_escript_args(&user_args).is_none() {
         eprintln!("escript: Missing filename\n");
         return ExitCode::FAILURE;
     }
-    daemon_cmd::run_as_erl_tool_with_bundle("escript", escript_erl_flags(user_args), bundle)
+    daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+        "escript",
+        escript_erl_flags(user_args),
+        bundle,
+        native_text_plan_input,
+    )
 }
 
 fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<String>)> {
@@ -1577,6 +1586,13 @@ pub fn compiled_runtime_bundle(
 /// `ChildCommandPolicy::with_current_executable` remain the application's
 /// responsibility.
 pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCode> {
+    dispatch_compat_tool_with_bundle_and_native_text_plan(bundle, None)
+}
+
+fn dispatch_compat_tool_with_bundle_and_native_text_plan(
+    bundle: &RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
+) -> Option<ExitCode> {
     // A custom Rust application may expose compatibility entries by calling
     // this helper without using `run_with_bundle`. Its re-executed pipe
     // supervisor must therefore be recognized here, before argv[0] dispatch.
@@ -1612,29 +1628,42 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
                 );
                 ExitCode::FAILURE
             } else {
-                daemon_cmd::run_as_erl_tool_with_bundle("erl", user_args, bundle.clone())
+                daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                    "erl",
+                    user_args,
+                    bundle.clone(),
+                    native_text_plan_input.clone(),
+                )
             }
         }
-        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle(
+        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "erlc",
             erlc_erl_flags(user_args),
             bundle.clone(),
+            native_text_plan_input.clone(),
         ),
-        "escript" => run_as_escript(user_args, bundle.clone()),
-        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle(
+        "escript" => run_as_escript_with_native_text_plan(
+            user_args,
+            bundle.clone(),
+            native_text_plan_input.clone(),
+        ),
+        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "ct_run",
             ct_run_erl_flags(user_args),
             bundle.clone(),
+            native_text_plan_input.clone(),
         ),
-        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle(
+        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "dialyzer",
             dialyzer_erl_flags(user_args),
             bundle.clone(),
+            native_text_plan_input.clone(),
         ),
-        "typer" => daemon_cmd::run_as_erl_tool_with_bundle(
+        "typer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "typer",
             typer_erl_flags(user_args),
             bundle.clone(),
+            native_text_plan_input.clone(),
         ),
         #[cfg(unix)]
         "run_erl" => pipe_to::run_run_erl(&user_args),
@@ -1647,19 +1676,39 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
         }
         "elixir" => {
             let flags = elixir_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle("elixir", flags, bundle.clone())
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "elixir",
+                flags,
+                bundle.clone(),
+                native_text_plan_input.clone(),
+            )
         }
         "elixirc" => {
             let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle("elixirc", flags, bundle.clone())
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "elixirc",
+                flags,
+                bundle.clone(),
+                native_text_plan_input.clone(),
+            )
         }
         "iex" => {
             let flags = iex_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle("iex", flags, bundle.clone())
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "iex",
+                flags,
+                bundle.clone(),
+                native_text_plan_input.clone(),
+            )
         }
         "mix" => {
             let flags = mix_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle("mix", flags, bundle.clone())
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "mix",
+                flags,
+                bundle.clone(),
+                native_text_plan_input.clone(),
+            )
         }
         _ => unreachable!("compatibility command set and dispatcher must agree"),
     };
@@ -1720,13 +1769,76 @@ pub fn register_static_artifacts(
 /// bundle is installed only into VMs created by this invocation; no
 /// process-global bundle registry is used.
 pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
-    // Generated applications call `run_with_bundle` directly, so they need to
-    // recognize the same private producer-supervisor mode as the stock binary.
+    run_with_bundle_inner(bundle, None)
+}
+
+/// Run a generated executable with its exact retained runtime expectation.
+///
+/// The live bundle supplies profile and archive provenance. Actual
+/// capabilities, helpers, and the final BIF table are joined only when each VM
+/// is assembled. An inexact join leaves that VM without a native-text plan.
+#[doc(hidden)]
+pub fn run_with_bundle_and_runtime_identity(
+    bundle: RuntimeBundle,
+    expected: dreamvm_native_code::RuntimeIdentity,
+) -> ExitCode {
+    let input = native_text_plan_input_for_bundle(&bundle, expected);
+    run_with_bundle_inner(bundle, Some(input))
+}
+
+fn native_text_plan_input_for_bundle(
+    bundle: &RuntimeBundle,
+    expected: dreamvm_native_code::RuntimeIdentity,
+) -> dreamvm_native_code::VmNativeTextPlanInput {
+    let provenance = bundle.provenance();
+    let runtime_archives = provenance
+        .runtime_archives()
+        .iter()
+        .map(|(name, digest)| (name.clone(), dreamvm_native_code::Fingerprint::new(*digest)))
+        .collect();
+    dreamvm_native_code::VmNativeTextPlanExpectation::new(expected, native_text_runtime_features())
+        .bind_runtime(
+            dreamvm_interp::pinned_otp_version(),
+            provenance.profile().as_str(),
+            runtime_archives,
+        )
+}
+
+fn native_text_runtime_features() -> std::collections::BTreeSet<String> {
+    [
+        ("alloc-jemalloc", cfg!(feature = "alloc-jemalloc")),
+        ("alloc-mimalloc", cfg!(feature = "alloc-mimalloc")),
+        ("embedded-elixir", cfg!(feature = "embedded-elixir")),
+        ("embedded-otp", cfg!(feature = "embedded-otp")),
+        (
+            "term-heap-kernel-migration",
+            cfg!(feature = "term-heap-kernel-migration"),
+        ),
+        ("test-observability", cfg!(feature = "test-observability")),
+        ("unsafe-arena", cfg!(feature = "unsafe-arena")),
+        ("unsafe-jit", cfg!(feature = "unsafe-jit")),
+    ]
+    .into_iter()
+    .filter(|(_, enabled)| *enabled)
+    .map(|(feature, _)| feature.to_owned())
+    .collect()
+}
+
+fn run_with_bundle_inner(
+    bundle: RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
+) -> ExitCode {
+    // Generated applications enter this shared body with an exact runtime
+    // expectation, so they need to recognize the same private
+    // producer-supervisor mode as the stock binary.
     if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
         return exit;
     }
 
-    if let Some(exit) = dispatch_compat_tool_with_bundle(&bundle) {
+    if let Some(exit) = dispatch_compat_tool_with_bundle_and_native_text_plan(
+        &bundle,
+        native_text_plan_input.clone(),
+    ) {
         return exit;
     }
 
@@ -1750,7 +1862,12 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if is_peer_self_spawn(&args) {
-            return daemon_cmd::run_as_erl_tool_with_bundle("erl", args, bundle.clone());
+            return daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "erl",
+                args,
+                bundle.clone(),
+                native_text_plan_input.clone(),
+            );
         }
     }
 
@@ -1794,10 +1911,15 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
             },
             config,
             log_level,
+            native_text_plan_input.clone(),
         ),
         Command::Inspect { what } => cmd_inspect(what),
         Command::Crashdump(args) => crashdump_cmd::run(&args.file),
-        Command::Daemon(args) => daemon_cmd::run_with_bundle(args, bundle.clone()),
+        Command::Daemon(args) => daemon_cmd::run_with_bundle_and_native_text_plan(
+            args,
+            bundle.clone(),
+            native_text_plan_input.clone(),
+        ),
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => doctor_cmd::run(args, &bundle),
         Command::Erl(mut args) => {
@@ -1873,59 +1995,79 @@ pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
             // launcher sets this for the other launchers; the `erl` arm
             // bypasses it.
             daemon_cmd::mark_quiet_launcher();
-            daemon_cmd::run_with_bundle(args, bundle)
+            daemon_cmd::run_with_bundle_and_native_text_plan(
+                args,
+                bundle,
+                native_text_plan_input.clone(),
+            )
         }
-        Command::Erlc { args } => {
-            daemon_cmd::run_as_erl_tool_with_bundle("erlc", erlc_erl_flags(args), bundle.clone())
-        }
-        Command::Escript { args } => run_as_escript(args, bundle.clone()),
-        Command::CtRun { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+        Command::Erlc { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+            "erlc",
+            erlc_erl_flags(args),
+            bundle.clone(),
+            native_text_plan_input.clone(),
+        ),
+        Command::Escript { args } => run_as_escript_with_native_text_plan(
+            args,
+            bundle.clone(),
+            native_text_plan_input.clone(),
+        ),
+        Command::CtRun { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "ct_run",
             ct_run_erl_flags(args),
             bundle.clone(),
+            native_text_plan_input.clone(),
         ),
-        Command::Dialyzer { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+        Command::Dialyzer { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "dialyzer",
             dialyzer_erl_flags(args),
             bundle.clone(),
+            native_text_plan_input.clone(),
         ),
-        Command::Typer { args } => {
-            daemon_cmd::run_as_erl_tool_with_bundle("typer", typer_erl_flags(args), bundle.clone())
-        }
+        Command::Typer { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+            "typer",
+            typer_erl_flags(args),
+            bundle.clone(),
+            native_text_plan_input.clone(),
+        ),
         Command::Elixir { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixir", &args) {
                 return exit;
             }
-            daemon_cmd::run_as_erl_tool_with_bundle(
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "elixir",
                 elixir_erl_flags_for_bundle(args, &bundle),
                 bundle.clone(),
+                native_text_plan_input.clone(),
             )
         }
         Command::Elixirc { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixirc", &args) {
                 return exit;
             }
-            daemon_cmd::run_as_erl_tool_with_bundle(
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "elixirc",
                 elixirc_erl_flags_for_bundle(args, &bundle),
                 bundle.clone(),
+                native_text_plan_input.clone(),
             )
         }
         Command::Iex { args } => {
             if let Some(exit) = maybe_launch_pipe_to("iex", &args) {
                 return exit;
             }
-            daemon_cmd::run_as_erl_tool_with_bundle(
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "iex",
                 iex_erl_flags_for_bundle(args, &bundle),
                 bundle.clone(),
+                native_text_plan_input.clone(),
             )
         }
-        Command::Mix { args } => daemon_cmd::run_as_erl_tool_with_bundle(
+        Command::Mix { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "mix",
             mix_erl_flags_for_bundle(args, &bundle),
             bundle.clone(),
+            native_text_plan_input.clone(),
         ),
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
@@ -2292,6 +2434,7 @@ fn cmd_run(
     code_sources: RunCodeSources,
     config: Option<PathBuf>,
     log_level: Option<String>,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> ExitCode {
     // 0. Resolve VM config (dream.toml + env + flags) and configure logging.
     //    The dream.toml [code] paths join the code search path below.
@@ -2410,6 +2553,9 @@ fn cmd_run(
 
     // 5. Load and run.
     let mut vm = dreamvm::Vm::new();
+    if let Some(input) = native_text_plan_input {
+        vm.configure_native_text_plan(input);
+    }
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&vm_config.logging.level) {
         vm.configure_logging(vm_config.logging.ring_capacity, threshold);
     }
@@ -2776,6 +2922,74 @@ mod unit_tests {
         assert!(!minimal.has_otp());
         assert!(!minimal.has_elixir());
         assert!(!minimal.has_otp_boot_image());
+    }
+
+    #[test]
+    fn generated_native_text_input_joins_bundle_and_actual_bif_provenance() {
+        let bundle = RuntimeBundle::minimal(ApplicationBundle::empty());
+        let table = build_bif_table();
+        let expected = dreamvm_native_code::RuntimeIdentity {
+            otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+            runtime_profile: "minimal".to_owned(),
+            runtime_archives: std::collections::BTreeMap::new(),
+            features: native_text_runtime_features(),
+            capabilities: std::collections::BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: dreamvm_native_code::Fingerprint::new(
+                *table
+                    .abi_fingerprint()
+                    .expect("assembled CLI BIF table is dense")
+                    .as_bytes(),
+            ),
+        };
+        let input = native_text_plan_input_for_bundle(&bundle, expected.clone());
+        let plan = input
+            .finalize(
+                std::collections::BTreeSet::new(),
+                dreamvm_native_code::helper_abi_fingerprint(),
+                expected.bif_abi,
+            )
+            .expect("exact bundle and actual ABI facts finalize");
+
+        assert_eq!(plan.runtime(), &expected);
+        assert_eq!(
+            plan.budget(),
+            dreamvm_native_code::VmNativeTextBudgetPlan::Unselected
+        );
+
+        let mut inexact = expected;
+        inexact.runtime_profile = "otp".to_owned();
+        let error = native_text_plan_input_for_bundle(&bundle, inexact)
+            .finalize(
+                std::collections::BTreeSet::new(),
+                dreamvm_native_code::helper_abi_fingerprint(),
+                plan.runtime().bif_abi,
+            )
+            .expect_err("inexact generated profile leaves no plan");
+        assert_eq!(
+            error,
+            dreamvm_native_code::VmNativeTextPlanError::RuntimeMismatch {
+                dimension: dreamvm_native_code::ArtifactDimensionKind::RuntimeProfile,
+            }
+        );
+
+        let mut inexact = plan.runtime().clone();
+        inexact
+            .features
+            .insert("fabricated-generated-feature".to_owned());
+        let error = native_text_plan_input_for_bundle(&bundle, inexact)
+            .finalize(
+                std::collections::BTreeSet::new(),
+                dreamvm_native_code::helper_abi_fingerprint(),
+                plan.runtime().bif_abi,
+            )
+            .expect_err("generated features are compared with live compile facts");
+        assert_eq!(
+            error,
+            dreamvm_native_code::VmNativeTextPlanError::RuntimeMismatch {
+                dimension: dreamvm_native_code::ArtifactDimensionKind::RuntimeFeatures,
+            }
+        );
     }
 
     #[test]

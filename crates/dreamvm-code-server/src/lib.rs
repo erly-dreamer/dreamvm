@@ -129,6 +129,6 @@ pub use registry::{
 #[doc(hidden)]
 pub use registry::{ModuleNifFinalizeError, ModuleNifLoadAttempt, ModuleNifLoadResult};
 pub use runtime_bundle::{
-    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
-    RuntimeProfileParseError,
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeBundleProvenance,
+    RuntimeProfile, RuntimeProfileParseError,
 };

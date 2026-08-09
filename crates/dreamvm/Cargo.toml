@@ -51,6 +51,7 @@ dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-logging = { path = "../dreamvm-logging" }
+dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }

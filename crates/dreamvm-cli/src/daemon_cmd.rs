@@ -434,12 +434,13 @@ pub struct DaemonArgs {
     pub(crate) erlexec_prepared: bool,
 }
 
-/// Run a daemon with immutable applications supplied by the embedding binary.
-pub(crate) fn run_with_bundle(
+/// Run a daemon while carrying an exact generated native-text expectation.
+pub(crate) fn run_with_bundle_and_native_text_plan(
     args: DaemonArgs,
     bundle: dreamvm_code_server::RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> std::process::ExitCode {
-    let result = run_inner(args, bundle);
+    let result = run_inner(args, bundle, native_text_plan_input);
     // The VM is done. Restore cooked tty unconditionally before returning the
     // ExitCode -- the interactive `halt`/`init:stop` and post-boot SIGTERM
     // paths terminate by returning from `main` (the interp halt-drain surfaces
@@ -484,10 +485,12 @@ pub(crate) fn run_with_bundle(
 /// precedence in `init:get_argument(user)` honours), and `mix` is an
 /// `elixir` escript. The bundle belongs to this composition-root invocation
 /// and is propagated to peer children without a process-global registry.
-pub(crate) fn run_as_erl_tool_with_bundle(
+/// Bundle-aware OTP-compat entry point carrying generated native-text facts.
+pub(crate) fn run_as_erl_tool_with_bundle_and_native_text_plan(
     tool: &'static str,
     erl_flags: Vec<String>,
     bundle: dreamvm_code_server::RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> std::process::ExitCode {
     // OTP-tool launcher: suppress the DREAM banner + daemon progress notes.
     // `erl`/`erlc`/`escript`/`iex`/`elixir`/`mix` all reach the VM through this
@@ -612,7 +615,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
         erl_flags,
         erlexec_prepared: true,
     };
-    let result = run_inner(args, bundle);
+    let result = run_inner(args, bundle, native_text_plan_input);
     // VM finished. Restore cooked tty before returning (the launcher half of our
     // `sys_tty_reset`): `iex`/`erl`/`elixir` exit interactively via the interp
     // halt-drain (`HaltRequested`) which returns up this stack rather than
@@ -2008,6 +2011,7 @@ fn validate_native_boot_registrations(scheduler: &mut Scheduler) -> Result<(), D
 fn run_inner(
     args: DaemonArgs,
     bundle: dreamvm_code_server::RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> Result<u8, DaemonError> {
     // 0. Expand any -args_file tokens in the trailing erl_flags before any flag
     //    interpretation. OTP's erlexec.c::initial_argv_massage does this before
@@ -2366,9 +2370,18 @@ fn run_inner(
         config,
         release_layout,
         panic_capture,
-        bundle,
+        RuntimeComposition {
+            bundle,
+            native_text_plan_input,
+        },
         resources,
     )
+}
+
+/// Runtime payload and generated identity input carried to one VM assembly.
+struct RuntimeComposition {
+    bundle: dreamvm_code_server::RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 }
 
 /// Own one node's scheduler lifecycle on a single, adequately-sized OS thread.
@@ -2384,7 +2397,7 @@ fn run_node_on_scheduler_thread(
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_capture: Arc<PanicCapture>,
-    bundle: dreamvm_code_server::RuntimeBundle,
+    composition: RuntimeComposition,
     resources: VmResourceSnapshot,
 ) -> Result<u8, DaemonError> {
     let run_thread = std::thread::Builder::new()
@@ -2396,7 +2409,7 @@ fn run_node_on_scheduler_thread(
                 config,
                 release_layout,
                 panic_capture,
-                bundle,
+                composition,
                 resources,
             ));
 
@@ -3870,9 +3883,13 @@ async fn run_node(
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_capture: Arc<PanicCapture>,
-    bundle: dreamvm_code_server::RuntimeBundle,
+    composition: RuntimeComposition,
     resources: VmResourceSnapshot,
 ) -> Result<u8, DaemonError> {
+    let RuntimeComposition {
+        bundle,
+        native_text_plan_input,
+    } = composition;
     let VmResourceSnapshot {
         atom_table,
         memory_limit,
@@ -3944,8 +3961,26 @@ async fn run_node(
     // optional TempDir guard in this async frame until the VM stops.
     let _self_tool_commands =
         expose_self_tool_commands(&environment, args.beam_env).map_err(DaemonError::load)?;
-    let mut scheduler =
-        Scheduler::with_environment(atom_table, crate::build_bif_table(), environment);
+    let bif_table = crate::build_bif_table();
+    let native_text_plan = native_text_plan_input.as_ref().and_then(|input| {
+        let bif_abi = bif_table.abi_fingerprint().ok()?;
+        input
+            .finalize(
+                std::collections::BTreeSet::new(),
+                dreamvm_native_code::helper_abi_fingerprint(),
+                dreamvm_native_code::Fingerprint::new(*bif_abi.as_bytes()),
+            )
+            .ok()
+    });
+    let mut scheduler = match native_text_plan {
+        Some(plan) => Scheduler::with_environment_and_native_text_plan(
+            atom_table,
+            bif_table,
+            environment,
+            plan,
+        ),
+        None => Scheduler::with_environment(atom_table, bif_table, environment),
+    };
     scheduler.configure_blocking_pool_size(Some(BLOCKING_POOL_SIZE));
     // Capture the exact VM boot gate up front. Boot completion may run after a
     // scheduler slot has cleared its ambient VM context; this owned handle keeps
@@ -13675,7 +13710,10 @@ mod tests {
                 config,
                 None,
                 panic_capture,
-                bundle,
+                RuntimeComposition {
+                    bundle,
+                    native_text_plan_input: None,
+                },
                 VmResourceSnapshot {
                     atom_table: AtomTable::default(),
                     memory_limit: None,

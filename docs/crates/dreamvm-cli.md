@@ -170,7 +170,17 @@ features and carries an empty application bundle. An executable produced by
 - exposes linked Rustler module, NIF schedule/cost, and automatic resource
   metadata through `inspect rustler-compatibility`;
 - constructs an immutable application bundle from embedded archives; and
-- calls `run_with_bundle()` with that payload.
+- passes that payload and the same generated runtime expectation to
+  `run_with_bundle_and_runtime_identity()`.
+
+That generated entry derives live profile and archive provenance from the
+bundle instead of trusting the build stamp as runtime authority. It derives
+the live code-affecting feature set independently from the features compiled
+into the generated executable, rather than copying the expectation. It threads
+the resulting bundle-bound input through `run`, daemon, OTP-tool, peer-child,
+and compatibility entry points. Each VM completes the identity from its actual
+BIF table. The stock CLI and generic `run_with_bundle()` path carry no
+expectation.
 
 The generator copies the distribution executable's exact OTP ZIP, paired OTP
 BootImage, and optional Elixir ZIP into `.dreamvm/runtime`. It writes relative

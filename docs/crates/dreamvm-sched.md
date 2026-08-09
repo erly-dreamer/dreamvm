@@ -139,6 +139,12 @@ runtime metrics, init settings, scheduler counts, the halt latch, and the
 migration override directory. Mutable members provide their own
 synchronization.
 
+Generated composition may also retain one exact dormant `VmNativeTextPlan` in
+that environment. Scheduler siblings share the same `Arc` value, while equal
+plans in separate VMs have separate ownership. No scheduler path reads the
+plan during dispatch, compilation, loading, or shutdown, and generic or
+inexact composition retains none.
+
 The selected C1 contract adds one `TermDomainState` to this same
 `Environment`. It owns open, closing, and terminal publication state,
 nonwrapping generation coordination, publication guard accounting, and

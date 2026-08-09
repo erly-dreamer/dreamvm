@@ -13,7 +13,9 @@ safe value-only descriptor joined to the private `TextArtifact` seal while
 leaving executable mapping ownership in the Cranelift adapter. This crate now
 implements the P2 pointer-free declared schema and closed-graph validator. The
 descriptor is not physical authority; the private adapter owns the concrete
-map-bearing artifact. P3 store and P4 binding packets remain absent.
+map-bearing artifact. The checked P3 composition input, exact finalized
+runtime identity, and deliberately unselected count and memory budget plan are
+present as inert values. P3 store and P4 binding packets remain absent.
 Public AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
@@ -42,6 +44,15 @@ native code.
 - `NativeExecutionProduct` and `PersistentArtifactKey`, including the exact
   value-only artifact-key-v2 dimensions, canonical binary encoding and strict
   decoder, runtime-archive identities, and digest.
+- `VmNativeTextPlanExpectation`, `PartialRuntimeIdentity`,
+  `VmNativeTextPlanInput`, and `VmNativeTextPlan` for retaining a generated
+  expectation alongside independently observed live features, binding profile
+  and archive facts from the selected runtime bundle, then joining actual VM
+  capabilities, helper ABI, and callable BIF ABI. Runtime mismatch is typed and
+  yields no plan. Nonzero limit fields make missing and zero values
+  unrepresentable, checked cross-capacity relationships reject inconsistent
+  counts, and current composition retains `Unselected` only. Aggregate
+  reservation arithmetic remains future store work and must be checked there.
 - `ArtifactManifest`, its exact versioned canonical encoding, bounded strict
   decoder, finished-object identity, runtime ABI requirements, complete closed
   definition graph, dense catalog ordinals, rejected BEAM entries, typed
@@ -155,9 +166,9 @@ parser, mapping handle, registration guard, or invocation operation.
 The safe closed-object loader, unpublished artifact draft, and concrete
 by-value text and material map owner remain private to
 `dreamvm-jit-cranelift`. The VM-local store does not exist yet. The scheduler's
-shared `Environment` will retain that later store only through a lower-layer
-opaque owner, so this crate does not acquire a scheduler, Cranelift,
-object-parser, or mapping dependency.
+shared `Environment` retains only this crate's inert exact plan today and will
+retain the later store through a lower-layer opaque owner, so this crate does
+not acquire a scheduler, Cranelift, object-parser, or mapping dependency.
 
 The declared ledger validates local definitions by checked offsets. The
 initial `LegacyOwningAbi12` loader accepts only exact same-artifact text

@@ -264,6 +264,11 @@ only of unique, normalized regular-file paths and must contain at least one
 OTP, and Elixir paths behind paths the user already supplied, then registers
 the archive handles.
 
+`RuntimeBundle::provenance` is the canonical code-affecting bundle view. It
+returns the stable profile and an ordered SHA-256 inventory of the exact
+compressed OTP and Elixir archive bytes. Application payloads and the optional
+boot image are excluded because they do not define the runtime provider ABI.
+
 An `EmbeddedApplication` has a manifest name and version, an
 `ebin/<name>.app` resource, and a canonical `.dreamvm/index`. Construction
 eagerly verifies that all three identities agree and that the index exactly

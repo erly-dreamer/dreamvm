@@ -467,6 +467,9 @@ pub struct SchedulerSeed {
     /// set that builds the BIF table; this one additionally sets the
     /// `VmSettings` extensions effect gate.
     dream_extensions: bool,
+    /// Exact pre-scheduler native-text facts and generated expectation.
+    /// Absent for generic and low-level VM construction.
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 }
 
 impl SchedulerSeed {
@@ -480,6 +483,7 @@ impl SchedulerSeed {
             logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
             test_capabilities: Vec::new(),
             dream_extensions: false,
+            native_text_plan_input: None,
         }
     }
 
@@ -506,6 +510,19 @@ impl SchedulerSeed {
     /// read).
     pub fn enable_dream_extensions(&mut self) {
         self.dream_extensions = true;
+    }
+
+    /// Carry exact composition-root native-text facts into VM assembly.
+    ///
+    /// Finalization waits until the actual capability-gated BIF table exists.
+    /// An inexact expectation leaves the scheduler without a retained P3 plan
+    /// and does not change existing execution behavior.
+    #[doc(hidden)]
+    pub fn configure_native_text_plan(
+        &mut self,
+        input: dreamvm_native_code::VmNativeTextPlanInput,
+    ) {
+        self.native_text_plan_input = Some(input);
     }
 
     /// The full construction-time capability set that builds this seed's BIF
@@ -549,20 +566,38 @@ impl SchedulerSeed {
         // `dream_extensions` tag to this same set when enabled.
         let capability_tags = self.capability_tags();
         let bif_table = build_bif_table_with_capabilities(&capability_tags);
+        let native_text_plan = self.native_text_plan_input.as_ref().and_then(|input| {
+            let capabilities = capability_tags
+                .iter()
+                .map(|tag| (*tag).to_owned())
+                .collect();
+            let bif_abi = bif_table.abi_fingerprint().ok()?;
+            input
+                .finalize(
+                    capabilities,
+                    dreamvm_native_code::helper_abi_fingerprint(),
+                    dreamvm_native_code::Fingerprint::new(*bif_abi.as_bytes()),
+                )
+                .ok()
+        });
         let mut sched = match environment {
             Some(environment) => {
-                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_environment(
+                dreamvm_sched::Scheduler::with_shared_atom_table_logging_environment_and_native_text_plan(
                     std::sync::Arc::clone(&self.atom_table),
                     bif_table,
                     std::sync::Arc::clone(&self.logging_backend),
                     environment,
+                    native_text_plan,
                 )
             }
-            None => dreamvm_sched::Scheduler::with_shared_atom_table_and_logging_backend(
-                std::sync::Arc::clone(&self.atom_table),
-                bif_table,
-                std::sync::Arc::clone(&self.logging_backend),
-            ),
+            None => {
+                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_native_text_plan(
+                    std::sync::Arc::clone(&self.atom_table),
+                    bif_table,
+                    std::sync::Arc::clone(&self.logging_backend),
+                    native_text_plan,
+                )
+            }
         };
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
@@ -676,6 +711,16 @@ impl Vm {
     #[doc(hidden)]
     pub fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
         self.seed.configure_logging(capacity, threshold);
+    }
+
+    /// Carry exact generated native-text identity input into persistent
+    /// scheduler construction.
+    #[doc(hidden)]
+    pub fn configure_native_text_plan(
+        &mut self,
+        input: dreamvm_native_code::VmNativeTextPlanInput,
+    ) {
+        self.seed.configure_native_text_plan(input);
     }
 
     /// Grant a construction-time test capability to persistent schedulers
@@ -1004,6 +1049,35 @@ inventory::submit! {
 mod tests {
     use super::*;
 
+    fn native_text_plan_input(
+        capability_tags: &[&str],
+    ) -> dreamvm_native_code::VmNativeTextPlanInput {
+        let live_features = std::collections::BTreeSet::from(["focused-test".to_owned()]);
+        let table = build_bif_table_with_capabilities(capability_tags);
+        let expected = dreamvm_native_code::RuntimeIdentity {
+            otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+            runtime_profile: "minimal".to_owned(),
+            runtime_archives: std::collections::BTreeMap::new(),
+            features: std::collections::BTreeSet::from(["focused-test".to_owned()]),
+            capabilities: capability_tags
+                .iter()
+                .map(|tag| (*tag).to_owned())
+                .collect(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: dreamvm_native_code::Fingerprint::new(
+                *table
+                    .abi_fingerprint()
+                    .expect("assembled test table is dense")
+                    .as_bytes(),
+            ),
+        };
+        dreamvm_native_code::VmNativeTextPlanExpectation::new(expected, live_features).bind_runtime(
+            dreamvm_interp::pinned_otp_version(),
+            "minimal",
+            std::collections::BTreeMap::new(),
+        )
+    }
+
     // -----------------------------------------------------------------------
     // Construction
     // -----------------------------------------------------------------------
@@ -1051,6 +1125,53 @@ mod tests {
             &first.arc_atom_table(),
             &second.arc_atom_table()
         ));
+    }
+
+    #[test]
+    fn exact_native_text_plan_is_vm_local_and_shared_by_scheduler_siblings() {
+        let mut first_seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        first_seed.configure_native_text_plan(native_text_plan_input(&[]));
+        let first = first_seed.build_persistent_scheduler_with_environment(std::sync::Arc::new(
+            dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>()),
+        ));
+        let sibling = first.new_sibling(dreamvm_sched::SchedulerId(2));
+        let first_plan = first
+            .arc_environment()
+            .native_text_plan()
+            .expect("exact composition retains a plan")
+            .clone();
+        let sibling_plan = sibling
+            .arc_environment()
+            .native_text_plan()
+            .expect("sibling shares the VM plan")
+            .clone();
+
+        assert!(std::sync::Arc::ptr_eq(&first_plan, &sibling_plan));
+        assert_eq!(
+            first_plan.budget(),
+            dreamvm_native_code::VmNativeTextBudgetPlan::Unselected
+        );
+
+        let mut second_seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        second_seed.configure_native_text_plan(native_text_plan_input(&[]));
+        let second = second_seed.build_persistent_scheduler();
+        let second_plan = second
+            .arc_environment()
+            .native_text_plan()
+            .expect("second exact VM retains its own plan")
+            .clone();
+
+        assert_eq!(first_plan.as_ref(), second_plan.as_ref());
+        assert!(!std::sync::Arc::ptr_eq(&first_plan, &second_plan));
+    }
+
+    #[test]
+    fn inexact_native_text_expectation_leaves_no_vm_plan() {
+        let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        seed.configure_native_text_plan(native_text_plan_input(&["clock"]));
+        let scheduler = seed.build_persistent_scheduler();
+
+        assert!(scheduler.arc_environment().native_text_plan().is_none());
     }
 
     #[test]

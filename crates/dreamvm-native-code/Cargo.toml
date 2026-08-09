@@ -15,6 +15,7 @@ test-observability = []
 [dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }
 sha2 = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
