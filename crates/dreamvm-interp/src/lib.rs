@@ -21459,7 +21459,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // path counts at its dispatch site; apply/3 jumps straight
                         // into the target, so it must count here too (else the
                         // apply-entered frame is uncounted -- the tprof off-by-one).
-                        self.count_dynamic_call_entry(&target_mod_name, &target_fun_name, eff_arity);
+                        self.count_dynamic_call_entry(
+                            &target_mod_name,
+                            &target_fun_name,
+                            eff_arity,
+                        );
                         if !is_tail {
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
@@ -29433,7 +29437,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // `return_to` collapse, which keeps a chain of traced tail
                     // calls to one `return_to` for the shared caller.
                     if let Some(mut mark) = return_trace_mark {
-                        if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack)
+                        if mark.return_to
+                            && Self::tail_chain_has_return_to(&self.process.call_stack)
                         {
                             mark.return_to = false;
                         }

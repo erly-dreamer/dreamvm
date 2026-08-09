@@ -1933,12 +1933,7 @@ fn compute_trace_pattern_count(
     //   `{M,F,'_'}`   -> every arity of F.
     //   `{M,'_','_'}` -> every function in M.
     //   `{'_','_','_'}` -> every function in every loaded module.
-    exports.count_matching_functions(
-        module_atom.as_ref(),
-        f_atom.as_ref(),
-        arity,
-        include_locals,
-    )
+    exports.count_matching_functions(module_atom.as_ref(), f_atom.as_ref(), arity, include_locals)
 }
 
 // ---------------------------------------------------------------------------
