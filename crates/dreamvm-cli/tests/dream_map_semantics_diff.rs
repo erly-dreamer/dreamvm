@@ -57,6 +57,53 @@
 //! - The sharing probe uses `erts_debug:same/2`, which is OTP's raw Eterm word
 //!   comparison, and builds its map through `id/1` so the compiler cannot
 //!   share the literals for us and answer `true` for the wrong reason.
+//! - No probe line renders a map that has more than one atom key. A rendered
+//!   map is not a comparable value; see below.
+//!
+//! ## Why a rendered map is not comparable
+//!
+//! A flat map's stored key order is NOT the term order. `erl_utils.h`'s
+//! `erts_cmp_flatmap_keys` -- carrying the comment "Only to be used for the
+//! *internal* sort order of flatmap keys" -- short-circuits the atom/atom
+//! case to `key_a - key_b`, a raw `Eterm` subtraction. Atom keys therefore
+//! sort by ATOM TABLE INDEX, that is by the order in which the running VM
+//! happened to intern them, and `~p`, `maps:to_list/1`, `maps:keys/1` and a
+//! `K := V <- Map` comprehension all report that order.
+//!
+//! For an atom the emulator preloads (`erts/emulator/beam/atom.names`) the
+//! index is fixed, so `#{ok => 1, error => 2}` renders identically on every
+//! run -- which is what makes the effect easy to miss. For an atom first
+//! interned while the boot's concurrently running code loads modules, the
+//! index is a race. `a` and `b` are both such atoms, and the pinned OTP 29
+//! really does print
+//!
+//! ```text
+//! 1> #{a => 1, b => 2}.
+//! ```
+//!
+//! as `#{a => 1,b => 2}` on one VM start and `#{b => 2,a => 1}` on the next,
+//! for the identical literal. Measured on the pinned OTP, the reversed branch
+//! turns up in 10% to 40% of VM starts depending on machine load. It is a
+//! property of the atom table and not of any one map: within a single VM the
+//! compiled literal, a `maps:from_list/1` built at run time, and the same
+//! expression typed into `-eval` always agree, and they flip together across
+//! runs. This is legitimate -- the manual
+//! specifies no map order, and OTP explicitly reserves the right to change it
+//! -- so it is not a divergence for DREAM to close, and neither engine can be
+//! held to the other's rendering. It does mean that asserting a rendered map,
+//! against a literal or against the other engine, pins a coin flip. The merge
+//! probe therefore compares `lists:sort(maps:to_list(M))`, whose order comes
+//! from `lists:sort/1`'s arithmetic term order over atom NAMES and is stable.
+//!
+//! That makes three distinct orders live in this one file, which is the trap:
+//! the arithmetic order (`<`, `lists:sort/1`, ETS `ordered_set`), the exact
+//! order (`CMP_TERM`, `maps:iterator/2` in `ordered` mode, and the numeric
+//! map keys above), and the flat map's internal index order, which is
+//! reproducible by nobody, including OTP itself.
+//!
+//! The related quirk where OTP's `erts_internal:cmp_term/2` leaks this same
+//! index when comparing two MAPS is recorded in
+//! `docs/process/upstream-footguns.md` under "Map term ordering".
 
 mod support;
 
@@ -139,7 +186,11 @@ main() ->
     io:format("merge_le     -> ~p~n", [erts_debug:same(maps:merge(L, #{}), L)]),
     io:format("merge_ll     -> ~p~n", [erts_debug:same(maps:merge(L, L), L)]),
     %% Merging DISTINCT maps must still produce a new map with both keys.
-    io:format("merge_value  -> ~p~n", [maps:merge(#{a => 1}, #{b => 2})]),
+    %% Canonicalised: a flatmap's own key order is an internal artifact of the
+    %% atom table, so the RENDERED map is not a comparable value. See the
+    %% module doc.
+    io:format("merge_value  -> ~p~n",
+              [lists:sort(maps:to_list(maps:merge(#{a => 1}, #{b => 2})))]),
     io:format("merge_badmap -> ~p~n",
               [try maps:merge(id([a | b]), id([a | b])) of _ -> no_raise
                catch error:R -> R end]),
@@ -231,7 +282,7 @@ fn dream_map_semantics_match_otp() {
         "merge_es     -> true",
         "merge_ss     -> true",
         "merge_ll     -> true",
-        "merge_value  -> #{a => 1,b => 2}",
+        "merge_value  -> [{a,1},{b,2}]",
     ] {
         assert!(
             oracle_verdicts.contains(expected),

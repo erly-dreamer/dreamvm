@@ -662,3 +662,42 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Real upstream bug?** Arguably yes: `cmp_term/2` is specified as a total
   ordering and returns an intern-order-dependent sign for maps.
 - **Upstream status:** [reduced for reporting](upstream-issues.md#otp-cmp-term-map-order).
+
+### A rendered small map is not reproducible across OTP VM starts
+
+- **Audit:** does an oracle expectation contain the printed form of a map with
+  more than one atom key? If so it is a coin flip, not a value, and it will
+  fail intermittently against OTP alone, with no second implementation
+  involved.
+- **What bit us:** the same atom-table index that the entry above leaks
+  through `cmp_term/2` is also the map's own stored order.
+  `erts_cmp_flatmap_keys` short-circuits atom/atom to `key_a - key_b`, so
+  `~p`, `maps:to_list/1`, `maps:keys/1`, and a `K := V <- Map` comprehension
+  all report intern order. Preloaded atoms (`erts/emulator/beam/atom.names`)
+  have fixed indices, so `#{ok => 1, error => 2}` renders identically every
+  run and the effect stays hidden; `a` and `b` are interned by the boot's
+  concurrent module loading instead, and the pinned OTP 29 prints
+  `#{a => 1,b => 2}` on one run and `#{b => 2,a => 1}` on the next for the
+  identical literal, in 10% to 40% of VM starts depending on machine load. The
+  flip belongs to the atom table, not to a map: inside one VM the compiled
+  literal, a run-time `maps:from_list/1`, and the same expression in `-eval`
+  always agree and flip together. A map differential that asserted the
+  rendered `maps:merge(#{a => 1}, #{b => 2})` failed on the ORACLE's own
+  drift check in 2 of 4 group runs before this was understood.
+- **Mitigation:** never compare a rendered map. Canonicalise with
+  `lists:sort(maps:to_list(M))`, whose order is `lists:sort/1`'s arithmetic
+  term order over atom names, or assert the properties the case is about. Do
+  not relax the assertion to accept both renderings; that keeps the test
+  running while it no longer pins anything. This is not a divergence for DREAM
+  to close: the manual specifies no map order, so OTP is free to render either
+  way, and neither engine can be held to the other's choice.
+- **Test:** the map-semantics differential compares the merged map's sorted
+  pair list, and its module doc carries the mechanism.
+- **Known remaining instance:** the host-options socket differential asserts
+  the rendered `#{linger => 2,onoff => true}`. It is stable today because
+  `linger` and `onoff` are first interned in chunk order when the `socket`
+  module loads, well after the boot race, and 10 pinned-OTP runs agree. It is
+  the same shape though, so treat a sudden intermittent failure there as this
+  footgun rather than as a socket regression. `erl_pp`-based probes are not
+  exposed: they render a parsed abstract form in source order, never a map
+  term.
