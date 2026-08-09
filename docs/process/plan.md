@@ -123,14 +123,18 @@ adoption, scheduler consumption of owner grants, runtime consumption of
 compiler and statepoint schemas, and scheduler-shared text and code-lifetime
 integration remain shadow or unfinished.
 
-The current C1 term checkpoint has completed its slice 4a prerequisite: a
-feature-gated term-only `RegionSetOwner` owns the publication marker, two
-stable prototype direct spaces, and an empty cold directory that requests no
-backing as one move-only lifetime. It exposes no constructor or projection and
-is not in `ProcessHeap`; the occupied attachment state is still unconstructible. The
-remainder of slice 4 is guarded append-only installation, projection, and read
-scan. The live `ProcessHeap` changes only in the atomic 5b replacement, never
-through a temporary optional or parallel owner.
+The current C1 term checkpoint has completed Slice 4. A feature-gated term-only
+`RegionSetOwner` owns the publication marker, two stable prototype direct
+spaces, and a lazy cold directory as one move-only lifetime. Its private
+guarded transaction consumes one unique candidate into a boxed sole-owner
+Fragment payload, publishes the complete slot, then mints a move-only
+nonowning capability. Borrowed projection and its allocation-free immediate
+tuple-and-cons scan revalidate every owner, receipt, generation, identity,
+packed-bound, exact-start, and shape boundary. It remains outside
+`ProcessHeap`, has no public or mailbox consumer, and supplies no retirement,
+reuse, or sharing policy. The next packet is 5a typed full scan. The live
+`ProcessHeap` changes only in the atomic 5b replacement, never through a
+temporary optional or parallel owner.
 
 The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
 owns the dependency waves, evidence and deletion matrix, and exact checkpoint.

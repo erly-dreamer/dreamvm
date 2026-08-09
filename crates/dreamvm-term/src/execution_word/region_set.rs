@@ -2,9 +2,10 @@
 //!
 //! This module is deliberately narrower than a usable heap backend. It owns
 //! two stable direct-address spaces, a publication-target marker, and a lazy
-//! cold attachment directory as one move-only value. It does not install a
-//! Fragment, issue attached authority, project a term publicly, scan object
-//! fields, or participate in collection, retirement, or slot reuse.
+//! cold attachment directory as one move-only value. Its only inhabited cold
+//! payload is the guarded append-only unique Fragment proof. It exposes no
+//! callable operation outside `dreamvm-term` and does not participate in
+//! process storage, collection, retirement, or slot reuse.
 //!
 //! The direct-start index and cold page geometry are prototype inputs rather
 //! than selected policy. In particular, the implementation does not choose a
@@ -12,18 +13,32 @@
 
 #![allow(
     dead_code,
-    reason = "slice 4a proves the private RegionSet owner before production embedding"
+    reason = "slice 4 remains private until the atomic production embedding"
 )]
 
+use core::marker::PhantomData;
 use core::mem::size_of;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::rc::Rc;
 
+use crate::external_manifest::ManifestAttachmentTransitionRejection;
+
+use super::fragment_lifecycle::{
+    RootId, RootResolutionRejection, SealedFragmentBacking, UniqueAttachmentCandidate,
+    UniqueFragmentIdentity,
+};
+use super::structural_fragment::{
+    CompactTupleConsBackingV1, CompactTupleConsProjectionRejection, FragmentObjectShape,
+    ResolvedCompactTupleConsRoot,
+};
 use super::term_domain::{
-    PublicationTargetClaim, PublicationTargetMarker, SchedulerTermLease, TermDomainClockRejection,
+    PublicationTargetClaim, PublicationTargetMarker, PublicationTargetReceipt, SchedulerTermLease,
+    TermDomainClockRejection, TermPublicationGuard, TermPublicationGuardRejection,
 };
 use super::{
-    DirectKind, DirectReference, MAX_EXECUTION_EXTERNAL_OWNER_SLOT, ObjectStorageControl,
-    ObjectStorageWord,
+    DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
+    ExecutionWordError, ExternalKind, FragmentStorageWord, FragmentStorageWordError,
+    MAX_EXECUTION_EXTERNAL_OWNER_SLOT, ObjectStorageControl, ObjectStorageWord,
 };
 
 /// Move-only term-only owner core for the selected RegionSet contract.
@@ -76,6 +91,104 @@ impl RegionSetOwner {
         self.marker.claim(lease)
     }
 
+    fn attach_unique(
+        &mut self,
+        lease: &SchedulerTermLease,
+        candidate: UniqueAttachmentCandidate,
+    ) -> Result<AttachedUnique, UniqueAttachmentRejection> {
+        let Self { marker, cold, .. } = self;
+        let receipt = candidate.destination_publication().nonowning_receipt();
+        let fragment_identity = candidate.identity();
+        let mut witness = marker
+            .witness(lease)
+            .map_err(UniqueAttachmentRejection::Target)?;
+        let guard = lease
+            .admit_publication(&mut witness, candidate.destination_publication())
+            .map_err(UniqueAttachmentRejection::Guard)?;
+        cold.append_unique(candidate, receipt, fragment_identity, &guard)
+            .map_err(UniqueAttachmentRejection::Directory)
+    }
+
+    fn root_id(
+        &self,
+        attached: &AttachedUnique,
+        index: usize,
+    ) -> Result<RootId, AttachedProjectionRejection> {
+        self.validate_attachment(attached)?
+            .backing
+            .root_id(index)
+            .ok_or(AttachedProjectionRejection::UnknownRoot)
+    }
+
+    fn project_root_word(
+        &self,
+        attached: &AttachedUnique,
+        root: &RootId,
+    ) -> Result<ExecutionWord, AttachedProjectionRejection> {
+        let payload = self.validate_attachment(attached)?;
+        let resolved = payload
+            .backing
+            .resolve_root(root)
+            .map_err(AttachedProjectionRejection::Root)?;
+        ExecutionWord::external(
+            external_kind(resolved.shape()),
+            attached.receipt.slot.get().get(),
+            resolved.packed_coordinate(),
+        )
+        .map_err(AttachedProjectionRejection::ExecutionWord)
+    }
+
+    fn project_attached<'owner>(
+        &'owner self,
+        attached: &AttachedUnique,
+        word: ExecutionWord,
+    ) -> Result<AttachedProjection<'owner>, AttachedProjectionRejection> {
+        let payload = self.validate_attachment(attached)?;
+        let DecodedExecutionWord::External(reference) = word
+            .decode()
+            .map_err(AttachedProjectionRejection::ExecutionWord)?
+        else {
+            return Err(AttachedProjectionRejection::NotExternal);
+        };
+        if reference.owner_slot() != attached.receipt.slot.get().get() {
+            return Err(AttachedProjectionRejection::WrongWordSlot);
+        }
+        let shape = match reference.kind() {
+            ExternalKind::Boxed => FragmentObjectShape::Tuple,
+            ExternalKind::Cons => FragmentObjectShape::Cons,
+        };
+        let resolved = payload
+            .backing
+            .compact_backing()
+            .resolve_packed_coordinate(reference.word_offset(), shape)
+            .map_err(AttachedProjectionRejection::Compact)?;
+        AttachedProjection::new(payload.backing.compact_backing(), resolved)
+    }
+
+    fn validate_attachment<'owner>(
+        &'owner self,
+        attached: &AttachedUnique,
+    ) -> Result<&'owner AttachedUniquePayload, AttachedProjectionRejection> {
+        if !self.marker.matches_receipt(&attached.receipt.target) {
+            return Err(AttachedProjectionRejection::WrongTargetReceipt);
+        }
+        let slot = self
+            .cold
+            .slot(attached.receipt.slot)
+            .ok_or(AttachedProjectionRejection::MissingSlot)?;
+        let AttachmentSlotState::Occupied(occupied) = slot else {
+            return Err(AttachedProjectionRejection::VacantSlot);
+        };
+        if occupied.generation != attached.receipt.generation {
+            return Err(AttachedProjectionRejection::AttachmentGenerationMismatch);
+        }
+        let RegionAttachment::Fragment(payload) = &occupied.payload;
+        if payload.backing.identity() != attached.receipt.fragment_identity {
+            return Err(AttachedProjectionRejection::FragmentIdentityMismatch);
+        }
+        Ok(payload)
+    }
+
     fn validate_direct(
         &self,
         reference: DirectReference,
@@ -110,6 +223,8 @@ impl RegionSetOwner {
         let cold_requested_bytes = checked_sum([
             cold.directory_requested_bytes,
             cold.page_storage_requested_bytes,
+            cold.payload_requested_bytes,
+            cold.fragment_backing_requested_bytes,
         ])?;
         let requested_bytes = direct_requested_bytes
             .checked_add(cold_requested_bytes)
@@ -130,6 +245,134 @@ impl RegionSetOwner {
             requested_allocations,
         })
     }
+}
+
+const fn external_kind(shape: FragmentObjectShape) -> ExternalKind {
+    match shape {
+        FragmentObjectShape::Tuple => ExternalKind::Boxed,
+        FragmentObjectShape::Cons => ExternalKind::Cons,
+    }
+}
+
+/// Move-only thread-bound authority proving one completed unique attachment.
+///
+/// The capability owns no backing and keeps neither its RegionSet owner nor
+/// its term domain alive. All operations remain private to `dreamvm-term` and
+/// require the exact live owner again.
+#[doc(hidden)]
+#[must_use = "an attached capability must remain paired with its RegionSet owner"]
+pub struct AttachedUnique {
+    receipt: AttachedPublicationReceipt,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+struct AttachedPublicationReceipt {
+    target: PublicationTargetReceipt,
+    slot: AttachmentSlot,
+    generation: AttachmentGeneration,
+    fragment_identity: UniqueFragmentIdentity,
+}
+
+/// Owner-borrowed projection of one validated attached tuple or cons object.
+///
+/// This opaque proof type has no public constructor or methods. Its lifetime
+/// prevents a projection from escaping the RegionSet owner that retains the
+/// backing, while its thread-bound marker prevents cross-thread escape.
+#[doc(hidden)]
+pub struct AttachedProjection<'owner> {
+    backing: &'owner CompactTupleConsBackingV1,
+    fields: &'owner [FragmentStorageWord],
+    resolved: ResolvedCompactTupleConsRoot,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+impl<'owner> AttachedProjection<'owner> {
+    fn new(
+        backing: &'owner CompactTupleConsBackingV1,
+        resolved: ResolvedCompactTupleConsRoot,
+    ) -> Result<Self, AttachedProjectionRejection> {
+        let fields = backing
+            .object_fields(resolved)
+            .map_err(AttachedProjectionRejection::Compact)?;
+        Ok(Self {
+            backing,
+            fields,
+            resolved,
+            _thread_bound: PhantomData,
+        })
+    }
+
+    fn scan_fields(&self) -> AttachedFieldScan<'owner> {
+        AttachedFieldScan {
+            backing: self.backing,
+            words: self.fields.iter(),
+        }
+    }
+}
+
+struct AttachedFieldScan<'owner> {
+    backing: &'owner CompactTupleConsBackingV1,
+    words: core::slice::Iter<'owner, FragmentStorageWord>,
+}
+
+enum AttachedField<'owner> {
+    Small(i64),
+    Atom(u32),
+    Nil,
+    Local(AttachedProjection<'owner>),
+}
+
+impl<'owner> Iterator for AttachedFieldScan<'owner> {
+    type Item = Result<AttachedField<'owner>, AttachedProjectionRejection>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let word = *self.words.next()?;
+        Some(match word.decode() {
+            Ok(DecodedFragmentStorageWord::Small(value)) => Ok(AttachedField::Small(value)),
+            Ok(DecodedFragmentStorageWord::Atom(index)) => Ok(AttachedField::Atom(index)),
+            Ok(DecodedFragmentStorageWord::Nil) => Ok(AttachedField::Nil),
+            Ok(DecodedFragmentStorageWord::Local(reference)) => self
+                .backing
+                .resolve_reference(reference)
+                .map_err(AttachedProjectionRejection::Compact)
+                .and_then(|resolved| AttachedProjection::new(self.backing, resolved))
+                .map(AttachedField::Local),
+            Ok(DecodedFragmentStorageWord::Header(_)) => {
+                Err(AttachedProjectionRejection::UnexpectedFieldWord)
+            }
+            Err(error) => Err(AttachedProjectionRejection::FragmentWord(error)),
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.words.size_hint()
+    }
+}
+
+impl ExactSizeIterator for AttachedFieldScan<'_> {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UniqueAttachmentRejection {
+    Target(TermDomainClockRejection),
+    Guard(TermPublicationGuardRejection),
+    Directory(AttachmentDirectoryRejection),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachedProjectionRejection {
+    WrongTargetReceipt,
+    MissingSlot,
+    VacantSlot,
+    AttachmentGenerationMismatch,
+    FragmentIdentityMismatch,
+    UnknownRoot,
+    Root(RootResolutionRejection),
+    NotExternal,
+    WrongWordSlot,
+    Compact(CompactTupleConsProjectionRejection),
+    ExecutionWord(ExecutionWordError),
+    FragmentWord(FragmentStorageWordError),
+    UnexpectedFieldWord,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,23 +752,103 @@ impl ColdAttachmentDirectory {
         })
     }
 
-    fn reserve_vacant_slot(&mut self) -> Result<AttachmentSlot, AttachmentDirectoryRejection> {
+    fn append_unique(
+        &mut self,
+        candidate: UniqueAttachmentCandidate,
+        target: PublicationTargetReceipt,
+        fragment_identity: UniqueFragmentIdentity,
+        guard: &TermPublicationGuard<'_, '_>,
+    ) -> Result<AttachedUnique, AttachmentDirectoryRejection> {
         let slot = self
             .next_slot
             .peek()
             .ok_or(AttachmentDirectoryRejection::SlotExhausted)?;
+        let mut committed_slot_cursor = self.next_slot;
+        if committed_slot_cursor.issue() != Some(slot) {
+            return Err(AttachmentDirectoryRejection::SlotExhausted);
+        }
+
         let zero_based = usize::try_from(slot.get().get() - 1)
             .map_err(|_| AttachmentDirectoryRejection::CapacityOverflow)?;
         let page_index = zero_based / self.geometry.slots_per_page.get();
-        while self.pages.len() <= page_index {
-            self.allocate_vacant_page()?;
+        let slot_index = zero_based % self.geometry.slots_per_page.get();
+        if page_index > self.pages.len() {
+            return Err(AttachmentDirectoryRejection::CapacityOverflow);
         }
-        self.next_slot
+
+        let mut prepared_page = if page_index == self.pages.len() {
+            inject_attachment_failure(AttachmentFaultPoint::PageAllocation)?;
+            self.pages
+                .try_reserve_exact(1)
+                .map_err(|_| AttachmentDirectoryRejection::AllocationFailed)?;
+            Some(self.allocate_vacant_page()?)
+        } else {
+            None
+        };
+
+        let state = match prepared_page.as_deref() {
+            Some(page) => page.get(slot_index),
+            None => self
+                .pages
+                .get(page_index)
+                .and_then(|page| page.get(slot_index)),
+        }
+        .ok_or(AttachmentDirectoryRejection::CapacityOverflow)?;
+        let AttachmentSlotState::Vacant(vacant) = state else {
+            return Err(AttachmentDirectoryRejection::SlotNotVacant);
+        };
+        let mut next_generation = vacant.next_generation;
+        let generation = next_generation
             .issue()
-            .ok_or(AttachmentDirectoryRejection::SlotExhausted)
+            .ok_or(AttachmentDirectoryRejection::GenerationExhausted)?;
+
+        inject_attachment_failure(AttachmentFaultPoint::PayloadAllocation)?;
+        let mut backing = candidate.into_backing();
+        backing
+            .prepare_unique_attachment()
+            .map_err(AttachmentDirectoryRejection::ManifestTransition)?;
+        let payload = RegionAttachment::Fragment(Box::new(AttachedUniquePayload { backing }));
+        let occupied = AttachmentSlotState::Occupied(OccupiedAttachmentSlot {
+            generation,
+            next_generation,
+            payload,
+        });
+        let receipt = AttachedPublicationReceipt {
+            target,
+            slot,
+            generation,
+            fragment_identity,
+        };
+
+        inject_attachment_failure(AttachmentFaultPoint::Publication)?;
+        if let Some(mut page) = prepared_page.take() {
+            let target = page
+                .get_mut(slot_index)
+                .ok_or(AttachmentDirectoryRejection::CapacityOverflow)?;
+            *target = occupied;
+            self.pages.push(page);
+        } else {
+            let target = self
+                .pages
+                .get_mut(page_index)
+                .and_then(|page| page.get_mut(slot_index))
+                .ok_or(AttachmentDirectoryRejection::CapacityOverflow)?;
+            if !matches!(target, AttachmentSlotState::Vacant(_)) {
+                return Err(AttachmentDirectoryRejection::SlotNotVacant);
+            }
+            *target = occupied;
+        }
+        self.next_slot = committed_slot_cursor;
+        inject_postpublication_guard_accounting_fault(guard);
+        Ok(AttachedUnique {
+            receipt,
+            _thread_bound: PhantomData,
+        })
     }
 
-    fn allocate_vacant_page(&mut self) -> Result<(), AttachmentDirectoryRejection> {
+    fn allocate_vacant_page(
+        &self,
+    ) -> Result<Box<[AttachmentSlotState]>, AttachmentDirectoryRejection> {
         let slot_count = self.geometry.slots_per_page.get();
         let mut page = Vec::new();
         page.try_reserve_exact(slot_count)
@@ -533,11 +856,14 @@ impl ColdAttachmentDirectory {
         for _ in 0..slot_count {
             page.push(AttachmentSlotState::Vacant(VacantAttachmentSlot::new()));
         }
-        self.pages
-            .try_reserve_exact(1)
-            .map_err(|_| AttachmentDirectoryRejection::AllocationFailed)?;
-        self.pages.push(page.into_boxed_slice());
-        Ok(())
+        Ok(page.into_boxed_slice())
+    }
+
+    fn slot(&self, slot: AttachmentSlot) -> Option<&AttachmentSlotState> {
+        let zero_based = usize::try_from(slot.get().get().checked_sub(1)?).ok()?;
+        let page_index = zero_based / self.geometry.slots_per_page.get();
+        let slot_index = zero_based % self.geometry.slots_per_page.get();
+        self.pages.get(page_index)?.get(slot_index)
     }
 
     fn allocation_report(
@@ -555,14 +881,55 @@ impl ColdAttachmentDirectory {
                 .checked_add(page.len())
                 .ok_or(RegionSetAccountingOverflow)
         })?;
-        let requested_allocations = usize::from(self.pages.capacity() != 0)
-            .checked_add(self.pages.len())
-            .ok_or(RegionSetAccountingOverflow)?;
+        let mut occupied_slots = 0_usize;
+        let mut payload_requested_bytes = 0_usize;
+        let mut fragment_backing_requested_bytes = 0_usize;
+        let mut fragment_backing_requested_allocations = 0_usize;
+        for slot in self.pages.iter().flatten() {
+            let AttachmentSlotState::Occupied(occupied) = slot else {
+                continue;
+            };
+            let RegionAttachment::Fragment(payload) = &occupied.payload;
+            occupied_slots = occupied_slots
+                .checked_add(1)
+                .ok_or(RegionSetAccountingOverflow)?;
+            payload_requested_bytes = payload_requested_bytes
+                .checked_add(size_of::<AttachedUniquePayload>())
+                .ok_or(RegionSetAccountingOverflow)?;
+            fragment_backing_requested_bytes = fragment_backing_requested_bytes
+                .checked_add(
+                    usize::try_from(payload.backing.retained_requested_bytes())
+                        .map_err(|_| RegionSetAccountingOverflow)?,
+                )
+                .ok_or(RegionSetAccountingOverflow)?;
+            fragment_backing_requested_allocations = fragment_backing_requested_allocations
+                .checked_add(
+                    usize::try_from(payload.backing.retained_requested_allocations())
+                        .map_err(|_| RegionSetAccountingOverflow)?,
+                )
+                .ok_or(RegionSetAccountingOverflow)?;
+        }
+        let directory_allocations = usize::from(self.pages.capacity() != 0);
+        let page_allocations = self.pages.len();
+        let payload_allocations = occupied_slots;
+        let requested_allocations = checked_sum([
+            directory_allocations,
+            page_allocations,
+            payload_allocations,
+            fragment_backing_requested_allocations,
+        ])?;
         Ok(ColdDirectoryAllocationReport {
             page_count: self.pages.len(),
             slot_capacity,
+            occupied_slots,
             directory_requested_bytes,
             page_storage_requested_bytes,
+            payload_requested_bytes,
+            fragment_backing_requested_bytes,
+            directory_allocations,
+            page_allocations,
+            payload_allocations,
+            fragment_backing_requested_allocations,
             requested_allocations,
         })
     }
@@ -571,9 +938,78 @@ impl ColdAttachmentDirectory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttachmentDirectoryRejection {
     SlotExhausted,
+    GenerationExhausted,
+    SlotNotVacant,
     CapacityOverflow,
     AllocationFailed,
+    ManifestTransition(ManifestAttachmentTransitionRejection),
+    InjectedFailure,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachmentFaultPoint {
+    PageAllocation,
+    PayloadAllocation,
+    Publication,
+    GuardAccountingCorruption,
+    GuardAccountingPoison,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static ATTACHMENT_FAULT: std::cell::Cell<Option<AttachmentFaultPoint>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+fn arm_attachment_fault(point: AttachmentFaultPoint) {
+    ATTACHMENT_FAULT.with(|fault| {
+        assert!(
+            fault.replace(Some(point)).is_none(),
+            "attachment fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn inject_attachment_failure(
+    point: AttachmentFaultPoint,
+) -> Result<(), AttachmentDirectoryRejection> {
+    ATTACHMENT_FAULT.with(|fault| {
+        if fault.get() == Some(point) {
+            fault.set(None);
+            Err(AttachmentDirectoryRejection::InjectedFailure)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+fn inject_postpublication_guard_accounting_fault(guard: &TermPublicationGuard<'_, '_>) {
+    ATTACHMENT_FAULT.with(|fault| match fault.get() {
+        Some(AttachmentFaultPoint::GuardAccountingCorruption) => {
+            fault.set(None);
+            guard.corrupt_release_accounting_for_test();
+        }
+        Some(AttachmentFaultPoint::GuardAccountingPoison) => {
+            fault.set(None);
+            guard.poison_control_for_test();
+        }
+        _ => {}
+    });
+}
+
+#[cfg(not(test))]
+const fn inject_attachment_failure(
+    _point: AttachmentFaultPoint,
+) -> Result<(), AttachmentDirectoryRejection> {
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn inject_postpublication_guard_accounting_fault(_guard: &TermPublicationGuard<'_, '_>) {}
 
 #[derive(Debug)]
 enum AttachmentSlotState {
@@ -594,16 +1030,23 @@ impl VacantAttachmentSlot {
     }
 }
 
-/// Structurally impossible in 4a. A later atomic attachment slice supplies
-/// the closed payload family together with the authority that can create it.
+/// Closed slot payload published only by the guarded append transaction.
 #[derive(Debug)]
 struct OccupiedAttachmentSlot {
     generation: AttachmentGeneration,
+    next_generation: AttachmentGenerationCursor,
     payload: RegionAttachment,
 }
 
 #[derive(Debug)]
-enum RegionAttachment {}
+enum RegionAttachment {
+    Fragment(Box<AttachedUniquePayload>),
+}
+
+#[derive(Debug)]
+struct AttachedUniquePayload {
+    backing: SealedFragmentBacking,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AttachmentSlot(NonZeroU32);
@@ -677,15 +1120,20 @@ impl AttachmentGenerationCursor {
         Self::Next(next)
     }
 
+    const fn peek(self) -> Option<AttachmentGeneration> {
+        match self {
+            Self::Next(next) => Some(AttachmentGeneration(next)),
+            Self::Exhausted => None,
+        }
+    }
+
     fn issue(&mut self) -> Option<AttachmentGeneration> {
-        let Self::Next(current) = *self else {
-            return None;
-        };
-        *self = match current.get().checked_add(1).and_then(NonZeroU64::new) {
+        let current = self.peek()?;
+        *self = match current.get().get().checked_add(1).and_then(NonZeroU64::new) {
             Some(next) => Self::Next(next),
             None => Self::Exhausted,
         };
-        Some(AttachmentGeneration(current))
+        Some(current)
     }
 }
 
@@ -702,8 +1150,15 @@ struct DirectSpaceAllocationReport {
 struct ColdDirectoryAllocationReport {
     page_count: usize,
     slot_capacity: usize,
+    occupied_slots: usize,
     directory_requested_bytes: usize,
     page_storage_requested_bytes: usize,
+    payload_requested_bytes: usize,
+    fragment_backing_requested_bytes: usize,
+    directory_allocations: usize,
+    page_allocations: usize,
+    payload_allocations: usize,
+    fragment_backing_requested_allocations: usize,
     requested_allocations: usize,
 }
 
@@ -735,12 +1190,19 @@ fn checked_sum<const N: usize>(values: [usize; N]) -> Result<usize, RegionSetAcc
 
 #[cfg(test)]
 mod tests {
+    use core::mem::align_of;
     use core::ptr::NonNull;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Weak};
 
     use super::*;
+    use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
-        DecodedExecutionWord, ExecutionWordProof, ObjectKind, TermDomainOwner, VmIdentityDomain,
-        VmIdentityRuntimeOwner, execution_word_proof,
+        DecodedExecutionWord, ExecutionWordProof, FragmentAttachmentDestinationClaim,
+        FragmentObjectStart, FragmentReferenceKind, FragmentRootLocation, FragmentRootShape,
+        FragmentStorageSealCandidate, FragmentVmDomain, FragmentVmOwner, ObjectKind, SegmentId,
+        StructuralFragmentSegment, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner,
+        WordCount, WordOffset, execution_word_proof,
     };
 
     fn domain() -> (VmIdentityRuntimeOwner, TermDomainOwner, SchedulerTermLease) {
@@ -755,6 +1217,171 @@ mod tests {
             DirectStartIndexPrototype::DenseBytePerWord,
         )
         .unwrap()
+    }
+
+    struct AttachmentContext {
+        _runtime_owner: VmIdentityRuntimeOwner,
+        term_owner: TermDomainOwner,
+        lease: SchedulerTermLease,
+        _manifest_owner: ExternalManifestVmOwner,
+        manifest_domain: ExternalManifestDomain,
+        _fragment_owner: FragmentVmOwner,
+        fragment_domain: FragmentVmDomain,
+    }
+
+    impl AttachmentContext {
+        fn new() -> Self {
+            let vm = VmIdentityDomain::new();
+            let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+            let (term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+            let (manifest_owner, manifest_domain) =
+                ExternalManifestVmOwner::new(vm.clone()).unwrap();
+            let (fragment_owner, fragment_domain) =
+                FragmentVmOwner::new(vm, manifest_domain.clone()).unwrap();
+            Self {
+                _runtime_owner: runtime_owner,
+                term_owner,
+                lease,
+                _manifest_owner: manifest_owner,
+                manifest_domain,
+                _fragment_owner: fragment_owner,
+                fragment_domain,
+            }
+        }
+
+        fn empty_owner(&self, slots_per_page: usize) -> RegionSetOwner {
+            RegionSetOwner::empty(&self.lease, geometry(slots_per_page)).unwrap()
+        }
+
+        fn candidate(
+            &self,
+            owner: &RegionSetOwner,
+            segments: Vec<StructuralFragmentSegment>,
+            roots: Vec<FragmentRootLocation>,
+        ) -> (UniqueAttachmentCandidate, Weak<()>) {
+            let proof = execution_word_proof();
+            let mut structural: FragmentStorageSealCandidate =
+                proof.fragment_storage_seal_candidate(segments, roots);
+            let probe = Arc::new(());
+            let weak = Arc::downgrade(&probe);
+            structural.install_drop_probe(probe);
+            let (storage, _report) = structural.seal().unwrap().into_parts();
+            let manifest = self.fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let sealed = self
+                .fragment_domain
+                .begin_tuple_cons(storage, manifest)
+                .unwrap()
+                .seal()
+                .unwrap();
+            let destination = FragmentAttachmentDestinationClaim::from_publication_target(
+                owner.claim(&self.lease).unwrap(),
+            );
+            let transit = sealed.into_transit(destination.clone()).unwrap();
+            let ticket = transit.ticket();
+            (transit.admit(ticket, destination).unwrap(), weak)
+        }
+
+        fn simple_candidate(
+            &self,
+            owner: &RegionSetOwner,
+        ) -> (UniqueAttachmentCandidate, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let offset = WordOffset::new(0).unwrap();
+            let words = vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()];
+            let starts = vec![proof.fragment_object_start(offset, FragmentObjectShape::Tuple)];
+            let segment = proof.structural_fragment_segment(
+                segment,
+                WordCount::new(1).unwrap(),
+                words,
+                starts,
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                SegmentId::new(1).unwrap(),
+                offset,
+            );
+            self.candidate(owner, vec![segment], vec![root])
+        }
+
+        fn graph_candidate(&self, owner: &RegionSetOwner) -> (UniqueAttachmentCandidate, Weak<()>) {
+            let proof = execution_word_proof();
+            let first = SegmentId::new(1).unwrap();
+            let second = SegmentId::new(2).unwrap();
+            let outer = WordOffset::new(0).unwrap();
+            let inner = WordOffset::new(5).unwrap();
+            let cons = WordOffset::new(0).unwrap();
+            let first_words = vec![
+                proof.fragment_header(ObjectKind::Tuple, 4).unwrap(),
+                proof.fragment_small(11).unwrap(),
+                proof.fragment_atom(7).unwrap(),
+                proof.fragment_local(FragmentReferenceKind::Cons, second, cons),
+                proof.fragment_local(FragmentReferenceKind::Boxed, first, inner),
+                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                proof.fragment_nil(),
+            ];
+            let first_starts: Vec<FragmentObjectStart> = vec![
+                proof.fragment_object_start(outer, FragmentObjectShape::Tuple),
+                proof.fragment_object_start(inner, FragmentObjectShape::Tuple),
+            ];
+            let second_words = vec![
+                proof.fragment_nil(),
+                proof.fragment_local(FragmentReferenceKind::Boxed, first, inner),
+            ];
+            let second_starts = vec![proof.fragment_object_start(cons, FragmentObjectShape::Cons)];
+            let segments = vec![
+                proof.structural_fragment_segment(
+                    first,
+                    WordCount::new(7).unwrap(),
+                    first_words,
+                    first_starts,
+                ),
+                proof.structural_fragment_segment(
+                    second,
+                    WordCount::new(2).unwrap(),
+                    second_words,
+                    second_starts,
+                ),
+            ];
+            let roots = vec![
+                proof.fragment_root_location(FragmentRootShape::Boxed, first, outer),
+                proof.fragment_root_location(FragmentRootShape::Cons, second, cons),
+            ];
+            self.candidate(owner, segments, roots)
+        }
+    }
+
+    #[derive(Default)]
+    struct AttachmentReferenceModel {
+        candidates: u64,
+        published: u64,
+        retired: u64,
+    }
+
+    impl AttachmentReferenceModel {
+        fn admit_candidate(&mut self) {
+            self.candidates += 1;
+        }
+
+        fn publish(&mut self) {
+            self.published += 1;
+        }
+
+        fn retire_unpublished(&mut self) {
+            self.retired += 1;
+        }
+
+        fn owner_teardown(&mut self) {
+            self.retired += self.published;
+            self.published = 0;
+        }
+
+        fn assert_matches(&self, snapshot: crate::FragmentLifecycleSnapshot) {
+            assert_eq!(snapshot.builds, self.candidates);
+            assert_eq!(snapshot.live_registrations, self.published);
+            assert_eq!(snapshot.retirements, self.retired);
+            assert_eq!(self.candidates, self.published + self.retired);
+        }
     }
 
     fn direct_reference(
@@ -819,26 +1446,29 @@ mod tests {
 
     #[test]
     fn caller_supplied_page_geometry_remains_a_replaceable_prototype() {
-        let (_runtime_owner, _domain_owner, lease) = domain();
-        let mut narrow = RegionSetOwner::empty(&lease, geometry(3)).unwrap();
-        let mut wide = RegionSetOwner::empty(&lease, geometry(7)).unwrap();
-
-        assert_eq!(narrow.cold.reserve_vacant_slot().unwrap().get().get(), 1);
-        assert_eq!(narrow.cold.reserve_vacant_slot().unwrap().get().get(), 2);
-        assert_eq!(narrow.cold.reserve_vacant_slot().unwrap().get().get(), 3);
-        assert_eq!(narrow.cold.reserve_vacant_slot().unwrap().get().get(), 4);
-        assert_eq!(wide.cold.reserve_vacant_slot().unwrap().get().get(), 1);
+        let context = AttachmentContext::new();
+        let mut narrow = context.empty_owner(3);
+        let mut wide = context.empty_owner(7);
+        let mut attached = Vec::new();
+        for _ in 0..4 {
+            let (candidate, _) = context.simple_candidate(&narrow);
+            attached.push(narrow.attach_unique(&context.lease, candidate).unwrap());
+        }
+        let (candidate, _) = context.simple_candidate(&wide);
+        attached.push(wide.attach_unique(&context.lease, candidate).unwrap());
         let narrow_report = narrow.allocation_report().unwrap();
         let wide_report = wide.allocation_report().unwrap();
 
         assert_eq!(narrow_report.cold.page_count, 2);
         assert_eq!(narrow_report.cold.slot_capacity, 6);
+        assert_eq!(narrow_report.cold.occupied_slots, 4);
         assert_eq!(
             narrow_report.cold.page_storage_requested_bytes,
             6 * size_of::<AttachmentSlotState>()
         );
         assert_eq!(wide_report.cold.page_count, 1);
         assert_eq!(wide_report.cold.slot_capacity, 7);
+        assert_eq!(wide_report.cold.occupied_slots, 1);
         assert_eq!(
             wide_report.cold.page_storage_requested_bytes,
             7 * size_of::<AttachmentSlotState>()
@@ -847,10 +1477,693 @@ mod tests {
             narrow_report.cold.page_storage_requested_bytes
                 < wide_report.cold.page_storage_requested_bytes
         );
-        assert!(narrow.cold.pages.iter().flatten().all(|slot| matches!(
-            slot,
-            AttachmentSlotState::Vacant(VacantAttachmentSlot { .. })
-        )));
+        assert_eq!(
+            narrow
+                .cold
+                .pages
+                .iter()
+                .flatten()
+                .filter(|slot| matches!(slot, AttachmentSlotState::Occupied(_)))
+                .count(),
+            4
+        );
+        assert_eq!(attached.len(), 5);
+    }
+
+    #[test]
+    fn guarded_append_publishes_one_complete_unique_fragment() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let (candidate, backing_probe) = context.graph_candidate(&owner);
+        let identity = candidate.identity();
+
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        assert_eq!(attached.receipt.slot.get().get(), 1);
+        assert_eq!(attached.receipt.generation.get().get(), 1);
+        assert_eq!(attached.receipt.fragment_identity, identity);
+        assert_eq!(owner.cold.next_slot.peek().unwrap().get().get(), 2);
+        let AttachmentSlotState::Occupied(occupied) =
+            owner.cold.slot(attached.receipt.slot).unwrap()
+        else {
+            panic!("published attachment slot must be occupied");
+        };
+        assert_eq!(occupied.generation, attached.receipt.generation);
+        assert_eq!(occupied.next_generation.peek().unwrap().get().get(), 2);
+        let RegionAttachment::Fragment(payload) = &occupied.payload;
+        assert_eq!(payload.backing.identity(), identity);
+        assert!(payload.backing.manifest_is_attached());
+        assert!(backing_probe.upgrade().is_some());
+
+        let report = owner.allocation_report().unwrap();
+        assert_eq!(report.cold.page_count, 1);
+        assert_eq!(report.cold.slot_capacity, 2);
+        assert_eq!(report.cold.occupied_slots, 1);
+        assert_eq!(
+            report.cold.payload_requested_bytes,
+            size_of::<AttachedUniquePayload>()
+        );
+        assert_eq!(
+            report.cold.fragment_backing_requested_bytes,
+            usize::try_from(payload.backing.retained_requested_bytes()).unwrap()
+        );
+        assert_eq!(context.fragment_domain.lifecycle_snapshot().retirements, 0);
+        assert_eq!(context.manifest_domain.conservation().retired_manifests, 0);
+        let term_accounting = context.lease.lifecycle_snapshot();
+        assert_eq!(term_accounting.active_guards, 0);
+        assert_eq!(term_accounting.guards_admitted, 1);
+        assert_eq!(term_accounting.guards_released, 1);
+        assert!(term_accounting.has_exact_guard_accounting());
+    }
+
+    #[test]
+    fn postpublication_guard_corruption_returns_capability_and_marks_accounting_inconclusive() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let (candidate, backing_probe) = context.simple_candidate(&owner);
+
+        arm_attachment_fault(AttachmentFaultPoint::GuardAccountingCorruption);
+        let returned = catch_unwind(AssertUnwindSafe(|| {
+            owner.attach_unique(&context.lease, candidate)
+        }));
+        let attached = returned
+            .expect("guard release must not unwind after publication")
+            .expect("telemetry corruption must not reject completed publication");
+        assert_eq!(attached.receipt.slot.get().get(), 1);
+        assert_eq!(attached.receipt.generation.get().get(), 1);
+        assert_eq!(owner.cold.next_slot.peek().unwrap().get().get(), 2);
+        let AttachmentSlotState::Occupied(occupied) =
+            owner.cold.slot(attached.receipt.slot).unwrap()
+        else {
+            panic!("the completed publication must remain occupied");
+        };
+        assert_eq!(occupied.generation, attached.receipt.generation);
+        assert_eq!(occupied.next_generation.peek().unwrap().get().get(), 2);
+        assert!(backing_probe.upgrade().is_some());
+
+        let corrupted = context.lease.lifecycle_snapshot();
+        assert_eq!(
+            corrupted.guard_accounting_precision,
+            crate::TermGuardAccountingPrecision::Inconclusive
+        );
+        assert!(!corrupted.has_exact_guard_accounting());
+
+        let (second_candidate, _) = context.simple_candidate(&owner);
+        let second = owner
+            .attach_unique(&context.lease, second_candidate)
+            .expect("sticky telemetry loss must not narrow publication authority");
+        assert_eq!(second.receipt.slot.get().get(), 2);
+        assert_eq!(owner.cold.next_slot.peek().unwrap().get().get(), 3);
+        let after_normal_release = context.lease.lifecycle_snapshot();
+        assert_eq!(
+            after_normal_release.guard_accounting_precision,
+            crate::TermGuardAccountingPrecision::Inconclusive
+        );
+        assert!(!after_normal_release.has_exact_guard_accounting());
+    }
+
+    #[test]
+    fn postpublication_mutex_poison_returns_capability_and_stays_inconclusive() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let (candidate, backing_probe) = context.simple_candidate(&owner);
+        let before = context.lease.lifecycle_snapshot();
+        assert_eq!(before.guards_admitted, 0);
+        assert_eq!(before.guards_released, 0);
+        assert_eq!(before.active_guards, 0);
+        assert!(before.has_exact_guard_accounting());
+
+        arm_attachment_fault(AttachmentFaultPoint::GuardAccountingPoison);
+        let returned = catch_unwind(AssertUnwindSafe(|| {
+            owner.attach_unique(&context.lease, candidate)
+        }));
+        let attached = returned
+            .expect("poison recovery must not unwind after publication")
+            .expect("mutex poison must not reject completed publication");
+        assert_eq!(attached.receipt.slot.get().get(), 1);
+        assert_eq!(attached.receipt.generation.get().get(), 1);
+        assert_eq!(owner.cold.next_slot.peek().unwrap().get().get(), 2);
+        let AttachmentSlotState::Occupied(occupied) =
+            owner.cold.slot(attached.receipt.slot).unwrap()
+        else {
+            panic!("the completed publication must remain occupied");
+        };
+        assert_eq!(occupied.generation, attached.receipt.generation);
+        assert_eq!(occupied.next_generation.peek().unwrap().get().get(), 2);
+        assert!(backing_probe.upgrade().is_some());
+
+        let poisoned = context.lease.lifecycle_snapshot();
+        assert_eq!(poisoned.active_guards, 0);
+        assert_eq!(poisoned.guards_admitted, 1);
+        assert_eq!(poisoned.guards_released, 1);
+        assert_eq!(
+            poisoned.guard_accounting_precision,
+            crate::TermGuardAccountingPrecision::Inconclusive
+        );
+        assert!(!poisoned.has_exact_guard_accounting());
+        assert!(
+            !context
+                .lease
+                .lifecycle_snapshot()
+                .has_exact_guard_accounting()
+        );
+
+        let (second_candidate, _) = context.simple_candidate(&owner);
+        let second = owner
+            .attach_unique(&context.lease, second_candidate)
+            .expect("sticky poison observation must not narrow publication authority");
+        assert_eq!(second.receipt.slot.get().get(), 2);
+        assert_eq!(owner.cold.next_slot.peek().unwrap().get().get(), 3);
+        let after_normal_release = context.lease.lifecycle_snapshot();
+        assert_eq!(after_normal_release.active_guards, 0);
+        assert_eq!(after_normal_release.guards_admitted, 2);
+        assert_eq!(after_normal_release.guards_released, 2);
+        assert_eq!(
+            after_normal_release.guard_accounting_precision,
+            crate::TermGuardAccountingPrecision::Inconclusive
+        );
+        assert!(!after_normal_release.has_exact_guard_accounting());
+    }
+
+    #[test]
+    fn append_cursor_and_generation_commit_only_after_publication() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let initial_target = owner.claim(&context.lease).unwrap();
+        let mut model = AttachmentReferenceModel::default();
+
+        for point in [
+            AttachmentFaultPoint::PageAllocation,
+            AttachmentFaultPoint::PayloadAllocation,
+            AttachmentFaultPoint::Publication,
+        ] {
+            let before_slot = owner.cold.next_slot;
+            let (candidate, probe) = context.simple_candidate(&owner);
+            model.admit_candidate();
+            arm_attachment_fault(point);
+            assert!(matches!(
+                owner.attach_unique(&context.lease, candidate),
+                Err(UniqueAttachmentRejection::Directory(
+                    AttachmentDirectoryRejection::InjectedFailure
+                ))
+            ));
+            assert_eq!(owner.cold.next_slot, before_slot);
+            assert_eq!(owner.cold.pages.len(), 0);
+            assert_eq!(
+                owner.claim(&context.lease).unwrap().generation(),
+                initial_target.generation()
+            );
+            assert_eq!(
+                owner.claim(&context.lease).unwrap().epoch(),
+                initial_target.epoch()
+            );
+            assert!(probe.upgrade().is_none());
+            model.retire_unpublished();
+        }
+        assert_eq!(context.fragment_domain.lifecycle_snapshot().retirements, 3);
+        assert_eq!(context.manifest_domain.conservation().retired_manifests, 3);
+        model.assert_matches(context.fragment_domain.lifecycle_snapshot());
+
+        let (candidate, probe) = context.simple_candidate(&owner);
+        model.admit_candidate();
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        model.publish();
+        assert_eq!(attached.receipt.slot.get().get(), 1);
+        assert_eq!(attached.receipt.generation.get().get(), 1);
+        assert!(probe.upgrade().is_some());
+        model.assert_matches(context.fragment_domain.lifecycle_snapshot());
+
+        drop(owner);
+        model.owner_teardown();
+        model.assert_matches(context.fragment_domain.lifecycle_snapshot());
+        drop(attached);
+        model.assert_matches(context.fragment_domain.lifecycle_snapshot());
+    }
+
+    #[test]
+    fn stale_wrong_foreign_and_closing_targets_consume_candidates_once() {
+        let stale = AttachmentContext::new();
+        let mut stale_owner = stale.empty_owner(2);
+        let (candidate, stale_probe) = stale.simple_candidate(&stale_owner);
+        stale_owner
+            .marker
+            .advance_scope_epoch(&stale.lease)
+            .unwrap();
+        assert!(matches!(
+            stale_owner.attach_unique(&stale.lease, candidate),
+            Err(UniqueAttachmentRejection::Guard(
+                TermPublicationGuardRejection::ScopeEpochMismatch
+            ))
+        ));
+        assert_eq!(stale_owner.cold.next_slot.peek().unwrap().get().get(), 1);
+        assert!(stale_probe.upgrade().is_none());
+
+        let wrong = AttachmentContext::new();
+        let owner_a = wrong.empty_owner(2);
+        let mut owner_b = wrong.empty_owner(2);
+        let (candidate, wrong_probe) = wrong.simple_candidate(&owner_a);
+        assert!(matches!(
+            owner_b.attach_unique(&wrong.lease, candidate),
+            Err(UniqueAttachmentRejection::Guard(
+                TermPublicationGuardRejection::OwnerGenerationMismatch
+            ))
+        ));
+        assert_eq!(owner_b.cold.next_slot.peek().unwrap().get().get(), 1);
+        assert!(wrong_probe.upgrade().is_none());
+
+        let foreign = AttachmentContext::new();
+        let other = AttachmentContext::new();
+        let mut foreign_owner = foreign.empty_owner(2);
+        let (candidate, foreign_probe) = foreign.simple_candidate(&foreign_owner);
+        assert!(matches!(
+            foreign_owner.attach_unique(&other.lease, candidate),
+            Err(UniqueAttachmentRejection::Target(
+                TermDomainClockRejection::DomainMismatch
+            ))
+        ));
+        assert_eq!(foreign_owner.cold.next_slot.peek().unwrap().get().get(), 1);
+        assert!(foreign_probe.upgrade().is_none());
+
+        let closing = AttachmentContext::new();
+        let mut closing_owner = closing.empty_owner(2);
+        let (candidate, closing_probe) = closing.simple_candidate(&closing_owner);
+        closing.term_owner.begin_close();
+        assert!(matches!(
+            closing_owner.attach_unique(&closing.lease, candidate),
+            Err(UniqueAttachmentRejection::Guard(
+                TermPublicationGuardRejection::Closing
+            ))
+        ));
+        assert_eq!(closing_owner.cold.next_slot.peek().unwrap().get().get(), 1);
+        assert!(closing_probe.upgrade().is_none());
+
+        assert_eq!(stale.fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(wrong.fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(foreign.fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(closing.fragment_domain.lifecycle_snapshot().retirements, 1);
+    }
+
+    #[test]
+    fn append_is_sequential_across_pages_and_preserves_next_generations() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let mut attached = Vec::new();
+        for expected_slot in 1..=5 {
+            let (candidate, _) = context.simple_candidate(&owner);
+            let capability = owner.attach_unique(&context.lease, candidate).unwrap();
+            assert_eq!(capability.receipt.slot.get().get(), expected_slot);
+            assert_eq!(capability.receipt.generation.get().get(), 1);
+            attached.push(capability);
+        }
+        assert_eq!(owner.cold.pages.len(), 3);
+        assert_eq!(owner.cold.next_slot.peek().unwrap().get().get(), 6);
+        for capability in &attached {
+            let AttachmentSlotState::Occupied(slot) =
+                owner.cold.slot(capability.receipt.slot).unwrap()
+            else {
+                panic!("every issued slot remains occupied");
+            };
+            assert_eq!(slot.next_generation.peek().unwrap().get().get(), 2);
+        }
+        assert!(matches!(
+            owner.cold.pages[2][1],
+            AttachmentSlotState::Vacant(_)
+        ));
+    }
+
+    #[test]
+    fn append_exhaustion_never_wraps_slot_or_generation_authority() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let mut page = owner.cold.allocate_vacant_page().unwrap();
+        page[0] = AttachmentSlotState::Vacant(VacantAttachmentSlot {
+            next_generation: AttachmentGenerationCursor::starting_at(
+                NonZeroU64::new(u64::MAX).unwrap(),
+            ),
+        });
+        owner.cold.pages.push(page);
+        let (candidate, _) = context.simple_candidate(&owner);
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        assert_eq!(attached.receipt.generation.get().get(), u64::MAX);
+        let AttachmentSlotState::Occupied(slot) = owner.cold.slot(attached.receipt.slot).unwrap()
+        else {
+            panic!("the maximum generation publishes normally");
+        };
+        assert_eq!(slot.next_generation, AttachmentGenerationCursor::Exhausted);
+
+        owner.cold.next_slot = AttachmentSlotCursor::Exhausted;
+        let (candidate, probe) = context.simple_candidate(&owner);
+        assert!(matches!(
+            owner.attach_unique(&context.lease, candidate),
+            Err(UniqueAttachmentRejection::Directory(
+                AttachmentDirectoryRejection::SlotExhausted
+            ))
+        ));
+        assert_eq!(owner.cold.next_slot, AttachmentSlotCursor::Exhausted);
+        assert!(probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn root_projection_and_field_scan_preserve_order_locality_and_sharing() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let (candidate, _) = context.graph_candidate(&owner);
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        let before_owner = owner.allocation_report().unwrap();
+        let before_fragment = context.fragment_domain.lifecycle_snapshot();
+        let before_manifest = context.manifest_domain.conservation();
+
+        let outer_root = owner.root_id(&attached, 0).unwrap();
+        let cons_root = owner.root_id(&attached, 1).unwrap();
+        let outer_word = owner.project_root_word(&attached, &outer_root).unwrap();
+        let cons_word = owner.project_root_word(&attached, &cons_root).unwrap();
+        let outer = owner.project_attached(&attached, outer_word).unwrap();
+        let cons_root_projection = owner.project_attached(&attached, cons_word).unwrap();
+        assert_eq!(outer.resolved.packed_coordinate(), 0);
+        assert_eq!(outer.resolved.shape(), FragmentObjectShape::Tuple);
+        assert_eq!(cons_root_projection.resolved.packed_coordinate(), 1 << 24);
+        assert_eq!(
+            cons_root_projection.resolved.shape(),
+            FragmentObjectShape::Cons
+        );
+
+        let mut outer_fields = outer.scan_fields();
+        assert!(matches!(
+            outer_fields.next().unwrap().unwrap(),
+            AttachedField::Small(11)
+        ));
+        assert!(matches!(
+            outer_fields.next().unwrap().unwrap(),
+            AttachedField::Atom(7)
+        ));
+        let AttachedField::Local(cons_from_outer) = outer_fields.next().unwrap().unwrap() else {
+            panic!("the third tuple field is the cross-segment cons");
+        };
+        let AttachedField::Local(inner_from_outer) = outer_fields.next().unwrap().unwrap() else {
+            panic!("the fourth tuple field is the shared inner tuple");
+        };
+        assert!(outer_fields.next().is_none());
+        assert_eq!(cons_from_outer.resolved, cons_root_projection.resolved);
+
+        let mut cons_fields = cons_from_outer.scan_fields();
+        assert!(matches!(
+            cons_fields.next().unwrap().unwrap(),
+            AttachedField::Nil
+        ));
+        let AttachedField::Local(inner_from_cons) = cons_fields.next().unwrap().unwrap() else {
+            panic!("the cons tail shares the inner tuple");
+        };
+        assert!(cons_fields.next().is_none());
+        assert_eq!(inner_from_outer.resolved, inner_from_cons.resolved);
+        let mut inner_fields = inner_from_cons.scan_fields();
+        assert!(matches!(
+            inner_fields.next().unwrap().unwrap(),
+            AttachedField::Nil
+        ));
+        assert!(inner_fields.next().is_none());
+
+        assert_eq!(owner.allocation_report().unwrap(), before_owner);
+        assert_eq!(
+            context.fragment_domain.lifecycle_snapshot(),
+            before_fragment
+        );
+        assert_eq!(context.manifest_domain.conservation(), before_manifest);
+    }
+
+    #[test]
+    fn projection_rejects_every_receipt_generation_identity_and_locus_mismatch() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let (candidate, _) = context.graph_candidate(&owner);
+        let mut attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        let root = owner.root_id(&attached, 0).unwrap();
+        let word = owner.project_root_word(&attached, &root).unwrap();
+        let correct_target = owner.claim(&context.lease).unwrap().nonowning_receipt();
+        let correct_slot = attached.receipt.slot;
+        let correct_generation = attached.receipt.generation;
+        let correct_identity = attached.receipt.fragment_identity;
+
+        let other_owner = context.empty_owner(2);
+        attached.receipt.target = other_owner
+            .claim(&context.lease)
+            .unwrap()
+            .nonowning_receipt();
+        assert!(matches!(
+            owner.project_attached(&attached, word),
+            Err(AttachedProjectionRejection::WrongTargetReceipt)
+        ));
+        attached.receipt.target = correct_target;
+
+        attached.receipt.slot = AttachmentSlot(NonZeroU32::new(2).unwrap());
+        assert!(matches!(
+            owner.project_attached(&attached, word),
+            Err(AttachedProjectionRejection::VacantSlot)
+        ));
+        attached.receipt.slot = AttachmentSlot(NonZeroU32::new(3).unwrap());
+        assert!(matches!(
+            owner.project_attached(&attached, word),
+            Err(AttachedProjectionRejection::MissingSlot)
+        ));
+        attached.receipt.slot = correct_slot;
+
+        attached.receipt.generation = AttachmentGeneration(NonZeroU64::new(2).unwrap());
+        assert!(matches!(
+            owner.project_attached(&attached, word),
+            Err(AttachedProjectionRejection::AttachmentGenerationMismatch)
+        ));
+        attached.receipt.generation = correct_generation;
+
+        let (other_candidate, _) = context.simple_candidate(&owner);
+        attached.receipt.fragment_identity = other_candidate.identity();
+        other_candidate.retire();
+        assert!(matches!(
+            owner.project_attached(&attached, word),
+            Err(AttachedProjectionRejection::FragmentIdentityMismatch)
+        ));
+        attached.receipt.fragment_identity = correct_identity;
+
+        assert!(matches!(
+            owner.project_attached(&attached, ExecutionWord::nil()),
+            Err(AttachedProjectionRejection::NotExternal)
+        ));
+        let wrong_slot = ExecutionWord::external(ExternalKind::Boxed, 2, 0).unwrap();
+        assert!(matches!(
+            owner.project_attached(&attached, wrong_slot),
+            Err(AttachedProjectionRejection::WrongWordSlot)
+        ));
+        let outside = ExecutionWord::external(ExternalKind::Boxed, 1, 2 << 24).unwrap();
+        assert!(matches!(
+            owner.project_attached(&attached, outside),
+            Err(AttachedProjectionRejection::Compact(
+                CompactTupleConsProjectionRejection::CoordinateOutsideBacking
+            ))
+        ));
+        let interior = ExecutionWord::external(ExternalKind::Boxed, 1, 1).unwrap();
+        assert!(matches!(
+            owner.project_attached(&attached, interior),
+            Err(AttachedProjectionRejection::Compact(
+                CompactTupleConsProjectionRejection::NotObjectStart
+            ))
+        ));
+        let wrong_shape = ExecutionWord::external(ExternalKind::Cons, 1, 0).unwrap();
+        assert!(matches!(
+            owner.project_attached(&attached, wrong_shape),
+            Err(AttachedProjectionRejection::Compact(
+                CompactTupleConsProjectionRejection::ShapeMismatch
+            ))
+        ));
+
+        let (second_candidate, _) = context.simple_candidate(&owner);
+        let second = owner
+            .attach_unique(&context.lease, second_candidate)
+            .unwrap();
+        let foreign_root = owner.root_id(&second, 0).unwrap();
+        assert!(matches!(
+            owner.project_root_word(&attached, &foreign_root),
+            Err(AttachedProjectionRejection::Root(
+                RootResolutionRejection::GenerationMismatch
+            ))
+        ));
+    }
+
+    #[test]
+    fn immediate_scanner_supports_deep_iterative_caller_traversal() {
+        const DEPTH: usize = 10_000;
+
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let mut words = Vec::with_capacity(DEPTH * 2);
+        let mut starts = Vec::with_capacity(DEPTH);
+        for index in 0..DEPTH {
+            let raw_offset = u64::try_from(index * 2).unwrap();
+            let offset = WordOffset::new(raw_offset).unwrap();
+            words.push(proof.fragment_header(ObjectKind::Tuple, 1).unwrap());
+            words.push(if index + 1 == DEPTH {
+                proof.fragment_nil()
+            } else {
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(raw_offset + 2).unwrap(),
+                )
+            });
+            starts.push(proof.fragment_object_start(offset, FragmentObjectShape::Tuple));
+        }
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
+            words,
+            starts,
+        );
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        );
+        let (candidate, _) = context.candidate(&owner, vec![structural], vec![root]);
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        let root = owner.root_id(&attached, 0).unwrap();
+        let word = owner.project_root_word(&attached, &root).unwrap();
+        let mut projection = owner.project_attached(&attached, word).unwrap();
+
+        for level in 0..DEPTH {
+            let field = {
+                let mut fields = projection.scan_fields();
+                let field = fields.next().unwrap().unwrap();
+                assert!(fields.next().is_none());
+                field
+            };
+            if level + 1 == DEPTH {
+                assert!(matches!(field, AttachedField::Nil));
+            } else {
+                let AttachedField::Local(next) = field else {
+                    panic!("every nonterminal tuple points to the next tuple");
+                };
+                projection = next;
+            }
+        }
+    }
+
+    #[test]
+    fn owner_teardown_retires_backing_while_nonowning_capability_survives() {
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let (candidate, probe) = context.simple_candidate(&owner);
+        let attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        assert!(probe.upgrade().is_some());
+        assert_eq!(context.fragment_domain.lifecycle_snapshot().retirements, 0);
+
+        drop(owner);
+        assert!(probe.upgrade().is_none());
+        let retired = context.fragment_domain.lifecycle_snapshot();
+        assert_eq!(retired.retirements, 1);
+        assert_eq!(retired.live_backing_requested_bytes, 0);
+        assert_eq!(retired.live_backing_requested_allocations, 0);
+        assert_eq!(context.manifest_domain.conservation().retired_manifests, 1);
+        drop(attached);
+        assert_eq!(context.fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(context.manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn inhabited_layout_and_density_ledgers_remain_disjoint_and_checked() {
+        fn checked_density(processes: usize) -> Option<(usize, usize)> {
+            Some((
+                processes.checked_mul(size_of::<RegionSetOwner>())?,
+                processes.checked_mul(0)?,
+            ))
+        }
+
+        assert_eq!(align_of::<RegionSetOwner>(), 8);
+        assert_eq!(align_of::<AttachmentSlotState>(), 8);
+        assert_eq!(align_of::<AttachedUniquePayload>(), 8);
+        assert_eq!(align_of::<AttachedUnique>(), 8);
+        assert_eq!(align_of::<AttachedProjection<'static>>(), 8);
+        assert_eq!(size_of::<RegionSetOwner>(), 128);
+        assert_eq!(size_of::<ColdAttachmentDirectory>(), 40);
+        assert_eq!(size_of::<AttachmentSlotState>(), 24);
+        assert_eq!(size_of::<VacantAttachmentSlot>(), 8);
+        assert_eq!(size_of::<OccupiedAttachmentSlot>(), 24);
+        assert_eq!(size_of::<RegionAttachment>(), 8);
+        assert_eq!(size_of::<AttachedUniquePayload>(), 128);
+        assert_eq!(size_of::<SealedFragmentBacking>(), 128);
+        assert_eq!(size_of::<AttachedPublicationReceipt>(), 56);
+        assert_eq!(size_of::<AttachedUnique>(), 56);
+        assert_eq!(size_of::<AttachedProjection<'static>>(), 40);
+        assert_eq!(
+            checked_density(10_000),
+            Some((10_000 * size_of::<RegionSetOwner>(), 0))
+        );
+        assert_eq!(
+            checked_density(100_000),
+            Some((100_000 * size_of::<RegionSetOwner>(), 0))
+        );
+
+        let context = AttachmentContext::new();
+        let mut owner = context.empty_owner(2);
+        let empty = owner.allocation_report().unwrap();
+        assert_eq!(empty.requested_bytes, 0);
+        assert_eq!(empty.requested_allocations, 0);
+        let (candidate, _) = context.simple_candidate(&owner);
+        let _attached = owner.attach_unique(&context.lease, candidate).unwrap();
+        let inhabited = owner.allocation_report().unwrap();
+        assert_eq!(inhabited.cold.directory_requested_bytes, 16);
+        assert_eq!(inhabited.cold.page_storage_requested_bytes, 48);
+        assert_eq!(inhabited.cold.payload_requested_bytes, 128);
+        assert_eq!(inhabited.cold.fragment_backing_requested_bytes, 73);
+        assert_eq!(inhabited.cold_requested_bytes, 265);
+        assert_eq!(inhabited.cold.directory_allocations, 1);
+        assert_eq!(inhabited.cold.page_allocations, 1);
+        assert_eq!(inhabited.cold.payload_allocations, 1);
+        assert_eq!(inhabited.cold.fragment_backing_requested_allocations, 4);
+        assert_eq!(inhabited.requested_allocations, 7);
+        assert_eq!(
+            inhabited.cold_requested_bytes,
+            inhabited.cold.directory_requested_bytes
+                + inhabited.cold.page_storage_requested_bytes
+                + inhabited.cold.payload_requested_bytes
+                + inhabited.cold.fragment_backing_requested_bytes
+        );
+        assert_eq!(
+            inhabited.requested_bytes,
+            inhabited.direct_requested_bytes + inhabited.cold_requested_bytes
+        );
+        assert_eq!(
+            inhabited.requested_allocations,
+            inhabited.cold.directory_allocations
+                + inhabited.cold.page_allocations
+                + inhabited.cold.payload_allocations
+                + inhabited.cold.fragment_backing_requested_allocations
+        );
+
+        let lifecycle = context.fragment_domain.lifecycle_snapshot();
+        assert_eq!(
+            u64::try_from(inhabited.cold.fragment_backing_requested_bytes).unwrap(),
+            lifecycle.live_backing_requested_bytes
+        );
+        assert_eq!(
+            u64::try_from(inhabited.cold.fragment_backing_requested_allocations).unwrap(),
+            lifecycle.live_backing_requested_allocations
+        );
+        let non_fragment_requested_bytes = inhabited.cold.directory_requested_bytes
+            + inhabited.cold.page_storage_requested_bytes
+            + inhabited.cold.payload_requested_bytes;
+        assert_eq!(
+            inhabited.cold_requested_bytes,
+            non_fragment_requested_bytes
+                + usize::try_from(lifecycle.live_backing_requested_bytes).unwrap(),
+            "the lifecycle snapshot equals, rather than augments, the physical Fragment row"
+        );
+        let non_fragment_allocations = inhabited.cold.directory_allocations
+            + inhabited.cold.page_allocations
+            + inhabited.cold.payload_allocations;
+        assert_eq!(
+            inhabited.requested_allocations,
+            non_fragment_allocations
+                + usize::try_from(lifecycle.live_backing_requested_allocations).unwrap(),
+            "the lifecycle snapshot equals, rather than augments, the physical Fragment row"
+        );
     }
 
     #[test]

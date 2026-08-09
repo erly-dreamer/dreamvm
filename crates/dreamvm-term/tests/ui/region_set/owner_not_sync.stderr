@@ -4,7 +4,7 @@ error[E0277]: `Cell<()>` cannot be shared between threads safely
 6 |     assert_sync::<RegionSetOwner>();
   |                   ^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
   |
-  = help: within `RegionSetOwner`, the trait `Sync` is not implemented for `Cell<()>`
+  = help: within `dreamvm_term::RegionSetOwner`, the trait `Sync` is not implemented for `Cell<()>`
   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
 note: required because it appears within the type `PhantomData<Cell<()>>`
  --> $RUST/core/src/marker.rs
@@ -13,7 +13,7 @@ note: required because it appears within the type `dreamvm_term::execution_word:
   |
   | pub(super) struct PublicationTargetMarker {
   |                   ^^^^^^^^^^^^^^^^^^^^^^^
-note: required because it appears within the type `RegionSetOwner`
+note: required because it appears within the type `dreamvm_term::RegionSetOwner`
  --> src/execution_word/region_set.rs
   |
   | pub struct RegionSetOwner {

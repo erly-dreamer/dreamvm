@@ -2,8 +2,10 @@
 //!
 //! This module owns no process lookup, process storage, RegionSet, attachment
 //! slot, root, or projection authority. Its shared state is coordination
-//! metadata only: publication phase, exact lease and guard accounting, two
-//! nonwrapping clocks, and a one-way admission seal used during cold teardown.
+//! metadata only: publication phase, exact lease accounting, guard accounting
+//! that degrades sticky to inconclusive on impossible telemetry state or a
+//! poisoned control lock, two nonwrapping clocks, and a one-way admission seal
+//! used during cold teardown.
 //! The private target marker is owned by the term-only `RegionSetOwner` core;
 //! this module itself provides no process storage or production publication
 //! target.
@@ -26,6 +28,20 @@ pub enum TermPublicationPhase {
     Closing,
     /// The final scheduler lease has retired and publication cannot reopen.
     Terminal,
+}
+
+/// Whether cold publication-guard accounting can support exact claims.
+///
+/// `Inconclusive` is sticky. Functional publication authority does not depend
+/// on telemetry precision, so impossible accounting state or mutex poison
+/// never unwinds a completed publication.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermGuardAccountingPrecision {
+    /// Every admitted and released guard transition remains exactly counted.
+    Exact,
+    /// An underflow, overflow, corrupt state, or poisoned lock was observed.
+    Inconclusive,
 }
 
 /// Why a scheduler term lease could not be admitted.
@@ -161,7 +177,8 @@ impl TermScopeEpoch {
 ///
 /// A snapshot is mutually consistent because all fields share one cold
 /// control lock. Therefore `leases_acquired = leases_released + active_leases`
-/// and `guards_admitted = guards_released + active_guards` always hold.
+/// always holds. Guard conservation is exact only while
+/// [`TermDomainLifecycleSnapshot::has_exact_guard_accounting`] returns true.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermDomainLifecycleSnapshot {
@@ -181,6 +198,8 @@ pub struct TermDomainLifecycleSnapshot {
     pub active_guards: u64,
     /// Guard admissions rejected before publication.
     pub guard_rejections: u64,
+    /// Sticky precision state for all guard telemetry fields.
+    pub guard_accounting_precision: TermGuardAccountingPrecision,
     /// RegionSet-owner generations issued by the distinct owner clock.
     pub region_owner_generations_issued: u64,
     /// Term-scope epochs issued by the distinct scope clock.
@@ -189,6 +208,26 @@ pub struct TermDomainLifecycleSnapshot {
     pub close_transitions: u64,
     /// Exactly-once final terminal transitions. This is at most one.
     pub terminalizations: u64,
+}
+
+impl TermDomainLifecycleSnapshot {
+    /// Whether the guard counters support an exact conservation claim.
+    ///
+    /// Raw guard counters remain best-effort observations after this returns
+    /// false and must not be used to assert conservation.
+    #[must_use]
+    pub const fn has_exact_guard_accounting(self) -> bool {
+        if !matches!(
+            self.guard_accounting_precision,
+            TermGuardAccountingPrecision::Exact
+        ) {
+            return false;
+        }
+        match self.guards_released.checked_add(self.active_guards) {
+            Some(observed) => observed == self.guards_admitted,
+            None => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,6 +269,7 @@ struct TermDomainControl {
     guards_admitted: u64,
     guards_released: u64,
     guard_rejections: u64,
+    guard_accounting_precision: TermGuardAccountingPrecision,
     region_owner_generations_issued: u64,
     term_scope_epochs_issued: u64,
     close_transitions: u64,
@@ -249,6 +289,7 @@ impl TermDomainControl {
             guards_admitted: 0,
             guards_released: 0,
             guard_rejections: 0,
+            guard_accounting_precision: TermGuardAccountingPrecision::Exact,
             region_owner_generations_issued: 0,
             term_scope_epochs_issued: 0,
             close_transitions: 0,
@@ -268,6 +309,7 @@ impl TermDomainControl {
             guards_released: self.guards_released,
             active_guards: self.active_guards,
             guard_rejections: self.guard_rejections,
+            guard_accounting_precision: self.guard_accounting_precision,
             region_owner_generations_issued: self.region_owner_generations_issued,
             term_scope_epochs_issued: self.term_scope_epochs_issued,
             close_transitions: self.close_transitions,
@@ -275,15 +317,43 @@ impl TermDomainControl {
         }
     }
 
+    fn mark_guard_accounting_inconclusive(&mut self) {
+        self.guard_accounting_precision = TermGuardAccountingPrecision::Inconclusive;
+    }
+
     fn reject_guard(
         &mut self,
         rejection: TermPublicationGuardRejection,
     ) -> TermPublicationGuardRejection {
-        self.guard_rejections = self
-            .guard_rejections
-            .checked_add(1)
-            .expect("term publication guard rejection accounting exhausted");
+        if let Some(rejections) = self.guard_rejections.checked_add(1) {
+            self.guard_rejections = rejections;
+        } else {
+            self.mark_guard_accounting_inconclusive();
+        }
         rejection
+    }
+
+    fn release_guard(&mut self) {
+        let active_guards = self.active_guards.checked_sub(1);
+        let guards_released = self.guards_released.checked_add(1);
+        match (active_guards, guards_released) {
+            (Some(active_guards), Some(guards_released)) => {
+                self.active_guards = active_guards;
+                self.guards_released = guards_released;
+            }
+            (active_guards, guards_released) => {
+                self.mark_guard_accounting_inconclusive();
+                if let Some(active_guards) = active_guards {
+                    self.active_guards = active_guards;
+                }
+                if let Some(guards_released) = guards_released {
+                    self.guards_released = guards_released;
+                }
+            }
+        }
+        if self.guards_released.checked_add(self.active_guards) != Some(self.guards_admitted) {
+            self.mark_guard_accounting_inconclusive();
+        }
     }
 
     fn begin_close(&mut self) {
@@ -304,10 +374,10 @@ impl TermDomainControl {
             self.active_leases, 0,
             "term domain can terminalize only after its final scheduler lease"
         );
-        assert_eq!(
-            self.active_guards, 0,
-            "a publication guard borrow must retain a scheduler lease"
-        );
+        if self.active_guards != 0 {
+            self.active_guards = 0;
+            self.mark_guard_accounting_inconclusive();
+        }
         self.begin_close();
         self.phase = TermPublicationPhase::Terminal;
         self.terminalizations = self
@@ -323,13 +393,23 @@ struct TermDomainState {
 }
 
 impl TermDomainState {
+    fn lock_control(&self) -> std::sync::MutexGuard<'_, TermDomainControl> {
+        match self.control.lock() {
+            Ok(control) => control,
+            Err(poisoned) => {
+                // An unwind crossed a locked transition. Even coherent values
+                // can no longer support an exact accounting claim.
+                let mut control = poisoned.into_inner();
+                control.mark_guard_accounting_inconclusive();
+                control
+            }
+        }
+    }
+
     fn acquire_scheduler_lease(
         self: &Arc<Self>,
     ) -> Result<SchedulerTermLease, SchedulerTermLeaseRejection> {
-        let mut control = self
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self.lock_control();
         match control.phase {
             TermPublicationPhase::Open => {}
             TermPublicationPhase::Closing => return Err(SchedulerTermLeaseRejection::Closing),
@@ -350,18 +430,12 @@ impl TermDomainState {
     }
 
     fn begin_close(&self) {
-        let mut control = self
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self.lock_control();
         control.begin_close();
     }
 
     fn snapshot(&self) -> TermDomainLifecycleSnapshot {
-        self.control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot()
+        self.lock_control().snapshot()
     }
 }
 
@@ -470,11 +544,7 @@ impl SchedulerTermLease {
         region_owner_generation: NonZeroU64,
         term_scope_epoch: NonZeroU64,
     ) {
-        let mut control = self
-            .state
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self.state.lock_control();
         assert_eq!(control.region_owner_generations_issued, 0);
         assert_eq!(control.term_scope_epochs_issued, 0);
         control.region_owner_generation = NonwrappingClock::starting_at(region_owner_generation);
@@ -483,16 +553,12 @@ impl SchedulerTermLease {
 
     #[allow(
         dead_code,
-        reason = "slice 4a owns target identity before guarded installation exists"
+        reason = "the private RegionSet path is not embedded in production storage"
     )]
     pub(super) fn mint_publication_target_marker(
         &self,
     ) -> Result<PublicationTargetMarker, TermDomainClockRejection> {
-        let mut control = self
-            .state
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self.state.lock_control();
         match control.phase {
             TermPublicationPhase::Open => {}
             TermPublicationPhase::Closing => return Err(TermDomainClockRejection::Closing),
@@ -531,18 +597,14 @@ impl SchedulerTermLease {
 
     #[allow(
         dead_code,
-        reason = "slice 3 proves guard admission before guarded installation exists"
+        reason = "the guarded consumer remains private and outside production storage"
     )]
     pub(super) fn admit_publication<'lease, 'target>(
         &'lease self,
         target: &'target mut ExclusivePublicationTargetWitness<'_>,
         claim: &PublicationTargetClaim,
     ) -> Result<TermPublicationGuard<'lease, 'target>, TermPublicationGuardRejection> {
-        let mut control = self
-            .state
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self.state.lock_control();
         match control.phase {
             TermPublicationPhase::Open => {}
             TermPublicationPhase::Closing => {
@@ -589,11 +651,7 @@ impl SchedulerTermLease {
 
 impl Drop for SchedulerTermLease {
     fn drop(&mut self) {
-        let mut control = self
-            .state
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = self.state.lock_control();
         control.active_leases = control
             .active_leases
             .checked_sub(1)
@@ -619,9 +677,12 @@ impl fmt::Debug for SchedulerTermLease {
 /// The guard borrows both one scheduler lease and one exclusive publication
 /// target witness. Its private `Rc` marker makes it `!Send + !Sync`, and the
 /// two lifetimes prevent either authority from retiring first. Dropping the
-/// guard performs exact release accounting. Closing never waits: this borrow
-/// itself prevents final-lease retirement until the guard leaves. This slice
-/// grants no operation that can publish storage or mint `AttachedUnique`.
+/// guard performs exact release accounting in normal state and never unwinds
+/// on impossible telemetry state or mutex poison; precision instead becomes
+/// sticky inconclusive. Closing never waits: this borrow itself prevents
+/// final-lease retirement until the guard leaves. This slice grants no
+/// operation by itself. The private RegionSet transaction consumes it as
+/// admission evidence before publishing storage and minting authority.
 #[doc(hidden)]
 #[must_use = "dropping the publication guard ends its admitted interval"]
 pub struct TermPublicationGuard<'lease, 'target> {
@@ -632,20 +693,25 @@ pub struct TermPublicationGuard<'lease, 'target> {
 
 impl Drop for TermPublicationGuard<'_, '_> {
     fn drop(&mut self) {
-        let mut control = self
-            .lease
-            .state
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        control.active_guards = control
-            .active_guards
-            .checked_sub(1)
-            .expect("term publication guard accounting underflow");
-        control.guards_released = control
-            .guards_released
-            .checked_add(1)
-            .expect("term publication guard release accounting exhausted");
+        let mut control = self.lease.state.lock_control();
+        control.release_guard();
+    }
+}
+
+#[cfg(test)]
+impl TermPublicationGuard<'_, '_> {
+    pub(super) fn corrupt_release_accounting_for_test(&self) {
+        let mut control = self.lease.state.lock_control();
+        control.active_guards = 0;
+        control.guards_released = u64::MAX;
+    }
+
+    pub(super) fn poison_control_for_test(&self) {
+        let state = &self.lease.state;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _control = state.lock_control();
+            panic!("injected term-domain control poison");
+        }));
     }
 }
 
@@ -690,6 +756,24 @@ impl PublicationTargetClaim {
     pub(super) const fn epoch(&self) -> TermScopeEpoch {
         self.epoch
     }
+
+    pub(super) fn nonowning_receipt(&self) -> PublicationTargetReceipt {
+        PublicationTargetReceipt {
+            domain: self.domain.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+        }
+    }
+}
+
+/// Nonowning identity left after one guarded target publication.
+///
+/// The weak domain stamp keeps neither the term domain nor its RegionSet
+/// owner alive. Comparing it requires no upgrade or reference-count update.
+pub(super) struct PublicationTargetReceipt {
+    domain: Weak<TermDomainState>,
+    generation: RegionOwnerGeneration,
+    epoch: TermScopeEpoch,
 }
 
 /// Identity field owned by the private term-only `RegionSetOwner` core.
@@ -700,7 +784,7 @@ impl PublicationTargetClaim {
 /// coordination metadata, not itself a production publication target.
 #[allow(
     dead_code,
-    reason = "slice 4a owns the marker before guarded installation exists"
+    reason = "the private RegionSet path is not embedded in production storage"
 )]
 pub(super) struct PublicationTargetMarker {
     domain: Weak<TermDomainState>,
@@ -711,7 +795,7 @@ pub(super) struct PublicationTargetMarker {
 
 #[allow(
     dead_code,
-    reason = "slice 4a owns the marker before guarded installation exists"
+    reason = "the private RegionSet path is not embedded in production storage"
 )]
 impl PublicationTargetMarker {
     pub(super) fn claim(
@@ -738,11 +822,7 @@ impl PublicationTargetMarker {
         if !Weak::ptr_eq(&self.domain, &own_domain) {
             return Err(TermDomainClockRejection::DomainMismatch);
         }
-        let mut control = lease
-            .state
-            .control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut control = lease.state.lock_control();
         match control.phase {
             TermPublicationPhase::Open => {}
             TermPublicationPhase::Closing => return Err(TermDomainClockRejection::Closing),
@@ -779,6 +859,12 @@ impl PublicationTargetMarker {
             _exclusive: PhantomData,
             _thread_bound: PhantomData,
         })
+    }
+
+    pub(super) fn matches_receipt(&self, receipt: &PublicationTargetReceipt) -> bool {
+        Weak::ptr_eq(&self.domain, &receipt.domain)
+            && self.generation == receipt.generation
+            && self.epoch == receipt.epoch
     }
 }
 
@@ -840,6 +926,11 @@ mod tests {
         assert_eq!(live.guards_admitted, 1);
         assert_eq!(live.guards_released, 0);
         assert_eq!(live.active_guards, 1);
+        assert_eq!(
+            live.guard_accounting_precision,
+            TermGuardAccountingPrecision::Exact
+        );
+        assert!(live.has_exact_guard_accounting());
 
         drop(guard);
         drop(second);
@@ -854,6 +945,7 @@ mod tests {
         );
         assert_eq!(drained.active_leases, 1);
         assert_eq!(drained.active_guards, 0);
+        assert!(drained.has_exact_guard_accounting());
 
         owner.begin_close();
         drop(first);
@@ -861,6 +953,7 @@ mod tests {
         assert_eq!(terminal.phase, TermPublicationPhase::Terminal);
         assert_eq!(terminal.leases_acquired, terminal.leases_released);
         assert_eq!(terminal.guards_admitted, terminal.guards_released);
+        assert!(terminal.has_exact_guard_accounting());
         assert_eq!(terminal.terminalizations, 1);
     }
 

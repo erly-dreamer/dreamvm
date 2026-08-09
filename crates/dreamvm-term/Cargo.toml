@@ -18,8 +18,9 @@ term-address-tournament = []
 # Temporary proof boundary for the selected non-owning term and heap kernel.
 # On 64-bit targets it adds the private ExecutionWord, FragmentStorageWord,
 # storage-coordinate, and object-header-v1 proofs plus private authority, the
-# term-only RegionSet owner core, and family-transition scaffolding. The owner
-# does not enter ProcessHeap until the atomic slice 5b replacement.
+# term-only RegionSet owner, guarded append and projection core, and
+# family-transition scaffolding. The owner does not enter ProcessHeap until the
+# atomic slice 5b replacement.
 # Constructors remain on the legacy representation until the atomic V1a
 # vertical crosses them.
 term-heap-kernel-migration = []

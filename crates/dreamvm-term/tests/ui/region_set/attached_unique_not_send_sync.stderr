@@ -1,0 +1,39 @@
+error[E0277]: `Rc<()>` cannot be sent between threads safely
+ --> tests/ui/region_set/attached_unique_not_send_sync.rs:7:19
+  |
+7 |     assert_send::<AttachedUnique>();
+  |                   ^^^^^^^^^^^^^^ `Rc<()>` cannot be sent between threads safely
+  |
+  = help: within `dreamvm_term::AttachedUnique`, the trait `Send` is not implemented for `Rc<()>`
+note: required because it appears within the type `PhantomData<Rc<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `dreamvm_term::AttachedUnique`
+ --> src/execution_word/region_set.rs
+  |
+  | pub struct AttachedUnique {
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/region_set/attached_unique_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `Rc<()>` cannot be shared between threads safely
+ --> tests/ui/region_set/attached_unique_not_send_sync.rs:8:19
+  |
+8 |     assert_sync::<AttachedUnique>();
+  |                   ^^^^^^^^^^^^^^ `Rc<()>` cannot be shared between threads safely
+  |
+  = help: within `dreamvm_term::AttachedUnique`, the trait `Sync` is not implemented for `Rc<()>`
+note: required because it appears within the type `PhantomData<Rc<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `dreamvm_term::AttachedUnique`
+ --> src/execution_word/region_set.rs
+  |
+  | pub struct AttachedUnique {
+  |            ^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/region_set/attached_unique_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`

@@ -1,8 +1,7 @@
 # Term RegionSet contract and layout proof
 
-Status: selected C1 contract and layout evidence, compact backing, root
-identity, and term-only 4a owner prerequisite implemented, no process storage
-change
+Status: selected C1 contract, compact backing, root identity, and private
+term-only Slice 4 attachment proof implemented, no process storage change
 
 ## Outcome
 
@@ -19,12 +18,14 @@ boxed is a private measured choice. The 48-byte and 64-byte inline candidates
 below are arithmetic controls, not frozen Rust layouts or universal size
 limits.
 
-The contract packet itself changed no constructor, heap, collector, Fragment
-lifecycle, or mailbox path. The ordered slice 2 implementation consumes a
-structural proof into compact Fragment backing and private root identity. The
-slice 4a prerequisite adds a private term-only owner core without embedding it
-in `ProcessHeap`. Neither changes process storage or the mailbox path, and
-neither can mint `AttachedUnique`.
+The contract packet itself changed no constructor, heap, collector, or mailbox
+path. The ordered Slice 2 implementation consumes a structural proof into
+compact Fragment backing and private root identity. Slice 4 adds a private
+term-only owner core, transactional append-only attachment, borrowed
+projection, and immediate tuple-and-cons scan without embedding the owner in
+`ProcessHeap`. It is the first slice that can mint an internal
+`AttachedUnique`, but that capability remains nonowning, thread-bound, and
+unavailable to production consumers.
 
 ## Reproducible current and candidate layout
 
@@ -60,50 +61,97 @@ cargo run -q -p dreamvm-process \
   --features unsafe-arena
 ```
 
-## Slice 4a owner evidence
+## Slice 4 owner and attachment evidence
 
-The current private proof owner is 128 bytes on the pinned 64-bit toolchain:
-24 bytes for its publication marker, 32 bytes for each of two direct-space
-owners, and 40 bytes for the cold directory. It is safe only as a nonselected
+The current private proof owner remains 128 bytes on the pinned 64-bit
+toolchain: 24 bytes for its publication marker, 32 bytes for each of two
+direct-space owners, and 40 bytes for the cold directory. It is a nonselected
 semantic prototype. Inline replacement would make `Process` 864 bytes. One
 128-byte placement box behind the required thin eight-byte inline handle keeps
 `ProcessHeap` at 32 bytes and `Process` at 744 bytes, but makes the empty
 requested total 872 bytes and adds one placement allocation. Splitting direct
 and cold state makes the inline process 808 bytes and leaves the same 872-byte
-requested total. All three fail to establish a selected physical layout.
-Those totals add modeled inline bytes and requested out-of-line placement
-bytes. They are not allocator-rounded resident or RSS measurements.
+requested total. Those totals add modeled inline bytes and requested
+out-of-line placement bytes. They are not allocator-rounded resident or RSS
+measurements.
 
-The 32-byte `ProcessHeap` and 744-byte `Process` target therefore requires
-exactly one thin eight-byte inline handle. If empty requested total must also
-stay at or below the current 784-byte `Process`, the allocation behind that
-handle may request at most 40 bytes. The current 128-byte owner fails that
-stricter density gate. Slice 4a stops at the semantic and accounting seams; it
-does not optimize or select placement, index encoding, or page geometry.
+The 32-byte `ProcessHeap` and 744-byte `Process` target therefore requires one
+thin eight-byte inline handle. If empty requested total must also stay at or
+below the current 784-byte `Process`, the allocation behind that handle may
+request at most 40 bytes. The current 128-byte owner fails that stricter
+density gate. Slice 4 proves semantics and accounting; it does not select owner
+placement, direct-index encoding, or page geometry.
 
 The owner report is a structural ledger of requested live owner backing. An
 empty owner reports zero direct or cold backing bytes and zero live backing
 allocations. That excludes the owner value or a future placement box, the
 shared term-domain allocation referenced by its marker, allocator rounding,
 alignment and metadata, transient `Vec` reservations or reallocations during
-construction, and RSS. The focused populated fixture owns five object words
-and five dense-byte prototype index entries, so it reports 45 requested direct
-bytes across four live boxes and zero cold bytes. Candidate direct validation
-leaves that report unchanged.
+construction, and RSS. The focused populated direct-space fixture owns five
+object words and five dense-byte prototype index entries, so it reports 45
+requested direct bytes across four live boxes and zero cold bytes. Candidate
+direct validation leaves that report unchanged.
 
-The cold directory is a zero-capacity `Vec` until the first slot reservation.
-Its page capacity is an explicit nonzero input with no default. The focused
-test uses three-slot and seven-slot prototypes only to prove that page storage
-tracks caller-supplied geometry; those values are not candidates or defaults.
-Total page-state requested bytes are the sum over every live page of
-`page.len() * size_of::<AttachmentSlotState>()`. Directory-backing requested
-bytes are separately `pages.capacity() *
-size_of::<Box<[AttachmentSlotState]>>()`; the report sums those two byte
-quantities. Its allocation count records one live directory backing when
-capacity is nonzero plus one live box per page. It does not count allocator
-rounding or metadata, transient reallocations, or RSS. Slot state is a closed
-vacant-or-occupied enum, but its occupied payload is uninhabited in 4a, so no
-Fragment can be installed.
+The inhabited Slice 4 layouts are exact 64-bit assertions:
+
+| Type | Size | Alignment |
+| --- | ---: | ---: |
+| `RegionSetOwner` | 128 | 8 |
+| `ColdAttachmentDirectory` | 40 | 8 |
+| `AttachmentSlotState` | 24 | 8 |
+| `VacantAttachmentSlot` | 8 | 8 |
+| `OccupiedAttachmentSlot` | 24 | 8 |
+| `RegionAttachment` | 8 | 8 |
+| `AttachedUniquePayload` | 128 | 8 |
+| `SealedFragmentBacking` | 128 | 8 |
+| `AttachedPublicationReceipt` | 56 | 8 |
+| `AttachedUnique` | 56 | 8 |
+| `AttachedProjection` | 40 | 8 |
+
+`RegionAttachment::Fragment` contains one box to the 128-byte payload, rather
+than placing that payload in every vacant slot. The payload solely owns the
+sealed backing, attached manifest, root group, and Fragment identity. The
+capability contains only its nonowning target and attachment receipt. The
+borrowed projection contains no owning reference to the payload or backing.
+
+For a two-slot page and one simple one-root Fragment, the live cold ledger is:
+
+| Component | Requested bytes | Live allocations |
+| --- | ---: | ---: |
+| Directory pointer backing | 16 | 1 |
+| One attachment page | 48 | 1 |
+| One attached payload box | 128 | 1 |
+| Fragment backing | 73 | 4 |
+| Total | 265 | 7 |
+
+The directory value starts with zero capacity and therefore requests no empty
+backing. The observed first `Vec` capacity is two pointers, which accounts for
+the 16-byte directory row. The Fragment row contains the segment-directory
+box, root-table box, one nonempty word `Vec`, and one nonempty packed-index box.
+The structural Fragment authority derives those allocations from the actual
+retained owners and registers both their count and requested bytes.
+
+`FragmentLifecycleSnapshot` independently observes the same 73 bytes and four
+allocations for lifecycle conservation. Those rows overlap the Fragment row
+above. They may replace that row when cross-checking equality, but must never
+be added to the 265-byte or seven-allocation physical total. The ledger
+includes no allocator rounding, metadata, RSS estimate, or fabricated
+allocation.
+
+The occupied slot preserves the next per-slot generation after publishing the
+current one. Every fallible directory, page, payload, and lifecycle preparation
+happens before the slot becomes visible. Deterministic faults at each boundary
+leave the slot cursor, per-slot generation, and owner marker unchanged and
+retire the unpublished candidate once. The success path installs one complete
+occupied state, then commits the slot cursor and mints its capability. Focused
+tests also exercise page boundaries, maximum nonwrapping generation,
+slot-clock exhaustion, stale scope, wrong owner generation, foreign domain,
+and closing-domain rejection.
+
+Checked density arithmetic records 1,280,000 inline prototype-owner bytes and
+zero empty backing bytes for 10,000 owners. At 100,000 owners it records
+12,800,000 inline bytes and zero empty backing bytes. These checked linear
+totals are evidence about the present prototype, not a placement selection.
 
 Physical selection remains stopped until one candidate proves all of these:
 
@@ -111,8 +159,8 @@ Physical selection remains stopped until one candidate proves all of these:
 - at most one owner-placement allocation;
 - direct indirection depth at most two and cold indirection depth at most three;
 - zero direct-path `Arc` operations;
-- measured inhabited attachment and descriptor sizes; and
-- linear requested-byte evidence at 10K and 100K process density.
+- measured descriptor and resident-mailbox sizes; and
+- acceptable linear requested-byte evidence at process density.
 
 Reproduce the load-independent ownership, allocation, geometry, direct-space,
 clock-exhaustion, movement, domain-isolation, and compile-fail boundaries with:
@@ -178,13 +226,18 @@ Three nonzero, nonwrapping clocks have different jobs:
 No clock substitutes for another. A `TermPublicationGuard` is acquired only
 while the VM term domain is open and while the exact destination owner
 generation and scope epoch are live. The cold guard spans candidate admission
-and atomic publication. It owns rollback for an unpublished candidate and
-selects or advances the nonzero attachment generation before atomically
-publishing one closed slot containing that generation, its owner kind and
-bounds, one backing, one manifest, and one move-only `RootGroup`. Only after
-the complete slot is visible may it mint an attached handle. Direct process
-projection acquires no guard and does zero attachment-page, domain, lock,
-reference-count, allocation, atomic, or observation work.
+and publication. All fallible preparation precedes publication. The
+transaction selects a nonzero attachment generation on a copied clock, builds
+one closed Fragment payload, installs one complete occupied slot, and only
+then commits its slot cursor and mints `AttachedUnique`. Rejection retires the
+candidate once and commits no clock. The guard remains live through
+linearization. Its release path cannot unwind after publication: normal state
+keeps exact conservation, while impossible underflow, overflow, corrupt
+telemetry, or control-lock poison makes guard accounting sticky inconclusive.
+Inconclusive telemetry cannot narrow publication authority and cannot support
+an exact accounting claim. Direct process projection acquires no guard and
+does zero attachment-page, domain, lock, reference-count, allocation, atomic,
+or observation work.
 
 `TermDomainState` coordinates generations, publication-guard accounting, and
 terminal state, but never owns, discovers, or projects process RegionSets. VM
@@ -197,9 +250,16 @@ terminalize identity state.
 
 `RootId` is meaningful only within its owning move-only `RootGroup`. Every root
 in a group shares one backing slot and one retirement unit. A group cannot span
-backings or split retirement. The append-only focused internal attachment slice
-is the first slice allowed to consume a `UniqueAttachmentCandidate` and mint an
-internal `AttachedUnique`; earlier slices cannot.
+backings or split retirement. Slice 4 is the first slice to consume a
+`UniqueAttachmentCandidate` and mint an internal `AttachedUnique`. Projection
+revalidates the nonowning target receipt, occupied slot, attachment generation,
+Fragment identity, root, packed coordinate, exact object start, and shape
+before it returns a borrowed view. Its immediate tuple-and-cons scan allocates
+nothing and performs no recursion. Nested local references resolve against
+that same borrowed compact backing, without RegionSet reentry or any global
+lookup. A focused 10,000-deep tuple chain demonstrates iterative caller
+traversal without native recursion. The scan is not the typed complete
+semantic adapter assigned to 5a.
 
 Retirement and slot reuse remain closed until a major or explicit full trace
 proves all root categories, reachable process interiors, descriptor children,
@@ -226,14 +286,14 @@ quiescence. This packet supplies no such proof.
 3. `VM domain and publication ownership` adds the shared term-domain state,
    scheduler term leases, and `TermPublicationGuard`. It still does not
    implement or mint `AttachedUnique`.
-4. `Term-only owner core, append-only attach, projection, and read scan` begins
-   with completed prerequisite 4a. It owns two fixed prototype process spaces,
-   a publication marker, and lazy paged cold slots as one move-only value, but
-   has no constructible occupied slot, installer, public projection, or read
-   scan. The remaining focused internal path may first consume a candidate,
-   publish the closed slot, and mint `AttachedUnique`. It adds no process-heap
-   embedding, public constructor, inbox integration, retirement, or reuse.
-   Atomic `ProcessHeap` replacement stays in 5b, so slice 4 remains open.
+4. `Term-only owner core, append-only attach, projection, and read scan` is
+   complete. One move-only owner contains two fixed prototype process spaces,
+   a publication marker, and lazy paged cold slots. Its private guarded path
+   consumes a candidate, publishes one boxed sole-owner Fragment payload, and
+   only then mints a move-only nonowning `AttachedUnique`. Borrowed projection
+   and immediate tuple-and-cons scan preserve local graph order and sharing.
+   The slice adds no process-heap embedding, public constructor, mailbox
+   integration, retirement, reuse, or sharing policy.
 5. `Production scan and reuse convergence` is split into three reviewable
    joins:
    1. 5a adds the typed full-scan adapter.

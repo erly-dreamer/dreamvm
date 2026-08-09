@@ -2,9 +2,11 @@
 //!
 //! This packet admits only the tuple and cons scanner family. That family has
 //! no external descriptor positions, so its exact manifest is statically
-//! empty. The lifecycle stops at [`UniqueAttachmentCandidate`]. That value is
-//! destination admission evidence, not an attached Fragment: it reserves no
-//! `RegionSet` slot and grants no projection or storage-install authority.
+//! empty. This module's transfer lifecycle stops at
+//! [`UniqueAttachmentCandidate`]. That value is destination admission
+//! evidence, not an attached Fragment: it reserves no `RegionSet` slot and
+//! grants no projection or storage-install authority. The private RegionSet
+//! module consumes it through the guarded slice 4 transaction.
 
 use core::convert::Infallible;
 use core::marker::PhantomData;
@@ -17,8 +19,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::VmIdentityDomain;
+#[cfg(test)]
+use crate::external_manifest::ManifestAuthorityLocation;
 use crate::external_manifest::{
-    ExternalManifest, ExternalManifestDomain, ManifestDomainError, ManifestGeneration,
+    ExternalManifest, ExternalManifestDomain, ManifestAttachmentTransitionRejection,
+    ManifestDomainError, ManifestGeneration,
 };
 use crate::vm_identity::FragmentGenerationMintError;
 
@@ -36,6 +41,14 @@ fn increment(counter: &AtomicU64, name: &str) {
             current.checked_add(1)
         })
         .unwrap_or_else(|_| panic!("{name} counter exhausted"));
+}
+
+fn try_add(counter: &AtomicU64, amount: u64) -> bool {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(amount)
+        })
+        .is_ok()
 }
 
 fn subtract(counter: &AtomicU64, amount: u64, name: &str) {
@@ -120,7 +133,7 @@ pub struct RootGroup {
     dead_code,
     reason = "slice 2 proves private resolution before a guarded projection consumer exists"
 )]
-enum RootResolutionRejection {
+pub(super) enum RootResolutionRejection {
     DomainMismatch,
     GenerationMismatch,
     UnknownRoot,
@@ -143,6 +156,10 @@ impl RootGroup {
 
     fn generation(&self) -> FragmentOwnerGeneration {
         self.generation
+    }
+
+    fn retained_requested_allocations(&self) -> u64 {
+        self.roots.retained_requested_allocations()
     }
 
     #[allow(
@@ -419,7 +436,9 @@ impl std::error::Error for UniqueFragmentAdmissionRejection {}
 /// Load-tolerant cold-path lifecycle and retained-storage observation.
 ///
 /// Each relaxed counter is exact. A concurrent snapshot may span transitions,
-/// so conservation equations across several fields require quiescence.
+/// so conservation equations across several fields require quiescence. The
+/// live backing rows observe the same physical allocations owned by a
+/// RegionSet payload; they are never additive to that owner's physical total.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FragmentLifecycleSnapshot {
@@ -461,6 +480,8 @@ pub struct FragmentLifecycleSnapshot {
     pub live_registrations: u64,
     /// Requested bytes retained by currently registered structural backings.
     pub live_backing_requested_bytes: u64,
+    /// Live allocations retained by currently registered structural backings.
+    pub live_backing_requested_allocations: u64,
 }
 
 struct FragmentDomainState {
@@ -491,6 +512,7 @@ struct FragmentDomainCounters {
     retirements: AtomicU64,
     live_registrations: AtomicU64,
     live_backing_requested_bytes: AtomicU64,
+    live_backing_requested_allocations: AtomicU64,
 }
 
 /// Cloneable handle to one VM's minimum Fragment protocol domain.
@@ -562,10 +584,12 @@ impl FragmentVmDomain {
                 return Err(FragmentBuildRejection::CompactBacking(error));
             }
         };
-        let Some(backing_requested_bytes) = compact_parts.retained_requested_bytes() else {
+        let Some(backing_report) = compact_parts.retained_backing_report() else {
             manifest.retire();
             return Err(FragmentBuildRejection::AccountingOverflow);
         };
+        let backing_requested_bytes = backing_report.requested_bytes();
+        let backing_requested_allocations = backing_report.requested_allocations();
 
         let admission_open = self
             .0
@@ -589,15 +613,22 @@ impl FragmentVmDomain {
         };
         let (compact_backing, roots) = compact_parts.into_parts();
         let root_group = RootGroup::mint(self, generation, roots);
-        if self
-            .0
-            .counters
-            .live_backing_requested_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(backing_requested_bytes)
-            })
-            .is_err()
-        {
+        if !try_add(
+            &self.0.counters.live_backing_requested_allocations,
+            backing_requested_allocations,
+        ) {
+            manifest.retire();
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.0.counters.live_backing_requested_bytes,
+            backing_requested_bytes,
+        ) {
+            subtract(
+                &self.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
             manifest.retire();
             return Err(FragmentBuildRejection::AccountingOverflow);
         }
@@ -666,6 +697,9 @@ impl FragmentVmDomain {
             live_registrations: counters.live_registrations.load(Ordering::Relaxed),
             live_backing_requested_bytes: counters
                 .live_backing_requested_bytes
+                .load(Ordering::Relaxed),
+            live_backing_requested_allocations: counters
+                .live_backing_requested_allocations
                 .load(Ordering::Relaxed),
         }
     }
@@ -752,24 +786,38 @@ struct FragmentRegistration {
     backing_requested_bytes: u64,
 }
 
-impl Drop for FragmentRegistration {
-    fn drop(&mut self) {
+impl FragmentRegistration {
+    fn retire(&mut self, backing_requested_allocations: u64) {
         let counters = &self.domain.0.counters;
         subtract(
             &counters.live_backing_requested_bytes,
             self.backing_requested_bytes,
             "Fragment backing accounting",
         );
+        subtract(
+            &counters.live_backing_requested_allocations,
+            backing_requested_allocations,
+            "Fragment backing allocation accounting",
+        );
         subtract(&counters.live_registrations, 1, "Fragment registration");
         increment(&counters.retirements, "Fragment retirement");
     }
 }
 
-struct SealedFragmentBacking {
+pub(super) struct SealedFragmentBacking {
     compact_backing: CompactTupleConsBackingV1,
     root_group: RootGroup,
     manifest: Option<TupleConsFragmentManifest>,
     registration: FragmentRegistration,
+}
+
+impl fmt::Debug for SealedFragmentBacking {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SealedFragmentBacking")
+            .field("identity", &self.identity())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SealedFragmentBacking {
@@ -781,7 +829,7 @@ impl SealedFragmentBacking {
         &self.registration.domain.0.vm
     }
 
-    fn identity(&self) -> UniqueFragmentIdentity {
+    pub(super) fn identity(&self) -> UniqueFragmentIdentity {
         UniqueFragmentIdentity {
             fragment_generation: self.root_group.generation(),
             manifest_generation: self
@@ -796,7 +844,7 @@ impl SealedFragmentBacking {
         dead_code,
         reason = "slice 2 keeps root resolution private until a guarded projection consumer exists"
     )]
-    fn resolve_root(
+    pub(super) fn resolve_root(
         &self,
         root: &RootId,
     ) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
@@ -805,10 +853,46 @@ impl SealedFragmentBacking {
             .resolve_location(location)
             .ok_or(RootResolutionRejection::InvalidTarget)
     }
+
+    pub(super) fn root_id(&self, index: usize) -> Option<RootId> {
+        self.root_group.root_id(index)
+    }
+
+    pub(super) const fn retained_requested_bytes(&self) -> u64 {
+        self.registration.backing_requested_bytes
+    }
+
+    pub(super) fn retained_requested_allocations(&self) -> u64 {
+        self.compact_backing
+            .retained_requested_allocations()
+            .saturating_add(self.root_group.retained_requested_allocations())
+    }
+
+    pub(super) const fn compact_backing(&self) -> &CompactTupleConsBackingV1 {
+        &self.compact_backing
+    }
+
+    pub(super) fn prepare_unique_attachment(
+        &mut self,
+    ) -> Result<(), ManifestAttachmentTransitionRejection> {
+        let Some(manifest) = self.manifest.as_mut() else {
+            return Err(ManifestAttachmentTransitionRejection::AlreadyAttached);
+        };
+        manifest.transition_standalone_to_attached()
+    }
+
+    #[cfg(test)]
+    pub(super) fn manifest_is_attached(&self) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.location() == &ManifestAuthorityLocation::Attached)
+    }
 }
 
 impl Drop for SealedFragmentBacking {
     fn drop(&mut self) {
+        let backing_requested_allocations = self.retained_requested_allocations();
+        self.registration.retire(backing_requested_allocations);
         self.manifest
             .take()
             .expect("live Fragment backing owns its manifest")
@@ -1102,6 +1186,14 @@ impl UniqueAttachmentCandidate {
         self.ticket.destination.epoch()
     }
 
+    pub(super) const fn destination_publication(&self) -> &PublicationTargetClaim {
+        &self.ticket.destination.publication
+    }
+
+    pub(super) fn into_backing(self) -> SealedFragmentBacking {
+        self.backing
+    }
+
     /// Explicitly retire this pre-install candidate.
     pub fn retire(self) {
         drop(self);
@@ -1313,6 +1405,7 @@ mod tests {
         assert_eq!(report.references_swizzled, 0);
         assert_eq!(report.root_count, 2);
         let expected_bytes = proof.retained_requested_bytes().unwrap();
+        let expected_allocations = proof.retained_requested_allocations().unwrap();
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         let sealed = fragment_domain
             .begin_tuple_cons(proof, manifest)
@@ -1336,11 +1429,18 @@ mod tests {
                 .live_backing_requested_bytes,
             expected_bytes
         );
+        assert_eq!(
+            fragment_domain
+                .lifecycle_snapshot()
+                .live_backing_requested_allocations,
+            expected_allocations
+        );
         assert!(weak.upgrade().is_some());
 
         sealed.retire();
         let snapshot = fragment_domain.lifecycle_snapshot();
         assert_eq!(snapshot.live_backing_requested_bytes, 0);
+        assert_eq!(snapshot.live_backing_requested_allocations, 0);
         assert_eq!(snapshot.live_registrations, 0);
         assert_eq!(snapshot.retirements, 1);
         assert_eq!(manifest_domain.conservation().retired_manifests, 1);
@@ -1494,13 +1594,19 @@ mod tests {
             protocol(vm.clone());
         let publication_domain = TestPublicationDomain::new(vm);
         let target = publication_domain.target();
-        let (proof, backing_requested_bytes, weak) = {
+        let (proof, backing_requested_bytes, backing_requested_allocations, weak) = {
             let (proof, report, weak) = structural_proof();
             assert_eq!(std::mem::size_of_val(&report), 592);
             assert_eq!(report.payload_words_copied, 0);
             assert_eq!(report.references_swizzled, 0);
             let backing_requested_bytes = proof.retained_requested_bytes().unwrap();
-            (proof, backing_requested_bytes, weak)
+            let backing_requested_allocations = proof.retained_requested_allocations().unwrap();
+            (
+                proof,
+                backing_requested_bytes,
+                backing_requested_allocations,
+                weak,
+            )
         };
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         assert!(manifest.is_empty());
@@ -1513,6 +1619,10 @@ mod tests {
         assert_eq!(
             snapshot.live_backing_requested_bytes,
             backing_requested_bytes
+        );
+        assert_eq!(
+            snapshot.live_backing_requested_allocations,
+            backing_requested_allocations
         );
         assert!(weak.upgrade().is_some());
 
@@ -1540,6 +1650,7 @@ mod tests {
         assert_eq!(snapshot.retirements, 1);
         assert_eq!(snapshot.live_registrations, 0);
         assert_eq!(snapshot.live_backing_requested_bytes, 0);
+        assert_eq!(snapshot.live_backing_requested_allocations, 0);
         assert!(weak.upgrade().is_none());
         let conservation = manifest_domain.conservation();
         assert_eq!(conservation.retired_manifests, 1);
@@ -1608,7 +1719,7 @@ mod tests {
         );
         assert_eq!(
             std::mem::size_of::<FragmentDomainCounters>(),
-            19 * std::mem::size_of::<AtomicU64>()
+            20 * std::mem::size_of::<AtomicU64>()
         );
     }
 
@@ -1846,6 +1957,7 @@ mod tests {
         assert_eq!(snapshot.retirements, 4);
         assert_eq!(snapshot.live_registrations, 0);
         assert_eq!(snapshot.live_backing_requested_bytes, 0);
+        assert_eq!(snapshot.live_backing_requested_allocations, 0);
         assert_eq!(manifest_domain.conservation().retired_manifests, 4);
     }
 
@@ -1935,6 +2047,7 @@ mod tests {
         assert_eq!(snapshot.retirements, 7);
         assert_eq!(snapshot.live_registrations, 0);
         assert_eq!(snapshot.live_backing_requested_bytes, 0);
+        assert_eq!(snapshot.live_backing_requested_allocations, 0);
         assert_eq!(manifest_domain.conservation().retired_manifests, 8);
     }
 }

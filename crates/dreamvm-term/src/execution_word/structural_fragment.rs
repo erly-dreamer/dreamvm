@@ -650,6 +650,12 @@ impl fmt::Debug for CompactTupleConsBackingV1 {
     }
 }
 
+impl CompactTupleConsBackingV1 {
+    pub(super) fn retained_requested_allocations(&self) -> u64 {
+        segment_backing_allocation_count(&self.segments)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedCompactTupleConsRoot {
     packed_coordinate: u64,
@@ -672,6 +678,14 @@ impl ResolvedCompactTupleConsRoot {
     pub(super) const fn shape(self) -> FragmentObjectShape {
         self.shape
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompactTupleConsProjectionRejection {
+    CoordinateOutsideBacking,
+    NotObjectStart,
+    ShapeMismatch,
+    MalformedObject,
 }
 
 impl CompactTupleConsBackingV1 {
@@ -708,6 +722,135 @@ impl CompactTupleConsBackingV1 {
             shape,
         })
     }
+
+    pub(super) fn resolve_packed_coordinate(
+        &self,
+        packed_coordinate: u64,
+        shape: FragmentObjectShape,
+    ) -> Result<ResolvedCompactTupleConsRoot, CompactTupleConsProjectionRejection> {
+        if packed_coordinate > COMPACT_COORDINATE_MAX {
+            return Err(CompactTupleConsProjectionRejection::CoordinateOutsideBacking);
+        }
+        let segment_index = usize::try_from(packed_coordinate >> 24)
+            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        let local_word_offset = packed_coordinate & (COMPACT_SEGMENT_WORDS - 1);
+        let segment = self
+            .segments
+            .get(segment_index)
+            .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        let expected_segment = u32::try_from(
+            segment_index
+                .checked_add(1)
+                .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?,
+        )
+        .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        if segment._id.get() != expected_segment
+            || local_word_offset >= segment._extent.get()
+            || local_word_offset >= u64::try_from(segment.words.len()).unwrap_or(u64::MAX)
+        {
+            return Err(CompactTupleConsProjectionRejection::CoordinateOutsideBacking);
+        }
+        let offset = usize::try_from(local_word_offset)
+            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        let indexed_shape = match segment.start_index.kind(segment.words.len(), offset) {
+            PackedFragmentStartKind::None | PackedFragmentStartKind::Reserved => {
+                return Err(CompactTupleConsProjectionRejection::NotObjectStart);
+            }
+            PackedFragmentStartKind::Tuple => FragmentObjectShape::Tuple,
+            PackedFragmentStartKind::Cons => FragmentObjectShape::Cons,
+        };
+        if indexed_shape != shape {
+            return Err(CompactTupleConsProjectionRejection::ShapeMismatch);
+        }
+        let offset = WordOffset::new(local_word_offset)
+            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        if segment.exact_start_shape(offset) != Some(shape) {
+            return Err(CompactTupleConsProjectionRejection::MalformedObject);
+        }
+        Ok(ResolvedCompactTupleConsRoot {
+            packed_coordinate,
+            shape,
+        })
+    }
+
+    pub(super) fn resolve_reference(
+        &self,
+        reference: super::FragmentReference,
+    ) -> Result<ResolvedCompactTupleConsRoot, CompactTupleConsProjectionRejection> {
+        let segment_index = reference
+            .segment()
+            .get()
+            .checked_sub(1)
+            .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        if usize::try_from(segment_index)
+            .ok()
+            .is_none_or(|index| index >= COMPACT_SEGMENT_LIMIT)
+            || reference.word_offset().get() >= COMPACT_SEGMENT_WORDS
+        {
+            return Err(CompactTupleConsProjectionRejection::CoordinateOutsideBacking);
+        }
+        let packed_coordinate = (u64::from(segment_index) << 24) | reference.word_offset().get();
+        let shape = match reference.kind() {
+            super::FragmentReferenceKind::Boxed => FragmentObjectShape::Tuple,
+            super::FragmentReferenceKind::Cons => FragmentObjectShape::Cons,
+        };
+        self.resolve_packed_coordinate(packed_coordinate, shape)
+    }
+
+    pub(super) fn object_fields(
+        &self,
+        resolved: ResolvedCompactTupleConsRoot,
+    ) -> Result<&[FragmentStorageWord], CompactTupleConsProjectionRejection> {
+        let resolved =
+            self.resolve_packed_coordinate(resolved.packed_coordinate, resolved.shape)?;
+        let segment_index = usize::try_from(resolved.packed_coordinate >> 24)
+            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        let offset = usize::try_from(resolved.packed_coordinate & (COMPACT_SEGMENT_WORDS - 1))
+            .map_err(|_| CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        let segment = self
+            .segments
+            .get(segment_index)
+            .ok_or(CompactTupleConsProjectionRejection::CoordinateOutsideBacking)?;
+        match resolved.shape {
+            FragmentObjectShape::Tuple => {
+                let header = match segment.words.get(offset).copied().and_then(|word| {
+                    match word.decode().ok()? {
+                        DecodedFragmentStorageWord::Header(header)
+                            if header.kind() == ObjectKind::Tuple =>
+                        {
+                            Some(header)
+                        }
+                        _ => None,
+                    }
+                }) {
+                    Some(header) => header,
+                    None => return Err(CompactTupleConsProjectionRejection::MalformedObject),
+                };
+                let first = offset
+                    .checked_add(1)
+                    .ok_or(CompactTupleConsProjectionRejection::MalformedObject)?;
+                let end = first
+                    .checked_add(
+                        usize::try_from(header.payload_words())
+                            .map_err(|_| CompactTupleConsProjectionRejection::MalformedObject)?,
+                    )
+                    .ok_or(CompactTupleConsProjectionRejection::MalformedObject)?;
+                segment
+                    .words
+                    .get(first..end)
+                    .ok_or(CompactTupleConsProjectionRejection::MalformedObject)
+            }
+            FragmentObjectShape::Cons => segment
+                .words
+                .get(
+                    offset
+                        ..offset
+                            .checked_add(2)
+                            .ok_or(CompactTupleConsProjectionRejection::MalformedObject)?,
+                )
+                .ok_or(CompactTupleConsProjectionRejection::MalformedObject),
+        }
+    }
 }
 
 pub(super) struct ValidatedCompactRootTable {
@@ -723,6 +866,10 @@ impl ValidatedCompactRootTable {
     pub(super) fn location(&self, ordinal: NonZeroU32) -> Option<FragmentRootLocation> {
         let index = usize::try_from(ordinal.get().checked_sub(1)?).ok()?;
         self.roots.get(index).copied()
+    }
+
+    pub(super) fn retained_requested_allocations(&self) -> u64 {
+        root_table_allocation_count(&self.roots)
     }
 
     #[cfg(test)]
@@ -742,9 +889,37 @@ pub(super) struct CompactTupleConsProofParts {
     roots: ValidatedCompactRootTable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RetainedFragmentBackingReport {
+    requested_bytes: u64,
+    requested_allocations: u64,
+}
+
+impl RetainedFragmentBackingReport {
+    pub(super) const fn requested_bytes(self) -> u64 {
+        self.requested_bytes
+    }
+
+    pub(super) const fn requested_allocations(self) -> u64 {
+        self.requested_allocations
+    }
+}
+
 impl CompactTupleConsProofParts {
+    pub(super) fn retained_backing_report(&self) -> Option<RetainedFragmentBackingReport> {
+        retained_backing_report(&self.backing.segments, &self.roots.roots).ok()
+    }
+
+    #[cfg(test)]
     pub(super) fn retained_requested_bytes(&self) -> Option<u64> {
-        retained_requested_bytes(&self.backing.segments, &self.roots.roots).ok()
+        self.retained_backing_report()
+            .map(RetainedFragmentBackingReport::requested_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_requested_allocations(&self) -> Option<u64> {
+        self.retained_backing_report()
+            .map(RetainedFragmentBackingReport::requested_allocations)
     }
 
     pub(super) fn into_parts(self) -> (CompactTupleConsBackingV1, ValidatedCompactRootTable) {
@@ -767,7 +942,16 @@ pub struct ValidatedFragmentStorageProof {
 impl ValidatedFragmentStorageProof {
     #[cfg(test)]
     pub(super) fn retained_requested_bytes(&self) -> Option<u64> {
-        retained_requested_bytes(&self._segments, &self._roots).ok()
+        retained_backing_report(&self._segments, &self._roots)
+            .map(RetainedFragmentBackingReport::requested_bytes)
+            .ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_requested_allocations(&self) -> Option<u64> {
+        retained_backing_report(&self._segments, &self._roots)
+            .map(RetainedFragmentBackingReport::requested_allocations)
+            .ok()
     }
 
     pub(super) fn into_compact_tuple_cons_backing(
@@ -1216,7 +1400,7 @@ impl FragmentStorageSealCandidate {
                 ));
             }
         };
-        match retained_requested_bytes(&sealed_segments, &roots) {
+        match retained_backing_report(&sealed_segments, &roots) {
             Ok(_) => {}
             Err(reason) => {
                 return Err(reject(
@@ -1299,11 +1483,14 @@ fn seal_validated_segments(
     Ok(sealed.into_boxed_slice())
 }
 
-fn retained_requested_bytes(
+fn retained_backing_report(
     segments: &[SealedFragmentSegment],
     roots: &[FragmentRootLocation],
-) -> Result<u64, StructuralFragmentSealRejection> {
+) -> Result<RetainedFragmentBackingReport, StructuralFragmentSealRejection> {
     let mut bytes = requested_bytes::<SealedFragmentSegment>(segments.len())?;
+    let allocations = segment_backing_allocation_count(segments)
+        .checked_add(root_table_allocation_count(roots))
+        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
     add(
         &mut bytes,
         usize_u64(roots.len())?
@@ -1320,7 +1507,24 @@ fn retained_requested_bytes(
             usize_u64(segment.start_index.requested_bytes())?,
         )?;
     }
-    Ok(bytes)
+    Ok(RetainedFragmentBackingReport {
+        requested_bytes: bytes,
+        requested_allocations: allocations,
+    })
+}
+
+fn segment_backing_allocation_count(segments: &[SealedFragmentSegment]) -> u64 {
+    segments
+        .iter()
+        .fold(u64::from(!segments.is_empty()), |allocations, segment| {
+            allocations
+                .saturating_add(u64::from(segment.words.capacity() != 0))
+                .saturating_add(u64::from(segment.start_index.requested_bytes() != 0))
+        })
+}
+
+fn root_table_allocation_count(roots: &[FragmentRootLocation]) -> u64 {
+    u64::from(!roots.is_empty())
 }
 
 fn reject(
@@ -2011,8 +2215,14 @@ mod tests {
         assert_eq!(success.report().references_swizzled, 0);
         let (storage_proof, _report) = success.into_parts();
         let expected_bytes = storage_proof.retained_requested_bytes().unwrap();
+        let expected_allocations = storage_proof.retained_requested_allocations().unwrap();
+        assert_eq!(expected_allocations, 4);
         let compact = storage_proof.into_compact_tuple_cons_backing().unwrap();
         assert_eq!(compact.retained_requested_bytes().unwrap(), expected_bytes);
+        assert_eq!(
+            compact.retained_requested_allocations().unwrap(),
+            expected_allocations
+        );
         let (backing, roots) = compact.into_parts();
         assert_eq!(roots.count(), NonZeroU32::new(2).unwrap());
 

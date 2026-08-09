@@ -289,9 +289,9 @@ It proves stale proof-ticket rejection, but it does not implement the
 production RegionSet clock model. The selected `region-set-v1` instead
 requires distinct full-width, nonzero, nonwrapping owner generation, scope
 epoch, and per-slot attachment generation outside the hot word. The term
-domain and 4a owner core now provide those separate clock seams and independent
-exhaustion terminals. Guarded installation still must reject each stale
-authority before slot access. Slot reuse is sound only after a major or
+domain and Slice 4 owner now provide those separate clock seams and independent
+exhaustion terminals. Guarded installation rejects each stale authority before
+slot publication. Slot reuse is sound only after a major or
 explicit full trace of roots, reachable process interiors, descriptor children,
 attached handles, manifests, and native statepoints followed by typed
 quiescence proves no old word survives.
@@ -420,8 +420,8 @@ domain before ordinal lookup, then rechecks the exact start and shape. It
 borrows the ID and performs no weak upgrade, allocation, lock, registry lookup,
 atomic operation, or counter update. A stale ID retains neither domain state
 nor backing, and the ID alone grants no storage or projection authority. VM
-term-domain publication is implemented; guarded RegionSet attachment remains
-in the open remainder of slice 4.
+term-domain publication and private guarded RegionSet attachment are now
+implemented through Slice 4. Production and mailbox attachment remain closed.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -500,7 +500,8 @@ validated before the offset is used.
 The VM identity runtime-owner group claims one `TermDomainState` exactly once,
 and one shared scheduler `Environment` owns it: open, closing, and terminal
 publication state, nonwrapping generation coordination, publication guard
-accounting, and terminal-state coordination. Each scheduler holds one
+accounting with sticky exact or inconclusive precision, and terminal-state
+coordination. Each scheduler holds one
 non-cloneable term-domain lease. `TermDomainState` never owns, discovers, or
 projects process RegionSets. Closing nonblockingly seals new lease, target,
 epoch, and `TermPublicationGuard` admission. A guard borrows its scheduler
@@ -678,7 +679,10 @@ candidate. While the slot is closed, successful publication selects a fresh
 nonzero attachment generation, or advances it for reuse, then atomically
 installs that generation, the owner kind and bounds, backing, manifest, and
 `RootGroup`. Only after the complete slot is visible may it mint the attached
-handle. Direct process projection never acquires this guard.
+handle. Guard release after linearization is nonpanicking. Normal telemetry
+remains exactly conserving; impossible release underflow, overflow, corrupt
+state, or control-lock poison makes precision sticky inconclusive and cannot
+narrow authority. Direct process projection never acquires this guard.
 
 The safe backend must implement the same owner-local O(1) validation as every
 later backend: range, alignment, exact object start, and boxed or cons kind.
@@ -1185,14 +1189,19 @@ prepared, but it cannot claim authority before its predecessors land.
 3. `VM domain and publication ownership` introduces `TermDomainState` in
    `Environment`, non-cloneable scheduler term leases, and the cold
    `TermPublicationGuard`. This slice still cannot mint `AttachedUnique`.
-4. `Term-only owner core, append-only attach, projection, and read scan` begins
-   with 4a, one private move-only owner containing fixed prototype process
-   spaces and lazy paged cold slots. The remaining focused path first consumes
-   `UniqueAttachmentCandidate`, atomically publishes the selected attachment
-   generation, owner kind, bounds, backing, manifest, and roots, then mints
-   `AttachedUnique`. It includes no process-heap embedding, inbox or public
-   constructor, retirement, or reuse. Atomic `ProcessHeap` replacement stays
-   in 5b.
+4. `Term-only owner core, append-only attach, projection, and read scan`
+   contains one private move-only owner with fixed prototype process spaces and
+   lazy paged cold slots. Its guarded path performs every fallible preparation
+   before publication, consumes `UniqueAttachmentCandidate` into one boxed
+   sole-owner Fragment payload, publishes the complete occupied state, then
+   commits the slot cursor and mints a move-only nonowning `AttachedUnique`.
+   The still-live guard releases without unwinding; impossible telemetry or
+   control-lock poison makes its precision sticky inconclusive rather than
+   stranding the publication.
+   Borrowed projection and allocation-free immediate tuple-and-cons scan
+   revalidate every identity and locus boundary. It includes no process-heap
+   embedding, mailbox or public constructor, typed full scan, retirement,
+   reuse, or sharing policy. Atomic `ProcessHeap` replacement stays in 5b.
 5. `Production scan and reuse convergence` is split again at review. Slice 5a
    adds the typed full-scan adapter. Slice 5b atomically replaces
    `LegacyRootsetAdapter`, safe young and old vectors, old `HeapRegions`,
@@ -1203,7 +1212,7 @@ prepared, but it cannot claim authority before its predecessors land.
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 through 3 and the slice 4a term-only owner prerequisite are
+Slices 1 through 4 are
 implemented under `term-heap-kernel-migration`. The VM
 identity runtime-owner group permits exactly one private domain claim and
 returns its first non-cloneable scheduler lease atomically. Primary assembly
@@ -1220,11 +1229,11 @@ advances its checked, nonwrapping epoch or derives the witness. Each
 scheduler's term lease follows all local state in drop order and immediately
 precedes identity runtime ownership. The final lease terminalizes exactly once
 before final identity ownership retires, and a retained environment or
-identity handle cannot reopen the domain. The witness now belongs to the 4a
+identity handle cannot reopen the domain. The witness belongs to the Slice 4
 owner core, which remains neither process storage nor a production publication
 target.
 
-Slice 4a joins that marker with two caller-completed direct-space prototypes
+Slice 4 joins that marker with two caller-completed direct-space prototypes
 and one cold directory as a single `Send + !Sync`, non-cloneable owner. Stable
 boxed word storage and a replaceable dense-byte prototype index provide O(1)
 range, alignment, exact-start, and shape validation across the fixed young and
@@ -1234,11 +1243,28 @@ directory request zero backing allocations. Page capacity has no default and
 is supplied as an explicit nonzero prototype input. Slot and attachment
 generation cursors are separate, checked, nonwrapping state machines.
 
-Slice 4 remains open. The 4a occupied state is structurally unconstructible and
-cannot install a Fragment, consume a candidate, mint `AttachedUnique`, expose
-construction or projection, scan fields, retire or reuse a slot, or alter
-`ProcessHeap` and inbox storage. There is no optional or parallel RegionSet
-sidecar before the atomic 5b replacement.
+The completed 4b transaction constructs one occupied Fragment state and keeps
+the next per-slot generation in that state. Its payload solely owns the sealed
+backing, attached manifest, root group, and Fragment identity. Failed
+preparation retires the candidate once and advances no slot or generation
+clock. Success publishes the complete state before committing its cursor or
+returning a capability. The live guard's postpublication release cannot panic.
+Normal guard counters remain exact; detected telemetry corruption or mutex
+poison is sticky inconclusive and cannot support exact conservation claims.
+Private projection validates target receipt, slot,
+generation, identity, packed bounds, exact start, and shape before borrowing
+the backing. Nested local references stay in that same backing without
+RegionSet reentry, global lookup, or weak upgrade. The capability is move-only,
+thread-bound, and nonowning; its borrowed projection cannot escape the owner.
+The immediate scan supports iterative traversal but is not the typed full scan
+assigned to 5a.
+
+Slice 4 cannot alter `ProcessHeap` or mailbox storage, and it supplies no
+public construction, retirement, reuse, integration, or sharing authority.
+There is no optional or parallel RegionSet sidecar before the atomic 5b
+replacement. Its universal Fragment storage adds no language-specific queue or
+ownership distinction, preserving one PID and one ordered mailbox for later
+integration.
 
 The [focused layout packet](../../perf/experiments/term-region-set-layout.md)
 owns the reproducible arithmetic and entry gates. Single-root and tiny backing
@@ -1283,8 +1309,8 @@ epoch, and shows by counters that direct projection performs no external-owner
 probe. It
 proves reuse under explicit caller-supplied complete-scan premises. That word
 proof does not implement RegionSet owner generation, scope epoch, or per-slot
-attachment generation; the term domain and 4a core now supply those separate
-clock seams. The production scheduler now supplies one
+attachment generation; the term domain and Slice 4 core now supply those
+separate clock seams. The production scheduler now supplies one
 `RootInventory`, but the word proof does not yet consume that runtime authority
 and is not production authority. It does not change a current `Term`
 constructor or runtime path.
@@ -1305,14 +1331,12 @@ statically empty external manifest, then implements consuming `Building`,
 source, Fragment, manifest, and intended destination fields and produces
 `UniqueAttachmentCandidate`. That candidate is explicitly pre-install: it
 reserves no `RegionSetOwner` slot, grants no projection, and is not
-`AttachedUnique`.
-Slices 1 through 3 and 4a cannot consume it. The remainder of slice 4's
-focused append-only RegionSet packet must consume it under
-`TermPublicationGuard`, atomically revalidate live
-destination owner generation and scope epoch, select the slot attachment
-generation, and publish that generation with the owner kind, bounds, backing,
-manifest, and `RootGroup` before minting the handle. Therefore the public V1a
-attachment item remains open.
+`AttachedUnique`. Slice 4 consumes it under `TermPublicationGuard`, revalidates
+the live destination owner generation and scope epoch, prepares the selected
+slot generation and complete Fragment payload, publishes one occupied state,
+then commits the cursor and mints its private handle. Therefore the public V1a
+attachment item remains open even though the focused term-only transaction is
+complete.
 
 The feature-gated
 [legacy family bridge](../../perf/experiments/term-heap-family-bridge.md)
@@ -1802,7 +1826,7 @@ real `.beam` fixtures.
 | Area | Required cases | Proof |
 | --- | --- | --- |
 | Word encoding | Every process immediate, direct address, external slot, header, forwarding state, maximum offset, stale safe process-block generation, stale surrogate table generation, stale surrogate global replacement epoch, malformed word, and every Fragment immediate, local edge, forbidden process or control state, and malformed segment | V0 layout assertions; `Copy`, no-drop, inert-word `Send + Sync`, movable proof-owner `Send + !Sync`, and proof scope `!Send + !Sync` checks; property round trips; invalid-word rejection; cross-type compile rejection; and Miri where applicable |
-| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; lazy replacement; 48-byte and 64-byte inline controls; empty, single-root, and tiny tuple or cons backing; attachment and descriptor pages; independently stale owner generation, scope epoch, and slot attachment generation; independent owner, scope, and slot exhaustion | Implemented prerequisites provide reproducible replacement arithmetic, separate owner and scope clocks, and the 4a term-only owner with distinct slot and attachment-generation exhaustion, zero empty backing allocation, and direct-path isolation. The 128-byte 4a owner is a nonselected semantic prototype and fails the stricter empty-density gate. Guarded stale-slot semantics, inhabited attachment and descriptor sizes, bounded access depth, at-most-one placement allocation, and 10K and 100K linear requested-byte evidence remain open. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed; physical `ProcessHeap` replacement stays atomic in 5b. |
+| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; lazy replacement; 48-byte and 64-byte inline controls; empty, single-root, and tiny tuple or cons backing; attachment and descriptor pages; independently stale owner generation, scope epoch, and slot attachment generation; independent owner, scope, and slot exhaustion | Slice 4 provides reproducible replacement arithmetic, separate clocks and exhaustion, zero empty backing, direct-path isolation, guarded failure conservation, stale receipt and slot rejection, inhabited Fragment attachment sizes, and checked linear 10K and 100K prototype density. The 128-byte owner remains a nonselected semantic prototype and fails the stricter empty-density gate. Its 24-byte occupied slot points to one 128-byte sole-owner payload; the 56-byte capability is nonowning and the 40-byte projection is borrowed. A two-slot-page one-root fixture requests 265 cold bytes across seven physical allocations, including the Fragment's four retained allocations exactly once. The lifecycle snapshot observes that same Fragment row and is not additive. Guard release is nonpanicking after publication and marks telemetry precision sticky inconclusive on detected corruption or control-lock poison. Descriptor and resident-mailbox sizes, selected access depth, and at-most-one placement allocation remain open. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed; physical `ProcessHeap` replacement stays atomic in 5b. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
 | Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, nested maps and DAGs, malformed cycles, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, node/root/backing/cache/cursor bytes, `Arc` operations, structural sharing, existing-key root retention, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
@@ -1900,12 +1924,13 @@ work.
   and the complete move-only `RootGroup` are implemented inside the private
   unique Fragment lifecycle. The private term-domain lifetime, typed clocks,
   lease accounting, nonblocking admission seal, exclusive target witness, and
-  term-only `RegionSetOwner` prerequisite are implemented. The owner core has
+  term-only `RegionSetOwner` are implemented. The owner core has
   two stable direct spaces, an O(1) replaceable start-index prototype, and a
-  empty cold directory that requests no backing. It has no installer, public
-  projection, or `ProcessHeap` embedding.
-  Scheduler `Environment` wiring, guarded append-only attachment, the typed
-  full-scan adapter, and the atomic 5b holder conversion remain ordered work.
+  lazy cold directory that requests no empty backing. Its private guarded
+  append-only installer, nonowning capability, borrowed projection, and
+  immediate tuple-and-cons scan are complete. It has no public projection or
+  `ProcessHeap` embedding. The typed full-scan adapter and atomic 5b holder
+  conversion remain ordered work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the proof-only owners, `Rootset<&mut Term>`,
   young and old vectors, old `HeapRegions`, and snapshot control.
@@ -1920,10 +1945,10 @@ work.
   destination-admitted `UniqueAttachmentCandidate`. It supplies VM-wide owner
   generation uniqueness, an exact empty manifest, compact backing and root
   identity, consuming terminals, and registry-free lifecycle and retained-byte
-  accounting. It does not install a `RegionSetOwner` slot or mint
-  `AttachedUnique`; guarded revalidation of owner generation and scope epoch,
-  followed by selection and atomic publication of slot attachment generation,
-  owner kind, bounds, backing, manifest, and `RootGroup`, remain blocking.
+  accounting. Slice 4 now consumes that candidate, revalidates owner generation
+  and scope epoch, publishes one complete sole-owner Fragment slot, and then
+  mints private `AttachedUnique`. Production holders, complete typed scan,
+  retirement, reuse, and mailbox attachment remain blocking.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The fun, flat-map, and native-record
@@ -1968,9 +1993,9 @@ smallest alternative that can satisfy it.
   caller-supplied complete-scan premise explicit before reuse and records zero
   external probes for direct projection. That word backend does not implement
   independent owner generation, scope epoch, or slot attachment generation.
-  The term domain and 4a owner core now supply distinct nonwrapping owner,
-  scope, slot, and attachment-generation clocks and their exhaustion proofs;
-  stale attachment rejection remains part of guarded installation.
+  The term domain and Slice 4 owner core now supply distinct nonwrapping owner,
+  scope, slot, and attachment-generation clocks, their exhaustion proofs, and
+  guarded stale attachment rejection.
   `object-header-v1` rejects `0x80..=0x8f`; V0
   retains those codes only as closed owner-descriptor family metadata outside
   word storage. Raw construction and classification remain behind an explicit

@@ -1,0 +1,59 @@
+error[E0624]: method `attach_unique` is private
+  --> tests/ui/region_set/attachment_methods_private.rs:14:19
+   |
+14 |       let _ = owner.attach_unique(lease, candidate);
+   |                     ^^^^^^^^^^^^^ private method
+   |
+  ::: src/execution_word/region_set.rs
+   |
+   | /     fn attach_unique(
+   | |         &mut self,
+   | |         lease: &SchedulerTermLease,
+   | |         candidate: UniqueAttachmentCandidate,
+   | |     ) -> Result<AttachedUnique, UniqueAttachmentRejection> {
+   | |__________________________________________________________- private method defined here
+
+error[E0624]: method `root_id` is private
+  --> tests/ui/region_set/attachment_methods_private.rs:15:19
+   |
+15 |       let _ = owner.root_id(attached, 0);
+   |                     ^^^^^^^ private method
+   |
+  ::: src/execution_word/region_set.rs
+   |
+   | /     fn root_id(
+   | |         &self,
+   | |         attached: &AttachedUnique,
+   | |         index: usize,
+   | |     ) -> Result<RootId, AttachedProjectionRejection> {
+   | |____________________________________________________- private method defined here
+
+error[E0624]: method `project_root_word` is private
+  --> tests/ui/region_set/attachment_methods_private.rs:16:19
+   |
+16 |       let _ = owner.project_root_word(attached, root);
+   |                     ^^^^^^^^^^^^^^^^^ private method
+   |
+  ::: src/execution_word/region_set.rs
+   |
+   | /     fn project_root_word(
+   | |         &self,
+   | |         attached: &AttachedUnique,
+   | |         root: &RootId,
+   | |     ) -> Result<ExecutionWord, AttachedProjectionRejection> {
+   | |___________________________________________________________- private method defined here
+
+error[E0624]: method `project_attached` is private
+  --> tests/ui/region_set/attachment_methods_private.rs:17:19
+   |
+17 |       let _ = owner.project_attached(attached, word);
+   |                     ^^^^^^^^^^^^^^^^ private method
+   |
+  ::: src/execution_word/region_set.rs
+   |
+   | /     fn project_attached<'owner>(
+   | |         &'owner self,
+   | |         attached: &AttachedUnique,
+   | |         word: ExecutionWord,
+   | |     ) -> Result<AttachedProjection<'owner>, AttachedProjectionRejection> {
+   | |________________________________________________________________________- private method defined here

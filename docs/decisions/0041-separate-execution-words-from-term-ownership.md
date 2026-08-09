@@ -578,16 +578,18 @@ manifest tables are forbidden.
 
 A cold `TermPublicationGuard` closes the admission-to-publication race. It can
 be acquired only while the VM term domain is open and the destination owner
-generation and scope epoch are live. It spans admission and atomic slot
-publication and owns rollback of the unpublished candidate. While the slot is
-closed, the guard selects a fresh nonzero `AttachmentGeneration`, or advances
-it for reuse, and atomically publishes that generation together with the owner
-kind, bounds, backing, manifest, and `RootGroup`. Only after the complete slot
-is visible may it mint an attached handle. The first three C1 slices and the
-4a prerequisite cannot mint `AttachedUnique`. The first allowed mint is the
-internal, focused,
-append-only attachment in slice 4. Public constructors, inbox integration,
-retirement, and reuse remain closed there.
+generation and scope epoch are live. It spans admission and slot publication
+and owns rollback of the unpublished candidate. While the slot is closed, the
+guard selects a fresh nonzero `AttachmentGeneration`, or advances it for
+reuse, and prepares the complete owner kind, bounds, backing, manifest, and
+`RootGroup` payload. Publication installs that closed state before committing
+any cursor or minting an attached handle. Guard release after that linearization
+cannot unwind the return path. It records exact normal conservation and marks
+precision sticky inconclusive after impossible telemetry or mutex poison,
+without changing publication authority. The first three C1 slices cannot mint
+`AttachedUnique`. The first allowed mint is the internal focused append-only
+attachment in Slice 4. Public constructors, mailbox integration, retirement,
+and reuse remain closed there.
 
 `RegionSetOwner` is storage authority, not VM semantic identity or execution
 authority. `VmTermContext` interprets atoms and identities. A non-cloneable
@@ -630,13 +632,17 @@ The RegionSet work crosses review boundaries in this exact order:
 3. `VM domain and publication ownership` adds `TermDomainState` to
    `Environment`, scheduler term leases, and `TermPublicationGuard`. It still
    cannot mint `AttachedUnique`.
-4. `Term-only owner core, append-only attach, projection, and read scan` begins
-   with a private move-only owner containing fixed prototype process spaces and
-   lazy paged cold slots. Its remaining focused path is the first code allowed
-   to consume `UniqueAttachmentCandidate`, atomically publish backing,
-   manifest, and roots, and mint `AttachedUnique`. It has no process-heap
-   embedding, inbox or public constructor, retirement, or reuse. Atomic
-   `ProcessHeap` replacement stays in 5b.
+4. `Term-only owner core, append-only attach, projection, and read scan`
+   contains a private move-only owner with fixed prototype process spaces and
+   lazy paged cold slots. Its guarded path is the first code allowed to consume
+   `UniqueAttachmentCandidate`. It prepares one sole-owner Fragment payload,
+   publishes the complete occupied state, then commits its cursor and mints a
+   move-only nonowning `AttachedUnique`. Borrowed projection revalidates every
+   receipt and object-locus boundary. The allocation-free immediate
+   tuple-and-cons scan follows local references through the same backing. It
+   has no process-heap embedding, mailbox or public constructor, typed full
+   scan, retirement, reuse, or sharing policy. Atomic `ProcessHeap`
+   replacement stays in 5b.
 5. `Production scan and reuse convergence` has three separately reviewed
    joins. Slice 5a adds the typed full-scan adapter. Slice 5b atomically converts
    every V1a holder and interior and replaces `LegacyRootsetAdapter`, safe young
@@ -647,21 +653,21 @@ The RegionSet work crosses review boundaries in this exact order:
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 through 3 and the slice 4a term-only owner prerequisite are
+Slices 1 through 4 are
 implemented under `term-heap-kernel-migration`. Primary
 assembly consumes the VM runtime-owner group's one-shot term-domain claim,
 moves the unique owner into shared `Environment`, and retains the atomically
 returned first scheduler lease. Every successfully constructed sibling
 acquires one fresh non-cloneable lease. The environment-backed VM-wide
 shutdown authority seals new admission before global halt, terminal run-loop
-results, host shutdown, and CLI signal or forced-stop exits. Worker-local drain
-does not originate that transition. Slice 4 remains open. Its 4a owner core
+results, host shutdown, and CLI signal or forced-stop exits. The Slice 4 owner
 joins the publication marker, two stable boxed direct-space prototypes, and a
-empty cold directory that requests no backing as one `Send + !Sync` lifetime.
-Page geometry and exact-start index layout remain private prototype choices.
-The occupied state is structurally unconstructible, so 4a adds no process storage,
-production publication target, public carrier, sharing, attachment, projection
-handle, or `AttachedUnique` mint.
+lazy cold directory as one `Send + !Sync` lifetime. Page geometry and
+exact-start index layout remain private prototype choices. It privately
+publishes one boxed Fragment payload and returns only a move-only nonowning
+capability with owner-borrowed projection. It adds no process storage,
+production publication target, public carrier, mailbox path, retirement,
+reuse, or sharing authority.
 
 No slice claims an authority assigned to a later slice. In particular, the
 atomic V1a holder replacement occurs in 5b rather than appearing as another
@@ -672,8 +678,9 @@ heap owner beside legacy storage.
 The VM identity runtime-owner group claims one term domain exactly once. One
 shared `Environment` owns that `TermDomainState`: its open, closing, and
 terminal publication state, nonwrapping generation coordination, publication
-guard accounting, and terminal-state coordination. Every scheduler in that VM
-holds one non-cloneable term-domain lease. `TermDomainState` never owns,
+guard accounting with explicit exact or inconclusive precision, and
+terminal-state coordination. Every scheduler in that VM holds one
+non-cloneable term-domain lease. `TermDomainState` never owns,
 discovers, or projects a process `RegionSetOwner`; process storage remains in
 the scheduler-owned resident and its `ProcessHeap`.
 

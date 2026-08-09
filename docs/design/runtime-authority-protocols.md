@@ -102,16 +102,18 @@ the atomic V1a holder conversion. It is never an additive sidecar, a member of
 Fixed hot process-space authority is present for every process. Attachment and
 descriptor slots use lazy paged cold storage.
 
-Completed slice 4a is the private term-only owner core, not that physical
+Completed Slice 4 is the private term-only owner core, not that physical
 embedding. It joins the publication marker, two stable prototype direct
-spaces, and an empty cold directory that requests no backing as one move-only
-value. It has no constructible occupied slot or guarded attachment, projection,
-or read-scan consumer. Slice 4 remains open. `ProcessHeap` changes only in the
-atomic 5b replacement, which replaces legacy storage rather than adding an
-optional or parallel sidecar.
+spaces, and a lazy cold directory as one move-only value. Its guarded
+append-only transaction publishes one complete sole-owner Fragment payload
+before minting a move-only nonowning capability. Borrowed projection and an
+allocation-free immediate tuple-and-cons scan remain private proof machinery.
+It has no public or mailbox consumer, retirement, reuse, or sharing authority.
+`ProcessHeap` changes only in the atomic 5b replacement, which replaces legacy
+storage rather than adding an optional or parallel sidecar.
 
 The current by-value process record may require a lazy move-stable owner. A
-boxed C3 resident can reopen inline placement. The 128-byte 4a semantic
+boxed C3 resident can reopen inline placement. The 128-byte Slice 4 semantic
 prototype selects neither. Lazy versus inline placement, page shape, 48-byte
 and 64-byte layout controls, and tiny-fragment packing remain private measured
 variants rather than contract sizes.
@@ -132,8 +134,11 @@ While the slot is closed, publication selects a fresh nonzero attachment
 generation, or advances it for reuse, then atomically installs that generation,
 the owner kind and bounds, one backing, one manifest, and one move-only
 `RootGroup`. Only after the complete slot is visible may it mint an attached
-handle. Opaque `RootId` values have meaning only within that group; all roots
-in the group share one backing and retirement unit.
+handle. Its still-live guard releases without unwinding the return path;
+detected accounting corruption or control-lock poison makes precision sticky
+inconclusive rather than changing authority. Opaque `RootId` values have
+meaning only within that group; all roots in the group share one backing and
+retirement unit.
 
 Direct process projection stays independent of this cold machinery. It uses
 only fixed owner-local process-space authority and exact-start metadata. It
@@ -144,11 +149,12 @@ absent from ordinary projection.
 
 The first three C1 slices freeze contracts, compact tuple and cons backing,
 root identity, VM domain state, and publication authority without minting
-`AttachedUnique`. Completed 4a adds only the term-local private owner core. The
-remainder of Slice 4 is the first internal, focused append-only installation
-allowed to mint `AttachedUnique`; it adds no process-heap embedding, public
-constructor, inbox integration, retirement, or reuse. Slice 5a supplies the
-typed full-scan adapter. Slice 5b atomically replaces all legacy heap and
+`AttachedUnique`. Completed Slice 4 adds the term-local private owner core and
+the first internal guarded append-only installation allowed to mint it. The
+capability is nonowning and thread-bound; projection and immediate scan borrow
+the owner. Slice 4 adds no process-heap embedding, public constructor, mailbox
+integration, retirement, reuse, or sharing policy. Slice 5a supplies the typed
+full-scan adapter. Slice 5b atomically replaces all legacy heap and
 holder authority and the resident mailbox schema, while runtime and public
 installation use heap copy and cannot mint or use `AttachedFragment`. Slice 5c
 supplies the complete major or explicit full trace, typed quiescence,
@@ -159,7 +165,8 @@ end of 5c.
 The VM identity runtime-owner group claims one term domain exactly once, and
 one shared `Environment` owns its `TermDomainState`, including open, closing,
 and terminal publication state, nonwrapping generation coordination,
-publication guard accounting, and terminal-state coordination. Each scheduler
+publication guard accounting with sticky exact or inconclusive precision, and
+terminal-state coordination. Each scheduler
 holds one non-cloneable term-domain lease. `TermDomainState` never owns,
 discovers, or projects process RegionSets. Closing nonblockingly seals new
 lease, target, epoch, and publication-guard admission. After 5b embeds the
@@ -273,12 +280,11 @@ now joins the real tuple and cons structural backing to VM-wide owner
 generation and an exact statically empty manifest. Its consuming owner reaches
 `Building`, `SealedUnique`, `InTransit`, and `UniqueAttachmentCandidate`.
 The final state is pre-install evidence, not `AttachedUnique`: it reserves no
-`RegionSetOwner` slot and grants no projection. C1 slices 1 through 3 and 4a
-retain that boundary. The remainder of Slice 4's focused append-only
-installation is the first code allowed to consume it and mint
-`AttachedUnique`, after revalidating the live owner generation and scope epoch,
-selecting the slot attachment generation, and publishing the complete slot
-under `TermPublicationGuard`.
+`RegionSetOwner` slot and grants no projection. Slice 4's focused append-only
+installation now consumes it and mints private `AttachedUnique` after
+revalidating the live owner generation and scope epoch, selecting the slot
+attachment generation, and publishing the complete slot under
+`TermPublicationGuard`.
 
 The collector follow-on consumes that same shadow protocol for a nested
 multi-root call fragment. It does not define parallel builder, attachment,

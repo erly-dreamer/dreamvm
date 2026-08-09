@@ -38,12 +38,12 @@ shadow proof is never mistaken for a live consumer.
 | Boundary | Selected architecture | Current production status | Core closure |
 | --- | --- | --- | --- |
 | Execution term | One private 64-bit `ExecutionWord` that is `Copy`, has no drop glue, and never owns a graph. Running and stopped VM storage moves only this word. Public Rust uses natural `OwnedTerm` values and call-scoped borrowed handles. | The private proof word and header freeze the encoding, but production `Term` still has owning clone and drop behavior. | Make the private word authoritative in every X, Y, stack, root, heap, fragment, message, scheduler-bank, activation-spill, exit, and stopped-continuation slot. |
-| Term ownership | One `RegionSetOwner` inside each `ProcessHeap`, plus literal owners, fragments, and exact external manifests, owns storage. The owner has fixed direct spaces and lazy paged cold attachments and descriptors. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. | The root inventory, one-way family bridge, C1 contract and layout packet, and term-only slice 4a owner core are real precursors. The core is not embedded in `ProcessHeap`, no production constructor uses the new word, and no packet mint exists for `AttachedUnique`. | Complete the ordered C1 slices, then the list and tuple vertical through V1, V2, V3, and the default flip while isolating every remaining family behind an owner descriptor. |
+| Term ownership | One `RegionSetOwner` inside each `ProcessHeap`, plus literal owners, fragments, and exact external manifests, owns storage. The owner has fixed direct spaces and lazy paged cold attachments and descriptors. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. | The root inventory, one-way family bridge, C1 contract and layout packet, and private term-only Slice 4 owner, append-only attachment, projection, and immediate scan are real precursors. The core is not embedded in `ProcessHeap`, no production constructor uses the new word, and its `AttachedUnique` mint is private proof machinery. | Complete 5a typed scan, the atomic 5b holder conversion, and the 5c trace, quiescence, retirement, reuse, and density joins, then continue the list and tuple vertical while isolating every remaining family behind an owner descriptor. |
 | Heap and roots | One compacting generational process heap contract, one typed `RootInventory`, a safe algorithmic backend, and a measured feature-gated arena backend share identical words, roots, manifests, and behavior. | `RootInventory` is production authority. Collector, density, and safe-backend packets remain partial inputs to production migration. | Replace the old cons slab and stable-box ledger for migrated families, prove minor, major, and full movement, and pass the default density gate. |
 | Detached ownership | One canonical exact `Fragment` authority owns a self-contained graph, root offsets, attachments, and its exact external manifest. Its lifecycle covers mutable building, unique and explicitly shared sealed owners, attachment, integration, and retirement. Attachment retention is the core default. Public owned Rust terms are explicit boundary values, not the VM mailbox representation. | `OffHeapTerm` remains the generic detached owner across runtime subsystems. Fragment evidence is shadow-only. | Replace every generic detached `OffHeapTerm` boundary, prove the complete lifecycle and exactly-once manifest release, and defer chunking, segment layout and adoption, inline placement, and integration policy to measured continuation work. |
 | Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, scheduler-local boxed resident across every execution kind, non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. | C3-D1 and the first C3-D2 process-layer precursor are active: one VM-shared `PidDirectory` joins nonwrapping fresh-PID allocation, `+P`, a private generation-stamped cell, liveness, the optional route, a nonwrapping route epoch, and exact `Active -> Moving -> Active` capabilities. The scheduler still uses the route-home compatibility adapter and `MigrationOverride`; resident storage, wake, close, reuse, and transfer remain split. | Join the full PID-directory lifecycle, every ingress and control frontier, wake and park protocol, all eligible transfer directions, pinned attachment handling, and native quiescence to one resident owner. |
 | Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. | A shared static schema and verifier precursor exist. No production generated path consumes a runtime admission certificate. | Complete one real `gen_server` vertical, including nested and tail calls, same-process re-entry, parent continuation ownership, moving GC, migration, takeover, and Rust interop. |
-| Native code lifetime | A safe loader consumes one closed `ObjectModule` product and moves separate sealed text and material maps by value into a VM-neutral closed `TextArtifact` with exact ledger and typed platform-unwind disposition. One bounded non-evicting store is VM-local and shared by that VM's schedulers. Exact closed-product equality precedes provider-prefix checks, and one-shot `BindingOpen` joins text to one fully committed generation. | ADRs 0042 and 0044 close the product, ownership, and binding contract. Key-v2/manifest-v1 admission and static catalog selection are active. P1 supplies the private inactive safe loader, by-value mapping draft, and real reclaim proof. P2 supplies isolated saturating physical-owner accounting plus the VM-neutral closed artifact and exact ledger without changing content identity. The P3 VM-local store, P4 generation seal, and binding open are absent. `LegacyPerHookBindingV1` remains. | Implement P3 one VM-local store, then P4 generation publication. Cover every route before deleting per-scheduler compiler text, raw handles, address lookup, and retirement backstops. |
+| Native code lifetime | A safe loader consumes one closed `ObjectModule` product and moves separate sealed text and material maps by value into a VM-neutral closed `TextArtifact` with exact ledger and typed platform-unwind disposition. One bounded non-evicting store is VM-local and shared by that VM's schedulers. Exact closed-product equality precedes provider-prefix checks, and one-shot `BindingOpen` joins text to one fully committed generation. | ADRs 0042 and 0044 close the product, ownership, and binding contract. Key-v2/manifest-v1 admission and static catalog selection are active. P1 supplies the private inactive safe loader, by-value mapping draft, and real reclaim proof. P2 supplies isolated saturating physical-owner accounting plus the VM-neutral closed artifact and exact ledger without changing content identity. The first P3 prerequisite prepares one exact one-shot artifact build without a store or publication authority. The P3 VM-local store, P4 generation seal, and binding open are absent. `LegacyPerHookBindingV1` remains. | Implement P3 one VM-local store, then P4 generation publication. Cover every route before deleting per-scheduler compiler text, raw handles, address lookup, and retirement backstops. |
 | Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, density packets, and unsafe evidence close correctness and representation gates. | Several precursor packets exist, but no integrated production packet spans the selected term, resident, statepoint, and binding authorities. | Pass the exact checkpoint gate in this plan, then run one full preflight and the quiet-host baseline. |
 
 The execution-word decision tightens the transitional contract described by
@@ -168,25 +168,40 @@ RegionSet convergence uses these review boundaries:
   the term domain exactly once before identity terminalization.
   `TermDomainState` never owns, discovers, or projects a process RegionSet.
   This slice cannot mint `AttachedUnique`.
-- [ ] Slice 4, `Term-only guarded append-only attachment, projection, and read
-  scan`, has completed prerequisite 4a: one private move-only owner core joins
-  its publication marker, two stable prototype direct spaces, and a lazy cold
-  directory. It is not embedded in `ProcessHeap`, and its occupied slot is
-  unconstructible. The remaining focused internal path selects a fresh
-  attachment generation while the slot is closed, atomically publishes that
-  generation, owner kind, bounds, backing, manifest, and `RootGroup`, and only
-  then mints `AttachedUnique`. It has no inbox or public constructor,
-  retirement, or reuse. Physical `ProcessHeap` embedding stays in the atomic
-  5b replacement, with no optional or parallel sidecar.
+- [x] Slice 4, `Term-only guarded append-only attachment, projection, and read
+  scan`, joins one private move-only owner, its publication marker, two stable
+  prototype direct spaces, and a lazy cold directory. Its guarded transaction
+  performs all fallible preparation before publication, consumes one
+  `UniqueAttachmentCandidate` into a boxed sole-owner Fragment payload,
+  publishes one complete occupied state, then commits the slot cursor and
+  mints a move-only nonowning `AttachedUnique`. Rejection retires the candidate
+  once without changing slot or generation clocks. Postpublication guard
+  release cannot unwind; detected telemetry corruption or control-lock poison
+  becomes sticky inconclusive without changing authority. Borrowed projection
+  revalidates target, slot, attachment generation, Fragment identity, packed
+  bounds, exact start, and shape. Its allocation-free immediate tuple-and-cons
+  scan follows local references through the same backing and supports
+  nonrecursive traversal. It has no mailbox or public constructor, typed full
+  scan, retirement, reuse, or sharing policy. Physical `ProcessHeap` embedding
+  stays in the atomic 5b replacement, with no optional or parallel sidecar.
   The current 128-byte owner is a semantic prototype, not a placement
   candidate: inline it makes `Process` 864 bytes, while one placement box or a
-  split direct/cold model requests 872 bytes in total. A 5b selection must keep
+  split direct/cold model requests 872 bytes in total. The inhabited proof
+  records a 24-byte slot state, 128-byte payload, 56-byte capability, and
+  40-byte borrowed projection. Its two-slot-page one-root fixture requests 265
+  cold bytes across a 16-byte directory backing, 48-byte page, 128-byte
+  payload, and 73-byte Fragment backing. The physical total has seven live
+  allocations, including the Fragment backing's four allocations exactly
+  once. Its lifecycle snapshot is an overlapping equality check, not an
+  additive row. Empty owners request no backing.
+  Checked 10K and 100K prototype density is linear at 1,280,000 and 12,800,000
+  inline bytes with zero empty backing. A 5b selection must keep
   exactly one thin eight-byte inline handle, request at most 40 out-of-line
   bytes if empty total may not exceed the current 784-byte process, allocate no
   empty direct or cold backing, use at most one placement allocation, bound
   direct and cold depth at two and three, and perform zero direct-path `Arc`
-  operations. Selection also waits for inhabited attachment and descriptor
-  sizes plus linear requested-byte evidence at 10K and 100K process density.
+  operations. Placement remains unselected and still waits for descriptor and
+  resident-mailbox evidence.
 - [ ] Slice 5a implements the typed full-scan adapter.
 - [ ] Slice 5b atomically replaces `LegacyRootsetAdapter`, safe young and old
   vectors, old `HeapRegions`, parallel manifest storage, all V1a holders, and
@@ -421,6 +436,15 @@ owner-granted transfer remain later packets.
   mapped-byte drop completion, and unconfirmed unwind terminals, not a
   fictional fallible `Drop` result, and mark RSS, allocator, page-table,
   and unavailable kernel costs explicitly unavailable.
+- [x] P3 prepared-build prerequisite: join the complete canonical persistent
+  key, closed definition closure, and existing consumer plan in one private,
+  move-only `PreparedTextArtifactBuild`. Declare exact definition, local
+  binding, recipe-member, rejection, and identity-payload dimensions with
+  checked arithmetic while keeping text-map, material-map, and sealed-metadata
+  extents typed unavailable until object inspection. Static emission consumes
+  the prepared value once and cannot replan it. This value supplies no clone,
+  facade export, VM or store owner, map, binding, publication, address, or
+  invocation authority.
 - [ ] P3: add one bounded, non-evicting, VM-local text owner rooted once in the
   shared scheduler `Environment` through a lower-layer opaque owner. All
   schedulers in that VM share it. One source no longer compiles or owns text
@@ -448,16 +472,17 @@ owner-granted transfer remain later packets.
 - [ ] Delete `LegacyPerHookBindingV1` only after a real opened binding covers
   every publication route and exact leases cover active and suspended uses.
 
-P1 through P4 remain strictly ordered. The private inactive P1 loader and P2
-closed artifact are now implemented. The earlier C4 A+B product/key/manifest
-and static-selection slice alone establishes none of these ownership packets.
-P1 and P2 use safe APIs, add no Cargo feature, and grant no invocation or
-publication authority. P3 through P4 remain later. Production activation
-requires representative lifecycle and performance evidence, a separate
-decision, feature-off interpreter coverage, and fresh ADR 0009 evidence for
-the unsafe execution boundary actually selected. Linked process-image text
-stays in the legacy bridge and cannot become a `TextArtifact` through a
-raw-pointer wrapper.
+P1 through P4 remain strictly ordered. The private inactive P1 loader, P2
+closed artifact, and first store-free P3 prepared-build prerequisite are now
+implemented. The earlier C4 A+B product/key/manifest and static-selection
+slice alone establishes none of these ownership packets. P1, P2, and the
+prepared-build prerequisite use safe APIs, add no Cargo feature, and grant no
+invocation or publication authority. The P3 VM-local store and P4 remain
+later. Production activation requires representative lifecycle and
+performance evidence, a separate decision, feature-off interpreter coverage,
+and fresh ADR 0009 evidence for the unsafe execution boundary actually
+selected. Linked process-image text stays in the legacy bridge and cannot
+become a `TextArtifact` through a raw-pointer wrapper.
 
 ### C5: complete one production native semantic vertical
 
@@ -516,7 +541,7 @@ owned by a deletion row. A growing generic compatibility layer stops the wave.
 | Fragment and public roots | Complete builder, seal, share, attach, integrate, and retire lifecycle; exact root-offset and manifest conservation; exhaustive V1a process and completion carriers; remaining C2 durable owners; large nested HAMTs and deep backlogs; descriptor, persistent-store, backing, cache, snapshot, `Arc`, queue, attachment, and recipe accounting; accepted resident-mailbox size and indirection bound; selective receive; nested escaped subterm; cancellation; stale owner; compile-fail borrow escape | Generic graph-shaped `OffHeapTerm`, repeated cross-home graph materialization, copied call-arena terms | Shadow fragment and borrow evidence exists; canonical production authority, complete boundary adoption, memory ledger, and mailbox-entry bound are missing. |
 | PID and resident | Loom lifecycle and reuse, fault injection, one-owner conservation, safe transfer proof, local-path counters, process-density slopes | Split process and task owners, duplicate home and route keying, by-value resident transfer | The production process layer joins nonwrapping PID, `+P`, private generation, liveness, route, migration retention, route epochs, and exact movement capabilities. Segmented lifecycle, scheduler movement adoption, reuse, resident, and transfer proof remain missing. |
 | Ingress, wake, transfer | Sender-target ordering across path changes, drain-before-park, close and offline races, no stranded work, FIFO and priority fixtures, balancing counterfactuals | Thief-popped migration, Boolean or duplicate wake meanings, stale scheduler producer lookup | Fresh publication, pre-wiring route fill, and process-layer route epochs use one generation-stamped cell; the inbox facade is read-only. Scheduler routing still uses the compatibility adapter and `MigrationOverride`. Arrival and wake ownership, close, transfer adoption, and remaining bridge deletion are missing. |
-| Text and binding | Real independently reclaimable text and material maps observed by the OS; safe closed-object subset validation; nonzero power-of-two target-page and bounded section-alignment admission; isolated-child actual map and section alignment before the first copy or write of any kind; source-definition `code_size`, source-section extent, and mapping-relative text-map bounds for every relocation field; read-write construction followed by read-execute and read-only seal; exact mapping, build-scratch, relocation, metadata, cache, pipeline, and unwind ledger; key-v2/manifest-v1 classification; exact-product-before-prefix validation; load-agnostic counters; feature-off interpreter and fresh activation evidence; bounded VM-local store conservation; separate identical-byte current/old bindings; reload and purge matrix; stale publication; two-VM identity with distinct store and binding isolation; stopped-token density | `LegacyPerHookBindingV1`, per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | ADRs 0042 and 0044 close the contract and the shadow lifetime protocol exists. Static selection and the private inactive P1 safe loader prove raw ELF64 closure, one-to-one relocation consumption, sealing transitions, by-value mapping ownership, fault cleanup, and real OS reclaim. P2 adds isolated saturating physical-owner accounting plus the VM-neutral `TextArtifact`, canonical descriptor, closed relocation graph, exact content ledger, and final-owner reclaim evidence. The store, opened bindings, production adoption, and activation evidence remain missing. |
+| Text and binding | Real independently reclaimable text and material maps observed by the OS; safe closed-object subset validation; nonzero power-of-two target-page and bounded section-alignment admission; isolated-child actual map and section alignment before the first copy or write of any kind; source-definition `code_size`, source-section extent, and mapping-relative text-map bounds for every relocation field; read-write construction followed by read-execute and read-only seal; exact mapping, build-scratch, relocation, metadata, cache, pipeline, and unwind ledger; key-v2/manifest-v1 classification; exact-product-before-prefix validation; load-agnostic counters; feature-off interpreter and fresh activation evidence; bounded VM-local store conservation; separate identical-byte current/old bindings; reload and purge matrix; stale publication; two-VM identity with distinct store and binding isolation; stopped-token density | `LegacyPerHookBindingV1`, per-scheduler compilation and text caches, raw handle lifetime, raw-address lifetime registry, retirement graveyard | ADRs 0042 and 0044 close the contract and the shadow lifetime protocol exists. Static selection and the private inactive P1 safe loader prove raw ELF64 closure, one-to-one relocation consumption, sealing transitions, by-value mapping ownership, fault cleanup, and real OS reclaim. P2 adds isolated saturating physical-owner accounting plus the VM-neutral `TextArtifact`, canonical descriptor, closed relocation graph, exact content ledger, and final-owner reclaim evidence. The first P3 prerequisite adds one exact, move-only prepared-build handoff without a store. The store, opened bindings, production adoption, and activation evidence remain missing. |
 | Statepoint and roots | Descriptor mutation rejection, exact dynamic root and spill counters, forced movement, arbitrary inputs, all typed exits, panic and failure injection | Permanent 1,024-word process X widening, broad allocation-extent scanning on admitted code, untyped frame status paths | Static schema precursor exists; runtime certificate and consumer are missing. |
 | Calls and re-entry | Nested and tail call fixtures, parent and child moving GC, yield, migration, exception, tracing, reload and purge while retained | Machine-stack-bound semantic continuation, bespoke recursion and re-entry status, whole-region replay | Detailed protocol is selected; same-process parent continuation is not implemented. |
 | Correctness and density | Independent interpreter state differential, real pinned-OTP differential, 10K and 100K process rows, safe-host increasing counts, one-VM and two-VM memory | Additive shadow owners and fixed per-process native storage | Several component packets exist; the integrated packet is missing. |

@@ -1,7 +1,8 @@
 # Unique Fragment lifecycle evidence
 
-Status: implemented C1 production-owner precursor through destination admission,
-RegionSet attachment remains unimplemented
+Status: implemented C1 production-owner precursor through destination
+admission; the precursor remains candidate-only and the private Slice 4
+RegionSet consumer is implemented in its own packet
 
 ## Outcome
 
@@ -18,15 +19,16 @@ Building -> SealedUnique -> InTransit -> UniqueAttachmentCandidate
 `UniqueAttachmentCandidate` is intentionally not ADR 0041
 `AttachedUnique`. It proves that one in-transit owner, transfer ticket, and
 observed destination claim agree. It reserves no RegionSet slot, exposes no
-root or word projection, and grants no integration authority. The later
-RegionSet packet must consume it in the same transaction that installs the
-backing plus manifest and mints the exact slot, generation, epoch, and root
-ticket.
+root or word projection, and grants no integration authority. The private
+Slice 4 RegionSet packet now consumes it in the same transaction that installs
+the backing plus manifest and mints the exact slot, generation, epoch, and
+root receipt.
 
 [ADR 0041](../../decisions/0041-separate-execution-words-from-term-ownership.md)
-defines real attachment as that atomic RegionSet installation. The
+defines real attachment as that RegionSet installation. The
 [term and heap migration design](../../design/term/term-heap-kernel-migration.md)
-keeps the V1a attachment item open until the installation exists.
+keeps production and mailbox attachment closed until the later holder, trace,
+quiescence, retirement, and reuse joins exist.
 
 ## Owner and generation boundary
 
@@ -123,9 +125,9 @@ admission, or candidate retirement from the same authority.
 
 Admission cannot close a time-of-check to time-of-use window because it has no
 RegionSet authority. Live destination state may change immediately after the
-check. The RegionSet installer must atomically revalidate generation and epoch,
-reserve and publish one closed backing-plus-manifest slot, and consume the
-candidate before it may name the result `AttachedUnique`.
+check. The Slice 4 installer revalidates generation and epoch under the live
+publication guard, prepares one closed backing-plus-manifest payload, publishes
+it, and consumes the candidate before it names the result `AttachedUnique`.
 
 ## Accounting and failure law
 
@@ -135,15 +137,22 @@ successful candidates, every post-registration transition rejection class,
 final retirements, live registrations, and live requested backing bytes.
 Requested backing bytes are the 56-byte sealed segment records, structural word
 capacity, packed two-bit start indexes, and the complete root group's retained
-packed-root bytes. The group and weak stamp add no requested heap allocation.
-The join derives the allocation total after compact conversion and before it
-creates the lifecycle registration. It does not retain the structural work
-report or fabricate allocator metadata.
+packed-root bytes. The matching live allocation count covers the nonempty
+segment-directory box, root-table box, word `Vec` allocations, and packed-index
+boxes. The group and weak stamp add no requested heap allocation. The join
+derives both totals from the immutable compact owners before it creates the
+lifecycle registration. It does not retain the structural work report or
+fabricate allocator metadata.
+
+These live Fragment rows are lifecycle observations of the same physical
+backing later owned by a RegionSet payload. RegionSet may compare its Fragment
+row to them for equality, but adding either lifecycle row to RegionSet's total
+would double count the backing.
 
 Each counter is exact, while cross-field conservation checks require a
 quiescent snapshot. Lifecycle telemetry uses relaxed atomic updates. Only
 new-build admission uses the Fragment VM owner's close mutex. The fixed
-telemetry is nineteen `AtomicU64` values, 152 bytes on the supported 64-bit
+telemetry is twenty `AtomicU64` values, 160 bytes on the supported 64-bit
 target. Seal, transfer, admission, and retirement perform no registry lookup,
 hash-table operation, or allocation for accounting.
 
@@ -153,6 +162,7 @@ terminal from every final drop path. Tests establish:
 ```text
 live registrations after final drop = 0
 live backing requested bytes after final drop = 0
+live backing requested allocations after final drop = 0
 Fragment retirements = successful builds whose final owner ended
 manifest acquired carriers = 0
 manifest released carriers = 0
@@ -180,9 +190,9 @@ compact-backing reconstruction and keeps `RootGroup` move-only.
 
 ## Remaining production boundary
 
-This packet does not implement or claim:
+This precursor packet does not itself implement or claim:
 
-- RegionSet storage, slot reservation, publication, replacement, or teardown;
+- RegionSet storage, replacement, or teardown;
 - `AttachedUnique`, attached root projection, retention, or integration;
 - descriptor-bearing external references or the production `ExternalLease`
   enum;
@@ -192,11 +202,13 @@ This packet does not implement or claim:
   or
 - unsafe storage backends.
 
-The next attachment packet must consume `UniqueAttachmentCandidate` rather
-than recover backing storage through a parallel carrier. It must publish the
-backing and manifest atomically, revalidate the destination generation and
-epoch inside that publication, and preserve the same registration and
-manifest terminal law when installation fails.
+The [RegionSet packet](term-region-set-layout.md) consumes
+`UniqueAttachmentCandidate` rather than recovering backing storage through a
+parallel carrier. It publishes the complete backing and manifest payload,
+revalidates destination generation and epoch inside that transaction, and
+preserves the same registration and manifest terminal law when installation
+fails. That private proof does not widen this precursor's authority or open a
+production carrier.
 
 ## Focused verification
 

@@ -1,0 +1,5 @@
+error[E0432]: unresolved import `dreamvm_term::AttachedPublicationReceipt`
+ --> tests/ui/region_set/attachment_receipt_unnameable.rs:1:5
+  |
+1 | use dreamvm_term::AttachedPublicationReceipt;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `AttachedPublicationReceipt` in the root
