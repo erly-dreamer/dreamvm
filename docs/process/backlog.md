@@ -47,6 +47,38 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
+### The boot driver's slot budget aborts long-running scripts
+
+`elixir`/`escript` run the user's work as one `apply` directive under
+`BootExecutor`, and `drive_until_exit` bounds it with `for slot in 0..budget`
+where `DEFAULT_APPLY_SLOT_BUDGET` is 1 000 000. That counts TOTAL productive
+slots, so a script that legitimately computes for long enough is killed with
+
+    error: erl shim flag: boot script:
+           apply dreamvm_boot_driver:run/1 exceeded slot budget (1000000)
+
+The constant's own doc says it is "a liveness bound, not an expected amount of
+application work" -- which is the right intent and not what the code measures.
+OTP has no such cap: `erl -eval` runs until it finishes or is killed.
+
+Reproducer: `elixir/lib/elixir/test/elixir/kernel/warning_test.exs` on DREAM.
+It aborts after 66 of 117 cases. The committed baseline has all 117, so this
+is reachable now precisely BECAUSE the `standard_error` capture fix landed:
+those tests used to fail immediately on an empty capture and now do their real
+work, which costs slots.
+
+The no-progress cases are already covered separately and do not need this
+counter: `RunResult::Drained` has its own wall-clock budgets
+(`RETRY_SLEEP_BUDGET_MS`, `MSCHEDULER_WAIT_BUDGET_MS`) and returns `Wedged`,
+and a supervised restart loop is caught by `DEFAULT_SPAWN_LOOP_CAP`. What the
+total-slot cap uniquely catches is an infinite BEAM loop that is genuinely
+running -- which OTP does not catch either, and which a user is entitled to
+write. Closing this means making the bound measure lack of progress rather
+than amount of work, in `dreamvm-sched`'s boot controller.
+
+Blocks re-recording these baselines: a regen taken today would bake a
+truncated 66-case run in as the expected result.
+
 <a id="1-the-interop-buildout"></a>
 
 ### The interop buildout
