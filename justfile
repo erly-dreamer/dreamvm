@@ -77,7 +77,23 @@ _agent-pool-cache-test:
 # Split out as its own entry point because it answers a question that depends on
 # nothing else -- run it first and a broken doc link or stale version stamp
 # costs seconds instead of surfacing after a full build and test sweep.
-integrity: _guard-cargo-target
+integrity: integrity-core
+    # LAST on purpose: this is expected to fail until every corpus suite has a
+    # baseline, and a failure here must not mask the checks above it.
+    #
+    # It lives here rather than inside `integrity-core` because `gate` takes
+    # `integrity-core` as a dependency, and a dependency runs BEFORE the
+    # recipe body. Leaving the expected-red stage inside the dependency made
+    # `just gate` abort at the end of integrity and never reach fmt, clippy,
+    # rustdoc, the UI tests, or the SDK consumers -- so the gate silently
+    # stopped gating everything it exists for. Last-within-integrity is not
+    # last-within-gate.
+    cargo xtask corpus-coverage --check
+
+# Every integrity invariant that is expected to PASS today. `gate` depends on
+# this rather than on `integrity` so the expected-red coverage stage cannot
+# mask the checks that run after it.
+integrity-core: _guard-cargo-target
     cargo xtask check-layers
     cargo xtask check-version-stamps
     cargo xtask check-ecosystem-anchors
@@ -93,9 +109,6 @@ integrity: _guard-cargo-target
     cargo xtask surface-inventory
     cargo xtask check-fixture-provenance
     cargo xtask check-trace-oracle
-    # LAST on purpose: this is expected to fail until every corpus suite has a
-    # baseline, and a failure here must not mask the checks above it.
-    cargo xtask corpus-coverage --check
 
 # The conformance corpus tier: does DREAM behave the way the upstream project's
 # own suite says it should? Compares per-case verdicts against the committed
@@ -142,7 +155,7 @@ corpus-regen SUITE="lists_SUITE": _guard-cargo-target
     cargo xtask corpus regen {{SUITE}}
 
 # Fast pre-commit gate. Keep this list in sync with xtask preflight.
-gate: _guard-cargo-target _agent-pool-cache-test integrity
+gate: _guard-cargo-target _agent-pool-cache-test integrity-core
     python3 -B -m unittest scripts/test_perf_process_density.py
     cargo fmt --check --all
     cargo clippy --workspace --all-targets -- -D warnings
@@ -161,6 +174,10 @@ gate: _guard-cargo-target _agent-pool-cache-test integrity
     cargo xtask check-sdk-consumer
     cargo test --benches -p dreamvm-native
     cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/erlang-interop/native/counter/src examples/gleam-interop/native/counter/src examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-extension/native/extension/src examples/native-supervision/src examples/ported-nif/native/dream/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src
+    # LAST on purpose, and last in the WHOLE gate rather than last inside a
+    # dependency: expected to fail until every corpus suite has a baseline,
+    # and a failure here must not mask anything above it.
+    cargo xtask corpus-coverage --check
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
 # so a BIF / registry / IR change that breaks an existing unit or integration
