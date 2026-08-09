@@ -69,6 +69,44 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+C",     // time_warp_mode (no_time_warp | single_time_warp | multi_time_warp)
 ];
 
+/// This node's own cookie from `-setcookie`, under OTP's multiplicity rule.
+///
+/// `auth:init_setcookie/3` collects every arity-0 and arity-1 `-setcookie`
+/// occurrence and honours the result only when it is *exactly one* occurrence
+/// carrying *exactly one* value. Any other combination -- two of them, even
+/// with identical values, or a bare `-setcookie` with no value at all -- is
+/// treated as though the flag were absent, and the cookie falls back to
+/// `~/.erlang.cookie`. OTP's own comment calls this legacy behaviour and keeps
+/// it deliberately.
+///
+/// Taking the first occurrence instead is not a harmless simplification, and
+/// two identical flags is not a contrived input. `peer` passes `-setcookie` in
+/// a child node's argv while an inherited `ERL_FLAGS` supplies a second copy,
+/// so a duplicate is what a peer node ordinarily sees; C BEAM then falls back
+/// to the home cookie while DREAM honoured the flag, and the two disagreed at
+/// the handshake. DREAM accepting a connection C BEAM rejects is the wrong
+/// direction for a divergence to run.
+///
+/// Arity-2 occurrences (`-setcookie Node Cookie`) name *another* node's cookie
+/// and never contribute to this one; arity 3 and above OTP ignores outright.
+/// Neither is projected here -- per-node cookies are a distribution-table
+/// concern rather than a CLI override -- but both are excluded from the count,
+/// exactly as OTP excludes them, so a per-node cookie beside our own does not
+/// silently cancel it.
+fn our_cookie(args: &VmArgs) -> Option<String> {
+    let mut ours = args
+        .flags_named("-setcookie")
+        .filter(|flag| flag.args.len() <= 1);
+    let first = ours.next()?;
+    if ours.next().is_some() {
+        return None;
+    }
+    // A bare `-setcookie` with no value is an arity-0 occurrence: collected,
+    // but never a cookie. `.filter(|s| !s.is_empty())` keeps DREAM's existing
+    // reading of an empty value as "unset" rather than as the `''` cookie.
+    first.args.first().cloned().filter(|s| !s.is_empty())
+}
+
 impl CliOverrides {
     /// Project a parsed `vm.args` into CLI-rung overrides.
     ///
@@ -79,7 +117,8 @@ impl CliOverrides {
     ///   `${VAR}` references in the value are substituted against the process
     ///   environment (k8s downward-API pattern; unknown vars are left as the
     ///   literal `${VAR}`).
-    /// - `-setcookie` -> [`CliOverrides::cookie`].
+    /// - `-setcookie` -> [`CliOverrides::cookie`], under OTP's multiplicity
+    ///   rule rather than first-wins. See [`our_cookie`].
     /// - `-mode interactive | embedded` -> [`CliOverrides::boot_mode`]. Unknown
     ///   values are stored as `None` (the resolver will use the default); the
     ///   caller is responsible for surfacing the error if needed (the raw
@@ -113,7 +152,7 @@ impl CliOverrides {
                 .map(|v| substitute_env_vars(&v))
                 .filter(|v| !v.is_empty()),
             node_name_mode,
-            cookie: first_value("-setcookie"),
+            cookie: our_cookie(args),
             log_level: None,
             // No `vm.args` flag projects to the EPMD address (OTP carries it as
             // the `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` environment, not a `-flag`);
@@ -779,6 +818,46 @@ mod tests {
         assert_eq!(cli.node.as_deref(), Some("dream@host"));
         assert_eq!(cli.node_name_mode, Some(NodeNameMode::Long));
         assert_eq!(cli.cookie.as_deref(), Some("s3cret"));
+    }
+
+    /// OTP's `auth:init_setcookie/3` honours `-setcookie` only when there is
+    /// exactly one arity-1 occurrence. Two of them -- even identical ones --
+    /// mean "no cookie set", and the node falls back to `~/.erlang.cookie`.
+    ///
+    /// The duplicate is not hypothetical: `peer` puts `-setcookie` in a child
+    /// node's argv while an inherited `ERL_FLAGS` supplies a second copy, so
+    /// every peer node started that way sees two. Honouring the first made
+    /// DREAM complete a handshake C BEAM refused.
+    #[test]
+    fn duplicate_setcookie_cancels_like_otp() {
+        let args = parse("-setcookie dream_corpus_cookie\n-setcookie dream_corpus_cookie\n");
+        assert_eq!(CliOverrides::from_vm_args(&args).cookie, None);
+    }
+
+    #[test]
+    fn differing_duplicate_setcookie_also_cancels() {
+        let args = parse("-setcookie first\n-setcookie second\n");
+        assert_eq!(CliOverrides::from_vm_args(&args).cookie, None);
+    }
+
+    /// An arity-2 occurrence names ANOTHER node's cookie. OTP collects those
+    /// separately, so one sitting beside our own must not make our own look
+    /// like a duplicate and cancel it.
+    #[test]
+    fn per_node_setcookie_does_not_cancel_our_own() {
+        let args = parse("-setcookie ours\n-setcookie other@host theirs\n");
+        assert_eq!(
+            CliOverrides::from_vm_args(&args).cookie.as_deref(),
+            Some("ours")
+        );
+    }
+
+    /// A bare `-setcookie` with no value is an arity-0 occurrence: OTP counts
+    /// it, so it cancels a real one just as a second value would.
+    #[test]
+    fn bare_setcookie_cancels_a_real_one() {
+        let args = parse("-setcookie\n-setcookie ours\n");
+        assert_eq!(CliOverrides::from_vm_args(&args).cookie, None);
     }
 
     #[test]
