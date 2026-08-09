@@ -9,9 +9,9 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-55 suites, 1154 cases, 1099 agreeing with C BEAM. 35 suites match completely.
+59 suites, 1460 cases, 1404 agreeing with C BEAM. 38 suites match completely.
 
-**Coverage: 55 of 268 suites in the fetched corpus have a baseline; 213 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 59 of 268 suites in the fetched corpus have a baseline; 209 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
@@ -53,15 +53,19 @@ not DREAM's and is not listed.
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 0 |
 | `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 0 |
+| `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 103 | 0 |
 | `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 5 | 0 |
 | `slave_SUITE.erl` | `lib/stdlib/test/slave_SUITE.erl` | 6 | 6 | 0 |
 | `sofs_SUITE.erl` | `lib/stdlib/test/sofs_SUITE.erl` | 64 | 62 | 2 |
 | `stdlib_SUITE.erl` | `lib/stdlib/test/stdlib_SUITE.erl` | 5 | 5 | 0 |
+| `stdlib_bench_SUITE.erl` | `lib/stdlib/test/stdlib_bench_SUITE.erl` | 51 | 51 | 0 |
 | `string_SUITE.erl` | `lib/stdlib/test/string_SUITE.erl` | 49 | 49 | 0 |
+| `supervisor_SUITE.erl` | `lib/stdlib/test/supervisor_SUITE.erl` | 100 | 99 | 1 |
 | `supervisor_bridge_SUITE.erl` | `lib/stdlib/test/supervisor_bridge_SUITE.erl` | 9 | 9 | 0 |
 | `sys_SUITE.erl` | `lib/stdlib/test/sys_SUITE.erl` | 9 | 9 | 0 |
 | `tar_SUITE.erl` | `lib/stdlib/test/tar_SUITE.erl` | 30 | 29 | 1 |
 | `timer_SUITE.erl` | `lib/stdlib/test/timer_SUITE.erl` | 3 | 3 | 0 |
+| `timer_simple_SUITE.erl` | `lib/stdlib/test/timer_simple_SUITE.erl` | 52 | 52 | 0 |
 | `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 15 | 8 |
 | `unicode_util_SUITE.erl` | `lib/stdlib/test/unicode_util_SUITE.erl` | 19 | 19 | 0 |
 | `uri_string_SUITE.erl` | `lib/stdlib/test/uri_string_SUITE.erl` | 74 | 74 | 0 |
@@ -271,38 +275,51 @@ requires each `{trace, P, out, F}` to be followed immediately by
 trapping BIF, and asserts that count > 2. `other_sched_mismatch` is just the
 atom it exits with when some OTHER function's `out` has no matching `in`.
 
-Two independent DREAM defects, both measured against pinned OTP 29.0.5 with
-`erlang:trace/3` on a 100k-element `maps:from_list/1`:
+The probe found THREE independent DREAM defects here, all measured against
+pinned OTP 29.0.5 with `erlang:trace/3`. One is closed; two remain, and BOTH
+of those are required before any of these four cases can pass.
 
-1. The BIF does not yield at all. OTP emits 23 `{maps,from_list,1}` out/in
-   pairs; DREAM emits 0, so the whole conversion runs in one uninterrupted
-   native body and `N > 2` fails. This is the register's existing
-   "Long native bodies that still do not yield" row, and it is
-   scheduler-visible independently of tracing: a `maps:from_keys/2` over a
-   million keys stalls every other process on that scheduler. `maps:keys/1`
-   and `maps:values/1` are the same shape.
+1. CLOSED. A terminating process emitted a trailing unpaired `out` under the
+   `running` flag. That tripped the helper's pairing check before the yield
+   count could be reached, and it MASKED the other two: the drain aborts at
+   the unpaired event, so DREAM reported 0 pairs whether or not the BIF
+   yielded. `dream_sched_running_trace_diff` now pins the schedule-out and
+   exit-flag contract end to end against the pinned OTP.
 
-2. A terminating process emits a trailing unpaired `out` under the `running`
-   flag. OTP's last `running` event for an exiting process is an `in`:
-   `am_out_exiting` and `am_out_exited` are emitted only under
-   `F_TRACE_SCHED_EXIT`, the separate `exiting` flag
-   (`erl_process.c:10562` and `:14778`), and there is no plain `am_out` on
-   the termination path. DREAM emits `out` there, which alone trips the
-   helper's pairing check. This one is independent of maps and would be
-   better closed as its own scheduler-trace fix with a `running`-flag
-   differential.
+2. OPEN. The maps BIFs do not yield at all. Over a 1M-element input OTP emits
+   245 `{maps,from_list,1}` out/in pairs, 247 `{maps,from_keys,2}`, and 16
+   `{maps,keys,1}`; DREAM emits exactly one pair per call, carrying the
+   CALLER's MFA, which is the signature of a single uninterrupted native body.
+   This is the register's "Long native bodies that still do not yield" row,
+   and it is scheduler-visible independently of tracing: a `maps:from_keys/2`
+   over a million keys stalls every other process on that scheduler.
+   `maps:values/1` has the same shape as `maps:keys/1`.
 
-Closing this row needs (1); (2) is a real parity defect the same probe
-found and should not be lost with it.
+3. OPEN, and NEWLY FOUND while measuring (2). A yielding BIF reports the
+   CALLER's MFA at the slot boundary rather than its own, so even a maps BIF
+   that yielded correctly would contribute zero to this helper's count — it
+   tallies only pairs whose MFA equals the trapping BIF. DREAM's slot-boundary
+   MFA comes from `function_at_ip` over the resume ip, which is the call site.
+   Demonstrated on a BIF that ALREADY yields: `lists:member/2` over a
+   3M-element list produces 46 out/in pairs on both engines, under
+   `{lists,member,2}` on OTP and under the calling fun on DREAM. Controlled by
+   `erlang:length/1`, where OTP itself reports the caller because `length/1` is
+   the inline `i_length` instruction rather than a BIF frame, and DREAM matches
+   exactly. Tracked as its own register row.
+
+So closing these four cases needs (2) AND (3). (3) is the cheaper of the two
+and is provable with no maps work at all.
 - **`t_from_list_check_trapping`** — ADDRESS. As t_from_keys_check_trapping: `maps:from_list/1` runs its whole conversion in
 one native body, so the `running` trace carries no `{maps,from_list,1}` out/in
-pair and the `N > 2` assertion fails. This is the case the two defects were
-measured on.
+pair and the `N > 2` assertion fails. This is the case the three defects were
+measured on. Needs both open defects there, not just the non-yielding one.
 - **`t_keys_trapping`** — ADDRESS. As t_from_keys_check_trapping, for `maps:keys/1`. The BIF materialises the
 whole key list in one native body, so it contributes no `{maps,keys,1}` out/in
-pair to the `running` trace.
+pair to the `running` trace, and the slot-boundary MFA defect recorded there
+would keep the count at zero even once it does yield.
 - **`t_values_trapping`** — ADDRESS. As t_from_keys_check_trapping, for `maps:values/1`. Same shape as
-`maps:keys/1`: the whole value list is built in one uninterrupted native body.
+`maps:keys/1`: the whole value list is built in one uninterrupted native body,
+and it is blocked on the same two open defects.
 
 ### `sofs_SUITE.erl`
 
@@ -310,6 +327,12 @@ pair to the `running` trace.
 
 - **`doctests`** — ADDRESS. One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames — before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
 - **`misc`** — ADDRESS. sofs:projection(fun external:foo/1, set([a,b,c])) must raise error:undef with a stacktrace; the suite asserts the {error, undef, [...]} shape at sofs_SUITE.erl:1740. DREAM raises a different exception for a call through an external fun whose module is absent. Related to but distinct from the error_handler hook: this is the external-fun dispatch path, not the module-present-function-missing path.
+
+### `supervisor_SUITE.erl`
+
+`lib/stdlib/test/supervisor_SUITE.erl`
+
+- **`simple_one_for_one_corruption`** — UNCLASSIFIED. 
 
 ### `tar_SUITE.erl`
 
