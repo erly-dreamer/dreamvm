@@ -4,8 +4,9 @@
 //! slot, root, or projection authority. Its shared state is coordination
 //! metadata only: publication phase, exact lease and guard accounting, two
 //! nonwrapping clocks, and a one-way admission seal used during cold teardown.
-//! The private target marker and witness are the future `RegionSetOwner` seam;
-//! this slice deliberately provides no production publication target.
+//! The private target marker is owned by the term-only `RegionSetOwner` core;
+//! this module itself provides no process storage or production publication
+//! target.
 
 use core::marker::PhantomData;
 use std::fmt;
@@ -123,7 +124,7 @@ impl fmt::Display for TermPublicationGuardRejection {
 
 impl std::error::Error for TermPublicationGuardRejection {}
 
-/// Nonzero identity of one future `RegionSetOwner` lifetime.
+/// Nonzero identity of one private `RegionSetOwner` lifetime.
 ///
 /// This clock is distinct from [`TermScopeEpoch`] and from every attachment
 /// slot generation. Exhaustion never wraps into an earlier owner identity.
@@ -482,7 +483,7 @@ impl SchedulerTermLease {
 
     #[allow(
         dead_code,
-        reason = "slice 3 mints target identity before RegionSetOwner exists"
+        reason = "slice 4a owns target identity before guarded installation exists"
     )]
     pub(super) fn mint_publication_target_marker(
         &self,
@@ -530,7 +531,7 @@ impl SchedulerTermLease {
 
     #[allow(
         dead_code,
-        reason = "slice 3 proves guard admission before a RegionSet installer exists"
+        reason = "slice 3 proves guard admission before guarded installation exists"
     )]
     pub(super) fn admit_publication<'lease, 'target>(
         &'lease self,
@@ -660,7 +661,7 @@ impl fmt::Debug for TermPublicationGuard<'_, '_> {
 /// accepting caller-provided identity fields.
 #[allow(
     dead_code,
-    reason = "slice 3 proves target-owned claims before a candidate consumer exists"
+    reason = "slice 3 proves target-owned claims before a guarded candidate consumer exists"
 )]
 #[derive(Clone)]
 pub(super) struct PublicationTargetClaim {
@@ -691,15 +692,15 @@ impl PublicationTargetClaim {
     }
 }
 
-/// Identity field reserved for the future process-owned `RegionSetOwner`.
+/// Identity field owned by the private term-only `RegionSetOwner` core.
 ///
 /// The term domain mints the marker with its exact weak identity and distinct
 /// nonwrapping owner and scope values. Borrowing the marker mutably creates the
-/// only target witness accepted by a publication guard. The marker carries no
-/// RegionSet storage and is not itself a production publication target.
+/// only target witness accepted by a publication guard. The marker is
+/// coordination metadata, not itself a production publication target.
 #[allow(
     dead_code,
-    reason = "slice 3 reserves the witness seam before RegionSetOwner exists"
+    reason = "slice 4a owns the marker before guarded installation exists"
 )]
 pub(super) struct PublicationTargetMarker {
     domain: Weak<TermDomainState>,
@@ -710,7 +711,7 @@ pub(super) struct PublicationTargetMarker {
 
 #[allow(
     dead_code,
-    reason = "slice 3 reserves the witness seam before RegionSetOwner exists"
+    reason = "slice 4a owns the marker before guarded installation exists"
 )]
 impl PublicationTargetMarker {
     pub(super) fn claim(
@@ -781,10 +782,10 @@ impl PublicationTargetMarker {
     }
 }
 
-/// Exclusive, thread-bound identity view of a future publication target.
+/// Exclusive, thread-bound identity view of a private publication target.
 #[allow(
     dead_code,
-    reason = "slice 3 validates the witness before RegionSetOwner exists"
+    reason = "slice 3 validates the witness before a guarded installation consumer exists"
 )]
 pub(super) struct ExclusivePublicationTargetWitness<'target> {
     domain: Weak<TermDomainState>,

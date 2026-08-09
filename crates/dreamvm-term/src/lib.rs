@@ -67,8 +67,12 @@
 //!   ABI. On 64-bit targets it exposes the private `ExecutionWord`,
 //!   `FragmentStorageWord`, storage-coordinate, and `object-header-v1` proof
 //!   facade, the compact tuple-and-cons Fragment lifecycle, and the private VM
-//!   term-publication lifetime. It changes no production term path and grants
-//!   no RegionSet, attachment, or projection authority.
+//!   term-publication lifetime and the private term-only RegionSet owner core.
+//!   The external proof facade exposes only that owner's name, with no public
+//!   construction or projection operations. The core is not embedded in
+//!   `ProcessHeap`; that atomic replacement remains slice 5b. It changes no
+//!   production term path and grants no attachment or production RegionSet
+//!   authority.
 //!
 //! # BEAM term ordering
 //!
@@ -217,8 +221,8 @@ pub use execution_word::{
     InTransitUniqueFragment, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind,
-    ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, RootGroup, RootId,
-    SchedulerTermLease, SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId,
+    ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, RegionSetOwner, RootGroup,
+    RootId, SchedulerTermLease, SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId,
     StorageCoordinateError, StructuralFragmentSealError, StructuralFragmentSealRejection,
     StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
     TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationGuard,

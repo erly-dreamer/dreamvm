@@ -252,11 +252,31 @@ under `TermPublicationGuard`, atomically revalidate the live owner generation
 and scope epoch, select a fresh nonzero slot attachment generation, and publish
 that generation with the owner kind, bounds, backing, manifest, and complete
 `RootGroup`. Only afterward may it mint the attached handle. C1 slices 1
-through 3 cannot mint `AttachedUnique`; slice 4's focused internal append-only
-installation is the first allowed mint. The admission check alone cannot close
+through 3 and 4a cannot mint `AttachedUnique`; the remainder of slice 4's
+focused internal append-only installation is the first allowed mint. The
+admission check alone cannot close
 that time-of-check to time-of-use window. The focused contract
 lives in the
 [unique Fragment lifecycle packet](../perf/experiments/term-fragment-unique-lifecycle.md).
+
+Slice 4a now implements the private term-only `RegionSetOwner` prerequisite.
+One move-only owner joins the marker from slice 3, two completed stable boxed
+direct-space prototypes, and one lazy cold attachment directory. Each direct
+space validates range, alignment, exact start, and boxed-or-cons shape through
+a replaceable O(1) index prototype. Candidate validation touches neither the
+cold directory nor a lock, atomic, reference count, counter, allocation, or
+observer. Empty direct spaces and the empty cold directory request no backing
+allocation. Cold page capacity is an explicit nonzero prototype input with no
+default, and the attachment-slot and per-slot attachment-generation cursors
+are separate checked clocks that refuse exhaustion rather than wrapping.
+
+This prerequisite does not make slice 4 complete. The occupied slot payload
+is structurally unconstructible, so 4a cannot install a Fragment, consume
+`UniqueAttachmentCandidate`, or mint `AttachedUnique`. It exposes no public
+constructor, projection, or read scan and does not change `ProcessHeap`, the
+inbox, retirement, or reuse. `ProcessHeap` receives the owner only in the
+atomic 5b replacement; it never carries a temporary optional or parallel
+RegionSet sidecar.
 
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
@@ -419,7 +439,8 @@ attachment opens only at 5c, and V1a completes only at its end. Empty,
 single-root, and tiny backing measurements must pass before that mailbox
 integration.
 
-Slices 1 through 3 are implemented under `term-heap-kernel-migration`. One
+Slices 1 through 3 and the term-only slice 4a owner prerequisite are
+implemented under `term-heap-kernel-migration`. One
 private `TermDomainOwner` starts with the first non-cloneable
 `SchedulerTermLease` through a one-shot claim in the VM identity runtime-owner
 group. Primary assembly moves that owner into shared `Environment` and retains
@@ -431,25 +452,29 @@ nonwrapping `RegionOwnerGeneration` and `TermScopeEpoch` clocks, and open,
 closing, or terminal publication phase. The environment-backed VM-wide
 shutdown authority idempotently and nonblockingly seals new lease, target,
 epoch, and guard admission. Worker-local drain does not seal the domain. The
-final lease closes and terminalizes the domain exactly once. Slice 4 remains
-open and owns the first focused internal attachment and `AttachedUnique` mint.
+final lease closes and terminalizes the domain exactly once. The private 4a
+owner core retains that target marker, two direct spaces, and an empty cold
+directory with zero requested backing as one `Send + !Sync` lifetime. Slice 4
+remains open and
+owns the first focused internal attachment and `AttachedUnique` mint.
 
 `TermPublicationGuard` borrows both a scheduler lease and a private exclusive
 publication-target witness and remains `!Send + !Sync`. Admission validates
 the exact marker-owned domain, owner generation, and scope epoch against a
 target-owned claim. Only a lease can mint the private marker; only exclusive
 mutable access to that marker can advance its scope epoch or derive the live
-witness. The marker is a zero-storage seam for the future `RegionSetOwner`;
-its weak domain stamp and the shared cold lock are coordination metadata, not
-process lookup or storage. Under `term-heap-kernel-migration`, the primary
+witness. The marker is now a private field of the term-only owner core. Its
+weak domain stamp and the shared cold lock are coordination metadata, not
+process lookup or process storage. Under `term-heap-kernel-migration`, the primary
 runtime owner now claims this owner before publishing `Environment`, and the
 atomically returned first lease enters the primary scheduler. Every successful
 sibling construction acquires one fresh lease from that shared owner. VM-wide
 shutdown seals admission through the environment while worker-local drain does
 not. Scheduler field order releases all scheduler-owned state and the term
-lease before identity runtime ownership. No RegionSet, production publication
-target, public carrier, sharing, attachment, projection handle, or
-`AttachedUnique` mint exists yet; slice 4 remains next.
+lease before identity runtime ownership. No process heap embeds the private
+owner core, and no production publication target, public carrier, sharing,
+attachment, projection handle, or `AttachedUnique` mint exists yet. Slice 4
+remains open after its 4a prerequisite.
 
 The [term and heap migration design](../design/term/term-heap-kernel-migration.md)
 defines the schemas and atomic interpreter-only V1a boundary. The
@@ -784,9 +809,10 @@ contains its audited tagged-pointer kernel.
   subterm retention. All packets remain shadow-only and make no production
   representation selection.
 - `term-heap-kernel-migration` selects the maintainer-only C1 migration
-  vertical for implemented slices 1 through 3. It changes no production term
-  constructor and is rejected if Cargo also selects either `unsafe-arena` or
-  the internal `legacy-owning-term-abi` requirement.
+  vertical for implemented slices 1 through 3 and the term-only slice 4a
+  owner prerequisite. It changes no production term constructor and is
+  rejected if Cargo also selects either `unsafe-arena` or the internal
+  `legacy-owning-term-abi` requirement.
   Every generated native entry forwards the latter requirement. Safe lowering
   and AOT object inspection remain available. The
   [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
@@ -825,7 +851,12 @@ contains its audited tagged-pointer kernel.
   [unique-owner precursor](../perf/experiments/term-fragment-unique-lifecycle.md)
   then consumes that proof into VM-bound `Building`, `SealedUnique`, and
   `InTransit` owners plus a pre-install `UniqueAttachmentCandidate`. It still
-  adds no RegionSet attachment or projection authority.
+  adds no RegionSet attachment or projection authority. The same feature's
+  completed 4a prerequisite joins its publication marker, two stable direct
+  spaces, and an empty cold directory that requests no backing in one private
+  owner. It has no guarded installer, projection, or read-scan consumer. Slice
+  4 remains open, and `ProcessHeap` receives the owner only through the atomic
+  5b replacement, never through an optional or parallel sidecar.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.

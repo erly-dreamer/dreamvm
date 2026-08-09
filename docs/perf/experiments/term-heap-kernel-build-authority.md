@@ -1,7 +1,8 @@
 # Term-heap kernel build authority
 
-Status: temporary V0 production scaffolding. No term constructor, execution
-word, clone, drop, or trace behavior changes in this packet.
+Status: temporary V0 production scaffolding plus the term-only slice 4a owner
+core. No term constructor, process storage, execution-word clone, drop, or
+trace behavior changes in this packet.
 
 ## Decision
 
@@ -24,14 +25,19 @@ Safe Cranelift lowering, AOT object emission, and object inspection do not
 transfer control to generated text and therefore do not request the legacy ABI
 witness. They remain available in the migration build.
 
+The feature also compiles the private slice 4a `RegionSetOwner` core. That core
+has no public constructor, guarded installer, projection, or read-scan
+consumer. It is not stored in `ProcessHeap`; Slice 4 remains open, and physical
+replacement of legacy process storage occurs atomically in 5b with no sidecar.
+
 ## Heap authority
 
 The feature propagates from `dreamvm-cli` through the facade, scheduler,
 interpreter, process, GC, and term crates. `ProcessHeap` owns a private,
 non-cloneable `MigrationHeapAuthority` in that composition. The witness is
 zero-sized and adds no process state, attachment table, or eager manifest.
-External attachment metadata remains required to be lazy or sparse per
-process.
+The term-only 4a owner does not replace that witness or add a parallel field.
+External attachment metadata remains required to be lazy or sparse per process.
 
 On a 64-bit target, the focused guards pin the safe `ProcessHeap` at 72 bytes
 and the safe `Process` hot record at its existing 784-byte baseline. The

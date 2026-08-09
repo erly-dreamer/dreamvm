@@ -1,0 +1,5 @@
+error[E0599]: no function or associated item named `new` found for struct `RegionSetOwner` in the current scope
+ --> tests/ui/region_set/owner_no_direct_construction.rs:4:29
+  |
+4 |     let _ = RegionSetOwner::new();
+  |                             ^^^ function or associated item not found in `RegionSetOwner`

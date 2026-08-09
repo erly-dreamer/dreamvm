@@ -118,7 +118,7 @@ pub struct RootGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(
     dead_code,
-    reason = "slice 2 proves private resolution before a RegionSet consumer exists"
+    reason = "slice 2 proves private resolution before a guarded projection consumer exists"
 )]
 enum RootResolutionRejection {
     DomainMismatch,
@@ -147,7 +147,7 @@ impl RootGroup {
 
     #[allow(
         dead_code,
-        reason = "slice 2 proves root identity before a RegionSet carrier may mint one"
+        reason = "slice 2 proves root identity before a guarded carrier consumer exists"
     )]
     fn root_id(&self, index: usize) -> Option<RootId> {
         let ordinal = u32::try_from(index.checked_add(1)?)
@@ -162,7 +162,7 @@ impl RootGroup {
 
     #[allow(
         dead_code,
-        reason = "slice 2 proves root identity before a RegionSet projection consumer exists"
+        reason = "slice 2 proves root identity before a guarded projection consumer exists"
     )]
     fn location_for(
         &self,
@@ -189,7 +189,7 @@ impl fmt::Debug for RootGroup {
 /// Non-authoritative destination identity carried across unique transfer.
 ///
 /// Only the private term-domain publication target can mint this claim. It
-/// does not reserve a `RegionSet` slot. The future RegionSet installer must
+/// does not reserve a `RegionSet` slot. The guarded RegionSet installer must
 /// consume the admitted candidate under a guard and atomically revalidate the
 /// marker-owned values against live destination state.
 #[doc(hidden)]
@@ -201,7 +201,7 @@ pub struct FragmentAttachmentDestinationClaim {
 impl FragmentAttachmentDestinationClaim {
     #[allow(
         dead_code,
-        reason = "slice 3 reserves the target-owned claim seam before RegionSetOwner exists"
+        reason = "slice 3 reserves the target-owned claim before a guarded installation consumer exists"
     )]
     pub(super) fn from_publication_target(publication: PublicationTargetClaim) -> Self {
         Self { publication }
@@ -794,7 +794,7 @@ impl SealedFragmentBacking {
 
     #[allow(
         dead_code,
-        reason = "slice 2 keeps root resolution private until RegionSet projection exists"
+        reason = "slice 2 keeps root resolution private until a guarded projection consumer exists"
     )]
     fn resolve_root(
         &self,

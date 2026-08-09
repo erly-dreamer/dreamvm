@@ -56,6 +56,14 @@ process-owned `RegionSetOwner` lives inside `ProcessHeap` and owns its process
 spaces, attachments, descriptors, roots, and manifests. Fragments and exact
 literal owners own detached storage. A deferred family survives only in an
 owner-level descriptor.
+
+Current migration state stops before that physical join. Completed slice 4a
+contains the private term-only owner core, its publication marker, two stable
+prototype direct spaces, and an empty cold directory that requests no backing.
+It has no guarded attachment, projection, or read-scan consumer and is not
+embedded in `ProcessHeap`. Slice 4 remains open. Slice 5b atomically replaces
+the legacy heap authorities with this owner; no optional or parallel sidecar
+is allowed.
 Resident descriptors use `ResidentChildren` execution-word slots. Immutable
 descriptors use `ImmutableChildren::Fragment` or
 `ImmutableChildren::Literal`; Fragment ranges contain
@@ -93,11 +101,11 @@ complete slot is visible may it mint an attached handle.
 
 `TermDomainState` coordinates generations, guard accounting, and terminal
 state. It never owns, discovers, or projects process RegionSets. Teardown
-nonblockingly seals new publication admission. Because every guard borrows its
-scheduler lease, each scheduler drops its guards, `ProcessHeap` values,
-`RegionSetOwner` values, and local term stores before releasing that lease. The
-final lease terminalizes the term domain exactly once; the identity owner
-terminalizes only afterward.
+nonblockingly seals new publication admission. After the 5b embedding, every
+guard still borrows its scheduler lease, so each scheduler drops its guards,
+`ProcessHeap` values, embedded `RegionSetOwner` values, and local term stores
+before releasing that lease. The final lease terminalizes the term domain
+exactly once; the identity owner terminalizes only afterward.
 
 Public and transport boundaries use distinct exact owners. `OwnedTerm` is a
 portable immediate or shared sealed Fragment root. `DetachedTerm` is a
@@ -254,13 +262,13 @@ spills, and side exits can carry any family.
 
 | Bridge | Current value | Owner | Delete or replace when |
 | --- | --- | --- | --- |
-| Private `ExecutionWord` and safe proof backend | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, complete-scan reuse premise, inert-word `Send + Sync`, safe-owner `Send + !Sync`, and thread-bound projection and mutation authority without a production mint. | `dreamvm-term` and `dreamvm-gc` | Bind the words to the production `RegionSetOwner`, convert every holder, and keep every proof-only constructor unreachable from production. |
+| Private `ExecutionWord`, safe proof backend, and term-only owner core | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, complete-scan reuse premise, inert-word `Send + Sync`, safe-owner `Send + !Sync`, and thread-bound projection and mutation authority without a production mint. Slice 4a additionally joins the marker, two prototype direct spaces, and lazy empty cold directory in one private move-only owner. | `dreamvm-term` and `dreamvm-gc` | Complete guarded slice 4 semantics, then bind the words and owner through the atomic 5b `ProcessHeap` replacement, convert every holder, and keep every proof-only constructor unreachable from production. |
 | `legacy_family_bridge` | Exhaustively classifies families and their trace or manifest obligations. | `dreamvm-term` | Retain the classifier, but replace owning per-object payloads with the closed descriptor child forms and persistent-root HAMT store before V1a. Delete each family arm after its migration. |
 | `LegacyProcessTerm` and `LegacyDetachedTerm` | Move-only wrappers around current `Term` and `OffHeapTerm`. | `dreamvm-gc` | Replace, rather than embed, them with closed RegionSet or immutable-range descriptors and typed manifest leases before a production word constructor. |
 | Zero-sized migration witness in `ProcessHeap` | Proves feature composition without changing layout or production storage. | `dreamvm-gc` | C1 slice 5b replaces it, the young and old vectors, and `HeapRegions` with one real `RegionSetOwner`. No additive sidecar survives. |
 | `LegacyRootsetAdapter` | Converts typed inventory to `Rootset<&mut Term>`. | `dreamvm-sched` | Replace with `root-inventory-adapter-v1` in V1a. |
 | V1a exclusive-access compatibility mint | The current scheduler already has an exclusive mutable task/process collection boundary, but not C3's final resident or production `RunLease`. | `dreamvm-sched` and `dreamvm-gc` | Mint the abstract root-adapter authority only from that borrow during V1a. C3 makes `RunLease` the sole mint and deletes this bridge without changing `root-inventory-adapter-v1`. |
-| `external_manifest` nucleus | Proves typed consuming lease ownership and cold conservation counters, but is not paired with real Fragment storage or RegionSet. | `dreamvm-term` | V1a binds it to descriptors, minimum list and tuple Fragments, literals, public ownership, signals, and suspension. C2 completes remaining durable owners and policy. |
+| `external_manifest` nucleus | Proves typed consuming lease ownership and cold conservation counters. The unique Fragment precursor and 4a owner core exist independently, but no guarded installation pairs a manifest, backing, roots, and occupied RegionSet slot. | `dreamvm-term` | V1a binds it to descriptors, minimum list and tuple Fragments, literals, public ownership, signals, and suspension. C2 completes remaining durable owners and policy. |
 | `OffHeapTerm` | Certifies a detached graph using the current per-node owner representation. | `dreamvm-term`, with boundary owners in each subsystem | V1a deletes it from descriptors, public ownership, lists and tuples, signals, cross-scheduler signal records, and suspension. C2 converts every remaining named holder, then deletes the type and atomic allocation mode. |
 | Raw public and native conversions | `from_raw`, `into_raw`, `from_off_heap`, `into_off_heap`, owning argument slices, and ambient arena construction bridge current callbacks. | `dreamvm-term`, `dreamvm-nif`, `dreamvm-bif-traits`, and `dreamvm-etf` | V1a installs `TermScope`, `TermRef`, `BifArgs`, `NativeCall`, and `TermBuilder`, then deletes every raw or old-owner escape. |
 | Procedural signal detachment | `Signal::detach_payloads`, mixed `Term` and `OffHeapTerm` staging records, an ownership Boolean, and manual reply-cell conversion encode ownership by convention. | `dreamvm-process` and `dreamvm-resources` | Slice 5b converts every term-bearing arm to `DetachedTerm`, converts resident storage to the closed heap or attachment schema, constructs only the heap arm, and deletes all procedural seams. Slice 5c opens the attached arm. |
@@ -282,9 +290,14 @@ spills, and side exits can carry any family.
 3. `VM domain and publication ownership` adds `Environment` term-domain state,
    scheduler term leases, and `TermPublicationGuard`. It does not mint
    `AttachedUnique`.
-4. `ProcessHeap-owned append-only attach, projection, and read scan` adds the
-   first focused internal mint. It has no inbox or public constructor,
-   retirement, or reuse.
+4. `Term-only guarded append-only attachment, projection, and read scan`
+   begins with completed prerequisite 4a: one private move-only owner joins its
+   publication marker, two stable prototype direct spaces, and a lazy cold
+   directory. It has no constructible occupied slot, guarded consumer, public
+   projection, or read scan. The remainder adds the first focused internal
+   mint. It has no process-heap embedding, inbox or public constructor,
+   retirement, or reuse. Physical `ProcessHeap` replacement stays in 5b with
+   no sidecar, so Slice 4 remains open.
 5. `Production scan and reuse convergence` has three review steps. Slice 5a
    adds the typed full-scan adapter. Slice 5b performs the atomic holder, heap,
    and resident-mailbox schema replacement, but runtime and public
@@ -321,11 +334,11 @@ convert:
    term.
 5. The minimum `fragment-v1` build, seal, unique transfer, and heap-copy
    installation path with exactly-once pre-publication manifest release from
-   `Building`, `SealedUnique`, and `InTransit`. Slice 4's `AttachedUnique`
-   remains an internal focused proof; no runtime or public 5b path mints or
-   uses `AttachedFragment`. The versioned state machine and manifest tests also
-   freeze final `SharedImmutable` owner release before C2 adopts sharing at the
-   remaining durable boundaries.
+   `Building`, `SealedUnique`, and `InTransit`. Once the remainder of Slice 4
+   exists, its `AttachedUnique` remains an internal focused proof; no runtime
+   or public 5b path mints or uses `AttachedFragment`. The versioned state
+   machine and manifest tests also freeze final `SharedImmutable` owner release
+   before C2 adopts sharing at the remaining durable boundaries.
 6. Exact literal, public `OwnedTerm`, scoped public-call, process-message,
    thread, scheduler, and VM conversion for every migrated list or tuple at
    each boundary reached by the vertical, with no raw or old-owner conversion.

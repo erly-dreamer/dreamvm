@@ -17,9 +17,11 @@ test-observability = []
 term-address-tournament = []
 # Temporary proof boundary for the selected non-owning term and heap kernel.
 # On 64-bit targets it adds the private ExecutionWord, FragmentStorageWord,
-# storage-coordinate, and object-header-v1 proofs plus authority and
-# family-transition scaffolding. Constructors remain on the legacy
-# representation until the atomic V1a vertical crosses them.
+# storage-coordinate, and object-header-v1 proofs plus private authority, the
+# term-only RegionSet owner core, and family-transition scaffolding. The owner
+# does not enter ProcessHeap until the atomic slice 5b replacement.
+# Constructors remain on the legacy representation until the atomic V1a
+# vertical crosses them.
 term-heap-kernel-migration = []
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification

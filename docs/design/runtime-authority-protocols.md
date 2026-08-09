@@ -102,10 +102,19 @@ the atomic V1a holder conversion. It is never an additive sidecar, a member of
 Fixed hot process-space authority is present for every process. Attachment and
 descriptor slots use lazy paged cold storage.
 
-The current by-value process record can use a lazy move-stable owner. A boxed
-C3 resident can reopen inline placement. Lazy versus inline placement, page
-shape, 48-byte and 64-byte layout controls, and tiny-fragment packing remain
-private measured variants rather than contract sizes.
+Completed slice 4a is the private term-only owner core, not that physical
+embedding. It joins the publication marker, two stable prototype direct
+spaces, and an empty cold directory that requests no backing as one move-only
+value. It has no constructible occupied slot or guarded attachment, projection,
+or read-scan consumer. Slice 4 remains open. `ProcessHeap` changes only in the
+atomic 5b replacement, which replaces legacy storage rather than adding an
+optional or parallel sidecar.
+
+The current by-value process record may require a lazy move-stable owner. A
+boxed C3 resident can reopen inline placement. The 128-byte 4a semantic
+prototype selects neither. Lazy versus inline placement, page shape, 48-byte
+and 64-byte layout controls, and tiny-fragment packing remain private measured
+variants rather than contract sizes.
 
 Three nonzero, nonwrapping clocks remain distinct:
 
@@ -135,15 +144,17 @@ absent from ordinary projection.
 
 The first three C1 slices freeze contracts, compact tuple and cons backing,
 root identity, VM domain state, and publication authority without minting
-`AttachedUnique`. Slice 4 is the first internal, focused append-only
-installation allowed to mint it. That slice adds no public constructor, inbox
-integration, retirement, or reuse. Slice 5a supplies the typed full-scan
-adapter. Slice 5b atomically replaces all legacy heap and holder authority and
-the resident mailbox schema, while runtime and public installation use heap
-copy and cannot mint or use `AttachedFragment`. Slice 5c supplies the complete
-major or explicit full trace, typed quiescence, receiver-exit cleanup,
-retirement and reuse, and density evidence. Only then does it open public and
-inbox zero-copy attachment. V1a completes only at the end of 5c.
+`AttachedUnique`. Completed 4a adds only the term-local private owner core. The
+remainder of Slice 4 is the first internal, focused append-only installation
+allowed to mint `AttachedUnique`; it adds no process-heap embedding, public
+constructor, inbox integration, retirement, or reuse. Slice 5a supplies the
+typed full-scan adapter. Slice 5b atomically replaces all legacy heap and
+holder authority and the resident mailbox schema, while runtime and public
+installation use heap copy and cannot mint or use `AttachedFragment`. Slice 5c
+supplies the complete major or explicit full trace, typed quiescence,
+receiver-exit cleanup, retirement and reuse, and density evidence. Only then
+does it open public and inbox zero-copy attachment. V1a completes only at the
+end of 5c.
 
 The VM identity runtime-owner group claims one term domain exactly once, and
 one shared `Environment` owns its `TermDomainState`, including open, closing,
@@ -151,13 +162,14 @@ and terminal publication state, nonwrapping generation coordination,
 publication guard accounting, and terminal-state coordination. Each scheduler
 holds one non-cloneable term-domain lease. `TermDomainState` never owns,
 discovers, or projects process RegionSets. Closing nonblockingly seals new
-lease, target, epoch, and publication-guard admission. Every guard borrows its
-scheduler lease, so each scheduler must drain and drop its guards,
-scheduler-owned `ProcessHeap` values, their `RegionSetOwner` values, and its
-other local term stores before releasing that lease. The final lease closes
-and terminalizes the term domain exactly once. Identity terminalization occurs
-only afterward. A retained identity projection can read the final identity
-snapshot, but neither identity mutation nor term publication reopens.
+lease, target, epoch, and publication-guard admission. After 5b embeds the
+owner, every guard borrows its scheduler lease, so each scheduler must drain
+and drop its guards, scheduler-owned `ProcessHeap` values, their embedded
+`RegionSetOwner` values, and its other local term stores before releasing that
+lease. The final lease closes and terminalizes the term domain exactly once.
+Identity terminalization occurs only afterward. A retained identity projection
+can read the final identity snapshot, but neither identity mutation nor term
+publication reopens.
 
 ## Public root scope
 
@@ -261,11 +273,12 @@ now joins the real tuple and cons structural backing to VM-wide owner
 generation and an exact statically empty manifest. Its consuming owner reaches
 `Building`, `SealedUnique`, `InTransit`, and `UniqueAttachmentCandidate`.
 The final state is pre-install evidence, not `AttachedUnique`: it reserves no
-`RegionSetOwner` slot and grants no projection. C1 slices 1 through 3 retain that
-boundary. Slice 4's focused append-only `RegionSetOwner` installation is the
-first code allowed to consume it and mint `AttachedUnique`, after revalidating
-the live owner generation and scope epoch, selecting the slot attachment
-generation, and publishing the complete slot under `TermPublicationGuard`.
+`RegionSetOwner` slot and grants no projection. C1 slices 1 through 3 and 4a
+retain that boundary. The remainder of Slice 4's focused append-only
+installation is the first code allowed to consume it and mint
+`AttachedUnique`, after revalidating the live owner generation and scope epoch,
+selecting the slot attachment generation, and publishing the complete slot
+under `TermPublicationGuard`.
 
 The collector follow-on consumes that same shadow protocol for a nested
 multi-root call fragment. It does not define parallel builder, attachment,

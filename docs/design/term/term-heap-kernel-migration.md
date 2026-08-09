@@ -12,10 +12,12 @@ exhaustive family classifier are mechanically proved. The proof words are now
 inert `Send + Sync` bits while projection and mutation authorities remain
 thread-bound. The proof-only consuming structural seal now implements nonempty
 typed roots, exact coverage, complete reachability, acyclicity, bounded
-iterative work, and exact temporary-memory evidence. The production
-`RegionSetOwner`, root adapter, concrete owner descriptors, Fragment authority,
-and safe-backend
-joins named in this document remain unimplemented gates.
+iterative work, and exact temporary-memory evidence. The private term-only
+`RegionSetOwner` core now owns its publication marker, two prototype direct
+spaces, and an empty lazy cold directory, but has no installer or process-heap
+embedding. The production RegionSet join, root adapter, concrete owner
+descriptors, Fragment authority, and safe-backend joins named in this document
+remain unimplemented gates.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
 RA-2 production vertical. It does not mark either plan lane complete.
@@ -284,13 +286,15 @@ The external field admits slots `1..=268435455` and offsets
 `0..=8589934591`, or 64 GiB per owner segment. The current V0 safe proof pairs
 that word with a surrogate table generation and one global replacement epoch.
 It proves stale proof-ticket rejection, but it does not implement the
-production RegionSet clock model. Future `region-set-v1` instead requires
-distinct full-width, nonzero, nonwrapping owner generation, scope epoch, and
-per-slot attachment generation outside the hot word. It must reject each stale
-authority before slot access and prove independent exhaustion terminals. Slot
-reuse is sound only after a major or explicit full trace of roots, reachable
-process interiors, descriptor children, attached handles, manifests, and
-native statepoints followed by typed quiescence proves no old word survives.
+production RegionSet clock model. The selected `region-set-v1` instead
+requires distinct full-width, nonzero, nonwrapping owner generation, scope
+epoch, and per-slot attachment generation outside the hot word. The term
+domain and 4a owner core now provide those separate clock seams and independent
+exhaustion terminals. Guarded installation still must reject each stale
+authority before slot access. Slot reuse is sound only after a major or
+explicit full trace of roots, reachable process interiors, descriptor children,
+attached handles, manifests, and native statepoints followed by typed
+quiescence proves no old word survives.
 
 The selected migration feature is explicitly a 64-bit pointer contract.
 Selecting it on another pointer width fails with one feature-scoped diagnostic.
@@ -416,7 +420,8 @@ domain before ordinal lookup, then rechecks the exact start and shape. It
 borrows the ID and performs no weak upgrade, allocation, lock, registry lookup,
 atomic operation, or counter update. A stale ID retains neither domain state
 nor backing, and the ID alone grants no storage or projection authority. VM
-term-domain publication and RegionSet attachment remain later slices.
+term-domain publication is implemented; guarded RegionSet attachment remains
+in the open remainder of slice 4.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -1180,12 +1185,14 @@ prepared, but it cannot claim authority before its predecessors land.
 3. `VM domain and publication ownership` introduces `TermDomainState` in
    `Environment`, non-cloneable scheduler term leases, and the cold
    `TermPublicationGuard`. This slice still cannot mint `AttachedUnique`.
-4. `ProcessHeap-owned append-only attach, projection, and read scan` installs
-   one owner with fixed process spaces and lazy paged cold slots. The internal
-   focused path first consumes `UniqueAttachmentCandidate`, atomically
-   publishes the selected attachment generation, owner kind, bounds, backing,
-   manifest, and roots, then mints `AttachedUnique`. It includes no inbox or
-   public constructor, retirement, or reuse.
+4. `Term-only owner core, append-only attach, projection, and read scan` begins
+   with 4a, one private move-only owner containing fixed prototype process
+   spaces and lazy paged cold slots. The remaining focused path first consumes
+   `UniqueAttachmentCandidate`, atomically publishes the selected attachment
+   generation, owner kind, bounds, backing, manifest, and roots, then mints
+   `AttachedUnique`. It includes no process-heap embedding, inbox or public
+   constructor, retirement, or reuse. Atomic `ProcessHeap` replacement stays
+   in 5b.
 5. `Production scan and reuse convergence` is split again at review. Slice 5a
    adds the typed full-scan adapter. Slice 5b atomically replaces
    `LegacyRootsetAdapter`, safe young and old vectors, old `HeapRegions`,
@@ -1196,7 +1203,8 @@ prepared, but it cannot claim authority before its predecessors land.
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 through 3 are implemented under `term-heap-kernel-migration`. The VM
+Slices 1 through 3 and the slice 4a term-only owner prerequisite are
+implemented under `term-heap-kernel-migration`. The VM
 identity runtime-owner group permits exactly one private domain claim and
 returns its first non-cloneable scheduler lease atomically. Primary assembly
 moves the unique owner into shared `Environment`; every successfully
@@ -1212,11 +1220,25 @@ advances its checked, nonwrapping epoch or derives the witness. Each
 scheduler's term lease follows all local state in drop order and immediately
 precedes identity runtime ownership. The final lease terminalizes exactly once
 before final identity ownership retires, and a retained environment or
-identity handle cannot reopen the domain. The witness is the future
-`RegionSetOwner` seam, not storage or a production publication target.
+identity handle cannot reopen the domain. The witness now belongs to the 4a
+owner core, which remains neither process storage nor a production publication
+target.
 
-Slice 4 remains next. There is still no RegionSet storage, public carrier,
-sharing, attachment, projection handle, or `AttachedUnique` mint.
+Slice 4a joins that marker with two caller-completed direct-space prototypes
+and one cold directory as a single `Send + !Sync`, non-cloneable owner. Stable
+boxed word storage and a replaceable dense-byte prototype index provide O(1)
+range, alignment, exact-start, and shape validation across the fixed young and
+old domains. Validation performs no directory, domain, lock, atomic, reference
+count, allocation, counter, or observer work. Empty spaces and an empty cold
+directory request zero backing allocations. Page capacity has no default and
+is supplied as an explicit nonzero prototype input. Slot and attachment
+generation cursors are separate, checked, nonwrapping state machines.
+
+Slice 4 remains open. The 4a occupied state is structurally unconstructible and
+cannot install a Fragment, consume a candidate, mint `AttachedUnique`, expose
+construction or projection, scan fields, retire or reuse a slot, or alter
+`ProcessHeap` and inbox storage. There is no optional or parallel RegionSet
+sidecar before the atomic 5b replacement.
 
 The [focused layout packet](../../perf/experiments/term-region-set-layout.md)
 owns the reproducible arithmetic and entry gates. Single-root and tiny backing
@@ -1259,9 +1281,10 @@ from live owner provenance, rejects stale safe process-block tickets and
 surrogate external tickets carrying table generation plus global replacement
 epoch, and shows by counters that direct projection performs no external-owner
 probe. It
-proves reuse under explicit caller-supplied complete-scan premises. It does not
-implement the future RegionSet owner generation, scope epoch, or per-slot
-attachment generation. The production scheduler now supplies one
+proves reuse under explicit caller-supplied complete-scan premises. That word
+proof does not implement RegionSet owner generation, scope epoch, or per-slot
+attachment generation; the term domain and 4a core now supply those separate
+clock seams. The production scheduler now supplies one
 `RootInventory`, but the word proof does not yet consume that runtime authority
 and is not production authority. It does not change a current `Term`
 constructor or runtime path.
@@ -1283,8 +1306,9 @@ source, Fragment, manifest, and intended destination fields and produces
 `UniqueAttachmentCandidate`. That candidate is explicitly pre-install: it
 reserves no `RegionSetOwner` slot, grants no projection, and is not
 `AttachedUnique`.
-Slices 1 through 3 cannot consume it. Slice 4's focused append-only RegionSet
-packet must consume it under `TermPublicationGuard`, atomically revalidate live
+Slices 1 through 3 and 4a cannot consume it. The remainder of slice 4's
+focused append-only RegionSet packet must consume it under
+`TermPublicationGuard`, atomically revalidate live
 destination owner generation and scope epoch, select the slot attachment
 generation, and publish that generation with the owner kind, bounds, backing,
 manifest, and `RootGroup` before minting the handle. Therefore the public V1a
@@ -1778,7 +1802,7 @@ real `.beam` fixtures.
 | Area | Required cases | Proof |
 | --- | --- | --- |
 | Word encoding | Every process immediate, direct address, external slot, header, forwarding state, maximum offset, stale safe process-block generation, stale surrogate table generation, stale surrogate global replacement epoch, malformed word, and every Fragment immediate, local edge, forbidden process or control state, and malformed segment | V0 layout assertions; `Copy`, no-drop, inert-word `Send + Sync`, movable proof-owner `Send + !Sync`, and proof scope `!Send + !Sync` checks; property round trips; invalid-word rejection; cross-type compile rejection; and Miri where applicable |
-| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; lazy replacement; 48-byte and 64-byte inline controls; empty, single-root, and tiny tuple or cons backing; attachment and descriptor pages; independently stale owner generation, scope epoch, and slot attachment generation; independent owner, scope, and slot exhaustion | Future `region-set-v1` evidence: reproducible layout assertions and replacement arithmetic; no additive sidecar or rare-state, scheduler, or PID-table owner; separate typed nonwrapping production clocks with stale and exhaustion tests; and physical capacity plus indirection accounting. Current V0 surrogate clocks do not discharge this row. |
+| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; lazy replacement; 48-byte and 64-byte inline controls; empty, single-root, and tiny tuple or cons backing; attachment and descriptor pages; independently stale owner generation, scope epoch, and slot attachment generation; independent owner, scope, and slot exhaustion | Implemented prerequisites provide reproducible replacement arithmetic, separate owner and scope clocks, and the 4a term-only owner with distinct slot and attachment-generation exhaustion, zero empty backing allocation, and direct-path isolation. The 128-byte 4a owner is a nonselected semantic prototype and fails the stricter empty-density gate. Guarded stale-slot semantics, inhabited attachment and descriptor sizes, bounded access depth, at-most-one placement allocation, and 10K and 100K linear requested-byte evidence remain open. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed; physical `ProcessHeap` replacement stays atomic in 5b. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
 | Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, nested maps and DAGs, malformed cycles, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, node/root/backing/cache/cursor bytes, `Arc` operations, structural sharing, existing-key root retention, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
@@ -1875,12 +1899,15 @@ work.
   authority. `CompactTupleConsBackingV1`, retained segment exact-start indexes,
   and the complete move-only `RootGroup` are implemented inside the private
   unique Fragment lifecycle. The private term-domain lifetime, typed clocks,
-  lease accounting, nonblocking admission seal, and exclusive target witness
-  are implemented.
+  lease accounting, nonblocking admission seal, exclusive target witness, and
+  term-only `RegionSetOwner` prerequisite are implemented. The owner core has
+  two stable direct spaces, an O(1) replaceable start-index prototype, and a
+  empty cold directory that requests no backing. It has no installer, public
+  projection, or `ProcessHeap` embedding.
   Scheduler `Environment` wiring, guarded append-only attachment, the typed
   full-scan adapter, and the atomic 5b holder conversion remain ordered work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
-  backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
+  backend have not yet replaced the proof-only owners, `Rootset<&mut Term>`,
   young and old vectors, old `HeapRegions`, and snapshot control.
 - The proof-only structural seal is implemented and proves nonempty typed
   roots, dense normalized segment identity, exact object coverage, complete
@@ -1939,9 +1966,11 @@ smallest alternative that can satisfy it.
   rejects stale safe process-block generations and surrogate external tickets
   using table generation plus one global replacement epoch. It makes the
   caller-supplied complete-scan premise explicit before reuse and records zero
-  external probes for direct projection. It does not implement independent
-  owner generation, scope epoch, or slot attachment generation; those stale
-  and exhaustion proofs remain future `region-set-v1` evidence.
+  external probes for direct projection. That word backend does not implement
+  independent owner generation, scope epoch, or slot attachment generation.
+  The term domain and 4a owner core now supply distinct nonwrapping owner,
+  scope, slot, and attachment-generation clocks and their exhaustion proofs;
+  stale attachment rejection remains part of guarded installation.
   `object-header-v1` rejects `0x80..=0x8f`; V0
   retains those codes only as closed owner-descriptor family metadata outside
   word storage. Raw construction and classification remain behind an explicit

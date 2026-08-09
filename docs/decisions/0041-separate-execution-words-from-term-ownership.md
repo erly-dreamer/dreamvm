@@ -583,8 +583,9 @@ publication and owns rollback of the unpublished candidate. While the slot is
 closed, the guard selects a fresh nonzero `AttachmentGeneration`, or advances
 it for reuse, and atomically publishes that generation together with the owner
 kind, bounds, backing, manifest, and `RootGroup`. Only after the complete slot
-is visible may it mint an attached handle. The first three C1 slices cannot
-mint `AttachedUnique`. The first allowed mint is the internal, focused,
+is visible may it mint an attached handle. The first three C1 slices and the
+4a prerequisite cannot mint `AttachedUnique`. The first allowed mint is the
+internal, focused,
 append-only attachment in slice 4. Public constructors, inbox integration,
 retirement, and reuse remain closed there.
 
@@ -629,11 +630,13 @@ The RegionSet work crosses review boundaries in this exact order:
 3. `VM domain and publication ownership` adds `TermDomainState` to
    `Environment`, scheduler term leases, and `TermPublicationGuard`. It still
    cannot mint `AttachedUnique`.
-4. `ProcessHeap-owned append-only attach, projection, and read scan` installs
-   fixed process spaces and lazy paged cold slots. Its internal focused path is
-   the first code allowed to consume `UniqueAttachmentCandidate`, atomically
-   publish backing, manifest, and roots, and mint `AttachedUnique`. It has no
-   inbox or public constructor, retirement, or reuse.
+4. `Term-only owner core, append-only attach, projection, and read scan` begins
+   with a private move-only owner containing fixed prototype process spaces and
+   lazy paged cold slots. Its remaining focused path is the first code allowed
+   to consume `UniqueAttachmentCandidate`, atomically publish backing,
+   manifest, and roots, and mint `AttachedUnique`. It has no process-heap
+   embedding, inbox or public constructor, retirement, or reuse. Atomic
+   `ProcessHeap` replacement stays in 5b.
 5. `Production scan and reuse convergence` has three separately reviewed
    joins. Slice 5a adds the typed full-scan adapter. Slice 5b atomically converts
    every V1a holder and interior and replaces `LegacyRootsetAdapter`, safe young
@@ -644,16 +647,21 @@ The RegionSet work crosses review boundaries in this exact order:
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 through 3 are implemented under `term-heap-kernel-migration`. Primary
+Slices 1 through 3 and the slice 4a term-only owner prerequisite are
+implemented under `term-heap-kernel-migration`. Primary
 assembly consumes the VM runtime-owner group's one-shot term-domain claim,
 moves the unique owner into shared `Environment`, and retains the atomically
 returned first scheduler lease. Every successfully constructed sibling
 acquires one fresh non-cloneable lease. The environment-backed VM-wide
 shutdown authority seals new admission before global halt, terminal run-loop
 results, host shutdown, and CLI signal or forced-stop exits. Worker-local drain
-does not originate that transition. Slice 4 remains open. The implemented
-slices add no RegionSet storage, production publication target, public
-carrier, sharing, attachment, projection handle, or `AttachedUnique` mint.
+does not originate that transition. Slice 4 remains open. Its 4a owner core
+joins the publication marker, two stable boxed direct-space prototypes, and a
+empty cold directory that requests no backing as one `Send + !Sync` lifetime.
+Page geometry and exact-start index layout remain private prototype choices.
+The occupied state is structurally unconstructible, so 4a adds no process storage,
+production publication target, public carrier, sharing, attachment, projection
+handle, or `AttachedUnique` mint.
 
 No slice claims an authority assigned to a later slice. In particular, the
 atomic V1a holder replacement occurs in 5b rather than appearing as another

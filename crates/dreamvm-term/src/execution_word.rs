@@ -2,15 +2,17 @@
 //! `fragment-word-v1`, and `object-header-v1`.
 //!
 //! This module is available only under `term-heap-kernel-migration`. It fixes
-//! one representation contract without changing the current [`crate::Term`]
-//! constructors, projections, ownership, or collector paths. All minting and
-//! raw classification stays behind [`ExecutionWordProof`]. Decoding a direct
-//! word yields an address candidate only. A heap owner must validate that
-//! candidate against its live allocation and recover provenance from the
-//! allocation's own pointer before any dereference.
+//! one representation contract and contains the private term-only slice 4a
+//! owner core without changing current [`crate::Term`] constructors,
+//! projections, production ownership, or collector paths. All minting and raw
+//! classification stays behind [`ExecutionWordProof`]. Decoding a direct word
+//! yields an address candidate only. A heap owner must validate that candidate
+//! against its live allocation and recover provenance from the allocation's
+//! own pointer before any dereference.
 
 mod fragment_lifecycle;
 mod fragment_storage;
+mod region_set;
 mod structural_fragment;
 pub(crate) mod term_domain;
 
@@ -31,6 +33,7 @@ pub use fragment_storage::{
     FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
 };
+pub use region_set::RegionSetOwner;
 pub use structural_fragment::{
     CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,
     FragmentObjectStart, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,

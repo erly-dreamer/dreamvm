@@ -1,7 +1,8 @@
 # Term RegionSet contract and layout proof
 
-Status: selected C1 contract and layout evidence, compact backing and root
-identity implemented, no process storage change
+Status: selected C1 contract and layout evidence, compact backing, root
+identity, and term-only 4a owner prerequisite implemented, no process storage
+change
 
 ## Outcome
 
@@ -19,10 +20,11 @@ below are arithmetic controls, not frozen Rust layouts or universal size
 limits.
 
 The contract packet itself changed no constructor, heap, collector, Fragment
-lifecycle, or mailbox path. The ordered slice 2 implementation now consumes a
-structural proof into compact Fragment backing and private root identity. It
-still changes no process storage or mailbox path and does not mint
-`AttachedUnique`.
+lifecycle, or mailbox path. The ordered slice 2 implementation consumes a
+structural proof into compact Fragment backing and private root identity. The
+slice 4a prerequisite adds a private term-only owner core without embedding it
+in `ProcessHeap`. Neither changes process storage or the mailbox path, and
+neither can mint `AttachedUnique`.
 
 ## Reproducible current and candidate layout
 
@@ -56,6 +58,78 @@ cargo run -q -p dreamvm-process \
 cargo run -q -p dreamvm-process \
   --example term_region_set_layout_packet --no-default-features \
   --features unsafe-arena
+```
+
+## Slice 4a owner evidence
+
+The current private proof owner is 128 bytes on the pinned 64-bit toolchain:
+24 bytes for its publication marker, 32 bytes for each of two direct-space
+owners, and 40 bytes for the cold directory. It is safe only as a nonselected
+semantic prototype. Inline replacement would make `Process` 864 bytes. One
+128-byte placement box behind the required thin eight-byte inline handle keeps
+`ProcessHeap` at 32 bytes and `Process` at 744 bytes, but makes the empty
+requested total 872 bytes and adds one placement allocation. Splitting direct
+and cold state makes the inline process 808 bytes and leaves the same 872-byte
+requested total. All three fail to establish a selected physical layout.
+Those totals add modeled inline bytes and requested out-of-line placement
+bytes. They are not allocator-rounded resident or RSS measurements.
+
+The 32-byte `ProcessHeap` and 744-byte `Process` target therefore requires
+exactly one thin eight-byte inline handle. If empty requested total must also
+stay at or below the current 784-byte `Process`, the allocation behind that
+handle may request at most 40 bytes. The current 128-byte owner fails that
+stricter density gate. Slice 4a stops at the semantic and accounting seams; it
+does not optimize or select placement, index encoding, or page geometry.
+
+The owner report is a structural ledger of requested live owner backing. An
+empty owner reports zero direct or cold backing bytes and zero live backing
+allocations. That excludes the owner value or a future placement box, the
+shared term-domain allocation referenced by its marker, allocator rounding,
+alignment and metadata, transient `Vec` reservations or reallocations during
+construction, and RSS. The focused populated fixture owns five object words
+and five dense-byte prototype index entries, so it reports 45 requested direct
+bytes across four live boxes and zero cold bytes. Candidate direct validation
+leaves that report unchanged.
+
+The cold directory is a zero-capacity `Vec` until the first slot reservation.
+Its page capacity is an explicit nonzero input with no default. The focused
+test uses three-slot and seven-slot prototypes only to prove that page storage
+tracks caller-supplied geometry; those values are not candidates or defaults.
+Total page-state requested bytes are the sum over every live page of
+`page.len() * size_of::<AttachmentSlotState>()`. Directory-backing requested
+bytes are separately `pages.capacity() *
+size_of::<Box<[AttachmentSlotState]>>()`; the report sums those two byte
+quantities. Its allocation count records one live directory backing when
+capacity is nonzero plus one live box per page. It does not count allocator
+rounding or metadata, transient reallocations, or RSS. Slot state is a closed
+vacant-or-occupied enum, but its occupied payload is uninhabited in 4a, so no
+Fragment can be installed.
+
+Physical selection remains stopped until one candidate proves all of these:
+
+- zero empty direct and cold backing allocations;
+- at most one owner-placement allocation;
+- direct indirection depth at most two and cold indirection depth at most three;
+- zero direct-path `Arc` operations;
+- measured inhabited attachment and descriptor sizes; and
+- linear requested-byte evidence at 10K and 100K process density.
+
+Reproduce the load-independent ownership, allocation, geometry, direct-space,
+clock-exhaustion, movement, domain-isolation, and compile-fail boundaries with:
+
+```console
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration region_set
+cargo test -p dreamvm-term --no-default-features \
+  --features term-heap-kernel-migration --test region_set_ui
+```
+
+The exact current owner layout can be inspected without freezing it with:
+
+```console
+RUSTC_BOOTSTRAP=1 cargo rustc -p dreamvm-term --lib \
+  --no-default-features --features term-heap-kernel-migration \
+  -- -Zprint-type-sizes 2>&1 | rg 'RegionSetOwner|DirectProcessSpace|ColdAttachmentDirectory'
 ```
 
 ## Compact tuple and cons backing
@@ -152,11 +226,14 @@ quiescence. This packet supplies no such proof.
 3. `VM domain and publication ownership` adds the shared term-domain state,
    scheduler term leases, and `TermPublicationGuard`. It still does not
    implement or mint `AttachedUnique`.
-4. `ProcessHeap-owned append-only attach, projection, and read scan` installs
-   fixed process spaces and lazy paged cold slots in one process-owned
-   `RegionSetOwner`. The focused internal path may first consume a candidate,
-   publish the closed slot, and mint `AttachedUnique`. It adds no public
-   constructor, inbox integration, retirement, or reuse.
+4. `Term-only owner core, append-only attach, projection, and read scan` begins
+   with completed prerequisite 4a. It owns two fixed prototype process spaces,
+   a publication marker, and lazy paged cold slots as one move-only value, but
+   has no constructible occupied slot, installer, public projection, or read
+   scan. The remaining focused internal path may first consume a candidate,
+   publish the closed slot, and mint `AttachedUnique`. It adds no process-heap
+   embedding, public constructor, inbox integration, retirement, or reuse.
+   Atomic `ProcessHeap` replacement stays in 5b, so slice 4 remains open.
 5. `Production scan and reuse convergence` is split into three reviewable
    joins:
    1. 5a adds the typed full-scan adapter.
