@@ -1321,21 +1321,6 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::corpus_name;
-
-    #[test]
-    fn a_suite_is_attributed_to_its_own_upstream_project() {
-        // The routing decision and the baseline's corpus stamp must agree,
-        // because they are the same question asked twice.
-        assert_eq!(corpus_name("lists_SUITE"), "otp");
-        assert_eq!(corpus_name("gen_tcp_misc_SUITE"), "otp");
-        assert_eq!(corpus_name("atom_test.exs"), "elixir");
-        assert_eq!(corpus_name("atom_test"), "elixir");
-    }
-}
-
 /// `cargo xtask corpus-regen-all [--jobs N] [--only PATTERN]` -- record a
 /// baseline for every corpus suite that has none, several at a time.
 ///
@@ -1410,9 +1395,9 @@ fn drive_parallel(
     jobs: Option<usize>,
 ) -> Result<(), String> {
     // Materialise every corpus once, before any thread starts.
-    let matrix = OtpMatrix::load(&root)?;
+    let matrix = OtpMatrix::load(root)?;
     for corpus in &matrix.corpora {
-        let _ = crate::upstream_corpus::materialize(&root, corpus)?;
+        let _ = crate::upstream_corpus::materialize(root, corpus)?;
     }
 
     let jobs = jobs.unwrap_or_else(default_jobs).max(1);
@@ -1530,4 +1515,19 @@ fn default_jobs() -> usize {
     std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(1, 8))
         .unwrap_or(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::corpus_name;
+
+    #[test]
+    fn a_suite_is_attributed_to_its_own_upstream_project() {
+        // The routing decision and the baseline's corpus stamp must agree,
+        // because they are the same question asked twice.
+        assert_eq!(corpus_name("lists_SUITE"), "otp");
+        assert_eq!(corpus_name("gen_tcp_misc_SUITE"), "otp");
+        assert_eq!(corpus_name("atom_test.exs"), "elixir");
+        assert_eq!(corpus_name("atom_test"), "elixir");
+    }
 }
