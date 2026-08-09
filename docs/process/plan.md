@@ -161,8 +161,16 @@ retaining VM, term-domain, RegionSet, or backing ownership. The seam grants no
 projection, trace, completion, quiescence, retirement, or reuse authority. The
 owner remains outside `ProcessHeap`, has no production or mailbox consumer,
 and supplies no retirement, reuse, or sharing policy. The next packet is the
-atomic 5b holder and heap replacement, never a temporary optional or parallel
-owner.
+compact storage-kernel dependency for atomic 5b, never a temporary optional or
+parallel owner. The physical tournament rejects every safe composition tried.
+A 40-byte fixed-backing core passes the numeric envelope but cannot grow to an
+arbitrary BEAM object. Selection now requires nonescaping owner-bound
+exact-domain qualification, compact fallible backing ownership, stable stopped
+direct relocation, and bounded projection. HRTB and lifetime-branded scopes,
+plus three independent one-word owners versus unified or coallocated thin
+ownership, remain tournament choices. Any custom unsafe representation needs a
+fresh ruling on whether ADR 0009 or ADR 0013 governs it. Only the selected
+result can enter the atomic holder and heap replacement.
 
 The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
 owns the dependency waves, evidence and deletion matrix, and exact checkpoint.

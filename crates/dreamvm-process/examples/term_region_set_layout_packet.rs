@@ -101,6 +101,12 @@ fn assert_concrete_owner_placement_candidates() {
                 assert_eq!(density_10k, 7_760_000);
                 assert_eq!(density_100k, 77_600_000);
             }
+            RegionSetPlacementCandidate::CompactBoxedComponents
+            | RegionSetPlacementCandidate::CompactFixedBacking => {
+                assert_eq!(empty_process_requested_bytes, 784);
+                assert_eq!(density_10k, 7_840_000);
+                assert_eq!(density_100k, 78_400_000);
+            }
         }
 
         assert!(!report.satisfies_slice_5b_bounds());
@@ -109,7 +115,7 @@ fn assert_concrete_owner_placement_candidates() {
              empty_placement={} empty_process={} density_10k={} density_100k={} \
              empty_direct_backing={} empty_cold_backing={} empty_allocations={} \
              inhabited_allocations={} direct_depth={} cold_slot_depth={} \
-             cold_payload_depth={} direct_arc_ops={} selected={}",
+             cold_payload_depth={} direct_arc_ops={} numeric={} semantics={:?} selected={}",
             report.candidate,
             report.inline_handle_bytes,
             report.empty_placement_requested_bytes,
@@ -124,6 +130,8 @@ fn assert_concrete_owner_placement_candidates() {
             report.cold_slot_indirection_depth,
             report.cold_payload_indirection_depth,
             report.direct_path_arc_operations,
+            report.satisfies_numeric_slice_5b_bounds(),
+            report.semantic_status,
             report.satisfies_slice_5b_bounds(),
         );
     }

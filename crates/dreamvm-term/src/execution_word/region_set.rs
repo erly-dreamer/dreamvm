@@ -166,7 +166,7 @@ pub struct RegionSetOwner {
 /// Identity of one inactive safe owner-placement candidate.
 ///
 /// These candidates exist only to make the Slice 5b placement decision
-/// reproducible. Neither candidate is a production `ProcessHeap` authority.
+/// reproducible. No candidate is a production `ProcessHeap` authority.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionSetPlacementCandidate {
@@ -175,6 +175,32 @@ pub enum RegionSetPlacementCandidate {
     /// Box a marker plus a lazy box containing the current direct and cold
     /// semantic components.
     LazySplitSemanticPrototype,
+    /// Box a 40-byte compact-marker core whose three optional boxes retain
+    /// the current direct and cold semantic components.
+    CompactBoxedComponents,
+    /// Box a 40-byte compact-marker core whose three optional boxes directly
+    /// contain one fixed direct backing or cold page.
+    CompactFixedBacking,
+}
+
+/// Semantic status of one inactive owner-placement composition.
+///
+/// A composition can satisfy every numeric placement bound while remaining
+/// unselectable because it cannot preserve the complete RegionSet contract.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionSetPlacementSemanticStatus {
+    /// The composition proves every semantic law required for selection.
+    CompleteSelectionContract,
+    /// The composition retains the current semantic prototype, which has no
+    /// selected production growth or relocation policy.
+    RetainsSemanticPrototypeOnly,
+    /// The compact marker has no owner-bound proof joining it to the exact
+    /// scheduler term domain.
+    CompactDomainScopeUnproven,
+    /// The backing is bounded by one compile-time capacity and cannot grow
+    /// without adding an unbounded chain or another owner descriptor.
+    CompactDomainScopeAndScalableGrowthUnproven,
 }
 
 /// Exact requested-layout evidence for one inactive placement candidate.
@@ -199,7 +225,8 @@ pub struct RegionSetPlacementCandidateReport {
     pub empty_cold_backing_requested_bytes: usize,
     /// Structural owner-placement allocations in an empty process.
     pub empty_placement_allocations: usize,
-    /// Structural owner-placement allocations after lazy state is present.
+    /// Maximum structural owner-placement allocations after every component
+    /// can be inhabited.
     pub inhabited_placement_allocations: usize,
     /// Direct-word pointer dereferences from the inline handle.
     pub direct_indirection_depth: usize,
@@ -209,6 +236,9 @@ pub struct RegionSetPlacementCandidateReport {
     pub cold_payload_indirection_depth: usize,
     /// `Arc` operations performed by direct projection.
     pub direct_path_arc_operations: usize,
+    /// Whether the concrete composition preserves the complete semantic
+    /// contract rather than only satisfying its numeric layout envelope.
+    pub semantic_status: RegionSetPlacementSemanticStatus,
 }
 
 impl RegionSetPlacementCandidateReport {
@@ -225,9 +255,9 @@ impl RegionSetPlacementCandidateReport {
         self.empty_owner_requested_bytes()?.checked_mul(processes)
     }
 
-    /// Whether this candidate satisfies every selected Slice 5b owner bound.
+    /// Whether this candidate satisfies every numeric Slice 5b owner bound.
     #[must_use]
-    pub const fn satisfies_slice_5b_bounds(self) -> bool {
+    pub const fn satisfies_numeric_slice_5b_bounds(self) -> bool {
         self.inline_handle_bytes == 8
             && self.empty_placement_requested_bytes <= 40
             && self.empty_direct_backing_requested_bytes == 0
@@ -237,6 +267,17 @@ impl RegionSetPlacementCandidateReport {
             && self.direct_indirection_depth <= 2
             && self.cold_slot_indirection_depth <= 3
             && self.direct_path_arc_operations == 0
+    }
+
+    /// Whether the candidate satisfies the numeric bounds and the complete
+    /// semantic contract required for physical selection.
+    #[must_use]
+    pub const fn satisfies_slice_5b_bounds(self) -> bool {
+        self.satisfies_numeric_slice_5b_bounds()
+            && matches!(
+                self.semantic_status,
+                RegionSetPlacementSemanticStatus::CompleteSelectionContract
+            )
     }
 }
 
@@ -263,6 +304,60 @@ struct LazySplitRegionSetStorage {
     young: DirectProcessSpace,
     old: DirectProcessSpace,
     cold: ColdAttachmentDirectory,
+}
+
+/// Layout-only compact marker. Exact domain qualification is deliberately not
+/// claimed until an owner-bound scheduler scope proves the omitted domain
+/// field by construction.
+#[repr(C)]
+struct CompactPublicationTargetMarkerLayout {
+    generation: RegionOwnerGeneration,
+    epoch: TermScopeEpoch,
+}
+
+/// Inactive safe composition with one box around each current component.
+#[repr(transparent)]
+struct CompactBoxedComponentsPlacement {
+    core: Box<CompactBoxedComponentsCore>,
+}
+
+#[repr(C)]
+struct CompactBoxedComponentsCore {
+    marker: CompactPublicationTargetMarkerLayout,
+    young: Option<Box<DirectProcessSpace>>,
+    old: Option<Box<DirectProcessSpace>>,
+    cold: Option<Box<ColdAttachmentDirectory>>,
+}
+
+const FIXED_DIRECT_BACKING_WORDS: usize = 64;
+const FIXED_COLD_BACKING_SLOTS: usize = 64;
+
+/// Inactive safe fixed-capacity composition. It exists to prove that the
+/// numeric envelope alone is insufficient: its one backing box meets the
+/// selected depths, but an arbitrary BEAM object cannot be bounded by this
+/// compile-time capacity.
+#[repr(transparent)]
+struct CompactFixedBackingPlacement {
+    core: Box<CompactFixedBackingCore>,
+}
+
+#[repr(C)]
+struct CompactFixedBackingCore {
+    marker: CompactPublicationTargetMarkerLayout,
+    young: Option<Box<FixedDirectBacking>>,
+    old: Option<Box<FixedDirectBacking>>,
+    cold: Option<Box<FixedColdBacking>>,
+}
+
+#[repr(C)]
+struct FixedDirectBacking {
+    words: [ObjectStorageWord; FIXED_DIRECT_BACKING_WORDS],
+    starts: [DirectStartShape; FIXED_DIRECT_BACKING_WORDS],
+}
+
+#[repr(C)]
+struct FixedColdBacking {
+    slots: [AttachmentSlotState; FIXED_COLD_BACKING_SLOTS],
 }
 
 impl RegionSetOwner {
@@ -597,7 +692,7 @@ impl ExecutionWordProof {
     /// owner and grants no production authority.
     #[doc(hidden)]
     #[must_use]
-    pub fn region_set_placement_candidate_reports(&self) -> [RegionSetPlacementCandidateReport; 2] {
+    pub fn region_set_placement_candidate_reports(&self) -> [RegionSetPlacementCandidateReport; 4] {
         [
             RegionSetPlacementCandidateReport {
                 candidate: RegionSetPlacementCandidate::BoxedSemanticPrototype,
@@ -611,6 +706,7 @@ impl ExecutionWordProof {
                 cold_slot_indirection_depth: 3,
                 cold_payload_indirection_depth: 4,
                 direct_path_arc_operations: 0,
+                semantic_status: RegionSetPlacementSemanticStatus::RetainsSemanticPrototypeOnly,
             },
             RegionSetPlacementCandidateReport {
                 candidate: RegionSetPlacementCandidate::LazySplitSemanticPrototype,
@@ -624,6 +720,36 @@ impl ExecutionWordProof {
                 cold_slot_indirection_depth: 4,
                 cold_payload_indirection_depth: 5,
                 direct_path_arc_operations: 0,
+                semantic_status: RegionSetPlacementSemanticStatus::RetainsSemanticPrototypeOnly,
+            },
+            RegionSetPlacementCandidateReport {
+                candidate: RegionSetPlacementCandidate::CompactBoxedComponents,
+                inline_handle_bytes: size_of::<CompactBoxedComponentsPlacement>(),
+                empty_placement_requested_bytes: size_of::<CompactBoxedComponentsCore>(),
+                empty_direct_backing_requested_bytes: 0,
+                empty_cold_backing_requested_bytes: 0,
+                empty_placement_allocations: 1,
+                inhabited_placement_allocations: 4,
+                direct_indirection_depth: 3,
+                cold_slot_indirection_depth: 4,
+                cold_payload_indirection_depth: 5,
+                direct_path_arc_operations: 0,
+                semantic_status: RegionSetPlacementSemanticStatus::CompactDomainScopeUnproven,
+            },
+            RegionSetPlacementCandidateReport {
+                candidate: RegionSetPlacementCandidate::CompactFixedBacking,
+                inline_handle_bytes: size_of::<CompactFixedBackingPlacement>(),
+                empty_placement_requested_bytes: size_of::<CompactFixedBackingCore>(),
+                empty_direct_backing_requested_bytes: 0,
+                empty_cold_backing_requested_bytes: 0,
+                empty_placement_allocations: 1,
+                inhabited_placement_allocations: 1,
+                direct_indirection_depth: 2,
+                cold_slot_indirection_depth: 2,
+                cold_payload_indirection_depth: 3,
+                direct_path_arc_operations: 0,
+                semantic_status:
+                    RegionSetPlacementSemanticStatus::CompactDomainScopeAndScalableGrowthUnproven,
             },
         ]
     }
@@ -2685,7 +2811,9 @@ mod tests {
             cold_slot_indirection_depth: 3,
             cold_payload_indirection_depth: 4,
             direct_path_arc_operations: 0,
+            semantic_status: RegionSetPlacementSemanticStatus::CompleteSelectionContract,
         };
+        assert!(passing.satisfies_numeric_slice_5b_bounds());
         assert!(passing.satisfies_slice_5b_bounds());
 
         let excess_empty_allocations = RegionSetPlacementCandidateReport {
@@ -2727,8 +2855,12 @@ mod tests {
         assert_eq!(size_of::<LazySplitRegionSetPlacementCore>(), 32);
         assert_eq!(size_of::<LazySplitRegionSetStorage>(), 104);
 
-        let [boxed_report, lazy_report] =
-            execution_word_proof().region_set_placement_candidate_reports();
+        let [
+            boxed_report,
+            lazy_report,
+            compact_boxed_report,
+            fixed_report,
+        ] = execution_word_proof().region_set_placement_candidate_reports();
         assert_eq!(
             boxed_report.candidate,
             RegionSetPlacementCandidate::BoxedSemanticPrototype
@@ -2743,6 +2875,10 @@ mod tests {
         assert_eq!(boxed_report.cold_slot_indirection_depth, 3);
         assert_eq!(boxed_report.cold_payload_indirection_depth, 4);
         assert_eq!(boxed_report.direct_path_arc_operations, 0);
+        assert_eq!(
+            boxed_report.semantic_status,
+            RegionSetPlacementSemanticStatus::RetainsSemanticPrototypeOnly
+        );
         assert_eq!(boxed_report.empty_owner_requested_bytes(), Some(136));
         assert_eq!(
             boxed_report.empty_owner_requested_bytes_for(10_000),
@@ -2768,6 +2904,10 @@ mod tests {
         assert_eq!(lazy_report.cold_slot_indirection_depth, 4);
         assert_eq!(lazy_report.cold_payload_indirection_depth, 5);
         assert_eq!(lazy_report.direct_path_arc_operations, 0);
+        assert_eq!(
+            lazy_report.semantic_status,
+            RegionSetPlacementSemanticStatus::RetainsSemanticPrototypeOnly
+        );
         assert_eq!(lazy_report.empty_owner_requested_bytes(), Some(40));
         assert_eq!(
             lazy_report.empty_owner_requested_bytes_for(10_000),
@@ -2778,6 +2918,72 @@ mod tests {
             Some(4_000_000)
         );
         assert!(!lazy_report.satisfies_slice_5b_bounds());
+
+        assert_eq!(size_of::<CompactPublicationTargetMarkerLayout>(), 16);
+        assert_eq!(size_of::<CompactBoxedComponentsPlacement>(), 8);
+        assert_eq!(size_of::<CompactBoxedComponentsCore>(), 40);
+        assert_eq!(
+            compact_boxed_report.candidate,
+            RegionSetPlacementCandidate::CompactBoxedComponents
+        );
+        assert_eq!(compact_boxed_report.inline_handle_bytes, 8);
+        assert_eq!(compact_boxed_report.empty_placement_requested_bytes, 40);
+        assert_eq!(compact_boxed_report.empty_direct_backing_requested_bytes, 0);
+        assert_eq!(compact_boxed_report.empty_cold_backing_requested_bytes, 0);
+        assert_eq!(compact_boxed_report.empty_placement_allocations, 1);
+        assert_eq!(compact_boxed_report.inhabited_placement_allocations, 4);
+        assert_eq!(compact_boxed_report.direct_indirection_depth, 3);
+        assert_eq!(compact_boxed_report.cold_slot_indirection_depth, 4);
+        assert_eq!(compact_boxed_report.cold_payload_indirection_depth, 5);
+        assert_eq!(compact_boxed_report.direct_path_arc_operations, 0);
+        assert_eq!(
+            compact_boxed_report.semantic_status,
+            RegionSetPlacementSemanticStatus::CompactDomainScopeUnproven
+        );
+        assert_eq!(compact_boxed_report.empty_owner_requested_bytes(), Some(48));
+        assert_eq!(
+            compact_boxed_report.empty_owner_requested_bytes_for(10_000),
+            Some(480_000)
+        );
+        assert_eq!(
+            compact_boxed_report.empty_owner_requested_bytes_for(100_000),
+            Some(4_800_000)
+        );
+        assert!(!compact_boxed_report.satisfies_slice_5b_bounds());
+
+        assert_eq!(size_of::<CompactFixedBackingPlacement>(), 8);
+        assert_eq!(size_of::<CompactFixedBackingCore>(), 40);
+        assert_eq!(size_of::<FixedDirectBacking>(), 576);
+        assert_eq!(size_of::<FixedColdBacking>(), 1_536);
+        assert_eq!(
+            fixed_report.candidate,
+            RegionSetPlacementCandidate::CompactFixedBacking
+        );
+        assert_eq!(fixed_report.inline_handle_bytes, 8);
+        assert_eq!(fixed_report.empty_placement_requested_bytes, 40);
+        assert_eq!(fixed_report.empty_direct_backing_requested_bytes, 0);
+        assert_eq!(fixed_report.empty_cold_backing_requested_bytes, 0);
+        assert_eq!(fixed_report.empty_placement_allocations, 1);
+        assert_eq!(fixed_report.inhabited_placement_allocations, 1);
+        assert_eq!(fixed_report.direct_indirection_depth, 2);
+        assert_eq!(fixed_report.cold_slot_indirection_depth, 2);
+        assert_eq!(fixed_report.cold_payload_indirection_depth, 3);
+        assert_eq!(fixed_report.direct_path_arc_operations, 0);
+        assert_eq!(
+            fixed_report.semantic_status,
+            RegionSetPlacementSemanticStatus::CompactDomainScopeAndScalableGrowthUnproven
+        );
+        assert_eq!(fixed_report.empty_owner_requested_bytes(), Some(48));
+        assert_eq!(
+            fixed_report.empty_owner_requested_bytes_for(10_000),
+            Some(480_000)
+        );
+        assert_eq!(
+            fixed_report.empty_owner_requested_bytes_for(100_000),
+            Some(4_800_000)
+        );
+        assert!(fixed_report.satisfies_numeric_slice_5b_bounds());
+        assert!(!fixed_report.satisfies_slice_5b_bounds());
     }
 
     #[test]

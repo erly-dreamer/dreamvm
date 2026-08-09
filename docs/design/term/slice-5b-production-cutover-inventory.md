@@ -24,10 +24,20 @@ tournament is now closed:
   rejected boxing that owner because it requests 128 empty placement bytes. It
   rejected a 32-byte lazy split because inhabited state needs a second
   structural allocation and raises direct and cold depths to three and four.
+  The expanded tournament also rejects compact boxed components and a compact
+  fixed backing. The latter passes every numeric limit, but imposes a toy
+  object ceiling; adding safe boxed chunks loses bounded depth and O(1) owner
+  lookup.
   The selected placement still requires one eight-byte `ProcessHeap` handle,
   no more than 40 requested empty out-of-line bytes, zero empty direct or cold
   backing, no more than one placement allocation, direct and cold access depths
-  no greater than two and three, and zero direct-path `Arc` operations.
+  no greater than two and three, and zero direct-path `Arc` operations. It also
+  requires nonescaping owner-bound exact-domain qualification, compact fallible
+  backing growth, stable direct addresses outside stopped rewrite transactions,
+  and scalable arbitrary-object storage. Scope lifetime and the number and
+  arrangement of internal backing handles remain tournament choices. Any
+  custom unsafe kernel needs a fresh ADR 0009 and ADR 0013 ruling before
+  implementation.
 - The resident mailbox layout tournament selects the direct nested closed enum
   for `Heap(ExecutionWord) | AttachedFragment(AttachedFragmentRoot)`. Its
   proof-only attached root is the exact resident nonowning locator rather than
@@ -316,9 +326,11 @@ second detached graph.
 The coherent production packet must close these dependencies before changing
 one holder:
 
-1. Select and implement the owner placement, then implement the already
-   selected resident mailbox physical representation without exceeding its
-   accepted layout and indirection bounds.
+1. Prove nonescaping owner-bound exact-domain qualification, resolve the
+   unsafe-policy posture if needed, and select compact fallible backing
+   ownership without preselecting its scope or allocation organization. Then
+   implement the already selected resident mailbox physical representation
+   without exceeding its accepted layout and indirection bounds.
 2. Implement every owner descriptor, external lease join, safe process
    allocator, full scanner, rewriter, and heap-copy installer needed by an
    arbitrary current term family.

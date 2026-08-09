@@ -37,7 +37,7 @@ pub use fragment_storage::{
 pub use region_set::{
     AttachedProjection, AttachedUnique, RegionRootLocus, RegionRootScanIdentity,
     RegionRootValidationRejection, RegionSetOwner, RegionSetPlacementCandidate,
-    RegionSetPlacementCandidateReport,
+    RegionSetPlacementCandidateReport, RegionSetPlacementSemanticStatus,
 };
 pub use structural_fragment::{
     CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,

@@ -72,14 +72,22 @@ the replacement `ProcessHeap` at 32 bytes and its inline process model at 744
 bytes, but makes the empty requested process total 872 bytes. A concrete lazy
 split requests only 32 empty placement bytes and totals 776 bytes per process,
 but adds one structural allocation and one direct and cold dereference when
-inhabited. The linked placement packet records the exact layouts, depths,
-allocation counts, and 10,000 and 100,000 process totals.
+inhabited. A 40-byte compact core with three fixed backing handles passes the
+numeric placement limits and totals 784 requested bytes per empty process. It
+is still rejected because a fixed backing cannot hold arbitrary BEAM objects,
+while adding safe boxed chunks loses bounded depth and constant-time owner
+lookup. The linked placement packet records the exact layouts, depths,
+allocation counts, first-use amplification, and 10,000 and 100,000 process
+totals.
 
 The 32-byte `ProcessHeap` and 744-byte inline process target therefore still
 requires one thin eight-byte handle whose placement requests at most 40 empty
-bytes. Neither measured arrangement passes all bounds. Slice 4 proves semantics
-and accounting; it does not select owner placement, direct-index encoding, or
-page geometry.
+bytes. No measured composition passes the numeric and semantic bounds
+together. Physical selection now waits on nonescaping owner-bound exact-domain
+qualification and compact fallible backing ownership. The tournament keeps
+scope lifetime and backing allocation organization open. Slice 4 proves
+semantics and accounting; it does not select owner placement, direct-index
+encoding, or page geometry.
 
 The owner report is a structural ledger of requested live owner backing. An
 empty owner reports zero direct or cold backing bytes and zero live backing
@@ -152,13 +160,17 @@ zero empty backing bytes for 10,000 owners. At 100,000 owners it records
 12,800,000 inline bytes and zero empty backing bytes. These checked linear
 totals are evidence about the present prototype, not a placement selection.
 
-The first concrete placement tournament rejected both candidates. Physical
-selection remains stopped until one candidate proves all of these:
+The expanded placement tournament rejects every safe composition, including a
+fixed-backing shape that passes the numeric envelope. Physical selection
+remains stopped until one scalable candidate proves all of these:
 
 - zero empty direct and cold backing allocations;
 - at most one owner-placement allocation;
 - direct indirection depth at most two and cold indirection depth at most three;
 - zero direct-path `Arc` operations;
+- exact owner-bound VM and term-domain qualification with full-width clocks;
+- fallible growth, stable direct addresses, and constant-time exact-start
+  validation without a fixed capacity or unbounded chain;
 - measured descriptor and resident-mailbox sizes; and
 - acceptable linear requested-byte evidence at process density.
 

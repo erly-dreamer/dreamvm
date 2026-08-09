@@ -300,6 +300,22 @@ Fragment path is universal BEAM-semantic storage and adds no language-specific
 queue or ownership distinction, preserving the one-PID, one-ordered-mailbox
 model for later runtime integration.
 
+The expanded physical-placement tournament selects nothing. Boxing the
+128-byte semantic prototype exceeds the empty-byte bound; lazily boxing its
+components exceeds placement allocations and path depth. A safe 40-byte core
+with a 16-byte generation-and-epoch marker layout and three fixed backing boxes
+passes every numeric bound, but its fixed capacity cannot represent arbitrary
+BEAM objects. Boxed chains lose bounded depth and O(1) owner lookup. Selection
+therefore waits on nonescaping owner-bound exact-VM and term-domain
+qualification plus compact fallible backing ownership. That ownership must
+preserve independent logical young and old semantics, lazy cold storage,
+bounded projection, and stable addresses outside a stopped relocation
+transaction. HRTB and lifetime-branded RAII scopes remain authority candidates;
+three independent one-word owners and unified or coallocated thin ownership
+remain storage candidates. No third-party thin container currently meets the
+failure and relocation contract. Any new unsafe kernel requires a fresh ADR
+0009 and ADR 0013 ruling before implementation.
+
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
 the `RegionSetOwner` descriptor registry under its thread-bound mutation
