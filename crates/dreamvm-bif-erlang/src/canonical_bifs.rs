@@ -36,7 +36,7 @@
 /// instruction-implemented special cases (`erlang:apply/2`, `erlang:apply/3`,
 /// `erlang:yield/0`). Do not edit by hand; regenerate via
 /// `scripts/gen-canonical-bifs.sh`.
-pub(crate) static CANONICAL_BIFS: &[(&str, &str, u32)] = &[
+pub static CANONICAL_BIFS: &[(&str, &str, u32)] = &[
     ("atomics", "add", 3),
     ("atomics", "add_get", 3),
     ("atomics", "compare_exchange", 4),

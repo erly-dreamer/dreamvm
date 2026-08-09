@@ -829,36 +829,56 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // drops module atoms containing a `.` -- a guard against the old
         // package syntax, and one no DREAM module name can trip.
         //
-        // This is an introspection of *this* VM's table, so DREAM answers with
-        // DREAM's registry rather than replaying OTP's list. That is the same
-        // stance `emu_flavor` takes, and it is what the key is for: OTP's own
-        // answer varies by build. It also makes the upstream suites useful
-        // here -- `error_info_lib:get_bifs/2` filters this list by module to
-        // decide which BIFs to check `error_info` on, so reporting DREAM's
-        // table points those checks at DREAM's actual BIFs.
+        // Answered from the CANONICAL OTP BIF table, not DREAM's own registry.
+        //
+        // An earlier version reported DREAM's registry, reasoning that the key
+        // introspects "this VM". That is the wrong stance, and this codebase
+        // had already decided so elsewhere: `erlang:is_builtin/3` answers from
+        // `CANONICAL_BIFS` precisely because DREAM implements many stdlib
+        // functions natively that C BEAM implements in Erlang, and those "are
+        // not builtins for the purposes of is_builtin/3". OTP builds both
+        // answers from one source -- `build_snifs_term` walks `bif_table[]`,
+        // the same `bif.tab` `erts_is_builtin` consults -- so the two keys
+        // disagreeing about whether `lists:sort/1` is a BIF was an internal
+        // inconsistency as well as a divergence.
+        //
+        // The cost was concrete. `error_info_lib:get_bifs/2` filters this list
+        // by module to decide which functions need an `error_info` test, so
+        // reporting DREAM's registry made every upstream suite demand tests
+        // OTP never wrote: `lists_SUITE:error_info` failed with 33 `nyi`
+        // entries, one for each `lists` function DREAM implements natively and
+        // OTP does not. DREAM reported 38 `lists` snifs against OTP's 5.
         "snifs" => {
-            let mut entries: Vec<Term> = dreamvm_bif_erlang::BIF_REGISTRY
+            // `is_snif_term` drops any module atom containing a `.`; in OTP
+            // that guard targets the long-dead package syntax and never fires.
+            // The canonical table holds no dotted module either, so the filter
+            // is kept only to mirror OTP's walk exactly.
+            // `erlang:apply/2,3` and `erlang:yield/0` are in the canonical
+            // table but NOT in `bif.tab`: `erts_is_builtin` special-cases them
+            // inline because they are instruction-implemented. `snifs` walks
+            // `bif_table[]` and so does not list them, and the difference is
+            // observable -- it was the only remaining gap once the table swap
+            // landed, 519 entries against OTP's 516.
+            const NOT_IN_BIF_TAB: [(&str, &str, u32); 3] = [
+                ("erlang", "apply", 2),
+                ("erlang", "apply", 3),
+                ("erlang", "yield", 0),
+            ];
+            let mut entries: Vec<Term> = dreamvm_bif_erlang::CANONICAL_BIFS
                 .iter()
-                // `is_snif_term` drops any module atom containing a `.`. In
-                // OTP that guard targets the long-dead package syntax, so it
-                // never fires; in DREAM it is load-bearing, because 23
-                // registrations host Elixir-facing NIF shadows under
-                // `Elixir.Bcrypt.Base`-style names. Applying OTP's rule to
-                // DREAM's table keeps the answer the shape every consumer
-                // expects -- a caller that has never seen a dotted module from
-                // this key on OTP will not see one here either.
-                .filter(|entry| !entry.module.contains('.'))
-                .map(|entry| {
+                .filter(|entry| !NOT_IN_BIF_TAB.contains(*entry))
+                .filter(|(module, _, _)| !module.contains('.'))
+                .map(|(module, function, arity)| {
                     Term::tuple(vec![
                         Term::atom(
-                            erly_symbols::Atom::from_utf8(entry.module.as_bytes())
-                                .expect("registered BIF module names are valid atoms"),
+                            erly_symbols::Atom::from_utf8(module.as_bytes())
+                                .expect("canonical BIF module names are valid atoms"),
                         ),
                         Term::atom(
-                            erly_symbols::Atom::from_utf8(entry.function.as_bytes())
-                                .expect("registered BIF function names are valid atoms"),
+                            erly_symbols::Atom::from_utf8(function.as_bytes())
+                                .expect("canonical BIF function names are valid atoms"),
                         ),
-                        Term::from(i64::from(entry.arity)),
+                        Term::from(i64::from(*arity)),
                     ])
                 })
                 .collect();
@@ -2994,11 +3014,17 @@ mod tests {
     }
 
     #[test]
-    fn snifs_lists_this_vms_bif_table_as_mfa_tuples() {
+    fn snifs_lists_the_canonical_otp_bif_table_as_mfa_tuples() {
         // OTP's `build_snifs_term` (erl_bif_info.c:2763) walks the whole
-        // `bif_table` and emits `{M, F, A}` per entry. The key introspects the
-        // *running* VM, so DREAM answers with DREAM's registry rather than
-        // replaying OTP's list -- the same stance `emu_flavor` takes.
+        // `bif_table` and emits `{M, F, A}` per entry -- the same `bif.tab`
+        // `erts_is_builtin` consults, which is why DREAM answers this from
+        // CANONICAL_BIFS rather than from its own registry. Reporting the
+        // registry made DREAM claim 38 `lists` snifs against OTP's 5, and
+        // `error_info_lib` turned each extra into a demand for an error_info
+        // test OTP never wrote.
+        //
+        // Verified against live OTP 29.0.5: the two sets are identical, 516
+        // entries with no difference in either direction.
         let t = si("snifs").expect("system_info(snifs) must be Some");
 
         let mut entries = Vec::new();
@@ -3015,9 +3041,9 @@ mod tests {
             };
             assert!(
                 !module.atom().as_str().contains('.'),
-                "is_snif_term drops dotted module atoms; DREAM has 23 such \
-                 registrations (Elixir-hosted NIF shadows), so this filter is \
-                 load-bearing here even though it never fires on OTP"
+                "is_snif_term drops dotted module atoms; the canonical table \
+                 has none, so this mirrors OTP's walk rather than filtering \
+                 anything"
             );
             entries.push((
                 module.atom().as_str().to_owned(),

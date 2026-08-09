@@ -19,7 +19,7 @@
 
 otp_version = "29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
-budget_secs = 249
+budget_secs = 251
 
 [[suite]]
 name = "lists_SUITE"
@@ -117,7 +117,7 @@ name = "lists_SUITE"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "enumerate" = "ok"
-"error_info" = "failed"
+"error_info" = "ok"
 "filter_partition" = "ok"
 "flatten_1" = "ok"
 "flatten_1_e" = "ok"
@@ -193,15 +193,7 @@ name = "lists_SUITE"
 "zipwith_trim" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-
-[[suite.divergence]]
-case = "error_info"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-33 BIF error_info mismatches. Previously blocked entirely by system_info(snifs) raising badarg -- error_info_lib filters that list by module to choose which BIFs to check, so implementing the key turned one opaque failure into 33 located ones. Each needs its own comparison against OTP's error_info map.
-"""
+# `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
 case = "merge"
