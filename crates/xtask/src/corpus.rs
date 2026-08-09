@@ -1475,6 +1475,65 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
 /// The path rather than the basename: a basename repeats across apps, and a
 /// candidate list keyed by one cannot tell `lib/elixir/test/.../supervisor_test.exs`
 /// from `lib/ex_unit/test/.../supervisor_test.exs`.
+/// Suite files the upstream project SHIPS, from its own git index.
+///
+/// A suite is a file upstream tracks, not any file that happens to match the
+/// suffix under the checkout. The distinction is not academic: the Elixir
+/// runner sets its working directory to the suite's own directory *inside the
+/// pinned checkout*, so Mix's own tests write scratch projects into
+/// `lib/mix/tmp/` while they run -- and a plain filesystem walk then offers
+/// `lib/mix/tmp/new sup/hello_world/test/hello_world_test.exs` as a
+/// conformance suite. Seven of them had appeared already. They can never
+/// baseline (they are `mix new` output, not upstream tests), they inflate the
+/// coverage denominator, and the set GROWS every time the corpus runs, so the
+/// count drifts on its own.
+///
+/// Reading the index also makes the enumeration idempotent under a dirty
+/// checkout, which is the property the coverage check needs: "every suite has
+/// a baseline" only means something when "every suite" is a fixed set.
+///
+/// The walk stays authoritative for WHICH directories hold suites -- it
+/// encodes that `_data` trees are a suite's inputs rather than suites, and
+/// the corpora are sparse checkouts whose index lists paths that are not on
+/// disk at all (OTP's index carries 843 `_SUITE.erl` entries against 268
+/// present). The git index is used only to answer a different question: is
+/// this file one upstream ships, or one we generated? Intersecting the two
+/// keeps both rules doing the job it is good at.
+///
+/// A checkout with no usable index degrades to the walk alone, so a corpus
+/// materialised some other way still enumerates -- with the scratch files back,
+/// which is the pre-existing behaviour rather than a new failure.
+fn tracked_matching(checkout: &Path, suffix: &str) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    collect_matching(checkout, checkout, suffix, &mut paths)?;
+
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["ls-files", "-z", "--"])
+        .arg(format!("*{suffix}"))
+        .output();
+    let Ok(output) = listed else {
+        return Ok(paths);
+    };
+    if !output.status.success() {
+        return Ok(paths);
+    }
+    let tracked: BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.replace('\\', "/"))
+        .collect();
+    // An empty index is indistinguishable from "git ran but this is not the
+    // checkout we think it is", so treat it as a reason to keep the walk's
+    // answer rather than as an answer that everything is untracked.
+    if tracked.is_empty() {
+        return Ok(paths);
+    }
+    paths.retain(|path| tracked.contains(path));
+    Ok(paths)
+}
+
 fn candidate_suites(root: &Path) -> Result<BTreeMap<String, Vec<SuiteId>>, String> {
     let matrix = OtpMatrix::load(root)?;
     let mut found: BTreeMap<String, Vec<SuiteId>> = BTreeMap::new();
@@ -1487,8 +1546,7 @@ fn candidate_suites(root: &Path) -> Result<BTreeMap<String, Vec<SuiteId>>, Strin
         } else {
             "_SUITE.erl"
         };
-        let mut paths = Vec::new();
-        collect_matching(&checkout, &checkout, suffix, &mut paths)?;
+        let mut paths = tracked_matching(&checkout, suffix)?;
         paths.sort();
         paths.dedup();
         found.entry(corpus.name.clone()).or_default().extend(
