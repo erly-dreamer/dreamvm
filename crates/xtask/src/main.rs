@@ -3061,25 +3061,6 @@ fn install_gleam_interop_development_tools(
     Ok(())
 }
 
-/// `ERL_COMPILER_OPTIONS` value that disables OTP's core inliner.
-///
-/// Gleam emits `-compile([..., inline])` on every module it generates, and
-/// compiling one of them -- `gleam_stdlib`'s `gleam@dynamic@decode` -- makes
-/// DREAM allocate without bound, past 56 GB RSS with no end, where C BEAM
-/// finishes in a quarter of a second. Reduced reproducer and the full
-/// measurement in `crates/dreamvm-cli/tests/fixtures/inline-copy-blowup/`.
-///
-/// `no_inline` is OTP's OWN option and it wins over `inline` wherever the
-/// latter appears (`compile.erl::test_core_inliner` checks it first), so this
-/// is not DREAM reinterpreting a compiler option behind anyone's back -- which
-/// would be a silent divergence from C BEAM on identical input, and is
-/// declined. It is the same supported option, set explicitly, and the
-/// ecosystem tier sets it on BOTH engines so the differential stays a
-/// comparison of equals.
-///
-/// Remove this when the copy blow-up is fixed; the fixture is the gate.
-const NO_INLINE_COMPILER_OPTIONS: &str = "[no_inline]";
-
 fn compile_gleam_interop_overlay(
     gleam: &std::path::Path,
     project: &std::path::Path,
@@ -3093,7 +3074,6 @@ fn compile_gleam_interop_overlay(
         .env("HOME", project.join("home"))
         .env("PATH", project.join("dream-tools"))
         .env("XDG_CACHE_HOME", project.join("cache"))
-        .env("ERL_COMPILER_OPTIONS", NO_INLINE_COMPILER_OPTIONS)
         .args(["export", "erlang-shipment"])
         .output()
         .map_err(|error| format!("failed to compile Gleam development overlay: {error}"))?;
@@ -3196,9 +3176,6 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
             .arg("exec")
             .arg("--")
             .arg(&dreamvm)
-            // The assembly shells out to `gleam`, which compiles the project's
-            // Gleam dependencies. See `NO_INLINE_COMPILER_OPTIONS`.
-            .env("ERL_COMPILER_OPTIONS", NO_INLINE_COMPILER_OPTIONS)
             .args([
                 "build",
                 "--manifest",

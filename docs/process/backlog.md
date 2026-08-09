@@ -47,55 +47,17 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
-### Unbounded term copying under the `inline` compile option
+### Two findings from the term-copy investigation
 
-Compiling `gleam_stdlib` 1.0.5's `gleam@dynamic@decode` makes DREAM allocate
-without bound -- 56 GB RSS and still climbing when killed -- where C BEAM
-finishes in 0.23 s. `perf` puts roughly three quarters of cycles in
-`dreamvm_term::tagged::deep_copy_word`, `copy_child_word` and `boxed_alloc`.
-Deleting `inline` from the module's `-compile([...])` attribute drops it to
-535 ms, so that one option is the whole trigger.
-
-The reduced reproducer and every measurement, including what has already been
-ruled out, live in
-[`crates/dreamvm-cli/tests/fixtures/inline-copy-blowup/`](../../crates/dreamvm-cli/tests/fixtures/inline-copy-blowup/README.md).
-It is not compiler throughput, not a deadlock, not cross-scheduler migration,
-not lost sharing across GC, not ETS or `setelement/3` traffic, and not the
-resumable higher-order BIF path -- each measured, so none of them get
-re-investigated.
-
-The caller is `maps:put/3`, found with `perf --call-graph lbr` (LBR unwinds
-where frame-pointer and DWARF unwinding both failed). DREAM keeps HAMT
-interiors off-heap, so a put into a map past the 32-entry flat-map boundary
-detaches -- deep-copies -- the key and the value on every insert, and
-`copy_tree_word` carries no forwarding or visited map, so each copy unfolds a
-shared graph into a tree. `hamt_put_sharing.erl` beside the reproducer is the
-twelve-line form: 200 puts of a shared DAG, 0 ms on C BEAM, out of memory on
-DREAM. `inline` is the trigger because `cerl_inline` is the one compiler pass
-that keeps Core Erlang subtrees -- heavily shared -- as map values.
-
-The fix is not in the map BIF, which is doing what the representation asks:
-it is in the detach copy. Losing sharing on a message SEND is correct and
-matches OTP's `copy_struct`; it is wrong here only because the copy is an
-internal storage move. That is term storage, so it is held against the
-runtime architecture program.
-
-Unblocked meanwhile, without a DREAM-side deviation: the Gleam stages set
-`ERL_COMPILER_OPTIONS=[no_inline]` on BOTH engines. `no_inline` is OTP's own
-option and takes precedence over `inline` wherever it appears
-(`compile.erl::test_core_inliner` tests it first), so this is the supported
-option set explicitly rather than DREAM reinterpreting a compiler option
-behind the user's back -- that would be a silent divergence from C BEAM on
-identical input and is declined. With it, all 20 `gleam_stdlib` modules
-compile on DREAM in 3.5 s. Remove the setting when the copy defect is fixed;
-the fixture is the gate.
-
-Two smaller findings fell out of the same investigation and want their own
-fixes:
+Both surfaced while tracking down the `maps:put` sharing loss (fixed; see the
+intentional-deviations entry in `otp-parity-gaps.md` and the regression gate
+`dream_inline_copy_blowup_diff`), and neither is fixed:
 
 - `erts_debug:size/1` is not sharing-aware. On the shared DAG
   `mk(N) -> X = mk(N-1), {X, X}` at depth 26, C BEAM reports `flat_size`
-  201 326 589 and `size` 78; DREAM reports the flat size for both.
+  201 326 589 and `size` 78; DREAM reports the flat size for both. It is also
+  why the sharing questions in that investigation had to be settled with real
+  memory and heap-word measurements instead.
 - A failed Cranelift JIT initialisation panics
   (`compiler.rs:20094`, "Cranelift JIT failed to initialise") rather than
   degrading to the interpreter. It is reachable from ordinary memory

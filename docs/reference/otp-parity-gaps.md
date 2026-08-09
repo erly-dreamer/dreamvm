@@ -183,8 +183,25 @@ BEAM-compat is the rule; these are the consciously-chosen exceptions where DREAM
 does not match OTP because OTP's behaviour is a bug, not intended semantics. Each
 deviation is documented in code, differential-locked to pin it, and reported
 upstream. Recorded here rather than decided silently: they touch the BEAM-compat
-non-negotiable. Both are cases where OTP crashes; neither changes a result OTP
-actually returns.
+non-negotiable. None of them changes a result OTP actually returns.
+
+- Term copying preserves internal sharing. OTP's `copy_struct` unfolds a
+  shared graph into a tree, so a term crossing into another process, an ETS
+  table, or off-heap storage costs its TREE size; DREAM's copy memoises by
+  source word past a small threshold, so a graph reachable by several paths is
+  copied once and stays shared. The result is structurally identical — same
+  equality, same ordering, same `flat_size` — and strictly smaller in memory.
+  Not a stylistic choice: without it, `maps:put/3` into a large map re-expanded
+  a shared value on every insert, and compiling one `gleam_stdlib` module under
+  the `inline` compile option passed 56 GB RSS where C BEAM takes 0.23 s.
+  Measured on a 22-deep shared DAG sent between processes: C BEAM 95 ms and
+  100 MB, DREAM 140 ms and no measurable growth. OTP specifies no sharing
+  behaviour for copies and ships `erts_debug:size_shared/1` and `copy_shared/1`
+  precisely because the unfolding is an artifact rather than a contract, so
+  nothing a pure-BEAM program can observe changes — only the footprint,
+  downward. The threshold keeps small copies, which is nearly every message
+  send, on exactly the path they were on before. Pinned by
+  `dream_inline_copy_blowup_diff`.
 
 - `socket:ioctl(S, sifflags, Name, Flags)` with a flag map OTP cannot encode.
   `prim_socket:ioctl/4` forwards `enc_ioctl_flags/1`'s own

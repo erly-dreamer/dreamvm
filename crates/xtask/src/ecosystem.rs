@@ -378,11 +378,6 @@ fn run_gleeunit(
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", &cache)
             .env("PATH", &path)
-            // Set on BOTH engines, so this stays a comparison of equals. See
-            // `NO_INLINE_COMPILER_OPTIONS` in xtask's `main`: Gleam emits
-            // `inline` on every generated module and one `gleam_stdlib` module
-            // then makes DREAM allocate without bound.
-            .env("ERL_COMPILER_OPTIONS", "[no_inline]")
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off")
             .output()

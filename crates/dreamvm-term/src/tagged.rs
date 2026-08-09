@@ -1469,12 +1469,52 @@ enum CopyFrame {
     },
 }
 
+/// Number of nodes copied before the sharing memo starts recording.
+///
+/// A term graph reachable by more than one path must be copied ONCE, not once
+/// per path -- otherwise a compact DAG is unfolded into a tree and the copy
+/// costs the tree's size. `maps:put/3` on a large map detaches its value into
+/// off-heap storage on every insert, so a shared value was re-expanded per
+/// put: 200 puts of a 20-deep DAG (20 cells, a million as a tree) exhausted
+/// memory, where C BEAM stores a pointer and copies nothing. Reached in the
+/// wild through the `inline` compile option, whose `cerl_inline` pass keeps
+/// heavily-shared Core Erlang subtrees as map values.
+///
+/// The memo is not free -- it is a hash insert per compound node -- and the
+/// overwhelmingly common copy is a handful of cells on the message-send path,
+/// where it would be pure overhead and no graph is large enough to matter. So
+/// it stays off until a copy has already visited this many nodes, which keeps
+/// small copies exactly as they were and still collapses a large graph: the
+/// threshold is crossed within the first few levels, and every repeated
+/// subtree after that is a hit.
+///
+/// Sharing found before the threshold is simply copied twice. That is a
+/// bounded amount of duplicate work, not a correctness question.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+const COPY_SHARING_MEMO_THRESHOLD: usize = 64;
+
+/// Sharing is not representable in the independently-owned configurations: a
+/// `Term` there owns its whole subtree, and `clone_word` is itself a
+/// structural copy, so a memo hit would deep-copy again rather than acquire a
+/// second reference. `usize::MAX` compiles the memo out entirely rather than
+/// paying for a map that can never help.
+#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+const COPY_SHARING_MEMO_THRESHOLD: usize = usize::MAX;
+
 /// Structurally copy one term without using the native call stack.
 ///
-/// Every ordinary cons or boxed occurrence gets a fresh destination allocation;
-/// there is deliberately no pointer memoization. That matches OTP's
-/// `copy_struct` and the pre-arena `Clone` contract. Immutable HAMT nodes and
-/// the Arc-backed interiors of leaf payloads retain their existing sharing.
+/// The copy is independent of the SOURCE -- no word in the result points into
+/// the source graph -- while sharing INSIDE the source is carried over rather
+/// than unfolded, via [`COPY_SHARING_MEMO_THRESHOLD`]'s memo. Immutable HAMT
+/// nodes and the Arc-backed interiors of leaf payloads keep their existing
+/// sharing as they always did.
+///
+/// This is where DREAM parts company with OTP's `copy_struct`, which rebuilds
+/// every occurrence and so pays a shared graph's TREE size. That difference is
+/// deliberate and recorded in `docs/reference/otp-parity-gaps.md` under
+/// intentional deviations: the terms are structurally identical and DREAM's is
+/// strictly smaller, and without it `maps:put/3` into a large map re-expanded
+/// a shared value on every insert.
 fn copy_tree_word(root: u64) -> u64 {
     match root & TAG_MASK {
         TAG_BOXED => {
@@ -1495,60 +1535,96 @@ fn copy_tree_word(root: u64) -> u64 {
 
     let mut work = CopyWorklist::new();
     let mut results = CopyResults::new();
+    // Source word -> the copy already produced for it. Keyed by the source
+    // word because that IS the source node's identity: two paths reaching the
+    // same node carry the same word.
+    let mut memo: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut visited: usize = 0;
     work.push(CopyFrame::Visit(root));
 
     while let Some(frame) = work.pop() {
         match frame {
-            CopyFrame::Visit(source) => match source & TAG_MASK {
-                TAG_CONS => {
-                    #[cfg(feature = "test-observability")]
-                    crate::storage_observation::record_copied_word(Tag::Cons, None);
-                    schedule_compound(source, CopyKind::Cons, 2, &mut work, &mut results);
+            CopyFrame::Visit(source) => {
+                // A node already copied on another path is re-used rather than
+                // re-copied. `clone_word` is what makes that sound: a boxed
+                // word bumps its Rc/Arc strong count and an arena cons is a
+                // verbatim word copy the region owns, which is exactly what
+                // ordinary sharing-producing Erlang (`X = f(), {X, X}`) does
+                // already, so the collector sees nothing new.
+                if visited >= COPY_SHARING_MEMO_THRESHOLD
+                    && matches!(source & TAG_MASK, TAG_CONS | TAG_BOXED)
+                    && let Some(&done) = memo.get(&source)
+                {
+                    results.push(Term::from_raw_word(clone_word(done)));
+                    continue;
                 }
-                TAG_BOXED => {
-                    // SAFETY: every scheduled source word remains owned by the
-                    // borrowed root graph for the duration of this copy.
-                    let payload = unsafe { boxed_ref(source) };
-                    #[cfg(feature = "test-observability")]
-                    crate::storage_observation::record_copied_word(Tag::Boxed, Some(payload));
-                    match payload {
-                        Boxed::Tuple(elems) => schedule_compound(
-                            source,
-                            CopyKind::Tuple,
-                            elems.len(),
-                            &mut work,
-                            &mut results,
-                        ),
-                        Boxed::Map(map) => schedule_compound(
-                            source,
-                            CopyKind::Map,
-                            map.len() * 2,
-                            &mut work,
-                            &mut results,
-                        ),
-                        Boxed::Fun(fun) => schedule_compound(
-                            source,
-                            CopyKind::Fun,
-                            fun.env.len(),
-                            &mut work,
-                            &mut results,
-                        ),
-                        Boxed::NativeRecord(record) => schedule_compound(
-                            source,
-                            CopyKind::NativeRecord,
-                            record.fields.len(),
-                            &mut work,
-                            &mut results,
-                        ),
-                        leaf => results.push(Term::from_raw_word(boxed_alloc(clone_leaf(leaf)))),
+                visited += 1;
+                match source & TAG_MASK {
+                    TAG_CONS => {
+                        #[cfg(feature = "test-observability")]
+                        crate::storage_observation::record_copied_word(Tag::Cons, None);
+                        schedule_compound(source, CopyKind::Cons, 2, &mut work, &mut results);
+                    }
+                    TAG_BOXED => {
+                        // SAFETY: every scheduled source word remains owned by the
+                        // borrowed root graph for the duration of this copy.
+                        let payload = unsafe { boxed_ref(source) };
+                        #[cfg(feature = "test-observability")]
+                        crate::storage_observation::record_copied_word(Tag::Boxed, Some(payload));
+                        match payload {
+                            Boxed::Tuple(elems) => schedule_compound(
+                                source,
+                                CopyKind::Tuple,
+                                elems.len(),
+                                &mut work,
+                                &mut results,
+                            ),
+                            Boxed::Map(map) => schedule_compound(
+                                source,
+                                CopyKind::Map,
+                                map.len() * 2,
+                                &mut work,
+                                &mut results,
+                            ),
+                            Boxed::Fun(fun) => schedule_compound(
+                                source,
+                                CopyKind::Fun,
+                                fun.env.len(),
+                                &mut work,
+                                &mut results,
+                            ),
+                            Boxed::NativeRecord(record) => schedule_compound(
+                                source,
+                                CopyKind::NativeRecord,
+                                record.fields.len(),
+                                &mut work,
+                                &mut results,
+                            ),
+                            leaf => {
+                                results.push(Term::from_raw_word(boxed_alloc(clone_leaf(leaf))))
+                            }
+                        }
+                    }
+                    _ => {
+                        #[cfg(feature = "test-observability")]
+                        crate::storage_observation::record_copied_word(classify(source), None);
+                        results.push(Term::from_raw_word(source));
                     }
                 }
-                _ => {
-                    #[cfg(feature = "test-observability")]
-                    crate::storage_observation::record_copied_word(classify(source), None);
-                    results.push(Term::from_raw_word(source));
+                // A leaf copy lands in `results` here too; record it so a
+                // repeated big binary or bignum is one allocation, not many.
+                if visited >= COPY_SHARING_MEMO_THRESHOLD
+                    && matches!(source & TAG_MASK, TAG_BOXED)
+                    && !matches!(
+                        // SAFETY: `source` is a live boxed word for this copy.
+                        unsafe { boxed_ref(source) },
+                        Boxed::Tuple(_) | Boxed::Map(_) | Boxed::Fun(_) | Boxed::NativeRecord(_)
+                    )
+                    && let Some(copied) = results.last()
+                {
+                    memo.insert(source, copied.raw_word());
                 }
-            },
+            }
             CopyFrame::Resume {
                 source,
                 kind,
@@ -1567,6 +1643,11 @@ fn copy_tree_word(root: u64) -> u64 {
                     work.push(CopyFrame::Visit(child));
                 } else {
                     finish_compound(source, kind, first_result, &mut results);
+                    if visited >= COPY_SHARING_MEMO_THRESHOLD
+                        && let Some(copied) = results.last()
+                    {
+                        memo.insert(source, copied.raw_word());
+                    }
                 }
             }
         }
@@ -2291,6 +2372,58 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
 
 #[cfg(test)]
 mod tests {
+
+    /// A copy must carry the SOURCE's internal sharing over, not unfold it.
+    ///
+    /// `mk(n)` is `n` cells as a graph and `2^n` as a tree, so a copy that
+    /// rebuilds every occurrence is exponential in `n`. That is what made
+    /// `maps:put/3` into a large map -- which detaches its value on every
+    /// insert -- exhaust memory on a value that OTP stores as a pointer.
+    ///
+    /// Depth 24 is chosen to be decisive: unfolding it is 16 million cells,
+    /// which does not complete in a unit test, so a regression here fails by
+    /// hanging or dying rather than by a subtle assertion.
+    ///
+    /// Only meaningful where sharing is representable. In the
+    /// independently-owned configurations a `Term` owns its whole subtree by
+    /// construction, so there is nothing to preserve and nothing to assert.
+    #[test]
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    fn copying_preserves_internal_sharing() {
+        fn mk(depth: u32) -> Term {
+            if depth == 0 {
+                return Term::nil();
+            }
+            let child = mk(depth - 1);
+            Term::tuple(vec![child.clone(), child])
+        }
+
+        let source = mk(24);
+        let copy = {
+            let mut dest = crate::Arena::off_heap();
+            source.copy_into(&mut dest)
+        };
+
+        // The copy is independent of the source: no word in it may point back.
+        assert_ne!(
+            copy.raw_word(),
+            source.raw_word(),
+            "copy_into must produce a fresh root, not alias the source"
+        );
+
+        // ...and both of the root's children are the SAME copied node, which
+        // is the sharing that was being lost.
+        let ReprView::Tuple(elems) = copy.view() else {
+            panic!("copied a tuple, expected a tuple back");
+        };
+        assert_eq!(elems.len(), 2);
+        assert_eq!(
+            elems[0].raw_word(),
+            elems[1].raw_word(),
+            "both children came from one source node, so the copy must share \
+             one node rather than holding two independent expansions"
+        );
+    }
     use super::*;
     use std::any::Any;
     use std::cell::RefCell;

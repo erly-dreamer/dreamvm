@@ -1,4 +1,4 @@
--module(mapput).
+-module(hamt_put_sharing).
 -export([main/0, mk/1]).
 mk(0) -> [];
 mk(N) -> X = mk(N-1), {X, X}.

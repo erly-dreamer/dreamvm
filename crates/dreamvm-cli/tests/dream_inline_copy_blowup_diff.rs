@@ -17,17 +17,15 @@
 //! passing is not. When this passes, the defect is fixed, and
 //! `NO_INLINE_COMPILER_OPTIONS` in xtask comes out in the same change.
 //!
-//! ## Why it is `#[ignore]`
+//! ## These now pass
 //!
-//! It is a known failure, and a known failure that runs by default is a red
-//! gate that teaches people to skip gates. It is also not safe to run
-//! unattended: the whole point is unbounded allocation, so it is capped here
-//! by an address-space rlimit and a wall clock, and it still costs a
-//! multi-gigabyte spike. Run it deliberately:
-//!
-//! ```text
-//! cargo test -p dreamvm-cli --test dream_inline_copy_blowup_diff -- --ignored
-//! ```
+//! The cause was `maps:put/3`: DREAM keeps HAMT interiors off-heap, so a put
+//! into a map past the 32-entry flat-map boundary detached -- deep-copied --
+//! its value on every insert, and the copy carried no sharing memo, so a value
+//! that was a compact DAG was unfolded into a tree, once per put. The copy now
+//! memoises, and the tests stay as the regression gate: they run under an
+//! address-space rlimit and a wall clock, so a return of the blow-up fails
+//! here in seconds instead of taking the host's memory with it.
 
 mod support;
 
@@ -108,12 +106,9 @@ fn dream_compile(source: &Path, outdir: &Path, extra_env: &[(&str, &str)]) -> (b
 /// DREAM must compile the fixture WITH `inline`, the way any BEAM toolchain
 /// hands it over.
 ///
-/// Failing is the current state. When it passes, delete
-/// `NO_INLINE_COMPILER_OPTIONS` from `crates/xtask/src/main.rs` and the
-/// `ERL_COMPILER_OPTIONS` settings it feeds in the Gleam stages, close the
-/// register row, and drop the `#[ignore]`.
+/// Was unbounded: past 56 GB of RSS and still climbing. Now 597 ms against
+/// C BEAM's 230 ms.
 #[test]
-#[ignore = "known parity gap: unbounded term copying under the `inline` compile option"]
 fn dream_compiles_a_module_carrying_the_inline_option() {
     let Some(otp_root) = otp_root() else {
         return;
@@ -149,16 +144,11 @@ fn dream_compiles_a_module_carrying_the_inline_option() {
     );
 }
 
-/// The workaround the Gleam stages rely on, pinned so it cannot rot silently.
+/// `no_inline` still works, and still means what it says.
 ///
-/// `no_inline` is OTP's own option and takes precedence over `inline` wherever
-/// it appears (`compile.erl::test_core_inliner` tests it first), so this is the
-/// supported option set explicitly rather than DREAM reinterpreting a compiler
-/// option behind the user's back. If this ever fails, the Gleam stages are
-/// broken and the reason is here rather than three layers down in a `gleam
-/// export` failure.
-///
-/// Not `#[ignore]`d: it passes today and is cheap.
+/// The Gleam stages no longer need it -- the defect it worked around is fixed
+/// -- but it is OTP's own option and DREAM has to honour it, so it keeps a
+/// cheap check rather than losing coverage along with the workaround.
 #[test]
 fn no_inline_lets_dream_compile_the_same_module() {
     if otp_root().is_none() {
@@ -175,9 +165,7 @@ fn no_inline_lets_dream_compile_the_same_module() {
     );
     assert!(
         ok,
-        "ERL_COMPILER_OPTIONS=[no_inline] must let DREAM compile the fixture (took {wall:?}). \
-         The Gleam stages depend on this; if it stopped working they would fail with a `gleam \
-         export` error that says nothing about why."
+        "ERL_COMPILER_OPTIONS=[no_inline] must let DREAM compile the fixture (took {wall:?})."
     );
 }
 
@@ -191,10 +179,9 @@ fn no_inline_lets_dream_compile_the_same_module() {
 /// engines, which is what localises this to the HAMT path rather than to
 /// `maps:put` generally.
 ///
-/// Ignored for the same reason as the compile gate: it is a known failure and
-/// it deliberately allocates without bound.
+/// The narrowest statement of the defect, and the one to read first if this
+/// file ever fails again.
 #[test]
-#[ignore = "known parity gap: the off-heap detach copy does not preserve sharing"]
 fn dream_puts_a_shared_value_into_a_large_map() {
     let Some(otp_root) = otp_root() else {
         return;
@@ -211,7 +198,7 @@ fn dream_puts_a_shared_value_into_a_large_map() {
         .expect("run erlc");
     assert!(compiled.success(), "the fixture must compile on C BEAM");
 
-    let script = "mapput:main().";
+    let script = "hamt_put_sharing:main().";
     let shell = format!(
         "ulimit -v {ADDRESS_SPACE_LIMIT_KB}; exec {} erl +S 1 -noshell -pa {} -eval '{script}'",
         dream_bin().display(),
