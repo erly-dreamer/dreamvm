@@ -1759,9 +1759,10 @@ impl SizeOutcome {
 /// Resolve a segment's `size * unit` to a bit count.
 ///
 /// `size` is a literal integer or a register holding one. A non-integer or
-/// negative size is `badarg` (OTP raises `badarg` for a bad size operand, with
-/// the offending size term in the `cause`). The `size * unit` product is
-/// checked for overflow, mapping to `system_limit`. The outer `Result` carries
+/// NEGATIVE size is `badarg` (OTP raises `badarg` for a bad size operand, with
+/// the offending size term in the `cause`). A non-negative size too large to
+/// be a bitstring length -- including one that does not fit an `i64` -- is
+/// `system_limit`, as is an overflowing `size * unit` product. The outer `Result` carries
 /// a true interpreter error from operand eval.
 fn segment_bits<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
@@ -1771,7 +1772,27 @@ fn segment_bits<P: SchedulingPolicy>(
     let size_val = eval_operand(size, process)?;
     let n = match i64::try_from(size_val.clone()) {
         Ok(n) if n >= 0 => n,
-        _ => return Ok(Err(SizeOutcome::BadSize(size_val))),
+        Ok(_) => return Ok(Err(SizeOutcome::BadSize(size_val))),
+        // Does not fit an i64. A NON-NEGATIVE integer that large is not a bad
+        // argument -- it is a size no bitstring can have, which OTP reports as
+        // `system_limit`. Only a negative or non-integer size is `badarg`
+        // (`bs_construct_SUITE:system_limit` asserts both:
+        // `<<0:(1 bsl 67)>>` is system_limit while `<<42:(-1)>>` is badarg).
+        // Treating "will not fit i64" as a bad argument collapsed the two.
+        Err(_) => {
+            return Ok(Err(match size_val.view() {
+                dreamvm_term::ReprView::BigInt(big) => {
+                    // Sign, not magnitude: the only question is whether an
+                    // out-of-i64 size is negative.
+                    if big.sign() == dreamvm_nif::BigInt::from(-1).sign() {
+                        SizeOutcome::BadSize(size_val)
+                    } else {
+                        SizeOutcome::SystemLimit
+                    }
+                }
+                _ => SizeOutcome::BadSize(size_val),
+            }));
+        }
     };
     let bits = match (n as u64).checked_mul(u64::from(unit)) {
         Some(b) => b,
