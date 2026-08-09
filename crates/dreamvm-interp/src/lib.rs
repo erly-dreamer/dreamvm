@@ -11007,6 +11007,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     args_list_from_slice(args),
                 ));
             };
+            // Same call-profile seam the interpreter's `call_fun` arm runs:
+            // OTP's breakpoint fires on the callee's labelled entry however
+            // control reached it, and a native higher-order BIF (`lists:map`,
+            // `lists:foreach`, ...) reaches an external `fun M:F/A` only here.
+            dreamvm_bif_erlang::trace::call_profile_enter(
+                &self.pid,
+                self.trace_flags,
+                self.alloc_words,
+                closure.module.atom().as_str(),
+                closure.function.atom().as_str(),
+                closure.arity,
+            );
             // Lay out args. External funs from make_fun3 carry no captured
             // environment so env binding is a no-op.
             if !args.is_empty() {
@@ -11203,6 +11215,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 // Closure has an invalid label -- raise badfun.
                 dreamvm_error::Exception::badfun_no_interner(fun_term.clone())
             })?;
+
+        // The lambda's generated function (`-f/1-fun-0-/N`) is a real function
+        // in `module`, and OTP's breakpoint sits on its labelled entry. Naming
+        // it from the resolved entry rather than the closure header keeps the
+        // reported row identical to the one `trace_info/2` reads back. Gated on
+        // an active profile session: `function_at_ip` is an O(n) scan.
+        if dreamvm_bif_erlang::trace::any_call_profile_active()
+            && let Some(fi) = module.function_at_ip(entry_ip)
+        {
+            let lambda_module = module.name.atom().as_str().to_string();
+            let lambda_function = fi.name.atom().as_str().to_string();
+            let lambda_arity = fi.arity;
+            dreamvm_bif_erlang::trace::call_profile_enter(
+                &self.pid,
+                self.trace_flags,
+                self.alloc_words,
+                &lambda_module,
+                &lambda_function,
+                lambda_arity,
+            );
+        }
 
         // Save and reset interpreter state for the recursive call.
         let saved_ip = self.ip;
@@ -21159,30 +21192,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
-    /// Fire the per-MFA call-count / call-time breakpoint hooks for a function
-    /// being ENTERED via an `erlang:apply/{2,3}` user-module dispatch.
+    /// Fire the per-MFA call-count / call-time / call-memory breakpoint hooks
+    /// for a function being ENTERED through a DYNAMIC dispatch: an
+    /// `erlang:apply/{2,3}` intercept, or a fun invocation (`call_fun` /
+    /// `call_fun2` and their tail forms, plus the synchronous `apply_fun` a
+    /// native higher-order BIF drives).
     ///
     /// The static `CallExt` path counts every user-module call at its dispatch
-    /// site (see `op_call_ext`), but the `apply/{2,3}` intercepts jump straight
-    /// into the target module by swapping `cur_module`/`ip` without routing
-    /// through that site -- so an `apply`-entered call was silently UNcounted.
-    /// OTP counts it: its code-pointer breakpoint fires on the callee's entry
-    /// regardless of how control reached it (`beam_emu.c` `apply` expands the
-    /// args and jumps to the same labelled entry the breakpoint guards), so
-    /// `tprof:profile(M, F, A, ...)` -- which runs the workload via
-    /// `catch erlang:apply(M, F, A)` -- counts that first frame. Without this
-    /// hook DREAM's call_count/call_time were short by exactly that one entry
-    /// (e.g. `tprof_driver:go/1` reported 20 calls vs OTP's 21).
+    /// site (see `op_call_ext`), but these paths jump straight into the target
+    /// module by swapping `cur_module`/`ip` without routing through that site
+    /// -- so a dynamically-entered call was silently UNcounted. OTP counts it:
+    /// its code-pointer breakpoint fires on the callee's entry regardless of
+    /// how control reached it (`beam_emu.c` `apply` expands the args and jumps
+    /// to the same labelled entry the breakpoint guards; `i_call_fun` lands on
+    /// the lambda's own labelled entry), so `tprof:profile(M, F, A, ...)` --
+    /// which runs the workload via `catch erlang:apply(M, F, A)` -- counts that
+    /// first frame. Without this hook DREAM's call_count/call_time were short
+    /// by exactly that one entry (e.g. `tprof_driver:go/1` reported 20 calls vs
+    /// OTP's 21), and every function reached only through a fun -- the whole of
+    /// `Enum.each(List, &Mod.f/1)` and every anonymous lambda body -- was
+    /// missing from `cprof` / `eprof` / `tprof` output entirely.
     ///
     /// The helper is itself fast-path gated and returns immediately when no
-    /// trace session is active, so a non-profiled `apply` pays only one
-    /// slot-scoped registry borrow. Mirrors the call-profile entry hook at
+    /// trace session is active, so a non-profiled `apply` or fun call pays only
+    /// one slot-scoped registry borrow. Mirrors the call-profile entry hook at
     /// the static `CallExt` user-module dispatch site.
     ///
     /// OTP source: `erts/emulator/beam/beam_bp.c` (the breakpoint fires on
     /// callee entry); `erts/emulator/beam/erl_bif_trace.c` (the call_count /
     /// call_time / call_memory breakpoint share the same entry trap).
-    fn count_apply_call_entry(&self, module_name: &str, func_name: &str, arity: u32) {
+    fn count_dynamic_call_entry(&self, module_name: &str, func_name: &str, arity: u32) {
         dreamvm_bif_erlang::trace::call_profile_enter(
             &self.process.pid,
             self.process.trace_flags,
@@ -21277,6 +21316,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .map(|mt| mt.contains_key(&m_idx))
                 .unwrap_or(false);
+        // `apply/3` resolves its target at run time, so control lands on the
+        // target's EXPORT ENTRY -- where OTP's breakpoint sits -- even when the
+        // target is itself `erlang:apply/2`. DREAM serves `erlang:apply/{2,3}`
+        // as interpreter intercepts rather than dispatch sites, so nothing
+        // downstream counts that entry (the BIF and user-module arms of
+        // `dispatch_resolved_mfa` count their own targets).
+        //
+        // Only the DYNAMIC route counts. Confirmed against OTP 29.0.5: a static
+        // `erlang:apply(F, Args)` compiles to the `i_apply_fun` instruction and
+        // never reaches the export entry, so `trace_info({erlang,apply,2},
+        // call_time)` stays `[]`; the same call reached as `apply(M, F, A)` with
+        // `M`/`F` bound at run time reports `[{Pid, 1, _, _}]`. `eprof` profiles
+        // through exactly that shape -- `eprof:profile/2` runs the workload as
+        // `erlang:apply(erlang, apply, [Fun, []])` -- so its `erlang.apply/2`
+        // row exists only because of this entry.
+        if target_mod_name == "erlang" && target_fun_name == "apply" {
+            self.count_dynamic_call_entry(&target_mod_name, &target_fun_name, eff_arity);
+        }
         // Splat the expanded target args into x_regs[0..eff_arity] so the shared
         // intercept chain + BIF tail read them like a direct CallExt of the
         // target MFA. The apply/3 register shape (M, F, Args at x0..x2) is
@@ -21364,7 +21421,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // path counts at its dispatch site; apply/3 jumps straight
                         // into the target, so it must count here too (else the
                         // apply-entered frame is uncounted -- the tprof off-by-one).
-                        self.count_apply_call_entry(&target_mod_name, &target_fun_name, eff_arity);
+                        self.count_dynamic_call_entry(&target_mod_name, &target_fun_name, eff_arity);
                         if !is_tail {
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
@@ -21516,7 +21573,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(fi) = target_module.function_at_ip(entry_ip) {
                     let mod_name = target_module.name.atom().as_str().to_owned();
                     let fun_name = fi.name.atom().as_str().to_owned();
-                    self.count_apply_call_entry(&mod_name, &fun_name, fi.arity);
+                    self.count_dynamic_call_entry(&mod_name, &fun_name, fi.arity);
                 }
                 if !is_tail {
                     self.process.call_stack.push(ReturnFrame {
@@ -29079,6 +29136,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         arity,
                                         DispatchOutcome::UserModule,
                                     );
+                                    // OTP's breakpoint sits on the callee's
+                                    // labelled entry, so an external
+                                    // `fun M:F/A` invoked through `i_call_fun`
+                                    // counts exactly like a direct `call_ext`.
+                                    // `Enum.each(1..5, &String.Chars.Integer
+                                    // .to_string/1)` reaches `to_string/1` only
+                                    // this way, and Mix's `profile.cprof` /
+                                    // `profile.eprof` / `profile.tprof` tasks
+                                    // assert on that row.
+                                    dreamvm_bif_erlang::trace::call_profile_enter(
+                                        &self.process.pid,
+                                        self.process.trace_flags,
+                                        self.process.alloc_words,
+                                        &mod_name,
+                                        &fun_name,
+                                        arity,
+                                    );
                                     let target = Arc::clone(target_mod);
                                     match dealloc {
                                         Some(d) => {
@@ -29277,6 +29351,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Exception(exc));
             };
             let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
+            // An anonymous closure is a real function in its defining module
+            // (`-outer/1-fun-0-/2`, arity = fun arity + captured env), and OTP's
+            // breakpoint sits on that function's labelled entry, so a `[local]`
+            // / `[call_count]` / `[call_time]` / `[call_memory]` pattern counts
+            // every invocation of the lambda. The name and arity come from the
+            // resolved entry rather than the closure header so the row DREAM
+            // reports is the one `trace_info/2` reads back and the one
+            // `cprof:analyse/0` prints. Gated on an active profile session
+            // because `function_at_ip` is an O(n) scan over the module's
+            // function table.
+            if dreamvm_bif_erlang::trace::any_call_profile_active()
+                && let Some(fi) = target_module.function_at_ip(entry_ip)
+            {
+                let lambda_module = target_module.name.atom().as_str().to_string();
+                let lambda_function = fi.name.atom().as_str().to_string();
+                let lambda_arity = fi.arity;
+                self.count_dynamic_call_entry(&lambda_module, &lambda_function, lambda_arity);
+            }
             // Bind captured env into X[arity..arity+num_free] only after every
             // autoload / badfun early return is behind us. Autoload re-runs the
             // same CallFun instruction with the original X registers; writing env

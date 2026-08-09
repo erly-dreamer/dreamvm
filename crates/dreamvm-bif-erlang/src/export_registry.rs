@@ -289,7 +289,7 @@ impl ExportLookup for ExportRegistry {
 
     fn count_matching_functions(
         &self,
-        module: &Atom,
+        module: Option<&Atom>,
         function: Option<&Atom>,
         arity: Option<u32>,
         include_locals: bool,
@@ -299,16 +299,24 @@ impl ExportLookup for ExportRegistry {
         // module's code-info function table and applies the breakpoint to each
         // match, returning the count (erl_bif_trace.c::erts_bif_trace_pattern_
         // helper -> erts_set_trace_pattern). DREAM mirrors that count here.
+        //
+        // Both tables are flat `(Module, Function, Arity)` sets across every
+        // loaded module, so the `{'_','_','_'}` wildcard -- `module = None`,
+        // which is what every OTP profiler installs -- is the same scan with
+        // the module predicate dropped, not a per-module enumeration.
         let table = if include_locals {
             &self.all_functions
         } else {
             &self.entries
         };
         let guard = table.read().expect("export_registry RwLock poisoned");
+        if module.is_none() && function.is_none() && arity.is_none() {
+            return guard.len();
+        }
         guard
             .iter()
             .filter(|(m, f, a)| {
-                m == module
+                module.is_none_or(|want| m == want)
                     && function.is_none_or(|want| f == want)
                     && arity.is_none_or(|want| *a == want)
             })
@@ -348,12 +356,12 @@ mod tests {
         assert!(!reg.is_exported(&atom("a"), &atom("helper"), 1));
         assert!(reg.is_exported(&atom("b"), &atom("helper"), 1));
         assert_eq!(
-            reg.count_matching_functions(&atom("a"), None, None, true),
+            reg.count_matching_functions(Some(&atom("a")), None, None, true),
             0,
             "module a's full function set must be cleared"
         );
         assert_eq!(
-            reg.count_matching_functions(&atom("b"), None, None, true),
+            reg.count_matching_functions(Some(&atom("b")), None, None, true),
             1,
             "module b's function set must be untouched"
         );

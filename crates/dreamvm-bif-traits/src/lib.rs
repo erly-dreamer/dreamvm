@@ -209,9 +209,13 @@ pub trait ExportLookup: Send + Sync {
     /// Default no-op so the empty and mock registries need not track it.
     fn unregister_module(&self, _module: &Atom) {}
 
-    /// Count the functions a `trace_pattern` MFA-spec matches in `module`,
-    /// the value `erlang:trace_pattern/3` returns.
+    /// Count the functions a `trace_pattern` MFA-spec matches, the value
+    /// `erlang:trace_pattern/3` returns.
     ///
+    /// Each slot is `None` for the `'_'` wildcard:
+    ///
+    /// - `module = None` matches every loaded module (`{'_','_','_'}`, what
+    ///   `cprof:start/0`, `eprof`, `fprof` and `tprof` all install).
     /// - `function = None` matches every function (`{M,'_','_'}`).
     /// - `function = Some(f), arity = None` matches every arity of `f`
     ///   (`{M,f,'_'}`).
@@ -226,7 +230,7 @@ pub trait ExportLookup: Send + Sync {
     /// Default `0` so the empty / mock registries report no matches.
     fn count_matching_functions(
         &self,
-        _module: &Atom,
+        _module: Option<&Atom>,
         _function: Option<&Atom>,
         _arity: Option<u32>,
         _include_locals: bool,

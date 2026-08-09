@@ -1464,6 +1464,133 @@ fn parse_pattern_flag_list(
     Ok(out)
 }
 
+/// The breakpoint operation a `trace_pattern/3` call performs on a
+/// call-profile class (`call_count` / `call_time` / `call_memory`).
+///
+/// OTP source: `erts/emulator/beam/beam_bp.c::set_function_break` +
+/// `erts_clear_count_break`, reached through
+/// `erl_bif_trace.c::erts_bif_trace_pattern_helper`. The second argument of
+/// `erlang:trace_pattern/3` selects the operation: `true` / a match spec is
+/// `ERTS_BREAK_SET`, `restart` is `ERTS_BREAK_RESTART`, `pause` is
+/// `ERTS_BREAK_PAUSE`, and `false` routes to the clear path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProfileBreakpointOp {
+    /// `true` / match spec: arm the breakpoint and ZERO its accumulator.
+    Set,
+    /// `restart`: zero and re-activate, but never create a new breakpoint.
+    Restart,
+    /// `pause`: stop accumulating; the accumulator stays readable.
+    Pause,
+    /// `false`: remove the breakpoint and drop its accumulator.
+    Clear,
+}
+
+/// Whether the pattern key `pattern` selects every function the key `other`
+/// selects, treating `$all$` / [`u32::MAX`] as the wildcard sentinels the
+/// pattern-key encoding uses.
+///
+/// `{'_','_','_'}` covers everything, `{M,'_','_'}` covers every key in `M`,
+/// `{M,F,'_'}` covers every arity of `M:F`, and a fully concrete key covers
+/// only itself. This is the same relation [`covering_call_count_keys`] walks
+/// from the concrete side; expressing it as a predicate lets a pattern
+/// operation reach the narrower patterns and the concrete accumulators it
+/// subsumes, which is what OTP's per-function breakpoints do for free.
+fn pattern_key_covers(pattern: &MfaKey, other: &MfaKey) -> bool {
+    (pattern.module == "$all$" || pattern.module == other.module)
+        && (pattern.function == "$all$" || pattern.function == other.function)
+        && (pattern.arity == u32::MAX || pattern.arity == other.arity)
+}
+
+/// Apply one breakpoint operation to a call-profile class's registry state.
+///
+/// OTP installs a breakpoint on each function the pattern matches, so a
+/// pattern operation is really a bulk operation over the matched *functions*.
+/// DREAM stores the pattern itself (so a wildcard need not enumerate every
+/// loaded function at install time) and resolves coverage at count time, which
+/// makes each operation here a bulk operation over the pattern keys and
+/// accumulators the new pattern subsumes:
+///
+/// - `Set` arms `key` and zeroes every accumulator it covers. OTP zeroes on
+///   *every* set, not only on `restart`: `set_function_break`'s
+///   `common & ERTS_BPF_COUNT` arm runs `erts_atomic_set_nob(&bp->count->acount, 0)`
+///   for any `count_op` other than `ERTS_BREAK_PAUSE`, and a freshly allocated
+///   breakpoint starts at zero. Without this a second `cprof:start/0` in the
+///   same VM reported the first run's calls plus the second run's.
+/// - `Restart` does the same but never creates a breakpoint where none exists
+///   (`set_function_break` returns early for `ERTS_BREAK_RESTART` on a fresh
+///   `GenericBp`), so it only re-arms and zeroes what is already installed.
+/// - `Pause` moves the covered armed patterns into the paused set; the
+///   accumulators stay readable, which is what `cprof:pause/0`,
+///   `eprof:stop_profiling/0` and `tprof`'s pause-then-read sequence rely on.
+///   A pattern that matches nothing armed is a no-op, again matching
+///   `set_function_break`'s early return.
+/// - `Clear` removes the covered patterns from both sets and drops their
+///   accumulators (`erts_clear_count_break` frees the whole breakpoint).
+///
+/// Returns nothing; the caller reads the `enabled` set's emptiness before and
+/// after to maintain the VM-level fast-path session counters.
+///
+/// Residual gap versus OTP: because the armed state is a set of patterns
+/// rather than per-function state, a NARROWER `Pause` / `Clear` underneath a
+/// still-armed BROADER pattern cannot deactivate just its own functions --
+/// the broader pattern keeps covering them. Every profiler in OTP's `tools`
+/// pauses and clears with the same pattern it started with, so this is not
+/// reachable through `cprof` / `eprof` / `fprof` / `tprof`.
+fn apply_profile_breakpoint_op<V>(
+    key: &MfaKey,
+    op: ProfileBreakpointOp,
+    enabled: &mut std::collections::HashSet<MfaKey>,
+    paused: &mut std::collections::HashSet<MfaKey>,
+    accumulators: &mut std::collections::HashMap<MfaKey, V>,
+) {
+    let covered_enabled: Vec<MfaKey> = enabled
+        .iter()
+        .filter(|k| pattern_key_covers(key, k))
+        .cloned()
+        .collect();
+    let covered_paused: Vec<MfaKey> = paused
+        .iter()
+        .filter(|k| pattern_key_covers(key, k))
+        .cloned()
+        .collect();
+
+    match op {
+        ProfileBreakpointOp::Set | ProfileBreakpointOp::Restart => {
+            if op == ProfileBreakpointOp::Restart
+                && covered_enabled.is_empty()
+                && covered_paused.is_empty()
+            {
+                // Nothing installed under this pattern: `restart` must not
+                // create a breakpoint.
+                return;
+            }
+            accumulators.retain(|k, _| !pattern_key_covers(key, k));
+            for k in &covered_paused {
+                paused.remove(k);
+                enabled.insert(k.clone());
+            }
+            if op == ProfileBreakpointOp::Set {
+                enabled.insert(key.clone());
+            }
+        }
+        ProfileBreakpointOp::Pause => {
+            for k in &covered_enabled {
+                enabled.remove(k);
+                paused.insert(k.clone());
+            }
+        }
+        ProfileBreakpointOp::Clear => {
+            for k in &covered_enabled {
+                enabled.remove(k);
+            }
+            for k in &covered_paused {
+                paused.remove(k);
+            }
+            accumulators.retain(|k, _| !pattern_key_covers(key, k));
+        }
+    }
+}
+
 /// Thin wrapper preserving the legacy 4-arg signature used by the unit tests
 /// (which have no `ProcessTable` and therefore no export lookup). The match
 /// count falls back to 1 in that case; the real BIF entry points call
@@ -1629,64 +1756,49 @@ fn apply_trace_pattern_body_with_exports(
         }
     }
 
-    // call_count tracking: enable, disable, or reset.
+    // call_count / call_time / call_memory tracking: arm, restart, pause, or
+    // clear. All three classes share `apply_profile_breakpoint_op`, which
+    // carries the OTP semantics and the citations:
+    //   trace_pattern(MFA, MatchSpec, [Class]) -- arm the breakpoint, ZERO it.
+    //   trace_pattern(MFA, restart,   [Class]) -- zero + re-activate, never create.
+    //   trace_pattern(MFA, pause,     [Class]) -- stop accumulating; stay readable.
+    //   trace_pattern(MFA, false,     [Class]) -- remove the breakpoint + accumulator.
     //
-    // OTP semantics (`erl_bif_trace.c`):
-    //   trace_pattern(MFA, MatchSpec, [call_count]) -- enable counting.
-    //   trace_pattern(MFA, false, [call_count])     -- disable counting.
-    //   trace_pattern(MFA, restart, [call_count])   -- reset counter to 0, re-enable.
-    //   trace_pattern(MFA, pause, [call_count])     -- stop counting; preserve counter.
-    //
-    // Maintain `SESSIONS_WITH_CALL_COUNT` so `maybe_increment_call_count` can
-    // use a fast-path atomic check.  Track the 0->1 (session gains first
-    // call_count entry) and 1->0 (session loses last call_count entry) transitions.
     // `pause` and `false` both parse to `MatchSpecValue::Disable` for the
-    // pattern table (neither traces), but they differ for call_count:
-    //   - `false` clears the breakpoint and drops the counter.
-    //   - `pause` stops incrementing but PRESERVES the counter as readable.
-    // OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` only; `false` clears
-    // `ERTS_BPF_COUNT` too (beam_bp.c:2224 vs erts_clear_count_break).
-    // `cprof:pause/0` relies on the preserved-and-readable semantics.
+    // pattern table (neither traces), but they differ for the profile classes,
+    // so the operation is derived from the raw match-spec atom.
+    //
+    // Each class also maintains its VM-level fast-path session counter
+    // (`SESSIONS_WITH_CALL_COUNT` and friends), tracking the 0->1 and 1->0
+    // transitions of the session's armed set.
     let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
     // `restart` is the match-spec atom (second argument), not an option.
     // OTP routes it to the zero-and-reenable operation for profile breakpoints.
     let is_restart =
         matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
+    let breakpoint_op = match &msv {
+        MatchSpecValue::Disable if is_pause => ProfileBreakpointOp::Pause,
+        MatchSpecValue::Disable => ProfileBreakpointOp::Clear,
+        MatchSpecValue::Enable if is_restart => ProfileBreakpointOp::Restart,
+        MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_) => ProfileBreakpointOp::Set,
+    };
+    // `trace_pattern(MFA, false, [])` -- no breakpoint flag at all -- also
+    // clears every profile class, matching OTP's `erts_clear_all_breaks` reach.
+    let clear_all_classes = matches!(msv, MatchSpecValue::Disable) && !is_pause;
+
     let had_call_count = !reg.call_count_enabled.is_empty();
-    if call_count_flag {
-        match &msv {
-            MatchSpecValue::Disable if is_pause => {
-                // pause + call_count: stop counting, keep the counter readable.
-                reg.call_count_enabled.remove(&key);
-                reg.call_count_paused.insert(key.clone());
-                // counter intentionally retained.
-            }
-            MatchSpecValue::Disable => {
-                // false + call_count: disable and clear.
-                reg.call_count_enabled.remove(&key);
-                reg.call_count_paused.remove(&key);
-                reg.call_counts.remove(&key);
-            }
-            MatchSpecValue::Enable => {
-                if is_restart {
-                    // restart + call_count: reset counter to 0 and re-enable.
-                    // OTP: erts_reset_count_break -> erts_atomic_set_nob(acount, 0).
-                    reg.call_counts.insert(key.clone(), 0);
-                }
-                reg.call_count_paused.remove(&key);
-                reg.call_count_enabled.insert(key.clone());
-            }
-            MatchSpecValue::MatchSpec(_) => {
-                // A real match-spec with call_count: enable counting.
-                reg.call_count_paused.remove(&key);
-                reg.call_count_enabled.insert(key.clone());
-            }
-        }
-    } else if matches!(msv, MatchSpecValue::Disable) && !is_pause {
-        // trace_pattern(MFA, false, []) also clears call_count state.
-        reg.call_count_enabled.remove(&key);
-        reg.call_count_paused.remove(&key);
-        reg.call_counts.remove(&key);
+    if call_count_flag || clear_all_classes {
+        apply_profile_breakpoint_op(
+            &key,
+            if call_count_flag {
+                breakpoint_op
+            } else {
+                ProfileBreakpointOp::Clear
+            },
+            &mut reg.call_count_enabled,
+            &mut reg.call_count_paused,
+            &mut reg.call_counts,
+        );
     }
     let has_call_count = !reg.call_count_enabled.is_empty();
     match (had_call_count, has_call_count) {
@@ -1695,54 +1807,26 @@ fn apply_trace_pattern_body_with_exports(
         _ => {}
     }
 
-    // call_time tracking: enable, disable, pause, or reset. The `call_time`
-    // analogue of the call_count state machine above (`:eprof` substrate).
-    //
-    // OTP semantics (`erl_bif_trace.c`):
-    //   trace_pattern(MFA, MatchSpec, [call_time]) -- enable timing.
-    //   trace_pattern(MFA, false,     [call_time]) -- disable + clear.
-    //   trace_pattern(MFA, restart,   [call_time]) -- zero accumulators, re-enable.
-    //   trace_pattern(MFA, pause,     [call_time]) -- stop timing; keep readable.
-    //
-    // eprof installs `[call_time]` on the `{'_','_','_'}` wildcard, runs the
-    // workload, then `pause`s and reads each MFA back with
-    // `trace_info(Mfa, call_time)` (`tools/src/eprof.erl:482,628`). The pause-
-    // preserves / false-clears contract is exactly what cprof relies on for
-    // call_count.
+    // call_time tracking: the `:eprof` substrate. eprof installs `[call_time]`
+    // on the `{'_','_','_'}` wildcard, runs the workload, then `pause`s and
+    // reads each MFA back with `trace_info(Mfa, call_time)`
+    // (`tools/src/eprof.erl:482,628`). OTP zeroes the per-function accumulator
+    // on every set (`set_function_break`'s `ERTS_BPF_TIME_TRACE` arm calls
+    // `bp_hash_reset(&bp->time)`), so a second `eprof:profile/*` in the same VM
+    // starts from zero rather than inheriting the first run's samples.
     let had_call_time = !reg.call_time_enabled.is_empty();
-    if call_time_flag {
-        match &msv {
-            MatchSpecValue::Disable if is_pause => {
-                // pause + call_time: stop timing, keep the accumulator readable.
-                reg.call_time_enabled.remove(&key);
-                reg.call_time_paused.insert(key.clone());
-                // accumulator intentionally retained.
-            }
-            MatchSpecValue::Disable => {
-                // false + call_time: disable and clear.
-                reg.call_time_enabled.remove(&key);
-                reg.call_time_paused.remove(&key);
-                reg.call_times.remove(&key);
-            }
-            MatchSpecValue::Enable => {
-                if is_restart {
-                    // restart + call_time: zero accumulator and re-enable.
-                    reg.call_times.remove(&key);
-                }
-                reg.call_time_paused.remove(&key);
-                reg.call_time_enabled.insert(key.clone());
-            }
-            MatchSpecValue::MatchSpec(_) => {
-                // A real match-spec with call_time: enable timing.
-                reg.call_time_paused.remove(&key);
-                reg.call_time_enabled.insert(key.clone());
-            }
-        }
-    } else if matches!(msv, MatchSpecValue::Disable) && !is_pause {
-        // trace_pattern(MFA, false, []) also clears call_time state.
-        reg.call_time_enabled.remove(&key);
-        reg.call_time_paused.remove(&key);
-        reg.call_times.remove(&key);
+    if call_time_flag || clear_all_classes {
+        apply_profile_breakpoint_op(
+            &key,
+            if call_time_flag {
+                breakpoint_op
+            } else {
+                ProfileBreakpointOp::Clear
+            },
+            &mut reg.call_time_enabled,
+            &mut reg.call_time_paused,
+            &mut reg.call_times,
+        );
     }
     let has_call_time = !reg.call_time_enabled.is_empty();
     match (had_call_time, has_call_time) {
@@ -1751,13 +1835,13 @@ fn apply_trace_pattern_body_with_exports(
         _ => {}
     }
 
-    // call_memory tracking: enable, disable, pause, or reset. The `call_memory`
-    // analogue of the call_time state machine above (the OTP 27+ `tprof`
-    // `call_memory` type). `tprof:profile(M, F, A, #{type => call_memory})`
-    // installs `[call_memory]` on the `{'_','_','_'}` wildcard, runs the
-    // workload, then `pause`s and reads each MFA back with
-    // `trace_info(Mfa, call_memory)` (`tools/src/tprof.erl`). The pause-
-    // preserves / false-clears contract matches call_count / call_time.
+    // call_memory tracking: the OTP 27+ `tprof` `call_memory` type.
+    // `tprof:profile(M, F, A, #{type => call_memory})` installs `[call_memory]`
+    // on the `{'_','_','_'}` wildcard, runs the workload, then `pause`s and
+    // reads each MFA back with `trace_info(Mfa, call_memory)`
+    // (`tools/src/tprof.erl`). OTP zeroes on every set here too
+    // (`set_function_break`'s `ERTS_BPF_MEM_TRACE` arm calls
+    // `bp_hash_reset(&bp->memory)`).
     //
     // DREAM accounts both columns: the per-pid hit COUNT and the per-MFA heap
     // WORDS allocated (charged by the per-pid memory cursor in
@@ -1767,39 +1851,18 @@ fn apply_trace_pattern_body_with_exports(
     // every function (it dropped them all when DREAM returned `{call_memory,
     // false}`, and the `Words > 0` filter dropped them when Words was 0).
     let had_call_memory = !reg.call_memory_enabled.is_empty();
-    if call_memory_flag {
-        match &msv {
-            MatchSpecValue::Disable if is_pause => {
-                // pause + call_memory: stop counting, keep the counts readable.
-                reg.call_memory_enabled.remove(&key);
-                reg.call_memory_paused.insert(key.clone());
-                // counts intentionally retained.
-            }
-            MatchSpecValue::Disable => {
-                // false + call_memory: disable and clear.
-                reg.call_memory_enabled.remove(&key);
-                reg.call_memory_paused.remove(&key);
-                reg.call_memories.remove(&key);
-            }
-            MatchSpecValue::Enable => {
-                if is_restart {
-                    // restart + call_memory: zero counts and re-enable.
-                    reg.call_memories.remove(&key);
-                }
-                reg.call_memory_paused.remove(&key);
-                reg.call_memory_enabled.insert(key.clone());
-            }
-            MatchSpecValue::MatchSpec(_) => {
-                // A real match-spec with call_memory: enable counting.
-                reg.call_memory_paused.remove(&key);
-                reg.call_memory_enabled.insert(key.clone());
-            }
-        }
-    } else if matches!(msv, MatchSpecValue::Disable) && !is_pause {
-        // trace_pattern(MFA, false, []) also clears call_memory state.
-        reg.call_memory_enabled.remove(&key);
-        reg.call_memory_paused.remove(&key);
-        reg.call_memories.remove(&key);
+    if call_memory_flag || clear_all_classes {
+        apply_profile_breakpoint_op(
+            &key,
+            if call_memory_flag {
+                breakpoint_op
+            } else {
+                ProfileBreakpointOp::Clear
+            },
+            &mut reg.call_memory_enabled,
+            &mut reg.call_memory_paused,
+            &mut reg.call_memories,
+        );
     }
     let has_call_memory = !reg.call_memory_enabled.is_empty();
     match (had_call_memory, has_call_memory) {
@@ -1841,19 +1904,21 @@ fn compute_trace_pattern_count(
         return 1;
     };
 
-    let Some(module) = module else {
-        // `{'_','_','_'}` global wildcard: OTP returns the total function count
-        // across every loaded module. eprof/tprof install this and only observe
-        // the per-MFA `trace_info` reads, not the install return value, so an
-        // exact global total is not load-bearing for any current consumer.
-        // Enumerating every module on the cold install path is unbounded work;
-        // per the brief's bound we report 0 (no per-module enumeration) rather
-        // than spin. The per-call breakpoint still fires correctly everywhere.
-        return 0;
-    };
-
-    let Ok(module_atom) = erly_symbols::Atom::from_utf8(module.as_bytes()) else {
-        return 0;
+    // `{'_','_','_'}` (module = None) is the global wildcard every OTP profiler
+    // installs -- `cprof:start/0`, `eprof`'s `?default_pattern`, `fprof`'s
+    // `[local]` pattern and `tprof`'s `enable_pattern('_','_','_')`. OTP returns
+    // the total function count across every loaded module, and Mix's
+    // `profile.*` tasks print it verbatim as "Profile done over N matching
+    // functions", so reporting 0 here is directly user-visible.
+    //
+    // The registry's tables are flat `(Module, Function, Arity)` sets, so the
+    // global count is the table's length rather than a per-module enumeration.
+    let module_atom = match module {
+        Some(m) => match erly_symbols::Atom::from_utf8(m.as_bytes()) {
+            Ok(a) => Some(a),
+            Err(_) => return 0,
+        },
+        None => None,
     };
     let f_atom = match function {
         Some(f) => match erly_symbols::Atom::from_utf8(f.as_bytes()) {
@@ -1864,10 +1929,16 @@ fn compute_trace_pattern_count(
     };
 
     // One unified count over the scope-appropriate function table:
-    //   `{M,F,A}`   -> arity-filtered, 0 or 1.
-    //   `{M,F,'_'}` -> every arity of F.
+    //   `{M,F,A}`     -> arity-filtered, 0 or 1.
+    //   `{M,F,'_'}`   -> every arity of F.
     //   `{M,'_','_'}` -> every function in M.
-    exports.count_matching_functions(&module_atom, f_atom.as_ref(), arity, include_locals)
+    //   `{'_','_','_'}` -> every function in every loaded module.
+    exports.count_matching_functions(
+        module_atom.as_ref(),
+        f_atom.as_ref(),
+        arity,
+        include_locals,
+    )
 }
 
 // ---------------------------------------------------------------------------
