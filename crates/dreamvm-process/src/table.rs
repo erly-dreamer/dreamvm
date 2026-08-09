@@ -10192,17 +10192,6 @@ impl ProcessTable {
             }
         }
 
-        // Unregister any name held by the dying process.
-        //
-        // OTP: `erl_process.c::erts_continue_exit_process` calls
-        // `erts_unregister_name` (via `unregister_process`) which clears
-        // `proc->common.u.alive.reg`. The shared node-global registry frees
-        // the entry by reverse-lookup so no full scan is needed.
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
-
         // Drain alias_table entries owned by the dying process.
         //
         // `alias_table` maps ErlRef -> ErlPid (the process that created the
@@ -10235,6 +10224,26 @@ impl ProcessTable {
             self.pid_directory.remove(&exact_pid);
             callers
         };
+
+        // Unregister any name held by the dying process.
+        //
+        // Ordered AFTER the live-set removal above, and that order is load
+        // bearing: `register_name` reads the live set while holding this same
+        // registry write lock, so a sibling scheduler either sees the pid
+        // still live and inserts a name this call then removes, or sees it
+        // gone and refuses. Unregistering first would leave the window where
+        // a registration lands on an already-cleaned pid and the name sticks
+        // to a dead process forever.
+        //
+        // OTP: `erl_process.c::erts_continue_exit_process` calls
+        // `erts_unregister_name` (via `unregister_process`) which clears
+        // `proc->common.u.alive.reg`. The shared node-global registry frees
+        // the entry by reverse-lookup so no full scan is needed.
+        self.name_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
+
         for caller in off_vm_callers {
             caller.server_down(reason_term.clone());
         }
@@ -10353,12 +10362,6 @@ impl ProcessTable {
             self.monitor_tags.remove(ref_id);
         }
 
-        // Unregister any name held by the halting process.
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
-
         // Drain alias_table entries owned by the halting process (same reason
         // as in exit_process: prevents stale dead-pid entries accumulating).
         let abandoned_callers = {
@@ -10374,6 +10377,14 @@ impl ProcessTable {
             self.pid_directory.remove_for_vm_halt(&exact_pid);
             callers
         };
+
+        // Unregister any name held by the halting process. After the live-set
+        // removal above, for the reason `exit_process` spells out.
+        self.name_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unregister_id(&RegisteredId::Pid(exact_pid.clone()));
+
         drop(abandoned_callers);
 
         // Remove the process from the table.
@@ -10484,14 +10495,35 @@ impl ProcessTable {
     /// when `pid` already holds a different name, and
     /// [`NameRegError::ProcessNotAlive`] when `pid` is not observably alive.
     pub fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
-        // Keep registration on the target's owning table, as before, while
-        // applying the same queued-exit refinement used by public liveness.
-        // Consulting only the VM-wide live set here would admit a sibling
-        // target without serializing the registry write with its exit cleanup.
-        if !self.contains(&pid) || !self.is_alive_observed(&pid) {
+        // Any observably-live LOCAL pid, not just one resident in the caller's
+        // own table. Requiring `self.contains(&pid)` made `register/2` fail
+        // with `notalive` whenever the target happened to be homed on a
+        // sibling scheduler -- a load-dependent, wrong `badarg` on a process
+        // that `is_process_alive/1` reported as alive in the same breath. It
+        // is invisible at N=1 and intermittent above it; ExUnit's
+        // `CaptureServer` hit it restoring `:standard_error` after a capture,
+        // which aborted whole Elixir and Phoenix suites.
+        //
+        // The registry is node-global, so a sibling-owned target needs no
+        // access to the owner's table. What the old check was buying was
+        // serialization against that target's exit cleanup, and that is what
+        // the write lock now buys instead: the liveness read happens INSIDE
+        // the registry write lock, and `terminate` removes the pid from the
+        // live set BEFORE it takes that lock to unregister. So either this
+        // call wins the lock and sees a live pid -- in which case the cleanup
+        // that follows removes the name it just inserted -- or the cleanup
+        // wins, and the live-set read here already reports it gone.
+        //
+        // OTP: `erts_register_name` locks the target process for exactly this
+        // reason; the registry lock is DREAM's equivalent serialization point.
+        let mut registry = self
+            .name_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.is_alive_observed(&pid) {
             return Err(NameRegError::ProcessNotAlive);
         }
-        self.register_id(name, RegisteredId::Pid(pid))
+        registry.register(name, RegisteredId::Pid(pid))
     }
 
     /// Register `name` -> `port` in the local name table.
@@ -14921,6 +14953,58 @@ mod tests {
             Some(name),
             "name_of_pid must return the registered name"
         );
+    }
+
+    /// A live pid homed on a SIBLING scheduler registers like any other.
+    ///
+    /// `register_name` used to require the target to be resident in the
+    /// caller's own table, so above N=1 schedulers `erlang:register/2` failed
+    /// with `notalive` purely on where the target happened to be homed --
+    /// while `is_process_alive/1`, which consults the node-global live set,
+    /// answered `true` for the same pid. ExUnit's `CaptureServer` restores
+    /// `:standard_error` from whichever process drains the capture, and hit
+    /// exactly this: `could not register #PID<...> with name :standard_error
+    /// because it is not alive`, aborting Elixir and Phoenix suites mid-run.
+    #[test]
+    fn register_name_accepts_a_sibling_owned_live_pid() {
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        // Minted, live, and deliberately NOT inserted into this table: the
+        // shape of a process another scheduler owns.
+        let sibling = t
+            .identity_domain()
+            .mint_pid(9001, 0)
+            .expect("valid sibling pid");
+        t.live_set.insert(sibling.clone());
+        assert!(
+            !t.contains(&sibling),
+            "the pid must be non-resident for this test to mean anything"
+        );
+        let name = at.intern("standard_error").unwrap();
+
+        t.register_name(name.clone(), sibling.clone())
+            .expect("a live sibling-owned pid is registrable");
+
+        assert_eq!(t.whereis_name(&name), Some(RegName::Pid(sibling)));
+    }
+
+    /// ...and one that has left the live set is still `notalive`.
+    #[test]
+    fn register_name_rejects_a_sibling_pid_that_is_not_live() {
+        let at = Arc::new(AtomTable::default());
+        let mut t = ProcessTable::new(Arc::clone(&at));
+        let sibling = t
+            .identity_domain()
+            .mint_pid(9002, 0)
+            .expect("valid sibling pid");
+        let name = at.intern("standard_error").unwrap();
+
+        assert_eq!(
+            t.register_name(name.clone(), sibling),
+            Err(NameRegError::ProcessNotAlive),
+            "dropping the residency check must not drop the liveness check"
+        );
+        assert_eq!(t.whereis_name(&name), None);
     }
 
     #[test]
