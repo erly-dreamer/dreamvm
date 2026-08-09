@@ -145,18 +145,19 @@ major or explicit full trace, typed quiescence, receiver-exit cleanup,
 retirement and reuse, and density evidence. Only then does it open public and
 inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-One shared `Environment` owns the VM's `TermDomainState`, including open,
-closing, and terminal publication state, nonwrapping generation coordination,
+The VM identity runtime-owner group claims one term domain exactly once, and
+one shared `Environment` owns its `TermDomainState`, including open, closing,
+and terminal publication state, nonwrapping generation coordination,
 publication guard accounting, and terminal-state coordination. Each scheduler
 holds one non-cloneable term-domain lease. `TermDomainState` never owns,
-discovers, or projects process RegionSets. Closing first rejects new
-publication guards, then consumes or waits for every outstanding guard. While
-its lease remains live, each scheduler drains and drops its scheduler-owned
-`ProcessHeap` values, their `RegionSetOwner` values, and its other local term
-stores. The scheduler releases its lease only after those owners are gone. The
-final lease closes and terminalizes the term domain. Identity terminalization
-occurs only afterward. A retained identity projection can read the final
-identity snapshot, but neither identity mutation nor term publication reopens.
+discovers, or projects process RegionSets. Closing nonblockingly seals new
+lease, target, epoch, and publication-guard admission. Every guard borrows its
+scheduler lease, so each scheduler must drain and drop its guards,
+scheduler-owned `ProcessHeap` values, their `RegionSetOwner` values, and its
+other local term stores before releasing that lease. The final lease closes
+and terminalizes the term domain exactly once. Identity terminalization occurs
+only afterward. A retained identity projection can read the final identity
+snapshot, but neither identity mutation nor term publication reopens.
 
 ## Public root scope
 

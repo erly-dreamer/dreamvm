@@ -1,0 +1,93 @@
+error[E0277]: `Rc<()>` cannot be sent between threads safely
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:7:19
+  |
+7 |     assert_send::<TermPublicationGuard<'static, 'static>>();
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<()>` cannot be sent between threads safely
+  |
+  = help: within `dreamvm_term::TermPublicationGuard<'static, 'static>`, the trait `Send` is not implemented for `Rc<()>`
+note: required because it appears within the type `PhantomData<Rc<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `dreamvm_term::TermPublicationGuard<'static, 'static>`
+ --> src/execution_word/term_domain.rs
+  |
+  | pub struct TermPublicationGuard<'lease, 'target> {
+  |            ^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:7:19
+  |
+7 |     assert_send::<TermPublicationGuard<'static, 'static>>();
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+  |
+  = help: within `dreamvm_term::SchedulerTermLease`, the trait `Sync` is not implemented for `Cell<()>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `dreamvm_term::SchedulerTermLease`
+ --> src/execution_word/term_domain.rs
+  |
+  | pub struct SchedulerTermLease {
+  |            ^^^^^^^^^^^^^^^^^^
+  = note: required for `&'static dreamvm_term::SchedulerTermLease` to implement `Send`
+note: required because it appears within the type `dreamvm_term::TermPublicationGuard<'static, 'static>`
+ --> src/execution_word/term_domain.rs
+  |
+  | pub struct TermPublicationGuard<'lease, 'target> {
+  |            ^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `assert_send`
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`
+
+error[E0277]: `Rc<()>` cannot be shared between threads safely
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:8:19
+  |
+8 |     assert_sync::<TermPublicationGuard<'static, 'static>>();
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rc<()>` cannot be shared between threads safely
+  |
+  = help: within `dreamvm_term::TermPublicationGuard<'static, 'static>`, the trait `Sync` is not implemented for `Rc<()>`
+note: required because it appears within the type `PhantomData<Rc<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `dreamvm_term::TermPublicationGuard<'static, 'static>`
+ --> src/execution_word/term_domain.rs
+  |
+  | pub struct TermPublicationGuard<'lease, 'target> {
+  |            ^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:8:19
+  |
+8 |     assert_sync::<TermPublicationGuard<'static, 'static>>();
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+  |
+  = help: within `dreamvm_term::TermPublicationGuard<'static, 'static>`, the trait `Sync` is not implemented for `Cell<()>`
+  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+ --> $RUST/core/src/marker.rs
+note: required because it appears within the type `dreamvm_term::SchedulerTermLease`
+ --> src/execution_word/term_domain.rs
+  |
+  | pub struct SchedulerTermLease {
+  |            ^^^^^^^^^^^^^^^^^^
+  = note: required because it appears within the type `&'static dreamvm_term::SchedulerTermLease`
+note: required because it appears within the type `dreamvm_term::TermPublicationGuard<'static, 'static>`
+ --> src/execution_word/term_domain.rs
+  |
+  | pub struct TermPublicationGuard<'lease, 'target> {
+  |            ^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `assert_sync`
+ --> tests/ui/term_domain/publication_guard_not_send_sync.rs:4:19
+  |
+4 | fn assert_sync<T: Sync>() {}
+  |                   ^^^^ required by this bound in `assert_sync`

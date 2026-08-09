@@ -92,11 +92,12 @@ owner kind, bounds, backing, manifest, and move-only `RootGroup`. Only after the
 complete slot is visible may it mint an attached handle.
 
 `TermDomainState` coordinates generations, guard accounting, and terminal
-state. It never owns, discovers, or projects process RegionSets. Teardown closes
-publication and consumes or waits for guards, then each scheduler drops its
-`ProcessHeap` values, `RegionSetOwner` values, and local term stores while its
-term lease remains live. The final lease terminalizes the term domain; the
-identity owner terminalizes only afterward.
+state. It never owns, discovers, or projects process RegionSets. Teardown
+nonblockingly seals new publication admission. Because every guard borrows its
+scheduler lease, each scheduler drops its guards, `ProcessHeap` values,
+`RegionSetOwner` values, and local term stores before releasing that lease. The
+final lease terminalizes the term domain exactly once; the identity owner
+terminalizes only afterward.
 
 Public and transport boundaries use distinct exact owners. `OwnedTerm` is a
 portable immediate or shared sealed Fragment root. `DetachedTerm` is a

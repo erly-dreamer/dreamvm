@@ -159,13 +159,14 @@ RegionSet convergence uses these review boundaries:
   registration retire as one lifecycle unit, while the cold report remains
   absent.
 - [ ] Slice 3, `VM domain and publication ownership`, implements
-  `TermDomainState` in `Environment`, one non-cloneable term lease per
-  scheduler, and cold `TermPublicationGuard`. Closing stops publication and
-  consumes or waits for guards. While its lease is live, each scheduler drains
-  its own `ProcessHeap`, `RegionSetOwner`, and local term stores, then releases
-  the lease. The final lease terminalizes the term domain before identity
-  terminalization. `TermDomainState` never owns, discovers, or projects a
-  process RegionSet. This slice cannot mint `AttachedUnique`.
+  the VM runtime-owner group's one-shot `TermDomainState` claim in
+  `Environment`, one non-cloneable term lease per scheduler, and cold
+  `TermPublicationGuard`. Closing nonblockingly seals new admission. Every
+  guard borrows its scheduler lease, so each scheduler drains its guards,
+  `ProcessHeap`, `RegionSetOwner`, and local term stores before releasing that
+  lease. The final lease terminalizes the term domain exactly once before
+  identity terminalization. `TermDomainState` never owns, discovers, or
+  projects a process RegionSet. This slice cannot mint `AttachedUnique`.
 - [ ] Slice 4, `ProcessHeap-owned append-only attach, projection, and read
   scan`, implements fixed process spaces and lazy paged cold slots. Its focused
   internal path selects a fresh attachment generation while the slot is

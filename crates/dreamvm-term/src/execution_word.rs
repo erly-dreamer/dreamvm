@@ -12,6 +12,7 @@
 mod fragment_lifecycle;
 mod fragment_storage;
 mod structural_fragment;
+pub(crate) mod term_domain;
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -35,6 +36,11 @@ pub use structural_fragment::{
     FragmentObjectStart, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
     StructuralFragmentSealError, StructuralFragmentSealRejection, StructuralFragmentSealReport,
     StructuralFragmentSealSuccess, StructuralFragmentSegment, ValidatedFragmentStorageProof,
+};
+pub use term_domain::{
+    RegionOwnerGeneration, SchedulerTermLease, SchedulerTermLeaseRejection,
+    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationGuard,
+    TermPublicationGuardRejection, TermPublicationPhase, TermScopeEpoch,
 };
 
 const TAG_BITS: u32 = 3;

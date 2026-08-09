@@ -66,8 +66,9 @@
 //!   authority and every native entry that still consumes the owning `Term`
 //!   ABI. On 64-bit targets it exposes the private `ExecutionWord`,
 //!   `FragmentStorageWord`, storage-coordinate, and `object-header-v1` proof
-//!   facade plus a consuming tuple-and-cons structural seal without changing a
-//!   production term path or granting Fragment ownership.
+//!   facade, the compact tuple-and-cons Fragment lifecycle, and the private VM
+//!   term-publication lifetime. It changes no production term path and grants
+//!   no RegionSet, attachment, or projection authority.
 //!
 //! # BEAM term ordering
 //!
@@ -216,13 +217,15 @@ pub use execution_word::{
     InTransitUniqueFragment, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind,
-    ObjectStorageControl, ObjectStorageWord, RootGroup, RootId, SealedUniqueFragment, SegmentId,
+    ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, RootGroup, RootId,
+    SchedulerTermLease, SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId,
     StorageCoordinateError, StructuralFragmentSealError, StructuralFragmentSealRejection,
     StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
-    TupleConsFragmentBuilding, TupleConsFragmentManifest, UniqueAttachmentCandidate,
-    UniqueFragmentAdmissionRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
-    UniqueFragmentTransferTicket, ValidatedFragmentStorageProof, WordCount, WordOffset,
-    execution_word_proof,
+    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationGuard,
+    TermPublicationGuardRejection, TermPublicationPhase, TermScopeEpoch, TupleConsFragmentBuilding,
+    TupleConsFragmentManifest, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
+    UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
+    ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{
@@ -253,6 +256,9 @@ pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term, bigint_to_f64
 pub use term::{HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData};
 #[doc(hidden)]
 pub use transfer::{TermTransferError, transfer_off_heap_term_to_vm};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use vm_identity::TermDomainOwnerClaimRejection;
 #[doc(hidden)]
 pub use vm_identity::{
     ExternalNodeLease, IdentityClassificationError, LocalTextRef, LocalTextRefError,

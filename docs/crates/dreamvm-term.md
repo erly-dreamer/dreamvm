@@ -386,12 +386,14 @@ External attachment publication is cold and spans admission with
 advanced per-slot attachment generation, owner kind, bounds, backing, manifest,
 and roots as one closed slot before an attached handle exists.
 
-The scheduler-owned `Environment` holds `TermDomainState` only to coordinate
+The VM runtime-owner group claims one `TermDomainState` exactly once and the
+scheduler-owned `Environment` holds that domain only to coordinate
 nonwrapping generations, publication-guard accounting, and terminal state. It
-never owns, discovers, or projects process RegionSets. Teardown closes
-publication and consumes or waits for guards, then each scheduler drops its
-`ProcessHeap` values, `RegionSetOwner` values, and local term stores while its
-term lease remains live. The final lease terminalizes the term domain; the
+never owns, discovers, or projects process RegionSets. Teardown seals new
+publication admission without blocking. Because every publication guard
+borrows a scheduler lease, each scheduler drops its guards, `ProcessHeap`
+values, `RegionSetOwner` values, and local term stores before it can release
+that lease. The final lease terminalizes the term domain exactly once; the
 identity owner terminalizes only afterward.
 
 The RegionSet storage owner is `Send + !Sync`; its blocks and inert words may
@@ -417,10 +419,28 @@ attachment opens only at 5c, and V1a completes only at its end. Empty,
 single-root, and tiny backing measurements must pass before that mailbox
 integration.
 
-The first two slices are implemented. The compact-backing slice stops at
-private resolution inside the unique Fragment lifecycle. It adds no term-domain
-state, public carrier, sharing, attachment, projection handle, or
-`AttachedUnique` mint.
+The first two slices and the term-side lifetime nucleus of slice 3 are
+implemented. One private `TermDomainOwner` starts with the first non-cloneable
+`SchedulerTermLease` through a one-shot claim in the VM identity runtime-owner
+group. Cloned and independently acquired runtime owners share that claim, so a
+second term domain cannot open for the same `VmIdentityDomain`. Its cold
+coordination state records exact lease and guard accounting, distinct
+nonwrapping `RegionOwnerGeneration` and `TermScopeEpoch` clocks, and open,
+closing, or terminal publication phase. Close idempotently and nonblockingly
+seals new lease, target, epoch, and guard admission. The final lease closes and
+terminalizes the domain exactly once.
+
+`TermPublicationGuard` borrows both a scheduler lease and a private exclusive
+publication-target witness and remains `!Send + !Sync`. Admission validates
+the exact marker-owned domain, owner generation, and scope epoch against a
+target-owned claim. Only a lease can mint the private marker; only exclusive
+mutable access to that marker can advance its scope epoch or derive the live
+witness. The marker is a zero-storage seam for the future `RegionSetOwner`;
+its weak domain stamp and the shared cold lock are coordination metadata, not
+process lookup or storage. Scheduler `Environment` wiring and one lease per
+real scheduler remain the next slice-3 join. No RegionSet, production
+publication target, public carrier, sharing, attachment, projection handle,
+or `AttachedUnique` mint exists yet.
 
 The [term and heap migration design](../design/term/term-heap-kernel-migration.md)
 defines the schemas and atomic interpreter-only V1a boundary. The
@@ -1029,6 +1049,10 @@ cargo test -p dreamvm-term --features term-heap-kernel-migration \
   --lib fragment_lifecycle
 cargo test -p dreamvm-term --features term-heap-kernel-migration \
   --test fragment_lifecycle_ui
+cargo test -p dreamvm-term --features term-heap-kernel-migration \
+  --lib term_domain::tests
+cargo test -p dreamvm-term --features term-heap-kernel-migration \
+  --test term_domain_ui
 cargo test -p dreamvm-term --doc
 ```
 

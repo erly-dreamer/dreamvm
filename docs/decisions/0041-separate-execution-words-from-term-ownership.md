@@ -644,10 +644,10 @@ The RegionSet work crosses review boundaries in this exact order:
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 and 2 are implemented. Slice 2 stops with private compact resolution
-and root identity inside the unique Fragment lifecycle. It adds no term-domain
-state, public carrier, sharing, attachment, projection handle, or
-`AttachedUnique` mint.
+Slices 1 and 2 and the term-side lifetime nucleus of slice 3 are implemented.
+Scheduler `Environment` and teardown wiring remain open. The current slice
+adds no RegionSet storage, production publication target, public carrier,
+sharing, attachment, projection handle, or `AttachedUnique` mint.
 
 No slice claims an authority assigned to a later slice. In particular, the
 atomic V1a holder replacement occurs in 5b rather than appearing as another
@@ -655,23 +655,31 @@ heap owner beside legacy storage.
 
 #### VM term-domain lifetime
 
-One shared `Environment` owns `TermDomainState`: its open, closing, and
+The VM identity runtime-owner group claims one term domain exactly once. One
+shared `Environment` owns that `TermDomainState`: its open, closing, and
 terminal publication state, nonwrapping generation coordination, publication
 guard accounting, and terminal-state coordination. Every scheduler in that VM
 holds one non-cloneable term-domain lease. `TermDomainState` never owns,
 discovers, or projects a process `RegionSetOwner`; process storage remains in
 the scheduler-owned resident and its `ProcessHeap`.
 
-Teardown closes publication admission first, then consumes or waits for every
-outstanding `TermPublicationGuard`. While its non-cloneable term-domain lease
-is still live, each scheduler drains and drops its scheduler-owned
-`ProcessHeap` values, their `RegionSetOwner` values, and its other local term
-stores. Only after those local owners are gone does that scheduler release its
-lease. Releasing the final lease closes and terminalizes `TermDomainState`.
-Only after the term domain is terminal may the runtime identity owner
-terminalize the VM identity domain. Retained identity projections may continue
-to read that final snapshot, but neither identity nor term publication can
-reopen.
+Only a lease from that exact domain can mint a private publication-target
+marker. The marker owns its exact weak domain identity, nonwrapping owner
+generation, and current scope epoch. Only exclusive mutable marker access can
+advance the checked scope epoch or derive the witness admitted by a guard.
+Candidate metadata is copied from a marker-owned claim; callers cannot bind an
+arbitrary generation or epoch to a target.
+
+Teardown nonblockingly seals new lease, target, epoch, and
+`TermPublicationGuard` admission first. Every guard borrows its scheduler's
+term-domain lease, so safe Rust prevents that lease from retiring while a
+guard remains live. Each scheduler drains and drops its guards,
+scheduler-owned `ProcessHeap` values, their `RegionSetOwner` values, and its
+other local term stores before releasing the lease. Releasing the final lease
+closes and terminalizes `TermDomainState` exactly once. Only after the term
+domain is terminal may the runtime identity owner terminalize the VM identity
+domain. Retained identity projections may continue to read that final
+snapshot, but neither identity nor term publication can reopen.
 
 ### `root-inventory-adapter-v1`
 

@@ -492,17 +492,18 @@ off this hot path. An external reference resolves only after its tag selects
 the cold attachment path, where all three relevant typed authorities are
 validated before the offset is used.
 
-One shared scheduler `Environment` owns `TermDomainState`: open, closing, and
-terminal publication state, nonwrapping generation coordination, publication
-guard accounting, and terminal-state coordination. Each scheduler holds one
+The VM identity runtime-owner group claims one `TermDomainState` exactly once,
+and one shared scheduler `Environment` owns it: open, closing, and terminal
+publication state, nonwrapping generation coordination, publication guard
+accounting, and terminal-state coordination. Each scheduler holds one
 non-cloneable term-domain lease. `TermDomainState` never owns, discovers, or
-projects process RegionSets. Closing first refuses new
-`TermPublicationGuard` admission, then consumes or waits for every outstanding
-guard. While its term-domain lease remains live, each scheduler drains and
-drops its scheduler-owned `ProcessHeap` values, their `RegionSetOwner` values,
-and its other local term stores. The scheduler releases that lease only after
-those owners are gone. Releasing the final term lease closes and terminalizes
-the term domain. Only afterward may the runtime owner terminalize VM identity.
+projects process RegionSets. Closing nonblockingly seals new lease, target,
+epoch, and `TermPublicationGuard` admission. A guard borrows its scheduler
+lease, so safe Rust prevents that lease from retiring first. Each scheduler
+drains and drops its guards, scheduler-owned `ProcessHeap` values, their
+`RegionSetOwner` values, and its other local term stores before releasing the
+lease. Releasing the final term lease closes and terminalizes the term domain
+exactly once. Only afterward may the runtime owner terminalize VM identity.
 Retained projections can read the final identity snapshot, but no publication
 or identity mutation can reopen.
 
@@ -1195,10 +1196,24 @@ prepared, but it cannot claim authority before its predecessors land.
    retirement and reuse, and density evidence. Only then does it open public
    and inbox zero-copy attachment. V1a completes only at the end of 5c.
 
-Slices 1 and 2 are implemented. Slice 2 ends at private compact resolution and
-owned opaque root identity inside the unique Fragment lifecycle. It introduces
-no VM term-domain state, RegionSet storage, public carrier, sharing,
-attachment, projection handle, or `AttachedUnique` mint.
+Slices 1 and 2 are implemented. The term-side lifetime nucleus of slice 3 is
+also implemented, but its scheduler integration remains open. The VM identity
+runtime-owner group permits exactly one private domain claim and returns its
+first non-cloneable scheduler lease atomically. Clones and independently
+acquired runtime owners cannot claim another domain. Close idempotently and
+nonblockingly seals new lease, target, epoch, and guard admission. A guard
+borrows its lease and the exclusive target witness, is `!Send + !Sync`, and
+validates a target-owned claim against the marker's exact weak domain,
+`RegionOwnerGeneration`, and `TermScopeEpoch`. Only a lease mints the private
+marker, and only exclusive mutable marker access advances its checked,
+nonwrapping epoch or derives the witness. The final lease terminalizes exactly
+once and retained handles cannot reopen the domain. The witness is the future
+`RegionSetOwner` seam, not storage or a production publication target.
+
+The next slice-3 join puts the owner in `Environment` and one lease in each
+real scheduler teardown path. Until that lands there is no RegionSet storage,
+public carrier, sharing, attachment, projection handle, or `AttachedUnique`
+mint.
 
 The [focused layout packet](../../perf/experiments/term-region-set-layout.md)
 owns the reproducible arithmetic and entry gates. Single-root and tiny backing
@@ -1856,9 +1871,11 @@ work.
 - The `region-set-v1` contract and layout proof is frozen without production
   authority. `CompactTupleConsBackingV1`, retained segment exact-start indexes,
   and the complete move-only `RootGroup` are implemented inside the private
-  unique Fragment lifecycle. VM term-domain leases, guarded append-only
-  attachment, the typed full-scan adapter, and the atomic 5b holder conversion
-  remain ordered work.
+  unique Fragment lifecycle. The private term-domain lifetime, typed clocks,
+  lease accounting, nonblocking admission seal, and exclusive target witness
+  are implemented.
+  Scheduler `Environment` wiring, guarded append-only attachment, the typed
+  full-scan adapter, and the atomic 5b holder conversion remain ordered work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the zero-sized witness, `Rootset<&mut Term>`,
   young and old vectors, old `HeapRegions`, and snapshot control.

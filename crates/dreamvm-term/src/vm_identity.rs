@@ -773,6 +773,8 @@ struct VmIdentityRuntimeOwnerGroup {
 struct VmIdentityRuntimeOwnerGroupState {
     active: usize,
     closed: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    term_domain_claimed: bool,
 }
 
 /// VM-lifetime identity shared by runtime components belonging to one VM.
@@ -816,6 +818,8 @@ impl VmIdentityDomain {
                 state: Mutex::new(VmIdentityRuntimeOwnerGroupState {
                     active: 0,
                     closed: false,
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    term_domain_claimed: false,
                 }),
             }),
             magic_reference_recovery: Mutex::new(Vec::new()),
@@ -1608,7 +1612,60 @@ impl VmIdentityRuntimeOwner {
             _state: Arc::new(VmIdentityRuntimeOwnerState { group, domain }),
         }
     }
+
+    /// Claim the sole term-domain owner bound to this VM runtime lifetime.
+    ///
+    /// Clones and independently acquired runtime owners share one claim bit.
+    /// Once claimed, the VM identity can never construct or reopen another
+    /// term domain, even after the first term domain terminalizes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TermDomainOwnerClaimRejection::AlreadyClaimed`] after any
+    /// runtime owner in this VM identity group has made the one-shot claim.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn claim_term_domain_owner(
+        &self,
+    ) -> Result<
+        (
+            crate::execution_word::term_domain::TermDomainOwner,
+            crate::execution_word::term_domain::SchedulerTermLease,
+        ),
+        TermDomainOwnerClaimRejection,
+    > {
+        let domain = {
+            let mut state = self._state.group.state.lock().unwrap();
+            if state.term_domain_claimed {
+                return Err(TermDomainOwnerClaimRejection::AlreadyClaimed);
+            }
+            state.term_domain_claimed = true;
+            self._state.domain.clone()
+        };
+        Ok(crate::execution_word::term_domain::TermDomainOwner::from_runtime_claim(domain))
+    }
 }
+
+/// Why a runtime identity owner could not claim its VM's term domain.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermDomainOwnerClaimRejection {
+    /// A runtime owner in this exact VM identity group already claimed it.
+    AlreadyClaimed,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl fmt::Display for TermDomainOwnerClaimRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyClaimed => formatter.write_str("the VM term domain is already claimed"),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::error::Error for TermDomainOwnerClaimRejection {}
 
 #[cfg(test)]
 mod tests {

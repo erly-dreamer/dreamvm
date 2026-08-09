@@ -167,13 +167,14 @@ snapshot through that shared domain, so handles retained from every scheduler
 observe the same incarnation without per-scheduler mutation. The handle
 retains identity state, not a scheduler or registry. A separate shared
 runtime-owner token follows scheduler-set lifetime: dropping one sibling does
-not freeze either domain. VM close first transitions the term domain to closing
-and rejects new publication guards, then consumes or waits for every
-outstanding guard. While its term-domain lease remains live, each scheduler
-drains and drops its scheduler-owned `ProcessHeap` values, their
-`RegionSetOwner` values, and every other scheduler-local term store. Only after
-those owners are gone does it release the lease. Releasing the final term lease
-closes and terminalizes `TermDomainState`. Only afterward does the runtime
+not freeze either domain. That runtime-owner group claims its single term
+domain once. VM close nonblockingly transitions the term domain to closing and
+seals new publication admission. Every publication guard borrows its
+scheduler's term-domain lease, so the lease cannot retire while a guard remains
+live. Each scheduler drains and drops its guards, scheduler-owned `ProcessHeap`
+values, their `RegionSetOwner` values, and every other scheduler-local term
+store before releasing the lease. Releasing the final term lease closes and
+terminalizes `TermDomainState` exactly once. Only afterward does the runtime
 owner terminalize the identity domain. Retained projections can still read
 that final complete identity, but no later term publication or distribution
 transition can mutate either terminal domain.

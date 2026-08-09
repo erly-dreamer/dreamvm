@@ -114,11 +114,12 @@ reference-count, allocation, atomic, or observation work.
 
 `TermDomainState` coordinates generations, publication-guard accounting, and
 terminal state, but never owns, discovers, or projects process RegionSets. VM
-teardown closes publication admission and consumes or waits for guards first.
-While its term lease remains live, each scheduler drops its scheduler-owned
-`ProcessHeap` values, their `RegionSetOwner` values, and other local term
-stores, then releases the lease. The final lease terminalizes the term domain.
-Only afterward may the runtime identity owner terminalize identity state.
+teardown nonblockingly seals new publication admission first. Every guard
+borrows its scheduler lease, so each scheduler drops its guards,
+scheduler-owned `ProcessHeap` values, their `RegionSetOwner` values, and other
+local term stores before releasing that lease. The final lease terminalizes
+the term domain exactly once. Only afterward may the runtime identity owner
+terminalize identity state.
 
 `RootId` is meaningful only within its owning move-only `RootGroup`. Every root
 in a group shares one backing slot and one retirement unit. A group cannot span

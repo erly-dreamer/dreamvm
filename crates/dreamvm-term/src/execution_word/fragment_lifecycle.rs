@@ -25,6 +25,7 @@ use crate::vm_identity::FragmentGenerationMintError;
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
 use super::structural_fragment::{ResolvedCompactTupleConsRoot, ValidatedCompactRootTable};
+use super::term_domain::{PublicationTargetClaim, RegionOwnerGeneration, TermScopeEpoch};
 use super::{
     CompactTupleConsBackingRejection, CompactTupleConsBackingV1, ValidatedFragmentStorageProof,
 };
@@ -187,51 +188,45 @@ impl fmt::Debug for RootGroup {
 
 /// Non-authoritative destination identity carried across unique transfer.
 ///
-/// The generation and epoch are caller-supplied admission metadata. Creating
-/// this value does not inspect or reserve a `RegionSet` slot. The future
-/// RegionSet installer must consume the admitted candidate and atomically
-/// revalidate both values against live destination state.
+/// Only the private term-domain publication target can mint this claim. It
+/// does not reserve a `RegionSet` slot. The future RegionSet installer must
+/// consume the admitted candidate under a guard and atomically revalidate the
+/// marker-owned values against live destination state.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct FragmentAttachmentDestinationClaim {
-    vm: VmIdentityDomain,
-    generation: NonZeroU64,
-    epoch: NonZeroU64,
+    publication: PublicationTargetClaim,
 }
 
 impl FragmentAttachmentDestinationClaim {
-    /// Bind an intended VM, destination generation, and replacement epoch.
-    #[must_use]
-    pub const fn new(vm: VmIdentityDomain, generation: NonZeroU64, epoch: NonZeroU64) -> Self {
-        Self {
-            vm,
-            generation,
-            epoch,
-        }
+    #[allow(
+        dead_code,
+        reason = "slice 3 reserves the target-owned claim seam before RegionSetOwner exists"
+    )]
+    pub(super) fn from_publication_target(publication: PublicationTargetClaim) -> Self {
+        Self { publication }
     }
 
     /// Intended destination generation.
     #[must_use]
-    pub const fn generation(&self) -> NonZeroU64 {
-        self.generation
+    pub const fn generation(&self) -> RegionOwnerGeneration {
+        self.publication.generation()
     }
 
     /// Intended destination replacement epoch.
     #[must_use]
-    pub const fn epoch(&self) -> NonZeroU64 {
-        self.epoch
+    pub const fn epoch(&self) -> TermScopeEpoch {
+        self.publication.epoch()
     }
 
     /// Whether this destination names `vm`.
     #[must_use]
     pub fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
-        self.vm.same_vm(vm)
+        self.publication.belongs_to_vm(vm)
     }
 
     fn same_claim(&self, other: &Self) -> bool {
-        self.vm.same_vm(&other.vm)
-            && self.generation == other.generation
-            && self.epoch == other.epoch
+        self.publication.same_target(&other.publication)
     }
 }
 
@@ -239,8 +234,8 @@ impl fmt::Debug for FragmentAttachmentDestinationClaim {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FragmentAttachmentDestinationClaim")
-            .field("generation", &self.generation)
-            .field("epoch", &self.epoch)
+            .field("generation", &self.generation())
+            .field("epoch", &self.epoch())
             .finish_non_exhaustive()
     }
 }
@@ -991,9 +986,9 @@ impl InTransitUniqueFragment {
             Some(UniqueFragmentAdmissionRejection::DestinationVmMismatch)
         } else if !backing.vm().accepts_fragment_publication() {
             Some(UniqueFragmentAdmissionRejection::DestinationVmTerminal)
-        } else if observed.generation != presented.destination.generation {
+        } else if observed.generation() != presented.destination.generation() {
             Some(UniqueFragmentAdmissionRejection::DestinationGenerationMismatch)
-        } else if observed.epoch != presented.destination.epoch {
+        } else if observed.epoch() != presented.destination.epoch() {
             Some(UniqueFragmentAdmissionRejection::DestinationEpochMismatch)
         } else {
             None
@@ -1097,14 +1092,14 @@ impl UniqueAttachmentCandidate {
 
     /// Destination generation that a later RegionSet install must revalidate.
     #[must_use]
-    pub const fn destination_generation(&self) -> NonZeroU64 {
-        self.ticket.destination.generation
+    pub const fn destination_generation(&self) -> RegionOwnerGeneration {
+        self.ticket.destination.generation()
     }
 
     /// Destination epoch that a later RegionSet install must revalidate.
     #[must_use]
-    pub const fn destination_epoch(&self) -> NonZeroU64 {
-        self.ticket.destination.epoch
+    pub const fn destination_epoch(&self) -> TermScopeEpoch {
+        self.ticket.destination.epoch()
     }
 
     /// Explicitly retire this pre-install candidate.
@@ -1130,6 +1125,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Weak};
 
+    use super::super::term_domain::{PublicationTargetMarker, SchedulerTermLease, TermDomainOwner};
     use crate::external_manifest::ExternalManifestVmOwner;
     use crate::{
         FragmentObjectShape, FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
@@ -1141,6 +1137,58 @@ mod tests {
 
     fn nonzero(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).expect("test value is nonzero")
+    }
+
+    struct TestPublicationDomain {
+        runtime_owner: Option<VmIdentityRuntimeOwner>,
+        _term_owner: TermDomainOwner,
+        lease: SchedulerTermLease,
+    }
+
+    impl TestPublicationDomain {
+        fn new(vm: VmIdentityDomain) -> Self {
+            let runtime_owner = VmIdentityRuntimeOwner::new(vm);
+            let (term_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+            Self {
+                runtime_owner: Some(runtime_owner),
+                _term_owner: term_owner,
+                lease,
+            }
+        }
+
+        fn target(&self) -> TestPublicationTarget {
+            let marker = self.lease.mint_publication_target_marker().unwrap();
+            let claim = FragmentAttachmentDestinationClaim::from_publication_target(
+                marker.claim(&self.lease).unwrap(),
+            );
+            TestPublicationTarget { marker, claim }
+        }
+
+        fn terminalize_vm_identity(&mut self) {
+            drop(
+                self.runtime_owner
+                    .take()
+                    .expect("test VM identity is still owned"),
+            );
+        }
+    }
+
+    struct TestPublicationTarget {
+        marker: PublicationTargetMarker,
+        claim: FragmentAttachmentDestinationClaim,
+    }
+
+    impl TestPublicationTarget {
+        fn claim(&self) -> FragmentAttachmentDestinationClaim {
+            self.claim.clone()
+        }
+
+        fn advance_scope_epoch(&mut self, domain: &TestPublicationDomain) {
+            self.marker.advance_scope_epoch(&domain.lease).unwrap();
+            self.claim = FragmentAttachmentDestinationClaim::from_publication_target(
+                self.marker.claim(&domain.lease).unwrap(),
+            );
+        }
     }
 
     fn structural_proof() -> (
@@ -1234,7 +1282,7 @@ mod tests {
 
     fn transit(
         domain: &FragmentVmDomain,
-        vm: &VmIdentityDomain,
+        target: &TestPublicationTarget,
     ) -> (
         InTransitUniqueFragment,
         UniqueFragmentTransferTicket,
@@ -1242,8 +1290,7 @@ mod tests {
         Weak<()>,
     ) {
         let (sealed, weak) = sealed(domain);
-        let destination =
-            FragmentAttachmentDestinationClaim::new(vm.clone(), nonzero(7), nonzero(11));
+        let destination = target.claim();
         let transit = sealed.into_transit(destination.clone()).unwrap();
         let ticket = transit.ticket();
         (transit, ticket, destination, weak)
@@ -1445,6 +1492,8 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
             protocol(vm.clone());
+        let publication_domain = TestPublicationDomain::new(vm);
+        let target = publication_domain.target();
         let (proof, backing_requested_bytes, weak) = {
             let (proof, report, weak) = structural_proof();
             assert_eq!(std::mem::size_of_val(&report), 592);
@@ -1469,12 +1518,14 @@ mod tests {
 
         let sealed = building.seal().unwrap();
         assert_eq!(sealed.identity().manifest_generation(), manifest_generation);
-        let destination = FragmentAttachmentDestinationClaim::new(vm, nonzero(23), nonzero(29));
+        let destination = target.claim();
+        let expected_generation = destination.generation();
+        let expected_epoch = destination.epoch();
         let transit = sealed.into_transit(destination.clone()).unwrap();
         let ticket = transit.ticket();
         let admitted = transit.admit(ticket, destination).unwrap();
-        assert_eq!(admitted.destination_generation(), nonzero(23));
-        assert_eq!(admitted.destination_epoch(), nonzero(29));
+        assert_eq!(admitted.destination_generation(), expected_generation);
+        assert_eq!(admitted.destination_epoch(), expected_epoch);
 
         let snapshot = fragment_domain.lifecycle_snapshot();
         assert_eq!(snapshot.seals, 1);
@@ -1691,13 +1742,10 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
         let (sealed, weak) = sealed(&fragment_domain);
-        let destination = FragmentAttachmentDestinationClaim::new(
-            VmIdentityDomain::new(),
-            nonzero(1),
-            nonzero(1),
-        );
+        let foreign_publication_domain = TestPublicationDomain::new(VmIdentityDomain::new());
+        let foreign_target = foreign_publication_domain.target();
         assert_eq!(
-            sealed.into_transit(destination).unwrap_err(),
+            sealed.into_transit(foreign_target.claim()).unwrap_err(),
             UniqueFragmentTransferRejection::DestinationVmMismatch
         );
         let snapshot = fragment_domain.lifecycle_snapshot();
@@ -1736,13 +1784,13 @@ mod tests {
         assert_eq!(manifest_domain.conservation().retired_manifests, 1);
 
         let vm = VmIdentityDomain::new();
-        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+        let mut publication_domain = TestPublicationDomain::new(vm.clone());
         let (_manifest_owner, _, _fragment_owner, fragment_domain) = protocol(vm.clone());
         let (sealed, weak) = sealed(&fragment_domain);
-        drop(runtime_owner);
-        let destination = FragmentAttachmentDestinationClaim::new(vm, nonzero(1), nonzero(1));
+        let target = publication_domain.target();
+        publication_domain.terminalize_vm_identity();
         assert_eq!(
-            sealed.into_transit(destination).unwrap_err(),
+            sealed.into_transit(target.claim()).unwrap_err(),
             UniqueFragmentTransferRejection::DestinationVmTerminal
         );
         assert!(weak.upgrade().is_none());
@@ -1751,10 +1799,11 @@ mod tests {
         assert_eq!(snapshot.retirements, 1);
 
         let vm = VmIdentityDomain::new();
-        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+        let mut publication_domain = TestPublicationDomain::new(vm.clone());
         let (_manifest_owner, _, _fragment_owner, fragment_domain) = protocol(vm.clone());
-        let (in_transit, ticket, destination, weak) = transit(&fragment_domain, &vm);
-        drop(runtime_owner);
+        let target = publication_domain.target();
+        let (in_transit, ticket, destination, weak) = transit(&fragment_domain, &target);
+        publication_domain.terminalize_vm_identity();
         assert_eq!(
             in_transit.admit(ticket, destination).unwrap_err(),
             UniqueFragmentAdmissionRejection::DestinationVmTerminal
@@ -1770,6 +1819,8 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
             protocol(vm.clone());
+        let publication_domain = TestPublicationDomain::new(vm);
+        let target = publication_domain.target();
 
         let (proof, _report, building_probe) = structural_proof();
         let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
@@ -1781,11 +1832,11 @@ mod tests {
         drop(sealed);
         assert!(sealed_probe.upgrade().is_none());
 
-        let (in_transit, _, _, transit_probe) = transit(&fragment_domain, &vm);
+        let (in_transit, _, _, transit_probe) = transit(&fragment_domain, &target);
         drop(in_transit);
         assert!(transit_probe.upgrade().is_none());
 
-        let (in_transit, ticket, destination, candidate_probe) = transit(&fragment_domain, &vm);
+        let (in_transit, ticket, destination, candidate_probe) = transit(&fragment_domain, &target);
         let candidate = in_transit.admit(ticket, destination).unwrap();
         drop(candidate);
         assert!(candidate_probe.upgrade().is_none());
@@ -1803,20 +1854,22 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
             protocol(vm.clone());
+        let publication_domain = TestPublicationDomain::new(vm.clone());
+        let target = publication_domain.target();
+        let alternate_target = publication_domain.target();
 
-        let (in_transit, ticket, destination, weak) = transit(&fragment_domain, &vm);
-        let foreign = FragmentAttachmentDestinationClaim::new(
-            VmIdentityDomain::new(),
-            destination.generation(),
-            destination.epoch(),
-        );
+        let (in_transit, ticket, _destination, weak) = transit(&fragment_domain, &target);
+        let foreign_publication_domain = TestPublicationDomain::new(VmIdentityDomain::new());
+        let foreign_target = foreign_publication_domain.target();
         assert_eq!(
-            in_transit.admit(ticket, foreign).unwrap_err(),
+            in_transit
+                .admit(ticket, foreign_target.claim())
+                .unwrap_err(),
             UniqueFragmentAdmissionRejection::DestinationVmMismatch
         );
         assert!(weak.upgrade().is_none());
 
-        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &vm);
+        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &target);
         ticket.source_vm = VmIdentityDomain::new();
         assert_eq!(
             in_transit.admit(ticket, destination).unwrap_err(),
@@ -1824,43 +1877,33 @@ mod tests {
         );
         assert!(weak.upgrade().is_none());
 
-        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &vm);
-        ticket.destination = FragmentAttachmentDestinationClaim::new(
-            vm.clone(),
-            nonzero(destination.generation().get() + 1),
-            destination.epoch(),
-        );
+        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &target);
+        ticket.destination = alternate_target.claim();
         assert_eq!(
             in_transit.admit(ticket, destination).unwrap_err(),
             UniqueFragmentAdmissionRejection::TransferDestinationMismatch
         );
         assert!(weak.upgrade().is_none());
 
-        let (in_transit, ticket, destination, weak) = transit(&fragment_domain, &vm);
-        let stale_generation = FragmentAttachmentDestinationClaim::new(
-            vm.clone(),
-            nonzero(destination.generation().get() + 1),
-            destination.epoch(),
-        );
+        let (in_transit, ticket, _destination, weak) = transit(&fragment_domain, &target);
         assert_eq!(
-            in_transit.admit(ticket, stale_generation).unwrap_err(),
+            in_transit
+                .admit(ticket, alternate_target.claim())
+                .unwrap_err(),
             UniqueFragmentAdmissionRejection::DestinationGenerationMismatch
         );
         assert!(weak.upgrade().is_none());
 
-        let (in_transit, ticket, destination, weak) = transit(&fragment_domain, &vm);
-        let stale_epoch = FragmentAttachmentDestinationClaim::new(
-            vm.clone(),
-            destination.generation(),
-            nonzero(destination.epoch().get() + 1),
-        );
+        let mut epoch_target = publication_domain.target();
+        let (in_transit, ticket, _destination, weak) = transit(&fragment_domain, &epoch_target);
+        epoch_target.advance_scope_epoch(&publication_domain);
         assert_eq!(
-            in_transit.admit(ticket, stale_epoch).unwrap_err(),
+            in_transit.admit(ticket, epoch_target.claim()).unwrap_err(),
             UniqueFragmentAdmissionRejection::DestinationEpochMismatch
         );
         assert!(weak.upgrade().is_none());
 
-        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &vm);
+        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &target);
         ticket.identity.fragment_generation = FragmentOwnerGeneration(nonzero(u64::MAX));
         assert_eq!(
             in_transit.admit(ticket, destination).unwrap_err(),
@@ -1871,7 +1914,7 @@ mod tests {
         let other_manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
         let other_manifest_generation = other_manifest.generation();
         other_manifest.retire();
-        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &vm);
+        let (in_transit, mut ticket, destination, weak) = transit(&fragment_domain, &target);
         ticket.identity.manifest_generation = other_manifest_generation;
         assert_eq!(
             in_transit.admit(ticket, destination).unwrap_err(),
