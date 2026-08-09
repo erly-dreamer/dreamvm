@@ -24,6 +24,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use crate::oracle::workspace_root;
 
@@ -41,6 +42,9 @@ pub(crate) struct Package {
     pub(crate) paths: Vec<String>,
     /// Which harness drives the suite.
     pub(crate) runner: String,
+    /// `recipe` (run both engines and print, read by a human) or `baselined`
+    /// (record per-case verdicts and diff them, like the corpus tier).
+    pub(crate) tier: String,
     /// The in-tree file whose version `tag` must agree with.
     pub(crate) anchor: Anchor,
 }
@@ -156,6 +160,9 @@ pub(crate) fn load(root: &Path) -> Result<Vec<Package>, String> {
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect(),
             runner: field("runner")?,
+            // `recipe` is the default: a package earns per-case recording once
+            // it runs well enough for the verdicts to mean something.
+            tier: field("tier").unwrap_or_else(|_| "recipe".to_owned()),
             anchor: Anchor {
                 file: anchor_field("file")?,
                 field: anchor_field("field")?,
@@ -469,10 +476,15 @@ fn run_package(root: &Path, package: &Package, selector: Option<&str>) -> Result
 
 /// Drive a Mix project's ExUnit suite on C BEAM and on DREAM.
 ///
-/// Output is reported rather than diffed per case: these are `recipe`-tier
-/// entries, read by a human. Promoting one to `baselined` means recording
-/// per-case verdicts the way the corpus tier does, which is worth doing only
-/// once a package has a measured stability record.
+/// Two tiers, one runner. `recipe` prints both engines' output for a human to
+/// read. `baselined` runs each test FILE separately under `--trace`, parses
+/// per-case verdicts with the corpus tier's own ExUnit parser, and records
+/// them into the same baseline tree -- so an ecosystem package gets the same
+/// per-case discipline as an upstream suite, under `oracles/corpus/<package>/`.
+///
+/// Per file rather than per run, because that is what a baseline is keyed by:
+/// one file's verdicts must be re-recordable without disturbing the rest, and
+/// a suite that aborts must not erase the files that already passed.
 fn run_exunit_mix(
     root: &Path,
     package: &Package,
@@ -513,6 +525,10 @@ fn run_exunit_mix(
         ));
     }
 
+    if package.tier == "baselined" {
+        return record_exunit_mix(root, package, &project, &elixir, selector);
+    }
+
     for engine in ["cbeam", "dream"] {
         eprintln!("ecosystem: {} under {engine} ...", package.name);
         let mut command = if engine == "cbeam" {
@@ -547,6 +563,155 @@ fn run_exunit_mix(
         }
     }
     Ok(())
+}
+
+/// Record per-case verdicts for every selected test file, on both engines.
+///
+/// `mix test --trace <file>` prints one line per case, which is the shape the
+/// corpus tier's `parse_exunit_trace` already reads -- the ExUnit output
+/// format is the same whether the suite belongs to Elixir or to a package, so
+/// this reuses that parser rather than growing a second one to keep in step.
+fn record_exunit_mix(
+    root: &Path,
+    package: &Package,
+    project: &Path,
+    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    selector: Option<&str>,
+) -> Result<(), String> {
+    let files = match selector {
+        Some(selector) => vec![selector.to_owned()],
+        None => {
+            let tests = project.join("test");
+            let mut found = Vec::new();
+            collect_test_files(&tests, &tests, &mut found);
+            found.sort();
+            // Only `_test.exs`: `test/` also holds helpers, fixtures and
+            // support modules that `mix test` never runs on their own.
+            found
+                .into_iter()
+                .filter(|file| file.ends_with("_test.exs"))
+                .map(|file| format!("test/{file}"))
+                .collect()
+        }
+    };
+    if files.is_empty() {
+        return Err(format!("package {}: no test files to record", package.name));
+    }
+    eprintln!(
+        "ecosystem: recording {} file(s) for {} on both engines",
+        files.len(),
+        package.name
+    );
+
+    let mut failures = Vec::new();
+    for file in &files {
+        match record_one_file(root, package, project, elixir, file) {
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("  {file}: {error}");
+                failures.push(file.clone());
+            }
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    // A file that could not be recorded is reported, not fatal: the rest of
+    // the harvest is still worth having, and the named files are the work.
+    eprintln!(
+        "ecosystem: {} file(s) could not be recorded:\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+    Ok(())
+}
+
+/// One test file on ONE engine, as per-case verdicts.
+///
+/// Shared by recording (which calls it twice) and by `cargo xtask corpus run`
+/// (which calls it once, for DREAM, and diffs against the committed baseline)
+/// -- so a package suite is verified through exactly the harness that recorded
+/// it.
+pub(crate) fn run_package_file(
+    root: &Path,
+    package: &Package,
+    project: &Path,
+    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    engine: &str,
+    file: &str,
+) -> Result<
+    (
+        std::collections::BTreeMap<String, crate::corpus::Verdict>,
+        Duration,
+    ),
+    String,
+> {
+    let started = std::time::Instant::now();
+    let mut command = if engine == "cbeam" {
+        let mut c = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?);
+        c.arg("test");
+        c
+    } else {
+        let mut c = Command::new(crate::corpus::dream_binary(root)?);
+        c.args(["mix", "test"]);
+        c
+    };
+    let output = command
+        .arg("--trace")
+        .arg(file)
+        .current_dir(project)
+        .env("MIX_ENV", "test")
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .output()
+        .map_err(|error| format!("running {file} under {engine}: {error}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed = crate::corpus::parse_exunit_trace(&text);
+    if parsed.is_empty() {
+        return Err(format!(
+            "{file} under {engine} produced no per-test lines:\n{text}"
+        ));
+    }
+    let _ = package;
+    Ok((parsed, started.elapsed()))
+}
+
+/// Resolve a baselined package's checkout and Mix project directory.
+pub(crate) fn package_project(
+    root: &Path,
+    package: &Package,
+) -> Result<std::path::PathBuf, String> {
+    let checkout = crate::upstream_corpus::materialize_repo(
+        root,
+        &package.name,
+        &package.repo,
+        &package.commit,
+        &package.paths,
+    )?;
+    Ok(package
+        .paths
+        .first()
+        .filter(|first| first.as_str() != ".")
+        .map_or(checkout.clone(), |first| checkout.join(first)))
+}
+
+/// One test file, both engines, into one baseline.
+fn record_one_file(
+    root: &Path,
+    package: &Package,
+    project: &Path,
+    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    file: &str,
+) -> Result<(), String> {
+    let (otp, otp_took) = run_package_file(root, package, project, elixir, "cbeam", file)?;
+    let (dream, dream_took) = run_package_file(root, package, project, elixir, "dream", file)?;
+    let budget = (otp_took.max(dream_took) * 3).max(std::time::Duration::from_secs(120));
+    let suite = crate::corpus::SuiteId::new(package.name.clone(), file);
+    crate::corpus::write_baseline(root, &suite, &otp, &dream, budget)
 }
 
 #[cfg(test)]

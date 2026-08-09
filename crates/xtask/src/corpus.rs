@@ -63,7 +63,7 @@ pub(crate) struct SuiteId {
 }
 
 impl SuiteId {
-    fn new(corpus: impl Into<String>, path: impl Into<String>) -> Self {
+    pub(crate) fn new(corpus: impl Into<String>, path: impl Into<String>) -> Self {
         Self {
             corpus: corpus.into(),
             path: path.into(),
@@ -279,7 +279,7 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
 }
 
 /// The wall budget a committed baseline recorded for this suite, if any.
-fn recorded_budget(root: &Path, suite: &SuiteId) -> Result<Option<Duration>, String> {
+pub(crate) fn recorded_budget(root: &Path, suite: &SuiteId) -> Result<Option<Duration>, String> {
     let path = suite.baseline_path(root);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(None);
@@ -307,11 +307,50 @@ fn dispatch(
     let verdicts = match suite.corpus.as_str() {
         "elixir" => run_elixir_suite(root, suite, engine, budget),
         "otp" => run_suite(root, suite, engine, budget),
-        other => Err(format!(
-            "corpus {other:?} has no baselined runner; ecosystem packages run              through `cargo xtask ecosystem`"
-        )),
+        // A baselined ecosystem package, verified through the same harness
+        // that recorded it rather than a second one that could drift from it.
+        package => run_package_suite(root, suite, package, engine),
     }?;
     Ok((verdicts, started.elapsed()))
+}
+
+/// Drive one baselined ecosystem-package test file.
+///
+/// The corpus tier's per-suite wall budget is deliberately not applied: `mix
+/// test` on a package project spends most of its time compiling that project's
+/// own dependencies, which those budgets were never calibrated for.
+fn run_package_suite(
+    root: &Path,
+    suite: &SuiteId,
+    package_name: &str,
+    engine: Engine,
+) -> Result<BTreeMap<String, Verdict>, String> {
+    let packages = crate::ecosystem::load(root)?;
+    let package = packages
+        .iter()
+        .find(|package| package.name == package_name)
+        .ok_or_else(|| {
+            format!("corpus {package_name:?} is not a package in ecosystem-matrix.toml")
+        })?;
+    if package.tier != "baselined" {
+        return Err(format!(
+            "package {package_name} is `{}` tier, so it has no per-case baseline to run \
+             against; use `cargo xtask ecosystem run {package_name}`",
+            package.tier
+        ));
+    }
+    let project = crate::ecosystem::package_project(root, package)?;
+    let elixir =
+        dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+    let (verdicts, _) = crate::ecosystem::run_package_file(
+        root,
+        package,
+        &project,
+        &elixir,
+        engine_label(engine),
+        &suite.path,
+    )?;
+    Ok(verdicts)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -586,7 +625,7 @@ fn find_suite_log(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn compare_to_baseline(
+pub(crate) fn compare_to_baseline(
     root: &Path,
     suite: &SuiteId,
     observed: &BTreeMap<String, Verdict>,
@@ -674,23 +713,44 @@ fn parse_baseline(text: &str, suite: &str) -> Result<BTreeMap<String, String>, S
         .collect())
 }
 
-fn write_baseline(
+/// Where a corpus came from: `(repo, tag, commit)`.
+///
+/// Looked up across BOTH manifests. `otp-matrix.toml` pins the toolchain's own
+/// corpora; `ecosystem-matrix.toml` pins the packages, which are a different
+/// kind of object with their own release cadence. A baseline that could not
+/// name its origin would be unable to detect the pin moving under it, so an
+/// unknown corpus is an error rather than an empty stamp.
+fn corpus_provenance(root: &Path, corpus: &str) -> Result<(String, String, String), String> {
+    let matrix = OtpMatrix::load(root)?;
+    if let Some(entry) = matrix.corpora.iter().find(|entry| entry.name == corpus) {
+        return Ok((entry.repo.clone(), entry.tag.clone(), entry.commit.clone()));
+    }
+    let packages = crate::ecosystem::load(root)?;
+    if let Some(package) = packages.iter().find(|package| package.name == corpus) {
+        return Ok((
+            package.repo.clone(),
+            package.tag.clone(),
+            package.commit.clone(),
+        ));
+    }
+    Err(format!(
+        "corpus {corpus:?} is in neither otp-matrix.toml nor ecosystem-matrix.toml"
+    ))
+}
+
+pub(crate) fn write_baseline(
     root: &Path,
     suite: &SuiteId,
     otp: &BTreeMap<String, Verdict>,
     dream: &BTreeMap<String, Verdict>,
     budget: Duration,
 ) -> Result<(), String> {
-    let matrix = OtpMatrix::load(root)?;
     // The suite's OWN project, not always OTP: an Elixir baseline stamped with
-    // the OTP commit would survive an Elixir-corpus bump unchanged.
-    let entry = matrix
-        .corpora
-        .iter()
-        .find(|corpus| corpus.name == suite.corpus);
-    let corpus_commit = entry.map_or("", |corpus| corpus.commit.as_str());
-    let corpus_repo = entry.map_or("", |corpus| corpus.repo.as_str());
-    let corpus_tag = entry.map_or("", |corpus| corpus.tag.as_str());
+    // the OTP commit would survive an Elixir-corpus bump unchanged. Ecosystem
+    // packages are pinned in a different manifest entirely, so look there too
+    // rather than silently stamping an empty provenance.
+    let (corpus_repo, corpus_tag, corpus_commit) = corpus_provenance(root, &suite.corpus)?;
+    let matrix = OtpMatrix::load(root)?;
 
     let mut body = String::new();
     body.push_str(&format!(
@@ -1117,7 +1177,7 @@ fn run_elixir_suite(
 /// listed as `N) <name> (<Module>)` in the failure section. Recording the
 /// failure section last lets it overwrite the completion line, so a test that
 /// ran and then failed is `failed` rather than `ok`.
-fn parse_exunit_trace(text: &str) -> BTreeMap<String, Verdict> {
+pub(crate) fn parse_exunit_trace(text: &str) -> BTreeMap<String, Verdict> {
     let plain = strip_ansi(text);
     let mut verdicts = BTreeMap::new();
     for line in plain.lines() {
@@ -1406,6 +1466,41 @@ fn candidate_suites(root: &Path) -> Result<BTreeMap<String, Vec<SuiteId>>, Strin
                 .map(|path| SuiteId::new(&corpus.name, path)),
         );
     }
+    // Baselined ecosystem packages are candidates too. They live in a
+    // different manifest because they version independently of the toolchain,
+    // but once a package records per-case verdicts its files are exactly the
+    // same kind of object as an upstream suite -- and without this, every
+    // package baseline reads as an "orphan naming a suite the corpus no longer
+    // has".
+    for package in crate::ecosystem::load(root)?
+        .into_iter()
+        .filter(|package| package.tier == "baselined")
+    {
+        let Ok(checkout) = crate::upstream_corpus::materialize_repo(
+            root,
+            &package.name,
+            &package.repo,
+            &package.commit,
+            &package.paths,
+        ) else {
+            continue;
+        };
+        let project = package
+            .paths
+            .first()
+            .filter(|first| first.as_str() != ".")
+            .map_or(checkout.clone(), |first| checkout.join(first));
+        let tests = project.join("test");
+        let mut paths = Vec::new();
+        collect_matching(&tests, &tests, "_test.exs", &mut paths)?;
+        paths.sort();
+        found.entry(package.name.clone()).or_default().extend(
+            paths
+                .into_iter()
+                .map(|path| SuiteId::new(&package.name, format!("test/{path}"))),
+        );
+    }
+
     for ids in found.values_mut() {
         ids.sort();
         ids.dedup();

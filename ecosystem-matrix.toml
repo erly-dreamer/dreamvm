@@ -146,5 +146,11 @@ claims = { otp = ">= 24", elixir = ">= 1.15" }
 #
 # 1059 of 1059 on C BEAM is what makes this attributable: the suite is not
 # flaky, and the asymmetry is DREAM's.
-observed = { otp = "29.0.5", elixir = "1.20.3", result = "cbeam 1059 passed; dream fails restoring :standard_error after ExUnit capture" }
-tier = "recipe"
+# Superseded. The `:standard_error` failure was DREAM's `register/2` refusing a
+# live process owned by a sibling scheduler; ExUnit's `CaptureServer` restores
+# the device from whichever process drains the capture, so it hit that
+# constantly. Fixed, and Phoenix now runs to completion with attributable
+# per-case results -- which is exactly the point at which per-case recording
+# earns its keep, so this is `baselined` rather than `recipe`.
+observed = { otp = "29.0.5", elixir = "1.20.3", result = "runs to completion on both engines; per-case verdicts recorded" }
+tier = "baselined"
