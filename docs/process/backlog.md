@@ -47,6 +47,54 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
+### Unbounded term copying under the `inline` compile option
+
+Compiling `gleam_stdlib` 1.0.5's `gleam@dynamic@decode` makes DREAM allocate
+without bound -- 56 GB RSS and still climbing when killed -- where C BEAM
+finishes in 0.23 s. `perf` puts roughly three quarters of cycles in
+`dreamvm_term::tagged::deep_copy_word`, `copy_child_word` and `boxed_alloc`.
+Deleting `inline` from the module's `-compile([...])` attribute drops it to
+535 ms, so that one option is the whole trigger.
+
+The reduced reproducer and every measurement, including what has already been
+ruled out, live in
+[`crates/dreamvm-cli/tests/fixtures/inline-copy-blowup/`](../../crates/dreamvm-cli/tests/fixtures/inline-copy-blowup/README.md).
+It is not compiler throughput, not a deadlock, not cross-scheduler migration,
+not lost sharing across GC, not ETS or `setelement/3` traffic, and not the
+resumable higher-order BIF path -- each measured, so none of them get
+re-investigated.
+
+What is still open is which caller of `deep_copy_word` runs in the loop.
+`perf` cannot unwind out of it (the release profile carries no frame
+pointers) and no BIF traffic shows up at the Erlang level, so pinning it
+needs a rebuild with `dreamvm-term/test-observability` -- whose
+`record_copied_word` counters already exist for exactly this -- or with
+`-C force-frame-pointer=yes`. This is GC and term-storage territory, so it
+belongs with the runtime-architecture work rather than being patched around
+in the copy path.
+
+Unblocked meanwhile, without a DREAM-side deviation: the Gleam stages set
+`ERL_COMPILER_OPTIONS=[no_inline]` on BOTH engines. `no_inline` is OTP's own
+option and takes precedence over `inline` wherever it appears
+(`compile.erl::test_core_inliner` tests it first), so this is the supported
+option set explicitly rather than DREAM reinterpreting a compiler option
+behind the user's back -- that would be a silent divergence from C BEAM on
+identical input and is declined. With it, all 20 `gleam_stdlib` modules
+compile on DREAM in 3.5 s. Remove the setting when the copy defect is fixed;
+the fixture is the gate.
+
+Two smaller findings fell out of the same investigation and want their own
+fixes:
+
+- `erts_debug:size/1` is not sharing-aware. On the shared DAG
+  `mk(N) -> X = mk(N-1), {X, X}` at depth 26, C BEAM reports `flat_size`
+  201 326 589 and `size` 78; DREAM reports the flat size for both.
+- A failed Cranelift JIT initialisation panics
+  (`compiler.rs:20094`, "Cranelift JIT failed to initialise") rather than
+  degrading to the interpreter. It is reachable from ordinary memory
+  pressure -- a `ulimit -v` was enough -- and a VM that panics where it could
+  interpret is the failure mode `docs/stewardship/resilience.md` rules out.
+
 <a id="1-the-interop-buildout"></a>
 
 ### The interop buildout
