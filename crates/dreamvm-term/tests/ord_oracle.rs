@@ -85,11 +85,18 @@ fn otp_sorted_golden() -> Vec<Term> {
     ]
 }
 
-/// Sorting a scrambled mixed-type set with `OffHeapTerm: Ord` reproduces OTP's
-/// `lists:sort/1` == `ets:ordered_set` iteration order across the whole rank
-/// ladder (numbers < atoms < tuples < maps < nil < lists < binaries) and the
-/// within-rank trap cases (int-vs-float by value, atom-by-name, tuple
+/// Sorting a scrambled mixed-type set with `OffHeapTerm::cmp_arith` reproduces
+/// OTP's `lists:sort/1` == `ets:ordered_set` iteration order across the whole
+/// rank ladder (numbers < atoms < tuples < maps < nil < lists < binaries) and
+/// the within-rank trap cases (int-vs-float by value, atom-by-name, tuple
 /// arity-then-elements, map size-then-key-then-value, nested lists).
+///
+/// The comparator is `cmp_arith`, not `Ord::cmp`, because BOTH oracles this
+/// golden was recorded from are OTP's ARITHMETIC order: `lists:sort/1` sorts
+/// with `=<` (`erts_cmp(_,_,0,0)`) and `ets:ordered_set` keys with `CMP`
+/// (`erl_db_tree.c`). That is why integers and floats interleave by value in
+/// the golden above. `Ord::cmp` is the separate EXACT order, which segregates
+/// them by type -- see `exact_order_segregates_integers_before_floats`.
 #[test]
 fn offheap_ord_matches_otp_lists_sort_and_ordered_set() {
     let golden = otp_sorted_golden();
@@ -114,13 +121,55 @@ fn offheap_ord_matches_otp_lists_sort_and_ordered_set() {
     }
     assert_eq!(scrambled.len(), n, "scramble preserves the element count");
 
-    scrambled.sort();
+    scrambled.sort_by(|a, b| a.cmp_arith(b));
 
     let got: Vec<Term> = scrambled.iter().map(|o| o.as_term().clone()).collect();
     assert_eq!(
         got, golden,
-        "OffHeapTerm::cmp must reproduce OTP 29.0.5 lists:sort/1 order exactly"
+        "OffHeapTerm::cmp_arith must reproduce OTP 29.0.5 lists:sort/1 order exactly"
     );
+}
+
+/// The EXACT order (`Ord::cmp`, OTP `CMP_TERM`) sorts every integer before
+/// every float, however large -- unlike the arithmetic ladder above, where
+/// they interleave by value. This is the order that governs map key storage,
+/// `maps:iterator/2` `ordered`, and the `term_to_binary` canonical map form.
+///
+/// Oracle, pinned OTP 29.0.5 (`erts_internal:cmp_term/2`):
+///   cmp_term(2, 1.5)   -> -1        cmp_term(1.5, 2)   -> 1
+///   cmp_term(100, 1.5) -> -1        cmp_term(1 bsl 100, 1.5) -> -1
+///   cmp_term(-100, -200.0) -> -1
+/// and `maps:to_list(#{2 => a, 1.5 => b})` -> `[{2,a},{1.5,b}]`.
+#[test]
+fn exact_order_segregates_integers_before_floats() {
+    use std::cmp::Ordering;
+
+    let cases = [
+        (off(Term::int(2)), off(Term::float(1.5)), "2 before 1.5"),
+        (off(Term::int(100)), off(Term::float(1.5)), "100 before 1.5"),
+        (
+            off(Term::int(-100)),
+            off(Term::float(-200.0)),
+            "-100 before -200.0",
+        ),
+        (
+            off(bignum("1267650600228229401496703205376")),
+            off(Term::float(1.5)),
+            "2^100 before 1.5",
+        ),
+    ];
+    for (int_term, float_term, label) in cases {
+        assert_eq!(
+            int_term.cmp(&float_term),
+            Ordering::Less,
+            "{label}: integer sorts first in the exact order"
+        );
+        assert_eq!(
+            float_term.cmp(&int_term),
+            Ordering::Greater,
+            "{label}: antisymmetric"
+        );
+    }
 }
 
 /// Map ordering is by SIZE first: an empty map, a size-1 map, a size-2 map, and

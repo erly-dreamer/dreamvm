@@ -74,23 +74,33 @@ fn int_bits(value: u64, bits_len: u64) -> Term {
 // Canonical cross-type sort
 // ---------------------------------------------------------------------------
 
-/// OTP-pinned canonical cross-type order.
+/// OTP-pinned canonical cross-type order, in the EXACT (`CMP_TERM`) order that
+/// `Ord::cmp` implements.
 ///
-/// Oracle (escript, erl 29.0.5) -- `lists:sort/1` of one representative of
-/// every rank produced exactly this order:
+/// The oracle is `erts_internal:cmp_term/2`, not `lists:sort/1`: `lists:sort`
+/// sorts with `=<`, the ARITHMETIC order, and the two disagree on exactly the
+/// numbers at the head of this ladder. Asserting a `lists:sort` golden against
+/// `Ord::cmp` is what previously hid a real defect -- DREAM interleaved
+/// integers and floats by value in the exact order, where OTP segregates them
+/// by type. `Ord::cmp` is what governs map key storage and the
+/// `term_to_binary` canonical form, so it is the order worth pinning here; the
+/// arithmetic ladder is pinned separately in `ord_oracle.rs`.
+///
+/// Oracle (escript, erl 29.0.5):
+/// `lists:sort(fun(A,B) -> erts_internal:cmp_term(A,B) =< 0 end, All)` over one
+/// representative of every rank produced exactly this order:
 ///
 /// ```text
 ///   -5
 ///   1
-///   1.0
 ///   2
+///   1000000000000000000000000     (all integers, ascending, THEN floats)
+///   1.0
 ///   2.5
-///   1000000000000000000000000
 ///   ''           (atoms, then)
 ///   an_atom
 ///   zzz
 ///   #Ref<...>
-///   #Fun<...>
 ///   #Port<...>
 ///   <pid>
 ///   {}  {1}  {1,2}
@@ -101,7 +111,7 @@ fn int_bits(value: u64, bits_len: u64) -> Term {
 /// ```
 ///
 /// Identity terms (ref / port / pid) keep a single node and fixed ids so the
-/// vector is deterministic; their *relative rank* (ref < fun < port < pid) is
+/// vector is deterministic; their *relative rank* (ref < port < pid) is
 /// what this asserts, matching the oracle.
 #[test]
 fn canonical_cross_type_sort_matches_otp() {
@@ -141,12 +151,14 @@ fn canonical_cross_type_sort_matches_otp() {
     // the rank sequence rather than rebuilding identical term values, so the
     // test reads as "this is the order OTP produced".
     let expected = vec![
+        // Numbers: the EXACT order segregates by type, so ALL integers
+        // (ascending, smalls and bignums together) precede ALL floats.
         Term::int(-5),
         Term::int(1),
-        Term::float(1.0), // Int(1) < Float(1.0): numeric tie, Int sorts first
         Term::int(2),
-        Term::float(2.5),
         bigint("1000000000000000000000000"),
+        Term::float(1.0),
+        Term::float(2.5),
         atom(""),
         atom("an_atom"),
         atom("zzz"),
@@ -170,7 +182,7 @@ fn canonical_cross_type_sort_matches_otp() {
 
     assert_eq!(
         sorted, expected,
-        "DREAM sort order must match the OTP 29.0.5 lists:sort/1 oracle"
+        "DREAM exact term order must match the OTP 29.0.5 erts_internal:cmp_term oracle"
     );
 }
 
@@ -237,40 +249,58 @@ fn cross_type_rank_boundaries() {
 // Numeric cross-type subtleties
 // ---------------------------------------------------------------------------
 
-/// Integer vs float: ordering uses exact numeric value; on a numeric tie the
-/// deterministic tie-break is `Int < Float` (so a stable sort keeps an
-/// integer ahead of an equal float, matching the oracle's `1, 1.0` order).
+/// Integer vs float: the two orders disagree, so each is asserted separately.
+///
+/// The ARITHMETIC order (`cmp_arith`, the `<`/`>` operators) interleaves them
+/// by numeric value. The EXACT order (`Ord::cmp`, `erts_internal:cmp_term`)
+/// sorts every integer before every float and never inspects the values.
 ///
 /// `==` is true across the type on numeric equality; `=:=` is always false.
 ///
 /// Oracle (erl 29.0.5):
 ///   1 == 1.0  -> true     1 =:= 1.0 -> false
-///   1 <  1.5  -> true     2 >  1.5  -> true
+///   1 <  1.5  -> true     2 >  1.5  -> true      -5 < -4.0 -> true
+///   erts_internal:cmp_term(1, 1.5)     -> -1
+///   erts_internal:cmp_term(2, 1.5)     -> -1
+///   erts_internal:cmp_term(-5, -4.0)   -> -1
+///   erts_internal:cmp_term(1.5, 2)     -> 1
 #[test]
 fn int_vs_float_value_ordering() {
-    // 1 vs 1.0: numerically equal. cmp is never Equal (tie-break Int < Float),
-    // but `==` semantics (cmp_equiv_eq) report equal.
+    // 1 vs 1.0: numerically equal under `==`, still ordered under the exact
+    // order (which is what keeps `Ord` total).
     assert_eq!(Term::int(1).cmp(&Term::float(1.0)), Ordering::Less);
     assert_eq!(Term::float(1.0).cmp(&Term::int(1)), Ordering::Greater);
     assert!(Term::int(1).cmp_equiv_eq(&Term::float(1.0)), "1 == 1.0");
     assert!(Term::int(1) != Term::float(1.0), "1 =:= 1.0 is false");
 
-    // Strict numeric ordering across the type.
+    // Arithmetic order: by value.
+    assert_eq!(Term::int(1).cmp_arith(&Term::float(1.5)), Ordering::Less);
+    assert_eq!(Term::int(2).cmp_arith(&Term::float(1.5)), Ordering::Greater);
+    assert_eq!(Term::int(-5).cmp_arith(&Term::float(-4.0)), Ordering::Less);
+
+    // Exact order: by type, so 2 precedes 1.5 where the arithmetic order does
+    // the opposite.
     assert_eq!(Term::int(1).cmp(&Term::float(1.5)), Ordering::Less);
-    assert_eq!(Term::int(2).cmp(&Term::float(1.5)), Ordering::Greater);
+    assert_eq!(Term::int(2).cmp(&Term::float(1.5)), Ordering::Less);
     assert_eq!(Term::int(-5).cmp(&Term::float(-4.0)), Ordering::Less);
+    assert_eq!(Term::float(1.5).cmp(&Term::int(2)), Ordering::Greater);
 }
 
-/// Bignum vs float compared EXACTLY -- no precision loss.
+/// Bignum vs float compared arithmetically with NO precision loss, and the
+/// separate exact order that ignores the values entirely.
 ///
-/// `(1 bsl 60) + 1` vs `float(1 bsl 60)`: the float is exactly `2^60`; the
-/// integer is strictly larger, so the integer sorts AFTER the float despite
-/// both casting to the same `f64`.
+/// `(1 bsl 64) + 1` vs `float(1 bsl 64)`: the float is exactly `2^64`; the
+/// integer is strictly larger, so ARITHMETICALLY the integer sorts after the
+/// float despite both casting to the same `f64`. That lossless comparison is
+/// the property worth pinning, and it lives in `cmp_arith` -- the exact order
+/// short-circuits to the type rank before it ever compares magnitudes.
 ///
 /// Oracle (erl 29.0.5):
-///   Big = (1 bsl 60)+1, F = float(1 bsl 60)
+///   Big = (1 bsl 64)+1, F = float(1 bsl 64)
 ///   Big < F -> false, Big > F -> true, Big == F -> false
-///   (1 bsl 60) == F -> true; lists:sort([F, (1 bsl 60)]) keeps [F, int]
+///   (1 bsl 64) == F -> true; lists:sort([F, (1 bsl 64)]) keeps [F, int]
+///   erts_internal:cmp_term((1 bsl 64)+1, F) -> -1   (integer first, by TYPE)
+///   erts_internal:cmp_term(-(1 bsl 64)-1, float(-(1 bsl 64))) -> -1
 #[test]
 fn bignum_vs_float_exact_ordering() {
     // 2^60 + 1 stays a bignum only above i64::MAX; use 2^64 + 1 to be safe and
@@ -279,13 +309,18 @@ fn bignum_vs_float_exact_ordering() {
     let f_two_64 = Term::float(18446744073709551616.0); // exactly 2^64
 
     assert_eq!(
-        two_64_plus_1.cmp(&f_two_64),
+        two_64_plus_1.cmp_arith(&f_two_64),
         Ordering::Greater,
-        "2^64+1 > float(2^64): exact, the +1 makes the integer strictly larger"
+        "2^64+1 > float(2^64) arithmetically: the +1 makes the integer strictly larger"
     );
     assert!(
         !two_64_plus_1.cmp_equiv_eq(&f_two_64),
         "2^64+1 /= float(2^64) under =="
+    );
+    assert_eq!(
+        two_64_plus_1.cmp(&f_two_64),
+        Ordering::Less,
+        "exact order puts the bignum first regardless of magnitude"
     );
 
     // The exactly-representable bignum compares EQUAL to its float under `==`.
@@ -294,22 +329,22 @@ fn bignum_vs_float_exact_ordering() {
         two_64.cmp_equiv_eq(&f_two_64),
         "2^64 == float(2^64): exactly representable"
     );
-    // Under Ord the numeric tie breaks Int < Float, so a stable sort keeps the
-    // float first iff the float came first (matches the oracle's [F, int]).
     assert_eq!(
         two_64.cmp(&f_two_64),
         Ordering::Less,
-        "2^64 (int) sorts before float(2^64) on a numeric tie"
+        "2^64 (int) sorts before float(2^64) in the exact order"
     );
 
-    // Negative side: -(2^64) - 1 < float(-(2^64)).
+    // Negative side: -(2^64) - 1 is arithmetically smaller, and is also first
+    // in the exact order -- here the two orders happen to agree.
     let neg = bigint("-18446744073709551617");
     let f_neg = Term::float(-18446744073709551616.0);
     assert_eq!(
-        neg.cmp(&f_neg),
+        neg.cmp_arith(&f_neg),
         Ordering::Less,
-        "-(2^64)-1 < float(-(2^64))"
+        "-(2^64)-1 < float(-(2^64)) arithmetically"
     );
+    assert_eq!(neg.cmp(&f_neg), Ordering::Less);
 }
 
 /// Exact float ordering uses OTP's sortable-bit transform, which distinguishes

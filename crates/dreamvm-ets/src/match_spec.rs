@@ -2481,18 +2481,16 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
 /// The ARITHMETIC ordering of two terms, matching OTP's match-spec
 /// comparators (`erts_cmp(a, b, 0, 0)` -- the `exact = 0` form).
 ///
-/// This differs from DREAM's `Term: Ord` (the BEAM TOTAL order) on exactly
-/// one case: a mixed int/float numeric *tie*. Under the total order an
-/// equal-value integer sorts before an equal-value float (so `1 < 1.0`), but
-/// `erts_cmp(exact=0)` compares two numbers by VALUE, so `1` and `1.0` are
-/// EQUAL. For every other pair -- two numbers of unequal value, or any
-/// cross-type pair (number vs atom, etc.) -- the total order already agrees
-/// with the arithmetic order, so we fall through to `Ord`.
+/// This differs from DREAM's `Term: Ord` (the BEAM EXACT order) on EVERY
+/// mixed int/float pair, not merely on numeric ties. The exact order
+/// segregates numbers by type -- every integer before every float, whatever
+/// the magnitude -- while `erts_cmp(exact=0)` compares them by VALUE, so `1`
+/// and `1.0` are EQUAL and `1.5` precedes `2`. Falling through to `Ord` for
+/// non-tied pairs (which this helper used to do) therefore mis-ordered every
+/// guard comparing an integer against an unequal float.
 ///
-/// `Term::cmp_equiv_eq` is the canonical numeric-tie test (it returns `true`
-/// only for arithmetically-equal numbers and `=:=`-equal terms otherwise);
-/// the `min/2`/`max/2` arms use the same helper, so the comparators and
-/// min/max share one home for the arithmetic-tie semantics.
+/// [`Term::cmp_arith`] is the arithmetic order itself, so the comparators and
+/// the `min/2`/`max/2` arms share one home for these semantics.
 ///
 /// OTP source: `erl_db_util.c` `guard_tab[]` points `<`/`>`/`=<`/`>=` at
 /// `slt_2`/`sgt_2`/`sle_2`/`sge_2` (`erl_bif_guard.c`), each of which is
@@ -2501,11 +2499,7 @@ fn check_guard_vars(guard: &Guard, bound: &std::collections::HashSet<u32>) -> Re
 /// `[{'<','$1',1.0}]` over `{1}` selects nothing; `[{'=<','$1',1.0}]`
 /// selects `1`.
 fn arith_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
-    if a.cmp_equiv_eq(b) {
-        std::cmp::Ordering::Equal
-    } else {
-        a.cmp(b)
-    }
+    a.cmp_arith(b)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

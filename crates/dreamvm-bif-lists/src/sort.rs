@@ -19,16 +19,17 @@ use dreamvm_term::{ReprView, Term};
 
 use crate::construction::{term_to_vec, vec_to_list};
 
-/// BEAM `==` ordering: like `Term::cmp` but treats `==`-equal (numeric-
-/// coercion) terms as `Equal` rather than applying the `Int < Float`
-/// tie-break. Used with a stable sort/merge so that numerically-equal
-/// elements keep their input order, matching OTP's stable sort/merge.
+/// BEAM `=<` ordering, which is what OTP's sort and merge predicates use.
+///
+/// This is [`Term::cmp_arith`] (OTP `erts_cmp(_,_,0,0)`), NOT [`Term::cmp`].
+/// The two differ on cross-type numbers in both directions: the arithmetic
+/// order interleaves integers and floats by value and reports `==`-equal ones
+/// as `Equal` (so a stable sort keeps their input order, matching OTP), while
+/// the exact order sorts every integer before every float and never inspects
+/// the values. Using the exact order here would order `lists:sort([2, 1.5])`
+/// as `[2, 1.5]` where OTP answers `[1.5, 2]`.
 fn cmp_equiv(a: &Term, b: &Term) -> Ordering {
-    if a.cmp_equiv_eq(b) {
-        Ordering::Equal
-    } else {
-        a.cmp(b)
-    }
+    a.cmp_arith(b)
 }
 
 // ---------------------------------------------------------------------------

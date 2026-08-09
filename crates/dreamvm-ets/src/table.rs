@@ -1287,15 +1287,16 @@ impl OrderedKey {
 /// table object. Keeping the relation in one helper proves borrowed searches
 /// and owned [`OrderedKey`] ordering take the same branches.
 pub(crate) fn cmp_ordered_keys(left: &Term, right: &Term) -> std::cmp::Ordering {
-    // ETS key identity: numerically equal numbers (`1` and `1.0`) collapse
-    // to `Equal`. `cmp_equiv_eq` is OTP `==`; for numeric pairs it returns
-    // true exactly when `Term::cmp` would otherwise apply the Int<Float
-    // tie-break. Every other pair defers to the BEAM total term order.
-    if left.cmp_equiv_eq(right) {
-        std::cmp::Ordering::Equal
-    } else {
-        left.cmp(right)
-    }
+    // ETS orders and identifies keys by the ARITHMETIC order: OTP's `cmp_key`
+    // expands to `CMP(a, b)`, i.e. `erts_cmp(a, b, 0, 0)` (`erl_db_tree.c`),
+    // the same `exact == 0` comparison the `<`/`=<` operators use. So
+    // numerically equal numbers (`1` and `1.0`) collapse to one key, and
+    // unequal cross-type numbers interleave by value.
+    //
+    // NOT `Term::cmp`: that is the exact order (`CMP_TERM`), which sorts every
+    // integer before every float and would both mis-order an ordered_set and
+    // split `1` from `1.0` into two keys.
+    left.cmp_arith(right)
 }
 
 impl PartialEq for OrderedKey {

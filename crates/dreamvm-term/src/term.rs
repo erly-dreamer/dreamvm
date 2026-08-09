@@ -2347,9 +2347,10 @@ impl Term {
     ///
     /// The operators use ARITHMETIC comparison for numbers, so `1 < 1.0` is
     /// `false` and `1 >= 1.0` is `true` (verified against OTP 29.0.5). The
-    /// total term order ([`Ord::cmp`]) instead applies an integer-before-float
-    /// tie-break, which is the correct behaviour for map key ordering and the
-    /// `term_to_binary` canonical form but WRONG for the comparison operators.
+    /// total term order ([`Ord::cmp`]) instead sorts every integer before
+    /// every float, which is the correct behaviour for map key ordering and
+    /// the `term_to_binary` canonical form but WRONG for the comparison
+    /// operators.
     ///
     /// OTP source: `CMP(A,B)` expands to `erts_cmp(A,B,0,0)`, the arithmetic
     /// `exact==0` path used by `CMP_LT`/`CMP_GE`, whereas `erts_cmp_compound`
@@ -2368,11 +2369,14 @@ impl Term {
 
     /// Shared comparator threading OTP's `exact` flag through compound terms.
     ///
-    /// `exact == true` is the total term order ([`Ord::cmp`]): a numerically-
-    /// equal integer and float get the deterministic `Int < Float` tie-break,
-    /// and floats use OTP's exact sortable-bit ordering so `cmp == Equal` iff
-    /// bits are equal (required for `Ord`/`Eq` consistency, `ordered_set`,
-    /// map-key storage, and the `term_to_binary` canonical form).
+    /// `exact == true` is the total term order ([`Ord::cmp`]): integers and
+    /// floats are segregated BY TYPE rather than interleaved by value, so
+    /// every integer sorts before every float regardless of magnitude
+    /// (`cmp_term(2, 1.5)` is `Less`), and floats use OTP's exact
+    /// sortable-bit ordering so `cmp == Equal` iff bits are equal (required
+    /// for `Ord`/`Eq` consistency, map-key storage, and the `term_to_binary`
+    /// canonical form). Note that ETS `ordered_set` is NOT on this path: OTP
+    /// keys it with `CMP` (`erl_db_tree.c`), the arithmetic order.
     ///
     /// `exact == false` is the arithmetic order ([`Term::cmp_arith`], used by
     /// `< > =< >=`, `min`/`max`, guards, `lists:sort`): a numerically-equal
@@ -2386,9 +2390,10 @@ impl Term {
     /// (line 1658) threads the `exact` argument through the tuple / list
     /// recursion. The flatmap case forces `exact = 1` for keys and pushes
     /// `SWITCH_EXACT_OFF_OP` (line 2046) to restore the ambient flag for values
-    /// (the op is handled at line 2505); the exact-only integer/float
-    /// tie-break lives at `exact_fall_through` (line 2457, reached from the
-    /// `if (exact)` guards at lines 2367/2394/2402/2432).
+    /// (the op is handled at line 2505); the exact-only integer/float type
+    /// segregation lives at `exact_fall_through` (line 2457, reached from the
+    /// `if (exact)` guards at lines 2367/2394/2402/2432), which is
+    /// `j = b_tag - a_tag` over the `erl_term.h` type tags.
     fn cmp_with_exact(&self, other: &Self, exact: bool) -> Ordering {
         compare_terms_iterative(self, other, exact)
     }
@@ -2553,36 +2558,50 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
                                 compare_floats(a, b)
                             }
                         }
+                        // Exact mode segregates by NUMBER TYPE, not by value:
+                        // every integer sorts before every float, however
+                        // large. `erts_internal:cmp_term(2, 1.5)` is -1 on
+                        // OTP 29.0.5 even though 2 > 1.5 arithmetically.
+                        //
+                        // OTP source: `utils.c` `erts_cmp_compound`, the
+                        // `SMALL_FLOAT` / `FLOAT_SMALL` / `BIG_FLOAT` /
+                        // `FLOAT_BIG` cases each `goto exact_fall_through`
+                        // whenever `exact` is set, and `exact_fall_through`
+                        // (line 2457) is `j = b_tag - a_tag` -- a pure type-tag
+                        // comparison that never inspects the values. The tags
+                        // are `FLOAT_DEF 0x0e` < `BIG_DEF 0x0f` < `SMALL_DEF
+                        // 0x10` (`erl_term.h:1454`), and a NEGATIVE `j` means
+                        // `a < b`, so the higher-tagged integers sort first.
+                        //
+                        // Only the value ordering WITHIN each type is
+                        // arithmetic, which is why `compare_i64_to_float` is
+                        // still the arithmetic-mode answer here.
                         (ReprView::Int(a), ReprView::Float(b)) => {
-                            let value_cmp = compare_i64_to_float(a, b);
-                            if exact && value_cmp == Ordering::Equal {
+                            if exact {
                                 Ordering::Less
                             } else {
-                                value_cmp
+                                compare_i64_to_float(a, b)
                             }
                         }
                         (ReprView::Float(a), ReprView::Int(b)) => {
-                            let value_cmp = compare_i64_to_float(b, a).reverse();
-                            if exact && value_cmp == Ordering::Equal {
+                            if exact {
                                 Ordering::Greater
                             } else {
-                                value_cmp
+                                compare_i64_to_float(b, a).reverse()
                             }
                         }
                         (ReprView::BigInt(a), ReprView::Float(b)) => {
-                            let value_cmp = compare_bigint_to_float(a, b);
-                            if exact && value_cmp == Ordering::Equal {
+                            if exact {
                                 Ordering::Less
                             } else {
-                                value_cmp
+                                compare_bigint_to_float(a, b)
                             }
                         }
                         (ReprView::Float(a), ReprView::BigInt(b)) => {
-                            let value_cmp = compare_bigint_to_float(b, a).reverse();
-                            if exact && value_cmp == Ordering::Equal {
+                            if exact {
                                 Ordering::Greater
                             } else {
-                                value_cmp
+                                compare_bigint_to_float(b, a).reverse()
                             }
                         }
                         (ReprView::Atom(a), ReprView::Atom(b)) => a.cmp(b),
@@ -3901,10 +3920,12 @@ mod display_tests {
         assert_eq!(int(1).cmp_arith(&float(2.0)), Ordering::Less);
         assert_eq!(float(2.0).cmp_arith(&int(1)), Ordering::Greater);
         assert_eq!(int(2).cmp_arith(&float(1.0)), Ordering::Greater);
-        // Contrast: the total term order (`Ord::cmp`) DOES apply the
-        // integer-before-float tie-break (correct for maps / term_to_binary).
+        // Contrast: the total term order (`Ord::cmp`) sorts every integer
+        // before every float (correct for maps / term_to_binary), so it
+        // disagrees with the arithmetic order on BOTH equal and unequal pairs.
         assert_eq!(int(1).cmp(&float(1.0)), Ordering::Less);
         assert_eq!(float(1.0).cmp(&int(1)), Ordering::Greater);
+        assert_eq!(int(2).cmp(&float(1.0)), Ordering::Less);
         // Cross-rank pairs are unaffected (number < atom in both).
         assert_eq!(int(1).cmp_arith(&atom("a")), Ordering::Less);
     }
@@ -7095,14 +7116,33 @@ mod tests {
         assert_eq!(pairs.as_slice()[1].1, atom("pos"));
     }
 
+    // Cross-type number ordering splits by comparator, so each fact is
+    // asserted on the operator it belongs to.
+    //
+    // Pinned OTP 29.0.5:
+    //   0.5 < 1                          -> true   (arithmetic, `<`)
+    //   erts_internal:cmp_term(0.5, 1)   -> 1      (exact: float AFTER int)
+    //   1 < 1.5                          -> true   (arithmetic, `<`)
+    //   erts_internal:cmp_term(1, 1.5)   -> -1     (exact: int BEFORE float)
     #[test]
     fn float_lt_int_numerically_larger() {
-        assert!(float(0.5) < int(1));
+        assert_eq!(
+            float(0.5).cmp_arith(&int(1)),
+            Ordering::Less,
+            "0.5 < 1 arithmetically"
+        );
+        assert_eq!(
+            float(0.5).cmp(&int(1)),
+            Ordering::Greater,
+            "exact order sorts every float after every integer"
+        );
     }
 
     #[test]
     fn int_lt_float_numerically_larger() {
-        assert!(int(1) < float(1.5));
+        assert_eq!(int(1).cmp_arith(&float(1.5)), Ordering::Less);
+        // Exact agrees here only because the type order happens to match.
+        assert_eq!(int(1).cmp(&float(1.5)), Ordering::Less);
     }
 
     // ------------------------------------------------------------------
@@ -8093,7 +8133,14 @@ mod tests {
         );
     }
 
-    // Fractional: Int(2) vs Float(1.5) -- Int is numerically greater.
+    // Fractional: Int(2) vs Float(1.5) -- Int is numerically greater, but the
+    // EXACT order still puts it first, because exact mode segregates by type
+    // and never looks at the values.
+    //
+    // Pinned OTP 29.0.5:
+    //   2 > 1.5                        -> true
+    //   erts_internal:cmp_term(2, 1.5) -> -1
+    //   erts_internal:cmp_term(1.5, 2) -> 1
     #[test]
     fn cmp_equiv_eq_int_gt_float() {
         assert!(
@@ -8101,14 +8148,19 @@ mod tests {
             "Int(2) != Float(1.5) under BEAM =="
         );
         assert_eq!(
-            int(2).cmp(&float(1.5)),
+            int(2).cmp_arith(&float(1.5)),
             Ordering::Greater,
-            "Int(2) > Float(1.5)"
+            "2 > 1.5 arithmetically"
+        );
+        assert_eq!(
+            int(2).cmp(&float(1.5)),
+            Ordering::Less,
+            "exact order: integer before float regardless of magnitude"
         );
         assert_eq!(
             float(1.5).cmp(&int(2)),
-            Ordering::Less,
-            "Float(1.5) < Int(2)"
+            Ordering::Greater,
+            "exact order is antisymmetric"
         );
     }
 
@@ -8192,16 +8244,22 @@ mod tests {
             "Float(2^63) != BigInt(2^63+128) under exact comparison (symmetric)"
         );
 
-        // Ord: BigInt(2^63+128) > Float(2^63).
+        // The lossless comparison is what the ARITHMETIC order does; the
+        // exact order never reaches it, because it segregates by type first.
         assert_eq!(
-            t_big.cmp(&t_float),
+            t_big.cmp_arith(&t_float),
             Ordering::Greater,
-            "BigInt(2^63+128) > Float(2^63) in Ord (exact path)"
+            "BigInt(2^63+128) > Float(2^63) arithmetically (the regression)"
         );
         assert_eq!(
-            t_float.cmp(&t_big),
+            t_float.cmp_arith(&t_big),
             Ordering::Less,
-            "Float(2^63) < BigInt(2^63+128) in Ord (exact path)"
+            "Float(2^63) < BigInt(2^63+128) arithmetically (symmetric)"
+        );
+        assert_eq!(
+            t_big.cmp(&t_float),
+            Ordering::Less,
+            "exact order: every integer before every float"
         );
     }
 
@@ -8315,16 +8373,22 @@ mod tests {
             !t_int.cmp_equiv_eq(&t_float),
             "Int(2^53+1) != Float(2^53) under exact comparison"
         );
-        // Ord: Int(2^53+1) > Float(2^53) numerically, so cmp = Greater.
+        // The lossless comparison lives in the ARITHMETIC order; the exact
+        // order segregates by type before ever comparing values.
         assert_eq!(
-            t_int.cmp(&t_float),
+            t_int.cmp_arith(&t_float),
             Ordering::Greater,
-            "Int(2^53+1) > Float(2^53) in Ord (exact path)"
+            "Int(2^53+1) > Float(2^53) arithmetically (no precision loss)"
         );
         assert_eq!(
-            t_float.cmp(&t_int),
+            t_float.cmp_arith(&t_int),
             Ordering::Less,
-            "Float(2^53) < Int(2^53+1) in Ord"
+            "Float(2^53) < Int(2^53+1) arithmetically"
+        );
+        assert_eq!(
+            t_int.cmp(&t_float),
+            Ordering::Less,
+            "exact order: every integer before every float"
         );
     }
 

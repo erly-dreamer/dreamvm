@@ -196,6 +196,50 @@ fn sort_keeps_input_order_on_loose_equal_numbers() {
     );
 }
 
+/// Sorting orders UNEQUAL cross-type numbers by arithmetic value, not by the
+/// exact order's integer-before-float type segregation.
+///
+/// Every case above pairs numerically EQUAL numbers, which the exact and the
+/// arithmetic order happen to agree on. That agreement is what let a defect
+/// hide: `cmp_equiv` fell back to `Term::cmp` (the exact order) whenever the
+/// two were not `==`-equal, so `lists:sort([2, 1.5])` answered `[2, 1.5]`.
+///
+/// Pinned OTP 29.0.5:
+/// ```text
+/// lists:sort([2, 1.5])                 -> [1.5, 2]
+/// lists:usort([2, 1.5, 1, 1.0])        -> [1, 1.5, 2]
+/// lists:keysort(1, [{2,a},{1.5,b}])    -> [{1.5,b},{2,a}]
+/// ```
+#[test]
+fn sort_orders_unequal_cross_type_numbers_by_value() {
+    let r = call("sort", &[list(vec![int(2), float(1.5)])]).unwrap();
+    assert_eq!(
+        r,
+        list(vec![float(1.5), int(2)]),
+        "sort([2, 1.5]) -> [1.5, 2]: arithmetic value, not integer-before-float"
+    );
+
+    let r = call(
+        "usort",
+        &[list(vec![int(2), float(1.5), int(1), float(1.0)])],
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        list(vec![int(1), float(1.5), int(2)]),
+        "usort([2, 1.5, 1, 1.0]) -> [1, 1.5, 2]"
+    );
+
+    let a = tuple(vec![int(2), atom("a")]);
+    let b = tuple(vec![float(1.5), atom("b")]);
+    let r = call("keysort", &[int(1), list(vec![a.clone(), b.clone()])]).unwrap();
+    assert_eq!(
+        r,
+        list(vec![b, a]),
+        "keysort(1, [{{2,a}},{{1.5,b}}]) -> [{{1.5,b}},{{2,a}}]"
+    );
+}
+
 #[test]
 fn keysort_keeps_input_order_on_loose_equal_keys() {
     // OTP: lists:keysort(1, [{1.0,a},{1,b}]) -> [{1.0,a},{1,b}].
