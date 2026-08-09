@@ -9,9 +9,9 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-41 suites, 1005 cases, 955 agreeing with C BEAM. 26 suites match completely.
+43 suites, 1033 cases, 975 agreeing with C BEAM. 26 suites match completely.
 
-**Coverage: 41 of 268 suites in the fetched corpus have a baseline; 227 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 43 of 268 suites in the fetched corpus have a baseline; 225 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
@@ -24,6 +24,7 @@ not DREAM's and is not listed.
 | `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 3 | 4 |
 | `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 0 |
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 12 | 1 |
+| `ref_SUITE.erl` | `erts/emulator/test/ref_SUITE.erl` | 7 | 6 | 1 |
 | `small_SUITE.erl` | `erts/emulator/test/small_SUITE.erl` | 17 | 16 | 1 |
 | `smoke_test_SUITE.erl` | `erts/emulator/test/smoke_test_SUITE.erl` | 5 | 4 | 1 |
 | `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 3 | 1 |
@@ -32,6 +33,7 @@ not DREAM's and is not listed.
 | `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 0 |
 | `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 0 |
 | `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 0 |
+| `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 14 | 7 |
 | `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 57 | 57 | 0 |
 | `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 0 |
 | `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 0 |
@@ -118,6 +120,12 @@ still needs proof either way.
 
 - **`complex_relop`** — DEFERRED. Timed out inside compile:do_compile, not on an operator result: the case compiles and runs a generated module per operator pair, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. A throughput matter owned by the performance and runtime-architecture programs, not an operator-semantics divergence.
 
+### `ref_SUITE.erl`
+
+`erts/emulator/test/ref_SUITE.erl`
+
+- **`external_size`** — UNCLASSIFIED. 
+
 ### `small_SUITE.erl`
 
 `erts/emulator/test/small_SUITE.erl`
@@ -148,6 +156,18 @@ still needs proof either way.
 - **`spawn_opt3`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`spawn_opt5`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`wilderness`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
+
+### `binary_module_SUITE.erl`
+
+`lib/stdlib/test/binary_module_SUITE.erl`
+
+- **`badargs`** — UNCLASSIFIED. 
+- **`copy`** — UNCLASSIFIED. 
+- **`doctests`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+- **`interesting`** — UNCLASSIFIED. 
+- **`longest_common_trap`** — UNCLASSIFIED. 
+- **`random_ref_comp`** — UNCLASSIFIED. 
 
 ### `lists_SUITE.erl`
 
