@@ -737,6 +737,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
+ "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-resources",
  "dreamvm-sched",
@@ -860,8 +861,10 @@ dependencies = [
  "regex",
  "rustc-hash",
  "rustix",
+ "sha2",
  "smallvec",
  "terminfo",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -1399,6 +1402,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-native-code"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-loader",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "dreamvm-nif"
 version = "0.8.0-dev"
 dependencies = [
@@ -1514,6 +1526,7 @@ dependencies = [
  "dreamvm-timer",
  "erly-symbols",
  "inventory",
+ "loom",
  "tracing",
 ]
 
@@ -1572,6 +1585,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-mailbox",
+ "dreamvm-native-code",
  "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-persistent-term",

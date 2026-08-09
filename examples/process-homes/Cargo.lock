@@ -312,6 +312,7 @@ dependencies = [
  "dreamvm-timer",
  "erly-symbols",
  "inventory",
+ "loom",
  "tracing",
 ]
 

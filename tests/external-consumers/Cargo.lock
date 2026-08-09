@@ -1048,6 +1048,7 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
+ "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-resources",
  "dreamvm-sched",
@@ -1171,8 +1172,10 @@ dependencies = [
  "regex",
  "rustc-hash",
  "rustix",
+ "sha2",
  "smallvec",
  "terminfo",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -1703,10 +1706,14 @@ dependencies = [
  "dreamvm-native-statepoint",
  "dreamvm-resources",
  "dreamvm-term",
+ "memmap2",
+ "object 0.39.1",
+ "page_size",
  "sha2",
  "smallvec",
  "stacker",
  "thiserror",
+ "wasmtime-internal-jit-icache-coherence",
 ]
 
 [[package]]
@@ -1795,6 +1802,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-loader",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -1921,6 +1929,7 @@ dependencies = [
  "dreamvm-timer",
  "erly-symbols",
  "inventory",
+ "loom",
  "tracing",
 ]
 
@@ -1989,6 +1998,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-mailbox",
+ "dreamvm-native-code",
  "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-persistent-term",
@@ -4207,6 +4217,16 @@ dependencies = [
  "primeorder",
  "rand_core 0.6.4",
  "sha2",
+]
+
+[[package]]
+name = "page_size"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
