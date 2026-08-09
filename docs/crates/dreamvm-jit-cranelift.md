@@ -19,10 +19,11 @@ store, and P1 through P4 ordering for that continuation. The private P1
 loader, reclaim evidence, owner-local accounting, and P2 closed artifact seal
 are implemented but unreachable from every runtime route. The first P3
 prerequisite now prepares one exact, one-shot object build without creating a
-store. A private data-only diagnostic now consumes that handoff once through
-real object emission, P1 load, P2 seal, and final drop. It measures evidence
-for later cap selection without making the seam runtime-reachable. The
-VM-local store and all of P4 remain unimplemented.
+store. A non-default, pointer-free tool diagnostic consumes that handoff once
+through real object emission, P1 load, P2 seal, and final drop. The xtask
+corpus command uses it to measure representative evidence for later cap
+selection without making the seam runtime-reachable. The VM-local store and
+all of P4 remain unimplemented.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -502,10 +503,29 @@ possible, but does not select an envelope or bound Cranelift's earlier internal
 allocations. The accepted diagnostic then passes the unchanged object and
 manifest through the real P1 draft and P2 seal, copies only pointer-free ledger
 values, and drops the final `Arc<TextArtifact>` before returning. It reports
-exact map, padding, metadata, scratch, transient, and isolated lifecycle
-counters plus typed unavailable costs and declaration slack. It exposes no
-object bytes, map, address, artifact owner, store, binding, publication, or
-invocation authority.
+exact map, padding, metadata, scratch, transient, target-page, protection,
+alignment-verification, cache, pipeline, source-map, platform-unwind, and
+isolated lifecycle values plus typed unavailable costs and declaration slack.
+Loader failures retain a pointer-free physical witness rather than inferring
+work from terminal counters. P1 records each map extent created before failure
+and the exact applied relocation count. P2 records the unpublished draft map
+extents and complete planned relocation inventory. A join failure after a safe
+seal retains the completed actuals and both lifecycle snapshots, while a join
+failure before loading retains no loader evidence.
+The hidden tool adapter also returns the exact current artifact dimensions and
+ABI requirements, compiler and crate versions, and a typed build identity. An
+exact identity contains the source revision and dirty state, rustc release,
+commit, and host, Cargo profile, target triple, and the complete relevant
+feature basis. Missing or invalid facts make the identity unavailable. The
+adapter also reports typed supported-host and page-size observations. It
+exposes no object bytes, map, address, artifact owner, store, binding,
+publication, or invocation authority.
+
+The `native-text-corpus` feature exposes only this value-returning observation
+to workspace tooling. It is non-default and hidden from the supported API
+surface. It adds no branch, counter, allocation, or lookup to ordinary static
+emission or dynamic JIT compilation. `cargo xtask native-text-corpus` is its
+only workspace consumer.
 
 ### Compiler backend boundary
 
@@ -1469,6 +1489,10 @@ ran. The principal tests are:
   complete load, owner, map, and mapped-byte conservation through final drop,
   cover a no-definition terminal and a typed P1 rejection, and prove an exact
   object limit rejects before output allocation;
+- xtask corpus tests traverse the same feature-gated value-only seam over a
+  canonical boot plus named root/list populations, pin a committed small
+  budget golden, and prove deterministic hashes, normalized provenance,
+  duplicate rejection, and typed non-artifact terminals;
 - the focused bit-syntax, Y-tuple, and error-tail equivalence suites;
 - workspace JIT reload, native-activation, trapping-BIF, and stack-headroom
   regressions using real `.beam` fixtures where bytecode execution is involved.

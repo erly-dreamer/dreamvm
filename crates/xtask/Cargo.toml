@@ -47,7 +47,7 @@ dreamvm = { path = "../dreamvm" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-interp = { path = "../dreamvm-interp" }
-dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
+dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift", features = ["native-text-corpus"] }
 dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

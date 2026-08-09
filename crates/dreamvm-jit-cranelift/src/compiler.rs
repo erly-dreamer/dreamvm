@@ -2841,6 +2841,7 @@ enum PreparedTextArtifactDeclaredBytes {
 struct PreparedTextArtifactBuildDeclarations {
     artifact_count: u64,
     source_entry_count: u64,
+    admitted_source_entry_count: u64,
     definition_count: u64,
     local_binding_count: u64,
     recipe_count: u64,
@@ -3335,6 +3336,7 @@ impl PreparedTextArtifactBuildDeclarations {
         Ok(Self {
             artifact_count: 1,
             source_entry_count,
+            admitted_source_entry_count: catalog_entry_count,
             definition_count,
             local_binding_count,
             recipe_count: definition_count,
@@ -3369,6 +3371,7 @@ impl PreparedTextArtifactBuildDeclarations {
         TextArtifactBudgetDeclarations {
             artifact_count: self.artifact_count,
             source_entry_count: self.source_entry_count,
+            admitted_source_entry_count: self.admitted_source_entry_count,
             definition_count: self.definition_count,
             rejected_entry_count: self.rejected_entry_count,
             local_binding_count: self.local_binding_count,
@@ -5789,7 +5792,7 @@ fn budget_object_failure_observation(
 /// final owner drop without exposing the artifact or changing production
 /// compilation.
 #[cfg_attr(not(test), allow(dead_code))]
-fn observe_text_artifact_budget(
+pub(crate) fn observe_text_artifact_budget(
     module: &DreamModule,
     key: &PersistentArtifactKey,
     bif_table: &BifTable,
@@ -5846,6 +5849,7 @@ fn observe_text_artifact_budget(
             slack: None,
             accounting_while_live: None,
             accounting_after_drop: None,
+            failure_witness: None,
             terminal: TextArtifactBudgetTerminal::NoDefinitions {
                 rejected_entry_count,
             },
@@ -5917,42 +5921,62 @@ fn observe_text_artifact_budget(
     let loader =
         crate::safe_artifact_loader::observe_static_module_artifact_budget(emission.artifact);
     if let Some(failure) = loader.failure {
-        return TextArtifactBudgetObservation::rejected(
+        return TextArtifactBudgetObservation {
             artifact,
             source_entry_count,
-            Some(declarations),
-            Some(object_reservation),
-            Some(loader.accounting_after_drop),
-            failure.stage,
-            failure.detail,
-        );
+            declarations: Some(declarations),
+            object_reservation: Some(object_reservation),
+            actuals: None,
+            slack: None,
+            accounting_while_live: None,
+            accounting_after_drop: Some(loader.accounting_after_drop),
+            failure_witness: loader.failure_witness,
+            terminal: TextArtifactBudgetTerminal::Rejected(failure),
+        };
     }
     let actuals = loader
         .actuals
         .expect("successful loader observation retains exact actuals");
     if object_reservation.exact_serialized_bytes != Some(actuals.object_bytes) {
-        return TextArtifactBudgetObservation::rejected(
+        return TextArtifactBudgetObservation {
             artifact,
             source_entry_count,
-            Some(declarations),
-            Some(object_reservation),
-            Some(loader.accounting_after_drop),
-            TextArtifactBudgetFailureStage::ObservationJoin,
-            "output reservation differs from the P1 temporary object extent",
-        );
+            declarations: Some(declarations),
+            object_reservation: Some(object_reservation),
+            actuals: Some(actuals),
+            slack: None,
+            accounting_while_live: loader.accounting_while_live,
+            accounting_after_drop: Some(loader.accounting_after_drop),
+            failure_witness: None,
+            terminal: TextArtifactBudgetTerminal::Rejected(
+                crate::text_artifact_observation::TextArtifactBudgetFailure {
+                    stage: TextArtifactBudgetFailureStage::ObservationJoin,
+                    detail: "output reservation differs from the P1 temporary object extent"
+                        .to_owned(),
+                },
+            ),
+        };
     }
     let slack = match budget_slack(declarations, actuals) {
         Ok(slack) => slack,
         Err(dimension) => {
-            return TextArtifactBudgetObservation::rejected(
+            return TextArtifactBudgetObservation {
                 artifact,
                 source_entry_count,
-                Some(declarations),
-                Some(object_reservation),
-                Some(loader.accounting_after_drop),
-                TextArtifactBudgetFailureStage::ObservationJoin,
-                format!("actual {dimension} exceeds its prepared declaration"),
-            );
+                declarations: Some(declarations),
+                object_reservation: Some(object_reservation),
+                actuals: Some(actuals),
+                slack: None,
+                accounting_while_live: loader.accounting_while_live,
+                accounting_after_drop: Some(loader.accounting_after_drop),
+                failure_witness: None,
+                terminal: TextArtifactBudgetTerminal::Rejected(
+                    crate::text_artifact_observation::TextArtifactBudgetFailure {
+                        stage: TextArtifactBudgetFailureStage::ObservationJoin,
+                        detail: format!("actual {dimension} exceeds its prepared declaration"),
+                    },
+                ),
+            };
         }
     };
     TextArtifactBudgetObservation {
@@ -5964,6 +5988,7 @@ fn observe_text_artifact_budget(
         slack: Some(slack),
         accounting_while_live: loader.accounting_while_live,
         accounting_after_drop: Some(loader.accounting_after_drop),
+        failure_witness: None,
         terminal: TextArtifactBudgetTerminal::Completed,
     }
 }
@@ -23851,6 +23876,10 @@ mod tests {
             let declarations = observation.declarations.expect("completed declarations");
             assert_eq!(declarations.artifact_count, 1);
             assert_eq!(declarations.source_entry_count, golden.source_entry_count);
+            assert_eq!(
+                declarations.admitted_source_entry_count,
+                golden.source_entry_count - golden.rejected_entry_count
+            );
             assert_eq!(declarations.definition_count, golden.definition_count);
             assert_eq!(
                 declarations.rejected_entry_count,
@@ -23886,6 +23915,9 @@ mod tests {
             );
             let actuals = observation.actuals.expect("completed actuals");
             assert_eq!(actuals.object_bytes, golden.object_bytes);
+            assert_eq!(actuals.definition_count, golden.definition_count);
+            assert_eq!(actuals.material_count == 0, golden.material.is_none());
+            assert_eq!(actuals.relocation_count, golden.relocation_field_bytes / 4);
             assert_budget_map(actuals.text, golden.text, golden.fixture);
             assert_eq!(actuals.material.is_some(), golden.material.is_some());
             if let (Some(actual), Some(expected)) = (actuals.material, golden.material) {
@@ -23976,7 +24008,8 @@ mod tests {
                 drafts_constructed: 1,
                 object_bytes_received: golden.object_bytes,
                 object_bytes_retired: golden.object_bytes,
-                scratch_retirements: 1,
+                scratch_owners_received: 2,
+                scratch_owners_retired: 2,
                 maps_created: map_count,
                 mapped_bytes_created: expected_mapped,
                 relocation_writes,
@@ -24086,6 +24119,19 @@ mod tests {
             observation.failure,
             Some(ref failure) if failure.stage == TextArtifactBudgetFailureStage::P1Load
         ));
+        assert!(matches!(
+            observation.failure_witness,
+            Some(
+                crate::text_artifact_observation::TextArtifactBudgetFailureWitness::P1Load(
+                    crate::text_artifact_observation::TextArtifactP1FailureWitness {
+                        object_bytes: 2_504,
+                        text: None,
+                        material: None,
+                        applied_relocation_count: 0,
+                    }
+                )
+            )
+        ));
         assert_eq!(observation.actuals, None);
         assert_eq!(observation.accounting_while_live, None);
         let after_drop = TextArtifactAccountingObservation {
@@ -24095,6 +24141,8 @@ mod tests {
             drafts_constructed: 0,
             object_bytes_received: 2_504,
             object_bytes_retired: 2_504,
+            scratch_owners_received: 1,
+            scratch_owners_retired: 1,
             ..TextArtifactAccountingObservation::default()
         };
         assert_eq!(observation.accounting_after_drop, after_drop);

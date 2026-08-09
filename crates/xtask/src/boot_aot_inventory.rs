@@ -43,13 +43,13 @@ pub(crate) fn cmd_boot_aot_inventory(args: &[String]) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArchiveRole {
+pub(crate) enum ArchiveRole {
     Runtime,
     Application,
 }
 
 impl ArchiveRole {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Runtime => "runtime",
             Self::Application => "application",
@@ -58,10 +58,17 @@ impl ArchiveRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ArchiveInput {
-    role: ArchiveRole,
-    name: String,
-    path: PathBuf,
+pub(crate) struct ArchiveInput {
+    pub(crate) role: ArchiveRole,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootPopulationInputs {
+    pub(crate) transcript: PathBuf,
+    pub(crate) runtime_manifest: PathBuf,
+    pub(crate) archives: Vec<ArchiveInput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +140,7 @@ fn option_value<'a>(args: &'a [String], index: &mut usize) -> Result<&'a str, St
         .ok_or_else(|| format!("{} requires a value", args[*index - 1]))
 }
 
-fn parse_archive(role: ArchiveRole, value: &str) -> Result<ArchiveInput, String> {
+pub(crate) fn parse_archive(role: ArchiveRole, value: &str) -> Result<ArchiveInput, String> {
     let (name, path) = value
         .split_once('=')
         .ok_or_else(|| format!("{} archive `{value}` must use NAME=PATH", role.as_str()))?;
@@ -151,18 +158,19 @@ fn parse_archive(role: ArchiveRole, value: &str) -> Result<ArchiveInput, String>
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TranscriptModule {
-    name: String,
-    source: String,
-    bytes: u64,
-    admission: String,
-    outcome: String,
+pub(crate) struct TranscriptModule {
+    pub(crate) load_ordinal: u64,
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) bytes: u64,
+    pub(crate) admission: String,
+    pub(crate) outcome: String,
 }
 
 fn parse_transcript(bytes: &[u8]) -> Result<Vec<TranscriptModule>, String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| format!("load transcript is not UTF-8: {error}"))?;
-    let mut resolved = BTreeMap::<String, (String, u64)>::new();
+    let mut resolved = BTreeMap::<String, (u64, String, u64)>::new();
     let mut prepared = BTreeMap::<String, String>::new();
     let mut published = BTreeMap::<String, String>::new();
     for (line_index, line) in text.lines().enumerate() {
@@ -197,8 +205,10 @@ fn parse_transcript(bytes: &[u8]) -> Result<Vec<TranscriptModule>, String> {
                     ));
                 }
                 let module_bytes = required_u64(fields, "bytes", line_number)?;
+                let load_ordinal = u64::try_from(resolved.len())
+                    .map_err(|_| "load transcript module count does not fit u64".to_owned())?;
                 if resolved
-                    .insert(module.clone(), (source, module_bytes))
+                    .insert(module.clone(), (load_ordinal, source, module_bytes))
                     .is_some()
                 {
                     return Err(format!("module `{module}` was resolved more than once"));
@@ -249,7 +259,8 @@ fn parse_transcript(bytes: &[u8]) -> Result<Vec<TranscriptModule>, String> {
     }
     Ok(resolved
         .into_iter()
-        .map(|(name, (source, bytes))| TranscriptModule {
+        .map(|(name, (load_ordinal, source, bytes))| TranscriptModule {
+            load_ordinal,
             admission: prepared.remove(&name).expect("populations matched"),
             outcome: published.remove(&name).expect("populations matched"),
             name,
@@ -284,20 +295,35 @@ fn required_u64(fields: &Map<String, Value>, name: &str, line: usize) -> Result<
 }
 
 #[derive(Debug)]
-struct OpenArchive {
-    role: ArchiveRole,
-    name: String,
-    bytes: Vec<u8>,
-    sha256: Fingerprint,
+pub(crate) struct OpenArchive {
+    pub(crate) role: ArchiveRole,
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) sha256: Fingerprint,
 }
 
 #[derive(Debug)]
-struct ResolvedArchiveModule {
-    archive_ordinal: usize,
-    archive_role: ArchiveRole,
-    archive_name: String,
-    entry: String,
-    bytes: Vec<u8>,
+pub(crate) struct ResolvedArchiveModule {
+    pub(crate) archive_ordinal: usize,
+    pub(crate) archive_role: ArchiveRole,
+    pub(crate) archive_name: String,
+    pub(crate) entry: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolvedBootModule {
+    pub(crate) observed: TranscriptModule,
+    pub(crate) archive: ResolvedArchiveModule,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolvedBootPopulation {
+    pub(crate) transcript_bytes: Vec<u8>,
+    pub(crate) manifest_bytes: Vec<u8>,
+    pub(crate) manifest: ArtifactManifest,
+    pub(crate) archives: Vec<OpenArchive>,
+    pub(crate) modules: Vec<ResolvedBootModule>,
 }
 
 fn open_archives(inputs: &[ArchiveInput]) -> Result<Vec<OpenArchive>, String> {
@@ -421,39 +447,69 @@ fn is_module_entry(entry: &str, expected: &str) -> bool {
     components.next() == Some(expected) && components.next() == Some("ebin")
 }
 
-fn build_inventory(options: &InventoryOptions) -> Result<Value, String> {
-    let transcript_bytes = fs::read(&options.transcript).map_err(|error| {
+pub(crate) fn resolve_boot_population(
+    inputs: &BootPopulationInputs,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<ResolvedBootPopulation, String> {
+    let transcript_bytes = fs::read(&inputs.transcript).map_err(|error| {
         format!(
             "cannot read load transcript `{}`: {error}",
-            options.transcript.display()
+            inputs.transcript.display()
         )
     })?;
     let transcript = parse_transcript(&transcript_bytes)?;
-    let manifest_bytes = fs::read(&options.runtime_manifest).map_err(|error| {
+    let manifest_bytes = fs::read(&inputs.runtime_manifest).map_err(|error| {
         format!(
             "cannot read reference artifact manifest `{}`: {error}",
-            options.runtime_manifest.display()
+            inputs.runtime_manifest.display()
         )
     })?;
     let manifest =
         ArtifactManifest::decode(&manifest_bytes, ArtifactManifestDecodeLimits::default())
             .map_err(|error| format!("reference artifact manifest is invalid: {error}"))?;
     let runtime = &manifest.key().dimensions().runtime;
-    let archives = open_archives(&options.archives)?;
+    let archives = open_archives(&inputs.archives)?;
     validate_runtime(runtime, &archives)?;
-    let bif_table = inventory_bif_table();
-    validate_linked_abis(runtime, &bif_table)?;
+    validate_linked_abis(runtime, bif_table)?;
 
-    let mut modules = Vec::with_capacity(transcript.len());
+    let modules = transcript
+        .into_iter()
+        .map(|observed| {
+            let archive = resolve_archive_module(&observed, &archives)?;
+            Ok(ResolvedBootModule { observed, archive })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(ResolvedBootPopulation {
+        transcript_bytes,
+        manifest_bytes,
+        manifest,
+        archives,
+        modules,
+    })
+}
+
+fn build_inventory(options: &InventoryOptions) -> Result<Value, String> {
+    let bif_table = inventory_bif_table();
+    let population = resolve_boot_population(
+        &BootPopulationInputs {
+            transcript: options.transcript.clone(),
+            runtime_manifest: options.runtime_manifest.clone(),
+            archives: options.archives.clone(),
+        },
+        &bif_table,
+    )?;
+    let runtime = &population.manifest.key().dimensions().runtime;
+
+    let mut modules = Vec::with_capacity(population.modules.len());
     let mut total = Coverage::default();
-    for observed in &transcript {
-        let resolved = resolve_archive_module(observed, &archives)?;
-        let module = project_module(observed, &resolved, runtime, &bif_table)?;
+    for resolved in &population.modules {
+        let module = project_module(&resolved.observed, &resolved.archive, runtime, &bif_table)?;
         total.add(&module.coverage)?;
         modules.push(module.value);
     }
 
-    let archive_provenance = archives
+    let archive_provenance = population
+        .archives
         .iter()
         .enumerate()
         .map(|(ordinal, archive)| {
@@ -477,21 +533,21 @@ fn build_inventory(options: &InventoryOptions) -> Result<Value, String> {
         },
         "provenance": {
             "load_transcript": {
-                "bytes": transcript_bytes.len(),
-                "sha256": fingerprint(&transcript_bytes).to_string(),
+                "bytes": population.transcript_bytes.len(),
+                "sha256": fingerprint(&population.transcript_bytes).to_string(),
             },
             "reference_manifest": {
-                "bytes": manifest_bytes.len(),
-                "sha256": fingerprint(&manifest_bytes).to_string(),
-                "artifact": manifest.artifact().to_string(),
-                "raw_beam_sha256": manifest.key().beam().to_string(),
+                "bytes": population.manifest_bytes.len(),
+                "sha256": fingerprint(&population.manifest_bytes).to_string(),
+                "artifact": population.manifest.artifact().to_string(),
+                "raw_beam_sha256": population.manifest.key().beam().to_string(),
             },
             "archives": archive_provenance,
             "runtime_identity": runtime_json(runtime),
         },
         "module_population": {
             "count": modules.len(),
-            "sha256": population_fingerprint(transcript.iter().map(|module| module.name.as_str()))?,
+            "sha256": population_fingerprint(population.modules.iter().map(|module| module.observed.name.as_str()))?,
         },
         "modules": modules,
         "totals": total.json(),
@@ -501,7 +557,7 @@ fn build_inventory(options: &InventoryOptions) -> Result<Value, String> {
     Ok(report)
 }
 
-fn inventory_bif_table() -> dreamvm_bif_erlang::BifTable {
+pub(crate) fn inventory_bif_table() -> dreamvm_bif_erlang::BifTable {
     dreamvm::build_bif_table()
 }
 
@@ -687,7 +743,7 @@ fn project_module(
     })
 }
 
-fn lower_module(
+pub(crate) fn lower_module(
     repr: &dreamvm_loader::ModuleRepr,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<DreamModule, String> {
@@ -847,7 +903,7 @@ fn checked_add(left: u64, right: u64) -> Result<u64, String> {
         .ok_or_else(|| "boot AOT inventory aggregate overflow".to_owned())
 }
 
-fn runtime_json(runtime: &RuntimeIdentity) -> Value {
+pub(crate) fn runtime_json(runtime: &RuntimeIdentity) -> Value {
     json!({
         "otp_release": runtime.otp_release,
         "runtime_profile": runtime.runtime_profile,
@@ -975,16 +1031,16 @@ fn population_fingerprint<'a>(modules: impl Iterator<Item = &'a str>) -> Result<
     .map(|bytes| fingerprint(&bytes).to_string())
 }
 
-fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
+pub(crate) fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value)
         .map_err(|error| format!("cannot encode canonical inventory JSON: {error}"))
 }
 
-fn fingerprint(bytes: &[u8]) -> Fingerprint {
+pub(crate) fn fingerprint(bytes: &[u8]) -> Fingerprint {
     Fingerprint::new(Sha256::digest(bytes).into())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write as _;

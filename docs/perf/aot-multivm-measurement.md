@@ -62,15 +62,63 @@ Those observations require a later live measurement joined by exact module
 and artifact identities. Do not infer that an admitted definition ran merely
 because it appears in this inventory.
 
-## Private text-artifact budget prerequisite
+## Native text-artifact corpus packet
 
-The Cranelift adapter has a private, one-pass budget observation for the later
-P3 corpus command. It consumes one exact `PreparedTextArtifactBuild`, emits the
-real object through a diagnostic-only exact-size buffer, traverses the real P1
-load and P2 seal, copies pointer-free ledger and accounting values, and drops
-the final artifact before returning. It does not clone or replan the prepared
-handoff and exports no object, map, address, owner, store, binding,
-publication, or invocation authority.
+`cargo xtask native-text-corpus` turns a canonical observed boot plus named
+BEAM populations into the representative, load-agnostic evidence needed
+before P3 cap selection. It reuses `boot-aot-inventory`'s exact transcript,
+reference-manifest, archive, runtime-identity, and linked-ABI resolver. Named
+BEAM roots and relative-path list files extend that population without putting
+host paths in the packet.
+
+```console
+cargo xtask native-text-corpus \
+  --population otp-ready-plus-apps \
+  --transcript <on-disk-path>/otp-ready-loader.jsonl \
+  --runtime-manifest <on-disk-path>/reference.manifest \
+  --runtime-archive otp=<on-disk-path>/otp-runtime.zip \
+  --application-archive app=<on-disk-path>/application.zip \
+  --beam-root fixtures=crates/dreamvm-test-fixtures/fixtures \
+  --beam-list product=<on-disk-path>/product-beams.list \
+  --output <on-disk-path>/native-text-corpus.json
+```
+
+The command invokes a non-default, tool-only JIT adapter. It consumes one
+exact `PreparedTextArtifactBuild`, emits the real object through the
+diagnostic-only exact-size buffer, traverses the real P1 load and P2 seal,
+copies pointer-free ledger and accounting values, and drops the final artifact
+before returning. It does not clone or replan the prepared handoff and exports
+no object, map, address, owner, store, binding, publication, or invocation
+authority.
+
+The self-hashed packet retains per-module raw and artifact identity, typed
+terminals, declarations, exact actuals, slack, lifecycle accounting, failures,
+and unavailable costs. Provenance includes a self-fingerprinted current
+provider and ABI tuple, compiler and tool build identity, typed host support,
+and target page size. The path-free build basis is exact only when source
+revision and dirty state, rustc identity, Cargo profile, target, and the
+complete relevant feature basis are available. Actuals retain protections,
+requested and verified
+alignment evidence, and cache, pipeline, source-map, and platform-unwind
+dispositions. Every observation shape and applicable load, object, scratch,
+final-owner, map, mapped-byte, relocation, and terminal-retirement equation is
+validated before packet hashing. P1 failures carry exact created-map extents
+and applied relocations. P2 failures carry exact draft-map extents and the full
+planned relocation inventory. Late observation-join failures retain completed
+safe actuals and lifecycle evidence; early joins carry no loader evidence.
+Load-order and unique-artifact
+aggregates contain checked lifecycle totals and conservation alongside checked
+sums, maxima, and nearest-rank percentiles. The unique-key high-water is a
+phase ledger whose conservative envelope adds prior retained bytes, the
+current retained owner and mappings, and the current P1/P2 transient peak. A
+required unique candidate without actuals, any saturated dependent accounting,
+or unavailable build, host, or page evidence makes that result explicitly
+unavailable. Exact duplicate parseable module generations are reported;
+unparseable inputs are not grouped by raw digest. Differently hashed
+generations with the same module identity, source-provenance drift,
+normalized-path aliases, any symlink in a list or target path, and traversal
+fail closed. Packet labels are printable and path-free. These counters and byte
+extents do not require a quiet host.
 
 The output buffer sees the exact serialized size before attempting its output
 allocation. The focused feasibility case presents a 2,503-byte bound to the
@@ -109,10 +157,11 @@ Run the focused evidence with:
 cargo test -p dreamvm-jit-cranelift --lib text_artifact_budget
 ```
 
-No production cap follows from these four rows. Object, mapped, sealed
-metadata, retained, and transient pre-build declarations remain typed
-unavailable until a representative corpus and explicit conservative envelopes
-exist. RSS, allocator metadata, reference-count headers, page tables, kernel
+No production cap follows from these four rows or from the committed small
+corpus golden. Object, mapped, sealed metadata, retained, and transient
+pre-build declarations remain typed unavailable until a representative
+product corpus and explicit conservative envelopes exist. RSS, allocator
+metadata, reference-count headers, page tables, kernel
 mapping metadata, parser containers, seal-container spare capacity, and shared
 observer allocation remain typed unavailable. The VM plan remains
 `Unselected`; there is no P3 owner, store, singleflight, production hook, P4

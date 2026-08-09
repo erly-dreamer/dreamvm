@@ -212,7 +212,8 @@ revalidate material digests and patched relocation bytes before constructing
 the private outer `Arc<TextArtifact>`. A private JIT-only budget observation
 may copy these ledger values before dropping that owner. Such a copy is
 diagnostic data, not physical ownership, and this crate still exports no store
-or observation route.
+or observation route. The JIT crate's non-default xtask-only adapter exposes
+that pointer-free copy, not this crate's private artifact authority.
 
 ## Out of scope
 
@@ -401,8 +402,9 @@ or observation route.
   a runtime path.
 - The private text-artifact budget observation is an offline evidence path. It
   adds no work to key construction, lookup, scheduler dispatch, or normal
-  artifact emission. A later corpus command must select and measure explicit
-  envelopes before `VmNativeTextBudgetPlan::Selected` is constructed.
+  artifact emission. The xtask corpus command now measures representative
+  populations; an explicit conservative-envelope decision is still required
+  before `VmNativeTextBudgetPlan::Selected` is constructed.
 
 ## Test strategy
 

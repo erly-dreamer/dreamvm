@@ -498,6 +498,21 @@ run leases, and consuming owner-granted transfer remain later packets.
   P4 remain absent. This packet adds no store, lookup, singleflight, compiler,
   map, publication, invocation, cap value, behavior activation, or legacy-hook
   change.
+- [x] P3 corpus-evidence prerequisite: reuse the exact boot population and
+  runtime identity resolver, merge sorted named BEAM roots and relative lists,
+  and traverse every keyed module through the real prepared build, object
+  emission, P1 load, P2 seal, and final drop. Retain canonical input and
+  content hashes, typed terminals, exact declarations and actuals, lifecycle
+  accounting and conservation, exact provider/compiler and typed path-free
+  build/host provenance, unavailable dimensions, duplicate parseable module
+  generations, load-order and unique-key distributions, and a checked
+  conservative phase ledger for high-water arithmetic. Fail closed on
+  incoherent row shapes, path aliases, symlink components, and missing required
+  candidate actuals. Unavailable build, host, or page evidence prohibits an
+  exact high-water result. The command is
+  feature-gated tooling and supplies no runtime owner, store, cap, binding,
+  publication, or invocation route. Representative product corpus capture and
+  explicit production envelope selection remain before store construction.
 - [ ] P3: add one bounded, non-evicting, VM-local text owner rooted once in the
   shared scheduler `Environment` through a lower-layer opaque owner. All
   schedulers in that VM share it. Its key remains VM-neutral and
@@ -538,8 +553,8 @@ run leases, and consuming owner-granted transfer remain later packets.
   every publication route and exact leases cover active and suspended uses.
 
 P1 through P4 remain strictly ordered. The private inactive P1 loader, P2
-closed artifact, first store-free P3 prepared-build prerequisite, and second
-store-free exact-runtime-identity prerequisite are now implemented. The
+closed artifact, both store-free P3 prerequisites, and the offline corpus
+evidence command are now implemented. The
 earlier C4 A+B product/key/manifest and static-selection slice alone
 establishes none of these ownership packets. P1, P2, and both P3 prerequisites
 use safe APIs, add no Cargo feature, and grant no invocation or publication

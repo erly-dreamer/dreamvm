@@ -199,6 +199,49 @@ Reporting + lifecycle:
   canonical packet with that field set to JSON `null`. This is an offline
   maintainer diagnostic. It does not load, register, or publish native code,
   and it states that runtime hook, catalog, and dispatch attribution is absent.
+- `native-text-corpus`: reuse the exact boot transcript, reference manifest,
+  archive resolver, runtime identity, and linked ABI checks from
+  `boot-aot-inventory`, then merge that observed load order with repeated
+  named `--beam-root NAME=PATH` and `--beam-list NAME=PATH` populations.
+  Roots are recursively enumerated; lists resolve relative to the list file.
+  Both forms reject symlinks, traversal, non-normal paths, duplicate logical
+  sources, and oversized inputs. A list file, every component of its own path,
+  and every component of each listed target must be non-symlinks; canonical
+  targets must remain inside the list directory. Population, archive, root,
+  and list labels use one printable path-free ASCII grammar. Normalized
+  relative-path inventories are sorted and hashed, and no host path enters the
+  packet. Each parseable module is lowered and keyed once, then the
+  non-default tool-only JIT seam traverses the real prepared build, object
+  emission, P1 load, P2 seal, and final drop. The versioned compact JSON binds
+  a fingerprinted current provider and ABI tuple, measurement build identity,
+  typed host support, and target page size to typed parse, lowering, key,
+  no-definition, diagnostic-rejection, and completion terminals. The path-free
+  build basis contains source revision and dirty state, rustc identity, Cargo
+  profile, target, and every relevant JIT feature bit. If that basis is not
+  exact, measurement evidence is typed unavailable. The packet records exact
+  declarations, object reservation, actual map and metadata extents,
+  protection and seal dispositions, slack, lifecycle accounting, unavailable
+  costs, and failures. A P1 rejection carries the exact extents of every map
+  actually created and its applied relocation count. A P2 rejection carries
+  the unpublished draft's exact map extents and complete planned relocation
+  inventory. A late observation-join rejection retains the completed safe
+  actuals and lifecycle boundaries; an early join carries no loader evidence.
+  Every row is shape-checked and its applicable load, object, scratch,
+  final-owner, map, mapped-byte, relocation, and terminal-retirement equations
+  run before hashing.
+  Load-order and unique-artifact aggregates carry checked sums, maxima,
+  nearest-rank percentiles, checked lifecycle totals and conservation, exact
+  duplicate parseable module-generation groups, and a per-candidate
+  conservative coexistence ledger. The
+  ledger adds prior retained bytes, current retained owners and mappings, and
+  the current transient peak. A required candidate without exact actuals, or
+  saturated accounting, or unavailable build, host, or page evidence makes the
+  high-water result typed unavailable rather than zero or partial. Differently
+  hashed generations of one module, repeated
+  source provenance, provenance drift, and different pointer-free observations
+  for one exact duplicate artifact fail closed. The packet has canonical input
+  and content hashes and grants no object, map, address, owner, store, binding,
+  publication, or invocation capability.
 - `capture-native-code`: load one exact raw `.beam`, take only the
   `RuntimeIdentity` from a strict reference artifact manifest, and construct a
   fresh static key with the current compiler and target policy. The first
@@ -324,6 +367,14 @@ Reporting + lifecycle:
   differ or repeat, runtime archives that drift from the reference identity,
   and every missing, ambiguous, or name-drifted published BEAM entry. Its
   compact JSON is deterministic and self-hashed.
+- `native-text-corpus` refuses ambiguous module generations and source
+  provenance before emitting a packet. Focused real-fixture and filesystem
+  tests pin canonical root/list ordering, normalized-list hashes, rejection of
+  list and target symlink components, label grammar, provider fingerprinting,
+  typed failure and no-definition terminals, terminal-shape and lifecycle
+  conservation, exact duplicate parseable module-generation reporting,
+  checked aggregation, self-hashing, and a committed x86_64 Linux budget
+  golden plus an unsupported-host packet shape.
 - The load-bearing pure logic (layer-map coverage, upward-violation
   detection, `bif-gap-sweep` caller-union and known-BIF aggregation,
   the wants_process dual-spelling scan, fixture provenance triggers,

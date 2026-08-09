@@ -133,6 +133,139 @@ mod static_catalog;
 #[allow(dead_code)]
 mod text_artifact_observation;
 
+/// Pointer-free access to the real text-artifact budget diagnostic.
+///
+/// This module is intentionally available only through the non-default
+/// `native-text-corpus` feature. It exposes values, not artifact owners,
+/// addresses, maps, bindings, publication tokens, or invocation capability.
+#[cfg(feature = "native-text-corpus")]
+#[doc(hidden)]
+pub mod native_text_corpus_diagnostic {
+    #![allow(missing_docs)]
+
+    pub use crate::text_artifact_observation::{
+        NativeTextCorpusBuildIdentity, NativeTextCorpusBuildIdentityUnavailableReason,
+        NativeTextCorpusBuildObservation, NativeTextCorpusExactBuildIdentity,
+        NativeTextCorpusFeatureBasis, NativeTextCorpusHostSupport, NativeTextCorpusMeasuredU64,
+        NativeTextCorpusProviderObservation, NativeTextCorpusRustcIdentity,
+        TextArtifactAccountingObservation, TextArtifactBudgetActuals,
+        TextArtifactBudgetDeclarations, TextArtifactBudgetDeclaredBytes, TextArtifactBudgetFailure,
+        TextArtifactBudgetFailureStage, TextArtifactBudgetFailureWitness,
+        TextArtifactBudgetObservation, TextArtifactBudgetSlack, TextArtifactBudgetTerminal,
+        TextArtifactFailureMapExtent, TextArtifactMapBudgetObservation,
+        TextArtifactMetadataBudgetObservation, TextArtifactObjectReservationObservation,
+        TextArtifactObjectReservationTerminal, TextArtifactP1FailureWitness,
+        TextArtifactP2FailureWitness,
+    };
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::DreamModule;
+    use dreamvm_native_code::{PersistentArtifactKey, RuntimeIdentity};
+
+    /// Return the exact compiler/provider tuple and typed host measurement facts.
+    #[must_use]
+    pub fn observe_native_text_corpus_provider(
+        runtime: RuntimeIdentity,
+    ) -> NativeTextCorpusProviderObservation {
+        let provider = crate::compiler::current_static_artifact_provider(runtime);
+        let (host_support, target_page_size) = host_measurement_facts();
+        NativeTextCorpusProviderObservation {
+            dimensions: provider.dimensions().clone(),
+            abi_requirements: provider.requirements(),
+            build: NativeTextCorpusBuildObservation {
+                jit_crate_version: env!("CARGO_PKG_VERSION").to_owned(),
+                cranelift_version: cranelift_object::VERSION.to_owned(),
+                identity: crate::text_artifact_observation::native_text_corpus_build_identity(
+                    crate::text_artifact_observation::NativeTextCorpusBuildFacts {
+                        source_revision: option_env!("DREAMVM_NATIVE_TEXT_SOURCE_REVISION"),
+                        source_dirty: option_env!("DREAMVM_NATIVE_TEXT_SOURCE_DIRTY"),
+                        rustc_release: option_env!("DREAMVM_NATIVE_TEXT_RUSTC_RELEASE"),
+                        rustc_commit_hash: option_env!("DREAMVM_NATIVE_TEXT_RUSTC_COMMIT_HASH"),
+                        rustc_host_triple: option_env!("DREAMVM_NATIVE_TEXT_RUSTC_HOST"),
+                        build_profile: option_env!("DREAMVM_NATIVE_TEXT_BUILD_PROFILE"),
+                        target_triple: option_env!("DREAMVM_NATIVE_TEXT_TARGET_TRIPLE"),
+                        relevant_features: NativeTextCorpusFeatureBasis {
+                            unsafe_jit: cfg!(feature = "unsafe-jit"),
+                            unsafe_arena: cfg!(feature = "unsafe-arena"),
+                            term_heap_kernel_migration: cfg!(
+                                feature = "term-heap-kernel-migration"
+                            ),
+                            native_text_corpus: cfg!(feature = "native-text-corpus"),
+                            test_observability: cfg!(feature = "test-observability"),
+                            register_storage_tournament: cfg!(
+                                feature = "register-storage-tournament"
+                            ),
+                            code_lifetime_tournament: cfg!(feature = "code-lifetime-tournament"),
+                            code_lifetime_tournament_loom: cfg!(
+                                feature = "code-lifetime-tournament-loom"
+                            ),
+                        },
+                    },
+                ),
+            },
+            host_support,
+            target_page_size,
+        }
+    }
+
+    fn host_measurement_facts() -> (NativeTextCorpusHostSupport, NativeTextCorpusMeasuredU64) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+        {
+            let page_size = page_size::get();
+            if page_size == 0 || !page_size.is_power_of_two() {
+                let reason = format!("host page size `{page_size}` is not a nonzero power of two");
+                return (
+                    NativeTextCorpusHostSupport::Unavailable {
+                        reason: reason.clone(),
+                    },
+                    NativeTextCorpusMeasuredU64::Unavailable { reason },
+                );
+            }
+            let page_size = match u64::try_from(page_size) {
+                Ok(page_size) => page_size,
+                Err(_) => {
+                    let reason = "host page size does not fit u64".to_owned();
+                    return (
+                        NativeTextCorpusHostSupport::Unavailable {
+                            reason: reason.clone(),
+                        },
+                        NativeTextCorpusMeasuredU64::Unavailable { reason },
+                    );
+                }
+            };
+            (
+                NativeTextCorpusHostSupport::Supported,
+                NativeTextCorpusMeasuredU64::Exact(page_size),
+            )
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux", not(miri))))]
+        {
+            let reason = format!(
+                "safe artifact loader is unavailable for architecture {}, operating system {}{}",
+                std::env::consts::ARCH,
+                std::env::consts::OS,
+                if cfg!(miri) { ", under miri" } else { "" }
+            );
+            (
+                NativeTextCorpusHostSupport::Unavailable {
+                    reason: reason.clone(),
+                },
+                NativeTextCorpusMeasuredU64::Unavailable { reason },
+            )
+        }
+    }
+
+    /// Traverse the real text-artifact diagnostic path and return values only.
+    #[must_use]
+    pub fn observe_text_artifact_budget(
+        module: &DreamModule,
+        key: &PersistentArtifactKey,
+        bif_table: &BifTable,
+        max_object_bytes: Option<usize>,
+    ) -> TextArtifactBudgetObservation {
+        crate::compiler::observe_text_artifact_budget(module, key, bif_table, max_object_bytes)
+    }
+}
+
 pub use artifact_material::{
     DecodedArtifactMaterial, DecodedArtifactOperand, StaticArtifactMaterialDecodeError,
     decode_static_artifact_material,

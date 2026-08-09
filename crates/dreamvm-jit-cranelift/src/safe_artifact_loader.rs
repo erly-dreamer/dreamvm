@@ -45,8 +45,10 @@ use sha2::{Digest as _, Sha256};
 use crate::compiler::StaticModuleArtifact;
 use crate::text_artifact_observation::{
     TextArtifactAccountingObservation, TextArtifactBudgetActuals, TextArtifactBudgetFailure,
-    TextArtifactBudgetFailureStage, TextArtifactLoaderBudgetObservation,
-    TextArtifactMapBudgetObservation, TextArtifactMetadataBudgetObservation,
+    TextArtifactBudgetFailureStage, TextArtifactBudgetFailureWitness, TextArtifactFailureMapExtent,
+    TextArtifactLoaderBudgetObservation, TextArtifactMapBudgetObservation,
+    TextArtifactMetadataBudgetObservation, TextArtifactP1FailureWitness,
+    TextArtifactP2FailureWitness,
 };
 
 const RELOCATION_FIELD_BYTES: usize = 4;
@@ -614,7 +616,6 @@ struct ArtifactLoadFacts {
 }
 
 struct BuildPlan {
-    accounting: ArtifactAccountingScope,
     sections: Vec<SectionPlan>,
     definitions: Vec<DefinitionPlan>,
     materials: Vec<MaterialPlan>,
@@ -625,12 +626,6 @@ struct BuildPlan {
     scratch_peak_bytes: usize,
 }
 
-impl Drop for BuildPlan {
-    fn drop(&mut self) {
-        self.accounting.record_scratch_retirement();
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ArtifactAccountingSnapshot {
     load_attempts: u64,
@@ -639,7 +634,8 @@ struct ArtifactAccountingSnapshot {
     drafts_constructed: u64,
     object_bytes_received: u64,
     object_bytes_retired: u64,
-    scratch_retirements: u64,
+    scratch_owners_received: u64,
+    scratch_owners_retired: u64,
     maps_created: u64,
     mapped_bytes_created: u64,
     relocation_writes: u64,
@@ -769,9 +765,15 @@ impl ArtifactAccountingScope {
         });
     }
 
+    fn record_scratch_receipt(&self) {
+        self.update(|snapshot| {
+            increment_counter(snapshot, |state| &mut state.scratch_owners_received, 1);
+        });
+    }
+
     fn record_scratch_retirement(&self) {
         self.update(|snapshot| {
-            increment_counter(snapshot, |state| &mut state.scratch_retirements, 1);
+            increment_counter(snapshot, |state| &mut state.scratch_owners_retired, 1);
         });
     }
 
@@ -819,6 +821,23 @@ impl ArtifactAccountingScope {
             );
             increment_counter(snapshot, |state| &mut state.contained_dependency_unwinds, 1);
         });
+    }
+}
+
+struct TrackedScratchOwner {
+    accounting: ArtifactAccountingScope,
+}
+
+impl TrackedScratchOwner {
+    fn new(accounting: ArtifactAccountingScope) -> Self {
+        accounting.record_scratch_receipt();
+        Self { accounting }
+    }
+}
+
+impl Drop for TrackedScratchOwner {
+    fn drop(&mut self) {
+        self.accounting.record_scratch_retirement();
     }
 }
 
@@ -1160,6 +1179,10 @@ trait LoaderHooks {
         Ok(())
     }
 
+    fn relocation_applied(&self) {
+        self.accounting_scope().record_relocation_write();
+    }
+
     fn synchronize_pipeline(&self) -> Result<(), SafeArtifactLoadError> {
         synchronize_production_pipeline()
     }
@@ -1189,6 +1212,99 @@ trait LoaderHooks {
 
 struct ProductionHooks<'a> {
     accounting: &'a ArtifactAccountingScope,
+}
+
+struct BudgetP1WitnessScope {
+    witness: Mutex<TextArtifactP1FailureWitness>,
+}
+
+impl BudgetP1WitnessScope {
+    fn new(object_bytes: usize) -> Self {
+        Self {
+            witness: Mutex::new(TextArtifactP1FailureWitness {
+                object_bytes: object_bytes as u64,
+                text: None,
+                material: None,
+                applied_relocation_count: 0,
+            }),
+        }
+    }
+
+    fn update(&self, update: impl FnOnce(&mut TextArtifactP1FailureWitness)) {
+        let mut witness = self
+            .witness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut witness);
+    }
+
+    fn record_map(&self, kind: ArtifactMapKind, layout: MapLayout) {
+        self.update(|witness| {
+            let extent = budget_failure_map_extent(layout);
+            match kind {
+                ArtifactMapKind::Text => witness.text = Some(extent),
+                ArtifactMapKind::Material => witness.material = Some(extent),
+            }
+        });
+    }
+
+    fn record_relocation(&self) {
+        self.update(|witness| {
+            witness.applied_relocation_count = witness.applied_relocation_count.saturating_add(1);
+        });
+    }
+
+    fn snapshot(&self) -> TextArtifactP1FailureWitness {
+        *self
+            .witness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct BudgetHooks<'a> {
+    accounting: &'a ArtifactAccountingScope,
+    p1_witness: &'a BudgetP1WitnessScope,
+    #[cfg(test)]
+    fail_stage: Option<LoadStage>,
+}
+
+impl LoaderHooks for BudgetHooks<'_> {
+    fn accounting_scope(&self) -> &ArtifactAccountingScope {
+        self.accounting
+    }
+
+    fn target_page_size(&self) -> usize {
+        page_size::get()
+    }
+
+    fn checkpoint(
+        &self,
+        stage: LoadStage,
+        _observation: LoadObservation,
+    ) -> Result<(), SafeArtifactLoadError> {
+        #[cfg(test)]
+        if self.fail_stage == Some(stage) {
+            return Err(SafeArtifactLoadError::InjectedFailure { stage });
+        }
+        let _ = stage;
+        Ok(())
+    }
+
+    fn relocation_applied(&self) {
+        self.accounting.record_relocation_write();
+        self.p1_witness.record_relocation();
+    }
+
+    fn create_map(
+        &self,
+        kind: ArtifactMapKind,
+        layout: MapLayout,
+    ) -> Result<TrackedMap<MmapMut>, SafeArtifactLoadError> {
+        let map = create_map(self.accounting, kind, layout)?;
+        self.p1_witness.record_map(kind, layout);
+        Ok(map)
+    }
 }
 
 impl LoaderHooks for ProductionHooks<'_> {
@@ -2493,7 +2609,6 @@ fn validate_raw_elf64(
 
 #[allow(clippy::too_many_lines)]
 fn build_plan(
-    accounting: ArtifactAccountingScope,
     object_bytes: &[u8],
     manifest: &ArtifactManifest,
     target_page_size: impl FnOnce() -> usize,
@@ -2536,7 +2651,6 @@ fn build_plan(
     })?;
 
     let mut plan = BuildPlan {
-        accounting,
         sections: Vec::new(),
         definitions: Vec::new(),
         materials: Vec::new(),
@@ -3167,7 +3281,7 @@ fn apply_relocations(
             },
         )?;
         field.copy_from_slice(&patch.bytes);
-        hooks.accounting_scope().record_relocation_write();
+        hooks.relocation_applied();
         hooks.checkpoint(
             LoadStage::RelocationApplied(ordinal),
             writable_observation(Some(text), material),
@@ -3844,6 +3958,7 @@ fn seal_artifact_draft_with_join_mutation(
     mutate: impl FnOnce(&mut TextArtifactDescriptorParts),
     mutate_join: impl FnOnce(&mut TrackedMap<Mmap>, Option<&mut TrackedMap<Mmap>>),
 ) -> Result<Arc<TextArtifact>, SafeArtifactLoadError> {
+    let seal_scratch = TrackedScratchOwner::new(draft.final_owner.accounting.clone());
     let UnpublishedArtifactDraft {
         manifest,
         facts,
@@ -3879,12 +3994,14 @@ fn seal_artifact_draft_with_join_mutation(
         map.mapped_bytes = mapped_bytes;
     }
     join?;
-    Ok(Arc::new(TextArtifact {
+    let artifact = Arc::new(TextArtifact {
         descriptor,
         text,
         material,
         final_owner,
-    }))
+    });
+    drop(seal_scratch);
+    Ok(artifact)
 }
 
 fn seal_artifact_draft_with(
@@ -3919,7 +4036,8 @@ fn budget_accounting_observation(
         drafts_constructed: snapshot.drafts_constructed,
         object_bytes_received: snapshot.object_bytes_received,
         object_bytes_retired: snapshot.object_bytes_retired,
-        scratch_retirements: snapshot.scratch_retirements,
+        scratch_owners_received: snapshot.scratch_owners_received,
+        scratch_owners_retired: snapshot.scratch_owners_retired,
         maps_created: snapshot.maps_created,
         mapped_bytes_created: snapshot.mapped_bytes_created,
         relocation_writes: snapshot.relocation_writes,
@@ -3941,13 +4059,53 @@ fn budget_map_observation(ledger: TextArtifactMapLedger) -> TextArtifactMapBudge
         internal_padding_bytes: ledger.internal_padding_bytes(),
         tail_padding_bytes: ledger.tail_padding_bytes(),
         section_count: ledger.section_count(),
+        protection: ledger.protection(),
+    }
+}
+
+const fn budget_failure_map_extent(layout: MapLayout) -> TextArtifactFailureMapExtent {
+    TextArtifactFailureMapExtent {
+        content_bytes: layout.content_bytes as u64,
+        logical_bytes: layout.logical_bytes as u64,
+        mapped_bytes: layout.mapped_bytes as u64,
+        internal_padding_bytes: layout.internal_padding_bytes as u64,
+        tail_padding_bytes: layout.tail_padding_bytes as u64,
+        section_count: layout.section_count as u64,
+    }
+}
+
+fn budget_p2_failure_witness(facts: &ArtifactLoadFacts) -> TextArtifactP2FailureWitness {
+    TextArtifactP2FailureWitness {
+        object_bytes: facts.temporary_object_bytes as u64,
+        text: budget_failure_map_extent(facts.text),
+        material: (facts.material.logical_bytes != 0)
+            .then(|| budget_failure_map_extent(facts.material)),
+        planned_relocation_count: facts.relocation_count as u64,
     }
 }
 
 fn budget_actuals(artifact: &TextArtifact) -> TextArtifactBudgetActuals {
     let ledger = artifact.descriptor.ledger();
+    let maximum_requested_alignment = artifact
+        .descriptor
+        .sections()
+        .iter()
+        .map(|section| section.requested_alignment())
+        .max();
+    let maximum_verified_alignment = artifact
+        .descriptor
+        .sections()
+        .iter()
+        .map(|section| section.verified_alignment())
+        .max();
     TextArtifactBudgetActuals {
         object_bytes: ledger.temporary_object_bytes(),
+        definition_count: u64::try_from(artifact.descriptor.definitions().len())
+            .expect("validated text-artifact definition count fits u64"),
+        material_count: u64::try_from(artifact.descriptor.materials().len())
+            .expect("validated text-artifact material count fits u64"),
+        relocation_count: u64::try_from(artifact.descriptor.relocations().len())
+            .expect("validated text-artifact relocation count fits u64"),
         text: budget_map_observation(ledger.text()),
         material: ledger.material().map(budget_map_observation),
         logical_bytes: ledger.logical_bytes(),
@@ -3973,6 +4131,20 @@ fn budget_actuals(artifact: &TextArtifact) -> TextArtifactBudgetActuals {
         p1_build_scratch_peak_bytes: ledger.build_scratch_peak_bytes(),
         p2_seal_scratch_peak_bytes: ledger.seal_scratch_peak_bytes(),
         transient_peak_bytes: ledger.transient_peak_bytes(),
+        target_page_size: ledger.target_page_size(),
+        section_count: u64::try_from(artifact.descriptor.sections().len())
+            .expect("validated text-artifact section count fits u64"),
+        maximum_requested_alignment,
+        maximum_verified_alignment,
+        section_alignments_verified: artifact.descriptor.sections().iter().all(|section| {
+            section.requested_alignment() == section.verified_alignment()
+                && section.requested_alignment() <= ledger.target_page_size()
+        }),
+        seal_completed: true,
+        cache: ledger.cache(),
+        pipeline: ledger.pipeline(),
+        source_map: ledger.source_map(),
+        platform_unwind: ledger.platform_unwind(),
         unavailable_costs: *ledger.unavailable_costs(),
     }
 }
@@ -3984,11 +4156,15 @@ pub(super) fn observe_static_module_artifact_budget(
 ) -> TextArtifactLoaderBudgetObservation {
     let accounting = ArtifactAccountingScope::new();
     let (object, manifest) = artifact.into_parts();
+    let p1_witness = BudgetP1WitnessScope::new(object.len());
     let draft = match load_parts_with_hooks(
         object,
         manifest,
-        &ProductionHooks {
+        &BudgetHooks {
             accounting: &accounting,
+            p1_witness: &p1_witness,
+            #[cfg(test)]
+            fail_stage: None,
         },
     ) {
         Ok(draft) => draft,
@@ -4001,9 +4177,13 @@ pub(super) fn observe_static_module_artifact_budget(
                     stage: TextArtifactBudgetFailureStage::P1Load,
                     detail: error.to_string(),
                 }),
+                failure_witness: Some(TextArtifactBudgetFailureWitness::P1Load(
+                    p1_witness.snapshot(),
+                )),
             };
         }
     };
+    let p2_witness = budget_p2_failure_witness(&draft.facts);
     let artifact = match seal_artifact_draft(draft) {
         Ok(artifact) => artifact,
         Err(error) => {
@@ -4015,6 +4195,7 @@ pub(super) fn observe_static_module_artifact_budget(
                     stage: TextArtifactBudgetFailureStage::P2Seal,
                     detail: error.to_string(),
                 }),
+                failure_witness: Some(TextArtifactBudgetFailureWitness::P2Seal(p2_witness)),
             };
         }
     };
@@ -4026,6 +4207,7 @@ pub(super) fn observe_static_module_artifact_budget(
         accounting_while_live: Some(accounting_while_live),
         accounting_after_drop: budget_accounting_observation(accounting.snapshot()),
         failure: None,
+        failure_witness: None,
     }
 }
 
@@ -4039,6 +4221,7 @@ fn load_parts_with_hooks(
     let mut attempt = LoadAttempt::begin(accounting.clone(), object.len());
     let object_len = object.len();
     let object = TemporaryObject::new(accounting.clone(), object);
+    let build_scratch = TrackedScratchOwner::new(accounting.clone());
 
     manifest.validate_object(&object)?;
     if manifest.key().dimensions().product != NativeExecutionProduct::LegacyOwningAbi12 {
@@ -4051,9 +4234,7 @@ fn load_parts_with_hooks(
     }
     ensure_supported_host()?;
 
-    let (mut plan, page_size) = build_plan(accounting.clone(), &object, &manifest, || {
-        hooks.target_page_size()
-    })?;
+    let (mut plan, page_size) = build_plan(&object, &manifest, || hooks.target_page_size())?;
     let mut text = hooks.create_map(ArtifactMapKind::Text, plan.text)?;
     hooks.checkpoint(
         LoadStage::TextMapCreated,
@@ -4131,6 +4312,7 @@ fn load_parts_with_hooks(
     debug_assert_eq!(facts.cache, cache);
     drop(plan);
     drop(object);
+    drop(build_scratch);
     hooks.checkpoint(
         LoadStage::ScratchRetired,
         sealed_observation(&text, material.as_ref()),
@@ -4242,6 +4424,105 @@ mod tests {
     fn material_free_fixture() -> StaticModuleArtifact {
         static ARTIFACT: OnceLock<StaticModuleArtifact> = OnceLock::new();
         ARTIFACT.get_or_init(|| emit_fixture("rec_mutual")).clone()
+    }
+
+    fn injected_budget_p1_failure(
+        artifact: StaticModuleArtifact,
+        fail_stage: Option<LoadStage>,
+        corrupt_object: bool,
+    ) -> (
+        TextArtifactP1FailureWitness,
+        TextArtifactAccountingObservation,
+    ) {
+        let accounting = ArtifactAccountingScope::new();
+        let (mut object, manifest) = artifact.into_parts();
+        if corrupt_object {
+            object[0] ^= 1;
+        }
+        let witness = BudgetP1WitnessScope::new(object.len());
+        let error = load_parts_with_hooks(
+            object,
+            manifest,
+            &BudgetHooks {
+                accounting: &accounting,
+                p1_witness: &witness,
+                fail_stage,
+            },
+        )
+        .expect_err("budget fixture must reject in P1");
+        if let Some(stage) = fail_stage {
+            assert!(matches!(
+                error,
+                SafeArtifactLoadError::InjectedFailure { stage: actual } if actual == stage
+            ));
+        }
+        (
+            witness.snapshot(),
+            budget_accounting_observation(accounting.snapshot()),
+        )
+    }
+
+    fn assert_exact_p1_failure_accounting(
+        witness: TextArtifactP1FailureWitness,
+        accounting: TextArtifactAccountingObservation,
+    ) {
+        let map_count = u64::from(witness.text.is_some()) + u64::from(witness.material.is_some());
+        let mapped_bytes = witness.text.map_or(0, |map| map.mapped_bytes)
+            + witness.material.map_or(0, |map| map.mapped_bytes);
+        assert_eq!(accounting.load_attempts, 1);
+        assert_eq!(accounting.build_failures, 1);
+        assert_eq!(accounting.successful_loads, 0);
+        assert_eq!(accounting.drafts_constructed, 0);
+        assert_eq!(accounting.object_bytes_received, witness.object_bytes);
+        assert_eq!(accounting.object_bytes_retired, witness.object_bytes);
+        assert_eq!(accounting.scratch_owners_received, 1);
+        assert_eq!(accounting.scratch_owners_retired, 1);
+        assert_eq!(accounting.maps_created, map_count);
+        assert_eq!(accounting.mapped_bytes_created, mapped_bytes);
+        assert_eq!(
+            accounting.relocation_writes,
+            witness.applied_relocation_count
+        );
+        assert_eq!(accounting.final_owner_drops, 0);
+        assert_eq!(accounting.proven_map_drop_completions, map_count);
+        assert_eq!(accounting.proven_mapped_bytes_retired, mapped_bytes);
+        assert_eq!(accounting.unconfirmed_map_reclaims, 0);
+        assert_eq!(accounting.unconfirmed_mapped_bytes, 0);
+        assert_eq!(accounting.contained_dependency_unwinds, 0);
+        assert!(!accounting.saturated);
+    }
+
+    #[test]
+    fn budget_p1_witness_tracks_pre_map_one_map_two_map_and_partial_relocation_failures() {
+        let (pre_map, accounting) = injected_budget_p1_failure(mixed_fixture(), None, true);
+        assert_eq!(pre_map.text, None);
+        assert_eq!(pre_map.material, None);
+        assert_eq!(pre_map.applied_relocation_count, 0);
+        assert_exact_p1_failure_accounting(pre_map, accounting);
+
+        let (one_map, accounting) =
+            injected_budget_p1_failure(mixed_fixture(), Some(LoadStage::TextMapCreated), false);
+        assert!(one_map.text.is_some());
+        assert_eq!(one_map.material, None);
+        assert_eq!(one_map.applied_relocation_count, 0);
+        assert_exact_p1_failure_accounting(one_map, accounting);
+
+        let (two_maps, accounting) =
+            injected_budget_p1_failure(mixed_fixture(), Some(LoadStage::MaterialMapCreated), false);
+        assert!(two_maps.text.is_some());
+        assert!(two_maps.material.is_some());
+        assert_eq!(two_maps.applied_relocation_count, 0);
+        assert_exact_p1_failure_accounting(two_maps, accounting);
+
+        let (partial_relocation, accounting) = injected_budget_p1_failure(
+            mixed_fixture(),
+            Some(LoadStage::RelocationApplied(0)),
+            false,
+        );
+        assert!(partial_relocation.text.is_some());
+        assert!(partial_relocation.material.is_some());
+        assert_eq!(partial_relocation.applied_relocation_count, 1);
+        assert_exact_p1_failure_accounting(partial_relocation, accounting);
     }
 
     fn rebind_manifest(bytes: &[u8], manifest: &ArtifactManifest) -> ArtifactManifest {
@@ -4416,7 +4697,8 @@ mod tests {
             drafts_constructed: after.drafts_constructed - before.drafts_constructed,
             object_bytes_received: after.object_bytes_received - before.object_bytes_received,
             object_bytes_retired: after.object_bytes_retired - before.object_bytes_retired,
-            scratch_retirements: after.scratch_retirements - before.scratch_retirements,
+            scratch_owners_received: after.scratch_owners_received - before.scratch_owners_received,
+            scratch_owners_retired: after.scratch_owners_retired - before.scratch_owners_retired,
             maps_created: after.maps_created - before.maps_created,
             mapped_bytes_created: after.mapped_bytes_created - before.mapped_bytes_created,
             relocation_writes: after.relocation_writes - before.relocation_writes,
@@ -4708,7 +4990,8 @@ mod tests {
                 drafts_constructed: 1,
                 object_bytes_received: 6_856,
                 object_bytes_retired: 6_856,
-                scratch_retirements: 1,
+                scratch_owners_received: 1,
+                scratch_owners_retired: 1,
                 maps_created: 2,
                 mapped_bytes_created: 8_192,
                 relocation_writes: 3,
@@ -4897,6 +5180,8 @@ mod tests {
         assert_eq!(
             counter_delta(loaded, retired),
             ArtifactAccountingSnapshot {
+                scratch_owners_received: 1,
+                scratch_owners_retired: 1,
                 final_owner_drops: 1,
                 proven_map_drop_completions: 2,
                 proven_mapped_bytes_retired: 8_192,
@@ -5766,7 +6051,6 @@ mod tests {
         ));
 
         let mut plan = BuildPlan {
-            accounting: ArtifactAccountingScope::new(),
             sections: vec![test_section(1, 1, 8)],
             definitions: Vec::new(),
             materials: Vec::new(),
@@ -6634,7 +6918,8 @@ mod tests {
         assert_eq!(delta.successful_loads, 0);
         assert_eq!(delta.drafts_constructed, 0);
         assert_eq!(delta.maps_created, 0);
-        assert_eq!(delta.scratch_retirements, 0);
+        assert_eq!(delta.scratch_owners_received, 1);
+        assert_eq!(delta.scratch_owners_retired, 1);
         assert_eq!(delta.object_bytes_received, 6_856);
         assert_eq!(delta.object_bytes_retired, 6_856);
 

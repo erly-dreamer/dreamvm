@@ -1,7 +1,7 @@
 //! DREAM workspace maintenance commands.
 //!
 //! Subcommands:
-//! - `preflight`          -- run the full local CI sweep: fmt, build, clippy,
+//! - `preflight`         : run the full local CI sweep: fmt, build, clippy,
 //!   strict release-prerequisite validation, the pinned launcher differential,
 //!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
 //!   cfg-gated harnesses the default clippy never compiles), test, the JIT
@@ -10,40 +10,43 @@
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
 //!   consumers, and
 //!   native SDK lints).
-//! - `check-preflight-prerequisites` -- run only the strict, read-only
+//! - `check-preflight-prerequisites`: run only the strict, read-only
 //!   environment check (pinned tools, offline Hex fixtures, nextest, PTY
 //!   support) that `preflight` applies after preparing dependencies. Useful
 //!   after setting up or changing a machine.
-//! - `check-sdk-consumer` -- compile the standalone projects that exercise
+//! - `check-sdk-consumer`: compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
-//! - `boot-aot-inventory` -- turn one exact successful JSON load transcript,
+//! - `boot-aot-inventory`: turn one exact successful JSON load transcript,
 //!   one reference runtime manifest, and ordered runtime/application archives
 //!   into a deterministic self-hashed offline AOT coverage packet.
-//! - `capture-native-code` -- compile one exact raw-BEAM entry through matched
+//! - `native-text-corpus`: traverse a canonical boot plus named BEAM
+//!   population through the real text-artifact diagnostic and emit a
+//!   deterministic self-hashed budget packet.
+//! - `capture-native-code`: compile one exact raw-BEAM entry through matched
 //!   static and live Cranelift producers and persist their strict diagnostics.
-//! - `inspect-native-code` -- render one exact native diagnostic definition
+//! - `inspect-native-code`: render one exact native diagnostic definition
 //!   and disassemble its captured x86_64 GNU/Linux machine bytes.
-//! - `check-supervised-counter` -- assemble and test the Elixir supervision
+//! - `check-supervised-counter`: assemble and test the Elixir supervision
 //!   example.
-//! - `check-erlang-interop` -- assemble the checked Erlang-and-Rust example,
+//! - `check-erlang-interop`: assemble the checked Erlang-and-Rust example,
 //!   run the resulting executable without source files or language tools, and
 //!   compile two development revisions through its embedded runtime.
-//! - `check-native-extension` -- assemble the checked BIF/resource/config
+//! - `check-native-extension`: assemble the checked BIF/resource/config
 //!   example and run the resulting executable without source files or tools.
-//! - `check-ported-nif` -- run one unchanged Elixir NIF wrapper against
+//! - `check-ported-nif`: run one unchanged Elixir NIF wrapper against
 //!   its Rustler implementation on stock BEAM and its linked DREAM-native port.
-//! - `check-gleam-interop` -- assemble the checked Gleam-and-Rust example, run
+//! - `check-gleam-interop`: assemble the checked Gleam-and-Rust example, run
 //!   it without source files or language tools, and compile two development
 //!   revisions using only its BEAM tool entries.
-//! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
-//! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
+//! - `check-layers`      : enforce the layered-architecture rule (ADR 0001).
+//! - `gen-fixtures`      : recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
 //!   and write provenance.
-//! - `gen-bif-oracle`     -- FULL regenerator: drive `apply(erlang,'F',[Args])`
+//! - `gen-bif-oracle`    : FULL regenerator: drive `apply(erlang,'F',[Args])`
 //!   per entry through the pinned OTP and rewrite the committed BIF oracle from
 //!   OTP's actual output. Process BIFs (oracle_tag) are the curated carve-out
 //!   (see ADR 0008).
-//! - `gen-counters-oracle` -- regenerate `counters_oracle.toml` by driving each
+//! - `gen-counters-oracle`: regenerate `counters_oracle.toml` by driving each
 //!   entry's `otp_expr` (fresh counter ref + mutate + deterministic scalar
 //!   projection: a cell value via get/2, or size / maps:size of info/1) through
 //!   the pinned OTP and authoring `expected_value` from OTP. Covers new/2 (both
@@ -51,81 +54,81 @@
 //!   deltas + 64-bit wrap), and info/1 map shape. Curated carve-outs: the two
 //!   info/1 `memory` entries + the four `badarg` exception entries (see ADR
 //!   0008).
-//! - `gen-interp-oracle`  -- FULL regenerator: load each committed `.beam`
+//! - `gen-interp-oracle` : FULL regenerator: load each committed `.beam`
 //!   fixture into the pinned OTP, evaluate `Fixture:Function(Args)`, and rewrite
 //!   the committed interp oracle from OTP's actual output (ADR 0008).
-//! - `gen-loader-oracle`  -- FULL regenerator: project module, export, and
+//! - `gen-loader-oracle` : FULL regenerator: project module, export, and
 //!   function-table metadata from pinned OTP's `beam_disasm:file/1` over a
 //!   small set of committed `.beam` fixtures (ADR 0008).
-//! - `gen-process-oracle` -- PARTIAL regenerator: drive each entry's `otp_expr`
+//! - `gen-process-oracle`: PARTIAL regenerator: drive each entry's `otp_expr`
 //!   through the pinned OTP, rewrite the deterministic subset of the committed
 //!   process-lifecycle oracle from OTP's actual output, and read the
 //!   non-deterministic subset through verbatim.
-//! - `gen-messaging-oracle` -- capture the OTP mailbox messages the
+//! - `gen-messaging-oracle`: capture the OTP mailbox messages the
 //!   `dreamvm-messaging` differential uses as one ETF transcript. `--verify`
 //!   compares a stable protocol projection because runtime pids, refs, node
 //!   names, and connection ids are intentionally opaque.
-//! - `gen-gc-oracle`      -- FULL regenerator for the gc_stress oracle: drive
+//! - `gen-gc-oracle`     : FULL regenerator for the gc_stress oracle: drive
 //!   each of the 4 entries' `otp_expr` (inlined gc_stress recurrence) through
 //!   the pinned OTP and rewrite the committed gc_stress_oracle.toml. The
 //!   gc_accounting oracle is curated (DREAM-internal structural invariants, not
 //!   OTP-comparable byte-for-byte). The `gen-all-oracles` sweep runs the
 //!   gc_stress regenerator in verify-only mode (ADR 0008).
-//! - `gen-lists-oracle`   -- FULL regenerator: drive `apply(lists,'F',[Args])`
+//! - `gen-lists-oracle`  : FULL regenerator: drive `apply(lists,'F',[Args])`
 //!   per entry through the pinned OTP and rewrite the committed lists:* oracle
 //!   from OTP's actual output. Higher-order entries (`ho_only`) are the curated
 //!   carve-out: their `fun` argument is not in the TOML, so their values are
 //!   read through verbatim.
-//! - `gen-maps-oracle`    -- FULL regenerator: drive each entry's `otp_expr`
+//! - `gen-maps-oracle`   : FULL regenerator: drive each entry's `otp_expr`
 //!   through the pinned OTP and rewrite the committed maps:* oracle from OTP's
 //!   actual output.
-//! - `gen-persistent-term-oracle` -- PARTIAL regenerator: drive each entry's
+//! - `gen-persistent-term-oracle`: PARTIAL regenerator: drive each entry's
 //!   `otp_expr` through the pinned OTP, rewrite the deterministic subset of the
 //!   committed persistent_term:* oracle from OTP's actual output, and read the
 //!   non-deterministic subset through verbatim.
-//! - `gen-code-server-oracle` -- PARTIAL regenerator for the committed
+//! - `gen-code-server-oracle`: PARTIAL regenerator for the committed
 //!   code-server oracle. Authors the 3 driveable code: BIF entries
 //!   (which/is_loaded classification projections) from the pinned OTP; the
 //!   mechanism entries (two-version model, boot-script parser, purge) are
 //!   curated.
-//! - `gen-ets-oracle`     -- PARTIAL regenerator: drive each entry's `otp_expr`
+//! - `gen-ets-oracle`    : PARTIAL regenerator: drive each entry's `otp_expr`
 //!   through the pinned OTP, rewrite the deterministic subset of the committed
 //!   ETS oracle from OTP's actual output, and read the non-deterministic subset
 //!   through verbatim.
-//! - `gen-crypto-oracle`  -- FULL regenerator: drive every committed
+//! - `gen-crypto-oracle` : FULL regenerator: drive every committed
 //!   `crypto:hash/2`, `crypto:hash_xof/3`, and `crypto:mac/4` call through the
 //!   pinned OTP and rewrite the committed crypto oracle from OTP's actual
 //!   output.
-//! - `gen-asn1-oracle`    -- FULL regenerator: rewrite the committed
+//! - `gen-asn1-oracle`   : FULL regenerator: rewrite the committed
 //!   dreamvm-bif-asn1 oracle by driving OTP's asn1rt_nif NIF
 //!   (encode_per_complete/1, decode_ber_tlv/1, encode_ber_tlv/1). The
 //!   provenance carries the command.
-//! - `gen-pg-oracle`      -- spot-check the committed pg oracle against a live
+//! - `gen-pg-oracle`     : spot-check the committed pg oracle against a live
 //!   single-node pg scope on the pinned OTP. Verifies get_members,
 //!   get_local_members, which_groups, and the non-atom/unknown-scope error
 //!   shapes (badarg vs function_clause), plus the join/3 arg-validation reasons
 //!   (function_clause / {nolocal, _}) that expose two H1-routed divergences.
-//! - `gen-application-oracle` -- PARTIAL regenerator for the committed
+//! - `gen-application-oracle`: PARTIAL regenerator for the committed
 //!   application oracle (in dreamvm/tests/oracles): authors the deterministic
 //!   app-not-loaded / set_env round-trip subset from the pinned OTP; curates the
 //!   state-dependent rest (which_applications, version strings, ENOENT errors).
 //!   The gen-all-oracles sweep runs it in verify-only mode (ADR 0008).
-//! - `gen-logger-oracle`  -- spot-check the committed dreamvm-logging level
+//! - `gen-logger-oracle` : spot-check the committed dreamvm-logging level
 //!   oracle against the pinned OTP via logger:compare_levels/2 + the allow set.
-//! - `gen-distribution-oracle` -- run the committed ETF round-trip suite, the
+//! - `gen-distribution-oracle`: run the committed ETF round-trip suite, the
 //!   reproducible half of the distribution oracle. Handshake nonces are not
 //!   reproducible, so no static wire-byte oracle is generated; live-node
 //!   conformance is the `tests/live_node.rs` integration test (gated on
 //!   `TEST_ERL_SNAME`).
-//! - `gen-zlib-oracle`    -- PARTIAL regenerator: drive each compression
+//! - `gen-zlib-oracle`   : PARTIAL regenerator: drive each compression
 //!   entry's `input_hex` through the pinned OTP and rewrite the committed
 //!   zlib:* oracle's `compressed_hex` fields from OTP's actual binary output.
 //!   Error entries are read through verbatim.
-//! - `gen-zstd-oracle`    -- FULL regenerator: drive the pinned OTP's `zstd`
+//! - `gen-zstd-oracle`   : FULL regenerator: drive the pinned OTP's `zstd`
 //!   module over every committed entry and author the frame bytes, frame
 //!   header projection, parameter reads, and dictionary ids from what OTP
 //!   returned. The `gen-all-oracles` sweep runs it in verify-only mode.
-//! - `gen-exception-oracle` -- FULL regenerator: rewrite the committed
+//! - `gen-exception-oracle`: FULL regenerator: rewrite the committed
 //!   exception oracle from the pinned OTP (matching `gen-asn1-oracle`): each
 //!   entry's reason is captured from
 //!   `try <expr> catch Class:R -> io:format("~p~n",[R]) end`, so the committed
@@ -134,7 +137,7 @@
 //!   function_clause, case_clause, if_clause, undef, badfun, badarity,
 //!   system_limit). The `gen-all-oracles` sweep runs it in verify-only mode
 //!   (regenerate-in-memory + byte-compare, no write). See ADR 0008.
-//! - `gen-trace-oracle`   -- the systematized ADR-0008 trace differential
+//! - `gen-trace-oracle`  : the systematized ADR-0008 trace differential
 //!   (observability O7). Runs a curated set of trace scenarios (call / return /
 //!   message / procs / timestamp variants / dbg-smoke) under the pinned OTP via
 //!   an embedded escript, captures the exact tracer-message sequence, normalizes
@@ -145,12 +148,12 @@
 //!   capture (audited regeneration). The DREAM half of the differential replays
 //!   the same scenarios and asserts against this oracle in
 //!   `dreamvm-sched/tests/trace_oracle.rs`.
-//! - `check-trace-oracle` -- OTP-free provenance check for the trace oracle:
+//! - `check-trace-oracle`: OTP-free provenance check for the trace oracle:
 //!   the committed `[provenance].otp_version` matches the `mise.toml` pin, every
 //!   scenario names an existing fixture `.beam`, and no `events` block is empty.
 //!   Wired into `just gate` (no toolchain required), mirroring
 //!   `check-fixture-provenance`.
-//! - `gen-jiffy-oracle`   -- FULL regenerator for the committed jiffy oracle.
+//! - `gen-jiffy-oracle`  : FULL regenerator for the committed jiffy oracle.
 //!   jiffy is a community NIF (not OTP-bundled), so the pinned reference is the
 //!   real jiffy NIF built from source at tag 2.0.1 (git clone + cc). Drives each
 //!   driveable entry's `jiffy_expr` through the live NIF and authors
@@ -158,78 +161,78 @@
 //!   decode entries (DREAM diverges from jiffy by design) and every exception
 //!   entry (value-only harness). Skips gracefully when git/cc/mise are
 //!   unavailable. `gen-all-oracles` runs the read-only verify path.
-//! - `gen-all-oracles`    -- run every individual gen-X-oracle's READ-ONLY
+//! - `gen-all-oracles`   : run every individual gen-X-oracle's READ-ONLY
 //!   verify path (regenerate in memory, byte-compare against the committed
 //!   file, write nothing) and aggregate results into a single pass/fail report.
 //!   All OTP-backed oracles are attempted regardless of earlier failures.
 //!   Useful for pre-tag verification (Z4) and CI.
-//! - `verify-fixtures`    -- verify that every committed `.erl` source matches
+//! - `verify-fixtures`   : verify that every committed `.erl` source matches
 //!   its recorded sha256 in `.provenance.toml`. Read-only; safe for CI.
 //!   Reports mismatches (source edited without re-running gen-fixtures).
-//! - `verify-fixtures-deep [STEM ...]` -- recompile Erlang fixtures through the
+//! - `verify-fixtures-deep [STEM ...]`: recompile Erlang fixtures through the
 //!   pinned pipeline and byte-compare them with the committed `.beam` files.
 //!   Read-only and intentionally opt-in because a full run starts hundreds of
 //!   compiler processes.
-//! - `verify-otp-fixtures` -- byte-compare each committed `otp/<mod>.beam`
+//! - `verify-otp-fixtures`: byte-compare each committed `otp/<mod>.beam`
 //!   against the pinned OTP install's copy (OTP-pin drift check).
-//! - `check-fixture-provenance` -- for every `.beam` in the fixture directories,
+//! - `check-fixture-provenance`: for every `.beam` in the fixture directories,
 //!   assert a provenance entry exists and the `.erl` source SHA-256 matches the
 //!   recorded hash. Beam-centric complement to `verify-fixtures` (which is
 //!   provenance-centric). Wired into `just gate`.
-//! - `refresh-fixture-provenance` -- recompute the SHA-256 of every `.erl`
+//! - `refresh-fixture-provenance`: recompute the SHA-256 of every `.erl`
 //!   source and update `.provenance.toml` without recompiling any `.beam`.
 //!   OTP toolchain not required. It accepts new pre-compiled fixtures and
 //!   recipe-generated fixtures, but refuses changed, previously recorded
 //!   Erlang sources because a hash-only refresh cannot prove the bytecode.
-//! - `normalize-fixture-paths` -- strip machine/slot-specific absolute source
+//! - `normalize-fixture-paths`: strip machine/slot-specific absolute source
 //!   paths from committed Elixir `.beam` fixtures by rewriting the `Dbgi`,
 //!   `Docs`, `CInf`, and `Attr` chunks to carry the in-tree relative source
 //!   path. Run after `elixirc`; `module_md5` is preserved (those chunks are
 //!   outside `beam_lib:md5_chunks/0`). Idempotent.
-//! - `check-bif-duplicates` -- walk the inventory-collected BIFs and the
+//! - `check-bif-duplicates`: walk the inventory-collected BIFs and the
 //!   static `PROCESS_BIF_REGISTRY`, assert each `(module, name, arity)` triple
 //!   appears exactly once. Duplicate `#[bif]` annotations (the `crc32` clash
 //!   pattern) are reported with the MFA. Wired into `just gate` for fast-fail
 //!   before commits land.
-//! - `check-shim-callers` -- walk workspace source files and report any direct
+//! - `check-shim-callers`: walk workspace source files and report any direct
 //!   call to a `bif_*_shim` function outside `BIF_REGISTRY` /
 //!   `PROCESS_BIF_REGISTRY` field initialisers, the macro crate, and test
 //!   files. The correct pattern for intra-crate cross-BIF chaining is to call
 //!   `bif_X_inner` instead. Wired into `just gate`.
-//! - `check-compat-matrix` -- cross-check `docs/reference/beam-compat-matrix.md` against
+//! - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md` against
 //!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
-//! - `check-doc-links` -- every `docs/**.md` path named in tracked source must
+//! - `check-doc-links`: every `docs/**.md` path named in tracked source must
 //!   exist. Catches a documentation move or deletion that left a code
 //!   reference behind, which a markdown link checker cannot see. Files allowed
 //!   to still carry dangling references are listed with a reason in
 //!   `crates/xtask/doc-links-baseline.txt`; that ledger only shrinks. Wired
 //!   into `just gate`.
-//! - `check-doc-style` -- enforce the double-hyphen rule on the documentation
+//! - `check-doc-style`: enforce the double-hyphen rule on the documentation
 //!   ladder (`docs/` plus the top-level `*.md` files): `--` is not a separator
 //!   or an em-dash substitute there. CLI flags, code blocks, code spans, table
 //!   rules and link targets are exempt; `crates/` is out of scope entirely.
 //!   Files allowed to still carry violations are listed with a reason in
 //!   `crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks. Wired
 //!   into `just gate`.
-//! - `surface-inventory [--write]` -- renders
+//! - `surface-inventory [--write]`: renders
 //!   `docs/reference/rust-sdk/surface-inventory.md` from the shipped surface (the
 //!   `#[bif]` attributes + their `stability:` tags, the interpreter's
 //!   `INTERCEPTS` table, and `dreamvm-native`'s re-export tree) and, without
 //!   `--write`, fails if the committed page has drifted or if any first-party
 //!   verb / SDK module ships untiered.
-//! - `bif-gap-sweep`     -- enumerate BIF MFAs called by OTP modules on disk
+//! - `bif-gap-sweep`    : enumerate BIF MFAs called by OTP modules on disk
 //!   that DREAM does not yet implement and are not autoloadable, grouped by
 //!   called module. Developer report (plain stdout), not a gate.
-//! - `check-process-exit-callers` -- reject scheduler process-removal call
+//! - `check-process-exit-callers`: reject scheduler process-removal call
 //!   sites that bypass owner revocation. Wired into `just gate`.
-//! - `prune-worktrees`      -- remove stale `.claude/worktrees/agent-*`
+//! - `prune-worktrees`     : remove stale `.claude/worktrees/agent-*`
 //!   worktrees and their `/tmp/dream-wt-*` build caches. Default strategy:
 //!   merged-into-main detection (zero unmerged commits). Optional TTL mode via
 //!   `--ttl-days N`. Always safe to run with `--dry-run` first.
-//! - `install`              -- produce the OTP-compatible DREAM install tree
+//! - `install`             : produce the OTP-compatible DREAM install tree
 //!   under `~/.local/share/dream/<vsn>/` (`bin/dreamvm`, DREAM compatibility
 //!   links, an external-EPMD shim, erts links, and OTP_VERSION). Requires a
 //!   prior `cargo build --release -p dreamvm-cli`. Options: `--prefix <DIR>`
@@ -256,6 +259,7 @@ mod fixtures;
 mod inspect_native_code;
 mod install;
 mod mfa_set;
+mod native_text_corpus;
 mod normalize_fixture_paths;
 mod oracle;
 mod preflight;
@@ -275,6 +279,10 @@ fn main() {
         Some("boot-aot-inventory") => {
             let remaining = args.collect::<Vec<_>>();
             exit_on_err(boot_aot_inventory::cmd_boot_aot_inventory(&remaining))
+        }
+        Some("native-text-corpus") => {
+            let remaining = args.collect::<Vec<_>>();
+            exit_on_err(native_text_corpus::cmd_native_text_corpus(&remaining))
         }
         Some("capture-native-code") => {
             let remaining = args.collect::<Vec<_>>();
@@ -398,6 +406,7 @@ fn usage() {
     );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
     eprintln!("  boot-aot-inventory project one exact boot module population offline");
+    eprintln!("  native-text-corpus emit one exact native text budget corpus packet");
     eprintln!("  capture-native-code capture matched static and live native diagnostics");
     eprintln!("  inspect-native-code inspect one exact native diagnostic definition");
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
@@ -563,7 +572,7 @@ fn cmd_preflight() -> Result<(), String> {
         // cargo warns about the collision. Separate passes silence that, and
         // running the lib pass last leaves the facade crate's page on disk for
         // anyone who browses the rendered output. `--lib` alone left every bin
-        // target -- `xtask` included -- unlinted.
+        // target: `xtask` included: unlinted.
         (
             "strict rustdoc (bins)",
             &[
@@ -637,7 +646,7 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         // The dreamvm-acceptance cluster/channels/liveview harnesses sit behind
         // `#![cfg(acceptance)]`, so the `--workspace --all-targets` clippy above
-        // never compiles them -- a clippy error inside an acceptance test is
+        // never compiles them: a clippy error inside an acceptance test is
         // latent until someone runs `just acceptance`. Lint the acceptance
         // crate's tests under the cfg so those errors surface in CI, not on a
         // release day. Scoped to `-p dreamvm-acceptance --tests` to stay cheap
@@ -824,7 +833,7 @@ fn cmd_preflight() -> Result<(), String> {
         // The full integrity-gate set that `just gate` runs (justfile gate
         // recipe). preflight is documented as the full local CI sweep and
         // prints "all required gates green", so it must run every gate `just
-        // gate` treats as mandatory -- not just check-layers. Otherwise a
+        // gate` treats as mandatory: not just check-layers. Otherwise a
         // green preflight could mask a failing BIF-duplicate, shim-caller,
         // compat-matrix, or fixture-provenance check.
         ("xtask check-layers", &["xtask", "check-layers"], None),
@@ -2597,7 +2606,7 @@ fn cmd_check_ported_nif() -> Result<(), String> {
     //
     // The very same `native/rustler/src/lib.rs` the stock-BEAM oracle compiled
     // (byte-for-byte) is linked into a DREAM executable via the `rustler`
-    // drop-in shim -- the generator injects `[patch.crates-io] rustler = <shim>`
+    // drop-in shim: the generator injects `[patch.crates-io] rustler = <shim>`
     // for the `rustler_shim = true` crate. It must produce the identical corpus
     // ETF the real-BEAM oracle did.
     let rustler_output = format!(
@@ -3122,7 +3131,7 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
 /// may depend on workspace crates at layer <= N (same-layer DAGs allowed, no
 /// upward dependencies). See ADR 0001.
 ///
-/// Layer 4: foundation -- term layout and loader (consume only erly).
+/// Layer 4: foundation: term layout and loader (consume only erly).
 /// Layer 5: subsystems that build on foundation crates (atom admission,
 /// exceptions, and backend-neutral native-code contracts).
 /// Layer 6: IR, processes, GC, and BIF implementations.
@@ -3161,7 +3170,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-native-code", 5),
         // v0.7 NIF-2: the typed conversion layer (Decode/Encode since v0.8 B1). Deps:
         // dreamvm-term (L4) + dreamvm-error (L5, same-layer DAG) + erly-symbols.
-        // Env-free and process-tier-free -- the public NIF-author conversion
+        // Env-free and process-tier-free: the public NIF-author conversion
         // surface, deliberately BELOW dreamvm-bif-traits so the #[bif] macro may
         // later depend up onto it for argument conversion without a cycle.
         ("dreamvm-nif", 5),
@@ -3192,7 +3201,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-process (L6), which owns the per-node wheel.
         ("dreamvm-timer", 5),
         // Shared trace primitives. Deps dreamvm-term (L4)
-        // + erly-symbols only -- the container-independent core (F_TRACE_* flag
+        // + erly-symbols only: the container-independent core (F_TRACE_* flag
         // types, per-MFA match-spec storage + session registries, trace-message
         // timestamp builders). Consumed by dreamvm-bif-erlang (L6), dreamvm-interp
         // (L7), and dreamvm-sched (L7); the VmRegistries-coupled emit helpers +
@@ -3281,7 +3290,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-bif-pg (8). Layer 9 would force bif-pg(8) to depend upward.
         ("dreamvm-host-runtime", 8),
         // Layer 9: cross-node hot reload 2PC coordinator (v0.5 D2). A pure
-        // sans-io state machine with ZERO dreamvm-node dependency -- its Cargo
+        // sans-io state machine with ZERO dreamvm-node dependency: its Cargo
         // deps top out at dreamvm-code-server (7) + dreamvm-loader (4) downward.
         // Pinned at L9 by PLACEMENT, not by a dependency edge: it is the
         // protocol brain for the future G1 cluster-server driver that WILL own
@@ -3641,7 +3650,7 @@ mod tests {
     /// list). The layer map is the authoritative layer assignment for the whole
     /// workspace; a crate missing from it makes `check-layers` emit a "not in
     /// the layer map" error. This test catches a freshly-added crate that was
-    /// never given a layer -- before it ever reaches the `just gate` run.
+    /// never given a layer: before it ever reaches the `just gate` run.
     #[test]
     fn every_workspace_crate_is_in_layer_map_or_excluded() {
         let metadata = cargo_metadata::MetadataCommand::new()

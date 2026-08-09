@@ -135,6 +135,18 @@ before OTP ready, which opens diagnostic boot-closure coverage and
 publication-contract research. Loader-integrated runtime AOT remains gated on
 that inventory.
 
+The load-agnostic `cargo xtask native-text-corpus` packet now joins that exact
+boot inventory with sorted named BEAM roots and relative lists, then observes
+each load-order candidate through real object emission, P1 load, P2 seal, and
+final drop. It reports declarations, actual mapped and retained bytes,
+lifecycle counters and conservation, provider/compiler/build/host provenance,
+duplicate parseable module generations, distributions, and a checked
+conservative coexistence high-water without requiring a quiet host. Missing
+actuals, saturated dependent accounting, or unavailable build, host, or page
+evidence makes that high-water typed unavailable. The committed small golden
+validates the measurement boundary; it is not representative product-corpus
+evidence and selects no production cap.
+
 The exact counter follow-up is the first large positive shared-code-generation
 result from this cycle. One compiler-produced `counters:add(Ref, 1, 1)`
 self-tail window now calls the shared checked semantic seam directly. Relative

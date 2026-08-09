@@ -119,6 +119,11 @@ unsafe-arena = ["dreamvm-interp/unsafe-arena"]
 # this feature converges on dreamvm-term's compile-time rejection.
 term-heap-kernel-migration = ["dreamvm-interp/term-heap-kernel-migration"]
 
+# Expose one pointer-free, tool-only observation of the real prepared-build,
+# object-emission, P1 load, P2 seal, and final-drop path. This feature carries
+# no artifact owner, address, publication, binding, or invocation capability.
+native-text-corpus = []
+
 # Compile generated-probe diagnostics that would add native hot-path work.
 # This is intentionally non-default and is enabled only by focused generated
 # executables which assert exact execution-tier selection.
