@@ -16937,9 +16937,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return None;
         }
+        // A local `call` lands in `cur_module` by construction, so the callee's
+        // module IS the caller's. The `Arc` clone is on the gated path only.
+        let callee_module = Arc::clone(&self.cur_module);
+        self.call_entry_trace(&callee_module, target_ip)
+    }
 
-        let mod_name = self.cur_module.name.atom().as_str().to_string();
-        let fi = self.cur_module.function_at_ip(target_ip)?;
+    /// The call-trace seam for a call entering `callee_module` at `target_ip`.
+    ///
+    /// Split out of [`Self::local_call_trace`] because the fun-dispatch arms
+    /// enter a DIFFERENT module than `cur_module`: a closure defined in module
+    /// A and invoked from module B runs A's lambda, and OTP's breakpoint sits
+    /// on that lambda's entry in A. The `{caller}` / `{process_dump}` match-spec
+    /// actions still read the CALLER's position, so `TraceCallerContext` keeps
+    /// using `self.cur_module` and `self.process.ip`.
+    fn call_entry_trace(
+        &mut self,
+        callee_module: &Arc<DreamModule>,
+        target_ip: usize,
+    ) -> Option<Box<ReturnTraceMark>> {
+        if !(dreamvm_bif_erlang::trace::any_call_profile_active() || self.process.trace_flags != 0)
+        {
+            return None;
+        }
+
+        let mod_name = callee_module.name.atom().as_str().to_string();
+        let fi = callee_module.function_at_ip(target_ip)?;
         let func_name = fi.name.atom().as_str().to_string();
         let callee_arity = fi.arity;
         dreamvm_bif_erlang::trace::call_profile_enter(
@@ -29351,24 +29374,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Exception(exc));
             };
             let entry_ip = resolve_label(&target_module, Label(closure.fun_label))?;
-            // An anonymous closure is a real function in its defining module
-            // (`-outer/1-fun-0-/2`, arity = fun arity + captured env), and OTP's
-            // breakpoint sits on that function's labelled entry, so a `[local]`
-            // / `[call_count]` / `[call_time]` / `[call_memory]` pattern counts
-            // every invocation of the lambda. The name and arity come from the
-            // resolved entry rather than the closure header so the row DREAM
-            // reports is the one `trace_info/2` reads back and the one
-            // `cprof:analyse/0` prints. Gated on an active profile session
-            // because `function_at_ip` is an O(n) scan over the module's
-            // function table.
-            if dreamvm_bif_erlang::trace::any_call_profile_active()
-                && let Some(fi) = target_module.function_at_ip(entry_ip)
-            {
-                let lambda_module = target_module.name.atom().as_str().to_string();
-                let lambda_function = fi.name.atom().as_str().to_string();
-                let lambda_arity = fi.arity;
-                self.count_dynamic_call_entry(&lambda_module, &lambda_function, lambda_arity);
-            }
             // Bind captured env into X[arity..arity+num_free] only after every
             // autoload / badfun early return is behind us. Autoload re-runs the
             // same CallFun instruction with the original X registers; writing env
@@ -29382,6 +29387,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             for (i, env_t) in closure.env.iter().enumerate() {
                 self.process.x_regs[arity_usize + i] = env_t.clone();
             }
+            // An anonymous closure is a real function in its defining module
+            // (`-outer/1-fun-0-/2`, arity = fun arity + captured env) and OTP's
+            // breakpoint sits on that function's labelled entry, so the same seam
+            // the local `call` runs applies here: count the entry AND, when the
+            // process carries `call`, emit `{trace, Pid, call, {M,F,Args}}`.
+            // `fprof` reads only those messages, so without the emit its CNT
+            // column was missing every lambda frame and its caller/`return_to`
+            // bookkeeping misattributed the missing frames' calls to the callee.
+            //
+            // Run AFTER the env binding: OTP reports the lambda's full argument
+            // vector, captured variables included, and that is what
+            // `x_regs[0..fi.arity]` holds only once the env is in place.
+            let return_trace_mark = self.call_entry_trace(&target_module, entry_ip);
             match dealloc {
                 Some(d) => {
                     // Tail call: deallocate Y-slots and dispatch without pushing
@@ -29394,6 +29412,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process
                         .shrink_stack_words((d as usize).saturating_add(1));
                     self.stamp_caller_return_module();
+                    // A tail call has no return frame to hang a `{return_trace}`
+                    // / `return_to` mark on, so insert the synthetic trace frame
+                    // the local tail form (`op_call_only`) uses -- including its
+                    // `return_to` collapse, which keeps a chain of traced tail
+                    // calls to one `return_to` for the shared caller.
+                    if let Some(mut mark) = return_trace_mark {
+                        if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack)
+                        {
+                            mark.return_to = false;
+                        }
+                        if mark.return_from || mark.return_to {
+                            let cur_mod = Arc::clone(&self.cur_module);
+                            self.process.call_stack.push(ReturnFrame {
+                                return_ip: TAIL_TRACE_RETURN_SENTINEL,
+                                return_module: Some(cur_mod),
+                                caller_y_top: self.process.y_top,
+                                caller_stack_words: self.process.stack_words,
+                                return_trace: Some(mark),
+                            });
+                        }
+                    }
                 }
                 None => {
                     self.process.call_stack.push(ReturnFrame {
@@ -29401,7 +29440,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return_module: Some(Arc::clone(&self.cur_module)),
                         caller_y_top: self.process.y_top,
                         caller_stack_words: self.process.stack_words,
-                        return_trace: None,
+                        return_trace: return_trace_mark,
                     });
                 }
             }

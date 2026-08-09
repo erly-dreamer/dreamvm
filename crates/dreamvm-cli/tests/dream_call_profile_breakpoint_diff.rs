@@ -159,6 +159,10 @@ main() ->
     line("n_lambda_entries", lambda_counts()),
     _ = off(),
 
+    %% The `call` trace MESSAGE for a fun entry, which is a different surface
+    %% from the counters above: `fprof` reads only these.
+    line("q_fun_call_events", call_events()),
+
     %% --- erlang:apply/2 ---------------------------------------------------
     %% Static form: compiles to `i_apply_fun`, never reaches the export entry.
     _ = erlang:trace_pattern({erlang, apply, 2}, true, [call_time]),
@@ -181,6 +185,45 @@ main() ->
 
     io:format("done -> ok~n"),
     halt(0).
+
+%% Run `lam/1` under a `[local]` pattern with the `call` process flag and
+%% tally the resulting trace MESSAGES per function. Generated lambda names are
+%% normalised to `lambda` so the tally does not depend on the compiler's
+%% naming, only on whether the entry was reported at all.
+%%
+%% The tracer is a SEPARATE process: OTP delivers nothing when a process is its
+%% own tracer, so a self-traced version of this step reports an empty tally on
+%% both engines and would prove nothing.
+call_events() ->
+    Collector = spawn(fun() -> collect([]) end),
+    erlang:trace_pattern({?MODULE, '_', '_'}, true, [local]),
+    erlang:trace(self(), true, [call, arity, {tracer, Collector}]),
+    _ = lam(1),
+    erlang:trace(self(), false, [call]),
+    erlang:trace_pattern({?MODULE, '_', '_'}, false, [local]),
+    Collector ! {dump, self()},
+    receive
+        {events, Events} -> tally([{name(F), A} || {?MODULE, F, A} <- Events])
+    after 5000 -> timeout
+    end.
+
+collect(Acc) ->
+    receive
+        {dump, To} -> To ! {events, lists:reverse(Acc)};
+        {trace, _Pid, call, Mfa} -> collect([Mfa | Acc]);
+        _ -> collect(Acc)
+    end.
+
+name(F) ->
+    case lists:prefix("-lam/1-fun-", atom_to_list(F)) of
+        true -> lambda;
+        false -> F
+    end.
+
+tally(L) ->
+    lists:sort(
+      maps:to_list(
+        lists:foldl(fun(K, M) -> maps:update_with(K, fun(V) -> V + 1 end, 1, M) end, #{}, L))).
 
 %% Sum the per-pid CALL column of the `call_time` accumulator. The microsecond
 %% columns are wall-volatile; the call column is exact on both engines.
@@ -278,6 +321,9 @@ fn dream_call_count_breakpoints_match_otp() {
         // A call reached only through a fun is counted.
         "m_external_fun_entry -> {call_count,1}",
         "n_lambda_entries -> [{2,3}]",
+        // ... and reported as a `call` trace MESSAGE, which is the surface
+        // `fprof` reads. The lambda row is the one that was missing.
+        "q_fun_call_events -> [{{each,2},4},{{lam,1},1},{{lambda,2},3}]",
         // Only the run-time-resolved `apply/3` lands on `erlang:apply/2`.
         "o_static_apply2 -> 0",
         "p_dynamic_apply2 -> 1",
