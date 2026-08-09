@@ -211,15 +211,69 @@ orphan literal nobody is ever prompted to bump.
       routes, presence, tokens, the socket transport and both JSON
       serialisers, and `Phoenix.ConnTest` all run identically on both engines.
       That is the adoption argument stated as a measurement rather than a
-      hope. The remainder is runtime, not doubt: each suite gets its own work
-      directory and so recompiles Phoenix's dependency tree from scratch, at
-      roughly twenty minutes a suite against one to three for an OTP or Elixir
-      one. Sharing a build root across suites of the same package is the
-      obvious fix and is worth doing before the other 45.
+      hope.
+
+      The remaining 45 were held up by a cost that turned out not to exist,
+      and the reason it was believed is worth keeping. Package suites never
+      got a per-suite work directory — only the OTP runner does that — so
+      nothing was recompiling per suite. On a warm tree a Phoenix file costs
+      about a second on either engine, and the recorded `budget_secs` in the
+      17 committed baselines agree: they sit at the 120-second floor, which
+      only happens when the timed run was well under it. The twenty-minute
+      figure came from ten suites running at once on a busy host, so it
+      measured contention and was recorded as a per-suite property.
+
+      What the investigation did find was worse than slow, and is written up
+      under "Compiling engine and running engine are two choices" below: the
+      two engines were sharing one `_build`, so the recorded DREAM column was
+      DREAM *running C BEAM's compiler output*.
 - [x] **Ecto: decline the core suite.** Its `test_helper.exs` loads a mock
       adapter; 46 files of query building and changesets, near-zero
       VM-discriminating power. Its real VM surface is `postgrex`, which needs a
       live database — a heavier admission question.
+
+### Compiling engine and running engine are two choices
+
+Running a package suite is two engine choices, not one. Which engine *compiled*
+the tree is independent of which one *runs* it, so the tier has four cells:
+
+| compiled by | run by  | what it establishes                          |
+| ----------- | ------- | -------------------------------------------- |
+| C BEAM      | C BEAM  | the oracle column                             |
+| DREAM       | DREAM   | DREAM as a self-consistent engine             |
+| C BEAM      | DREAM   | drop-in: DREAM runs what the toolchain built  |
+| DREAM       | C BEAM  | drop-in: the toolchain runs what DREAM built  |
+
+The first two are the diagonal — an engine standing on its own. The crossed
+pair is the drop-in claim, and it is a real BEAM-compatibility property: a
+`.beam` tree built by either engine should run on the other.
+
+The harness used to run both engines in one Mix project against one `_build`.
+Nothing invalidated it on an engine switch: Mix decides that from
+`{System.version(), :erlang.system_info(:otp_release)}` (`Mix.Dep.ElixirSCM`,
+read by `Mix.Tasks.Loadpaths` and `Mix.Dep.Loader`), and both engines report
+`{"1.20.3", ~c"29"}`. Measured directly — DREAM run immediately after C BEAM
+compiled nothing and left every `.mix/compile.elixir` manifest byte-identical.
+So the recorder, which runs C BEAM first, was recording the *crossed* cell in
+a column labelled DREAM. DREAM's own compile path was never exercised by this
+tier, and a defect in it could not have been seen here.
+
+The default is now the diagonal: `MIX_BUILD_ROOT` gives each engine
+`_build/<engine>`, so each compiles what it runs. That is a cost worth paying
+rather than a price — compiling a real dependency tree is DREAM behaviour under
+test, and no `.beam` fixture reaches it. Measured on Phoenix: DREAM compiles
+the project and its 40 dependencies, Erlang deps through `rebar3` included, in
+about ten and a half minutes, once per checkout, after which each suite is
+about a second.
+
+Reaching the crossed cells is then one parameter, not a new harness: point one
+engine's run at the other engine's build root. Worth doing, and unclaimed.
+
+**A cross-cell test asserts behaviour, never artifact identity.** Two compiles
+of the same source may legitimately differ byte for byte — map iteration order
+and other traversal-dependent structure are not guaranteed stable — so the
+comparison is the suite's per-case verdicts, exactly as the diagonal cells are
+compared. A `.beam` hash diff would fail on differences that are not defects.
 
 ### Flakiness is a finding, not a filter
 

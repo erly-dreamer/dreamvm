@@ -342,6 +342,10 @@ fn run_package_suite(
     let project = crate::ecosystem::package_project(root, package)?;
     let elixir =
         dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+    // Outside the timing, deliberately. This engine compiles its own tree, and
+    // on a cold root that is the whole project; timed, it would be recorded as
+    // this one suite's cost. Warm, it costs about a second.
+    crate::ecosystem::compile_package(root, package, &project, &elixir, engine_label(engine))?;
     let (verdicts, _) = crate::ecosystem::run_package_file(
         root,
         package,
@@ -1909,6 +1913,50 @@ pub(crate) fn cmd_corpus_run_all(jobs: Option<usize>, only: Option<&str>) -> Res
     drive_parallel(&root, "run", queue, jobs)
 }
 
+/// Fetch and compile every ecosystem package the queue names, once per engine
+/// it will be asked for, before the fan-out.
+///
+/// A package suite runs `mix test` inside the package's own Mix project, and
+/// each engine owns its own build root so that neither runs the other's
+/// compiled artifacts. That makes the first suite to reach a root responsible
+/// for compiling the whole project; with N workers it is N suites arriving at
+/// one empty root together, all but one blocked on Mix's build lock for the
+/// length of that compile. Doing it here is the same shape as materialising
+/// the corpora above, and for the same reason.
+///
+/// `regen` records both columns, so it needs both roots. `run` re-runs only
+/// DREAM's, so compiling C BEAM's would be work nobody consumes.
+fn warm_package_builds(root: &Path, action: &str, queue: &[SuiteId]) -> Result<(), String> {
+    let packages = crate::ecosystem::load(root)?;
+    let named: BTreeSet<&str> = queue.iter().map(|suite| suite.corpus.as_str()).collect();
+    let wanted: Vec<&crate::ecosystem::Package> = packages
+        .iter()
+        .filter(|package| package.tier == "baselined" && named.contains(package.name.as_str()))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let engines: &[&str] = if action == "regen" {
+        &["cbeam", "dream"]
+    } else {
+        &["dream"]
+    };
+    let elixir =
+        dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
+    for package in wanted {
+        let project = crate::ecosystem::package_project(root, package)?;
+        crate::ecosystem::fetch_package_deps(package, &project, &elixir)?;
+        for engine in engines {
+            eprintln!(
+                "corpus {action}-all: compiling {} under {engine} before the fan-out ...",
+                package.name
+            );
+            crate::ecosystem::compile_package(root, package, &project, &elixir, engine)?;
+        }
+    }
+    Ok(())
+}
+
 /// Drive `cargo xtask corpus <action> <suite>` across a queue, N at a time.
 fn drive_parallel(
     root: &Path,
@@ -1921,6 +1969,7 @@ fn drive_parallel(
     for corpus in &matrix.corpora {
         let _ = crate::upstream_corpus::materialize(root, corpus)?;
     }
+    warm_package_builds(root, action, &queue)?;
 
     let jobs = jobs.unwrap_or_else(default_jobs).max(1);
     eprintln!(

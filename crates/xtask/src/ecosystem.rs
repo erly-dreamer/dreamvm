@@ -506,24 +506,7 @@ fn run_exunit_mix(
     let elixir =
         dreamvm_test_toolchain::ElixirInstallation::discover().map_err(|e| e.to_string())?;
 
-    // Resolve Hex dependencies once, on C BEAM. A package's own suite is
-    // written against its own deps, and fetching them is not the thing under
-    // test -- doing it under DREAM would confuse a dependency-resolution
-    // failure with a VM one.
-    let deps = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?)
-        .arg("deps.get")
-        .current_dir(&project)
-        .env("MIX_ENV", "test")
-        .status()
-        .map_err(|error| format!("mix deps.get for {}: {error}", package.name))?;
-    if !deps.success() {
-        return Err(format!(
-            "package {}: `mix deps.get` failed (exit {:?}); this tier fetches from Hex and \
-             needs network access",
-            package.name,
-            deps.code()
-        ));
-    }
+    fetch_package_deps(package, &project, &elixir)?;
 
     if package.tier == "baselined" {
         return record_exunit_mix(root, package, &project, &elixir, selector);
@@ -548,6 +531,7 @@ fn run_exunit_mix(
         let output = command
             .current_dir(&project)
             .env("MIX_ENV", "test")
+            .env("MIX_BUILD_ROOT", build_root(engine))
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off")
             .output()
@@ -597,6 +581,13 @@ fn record_exunit_mix(
     if files.is_empty() {
         return Err(format!("package {}: no test files to record", package.name));
     }
+    // Both roots before the first measurement, not inside it: each engine
+    // compiles its own tree, and a compile that lands in a timed run is
+    // recorded as that suite's cost and committed as its budget.
+    for engine in ["cbeam", "dream"] {
+        eprintln!("ecosystem: compiling {} under {engine} ...", package.name);
+        compile_package(root, package, project, elixir, engine)?;
+    }
     eprintln!(
         "ecosystem: recording {} file(s) for {} on both engines",
         files.len(),
@@ -626,12 +617,52 @@ fn record_exunit_mix(
     Ok(())
 }
 
+/// The `_build` root holding what `engine` compiled, relative to the project.
+///
+/// Running a package suite is really two engine choices, not one: which engine
+/// *compiled* the tree and which engine *runs* it. That makes four cells --
+/// compile and run on C BEAM, compile and run on DREAM, and the two crossed
+/// pairs. Only the first two are a self-consistent engine; the crossed pairs
+/// are the drop-in claim, that a tree built by either engine runs on the other.
+///
+/// A shared `_build` does not choose between those cells, it *collapses* them.
+/// Mix decides "was this built by something else?" from
+/// `{System.version(), :erlang.system_info(:otp_release)}`, recorded in
+/// `.mix/compile.elixir_scm` and compared by `Mix.Tasks.Loadpaths` and
+/// `Mix.Dep.Loader`. DREAM reports exactly what C BEAM reports -- measured
+/// `{"1.20.3", ~c"29"}` on both -- so on an engine switch nothing looks stale
+/// and nothing is recompiled. Whichever engine reached the directory first
+/// compiled the tree and the other simply ran its artifacts. With the recorder
+/// running C BEAM first, that put every recorded verdict in the *crossed*
+/// cell while the baseline named it DREAM: DREAM's own compile path was never
+/// exercised, so a defect in it could not be seen here at all.
+///
+/// Keying the root by the compiling engine puts the default back on the
+/// diagonal -- each engine compiles what it runs -- and leaves the crossed
+/// cells reachable on purpose rather than by accident, by pointing one
+/// engine's run at the other's root.
+///
+/// `MIX_BUILD_ROOT` is the documented lever (`Mix.Project.build_path/1` reads
+/// it before falling back to `_build`). Mix still appends the `MIX_ENV`
+/// subdirectory underneath, so `test` stays separated from any other
+/// environment, and nesting the roots inside `_build/` keeps them under the
+/// ignore rule the package checkout already has for build output.
+fn build_root(engine: &str) -> String {
+    format!("_build/{engine}")
+}
+
 /// One test file on ONE engine, as per-case verdicts.
 ///
 /// Shared by recording (which calls it twice) and by `cargo xtask corpus run`
 /// (which calls it once, for DREAM, and diffs against the committed baseline)
 /// -- so a package suite is verified through exactly the harness that recorded
 /// it.
+///
+/// `engine` both compiles and runs: the first call for an engine compiles the
+/// project into that engine's own `build_root`, and every later one reuses it.
+/// That costs one full compile per engine per checkout and is the point rather
+/// than the price -- compiling a real dependency tree is itself DREAM
+/// behaviour under test, and it is behaviour no `.beam` fixture reaches.
 pub(crate) fn run_package_file(
     root: &Path,
     package: &Package,
@@ -661,6 +692,7 @@ pub(crate) fn run_package_file(
         .arg(file)
         .current_dir(project)
         .env("MIX_ENV", "test")
+        .env("MIX_BUILD_ROOT", build_root(engine))
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()
@@ -678,6 +710,98 @@ pub(crate) fn run_package_file(
     }
     let _ = package;
     Ok((parsed, started.elapsed()))
+}
+
+/// Resolve a package's Hex dependencies, once, on C BEAM.
+///
+/// A package's own suite is written against its own deps, and fetching them is
+/// not the thing under test -- doing it under DREAM would confuse a
+/// dependency-resolution failure with a VM one.
+pub(crate) fn fetch_package_deps(
+    package: &Package,
+    project: &Path,
+    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+) -> Result<(), String> {
+    let deps = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?)
+        .arg("deps.get")
+        .current_dir(project)
+        .env("MIX_ENV", "test")
+        // Fetching is engine-independent, but `deps.get` still reads build
+        // manifests to decide what is already there, so point it at a root
+        // that exists rather than letting it create a third, unused one.
+        .env("MIX_BUILD_ROOT", build_root("cbeam"))
+        .status()
+        .map_err(|error| format!("mix deps.get for {}: {error}", package.name))?;
+    if deps.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "package {}: `mix deps.get` failed (exit {:?}); this tier fetches from Hex and \
+         needs network access",
+        package.name,
+        deps.code()
+    ))
+}
+
+/// Compile a package into one engine's build root, so no timed run has to.
+///
+/// Two reasons this is separate from running a suite, and both are correctness
+/// rather than speed.
+///
+/// A recorded baseline carries a wall budget derived from what the suite
+/// actually took. Each engine now compiles its own tree, so whichever suite
+/// arrives first would otherwise carry a whole project compile inside its
+/// timed region -- Phoenix's is about ten minutes under DREAM -- and commit a
+/// budget two orders of magnitude off the suite's real cost. The compile has
+/// to happen outside the measurement for the measurement to mean anything.
+///
+/// The other reason is the parallel fan-out. `corpus-regen-all` starts N
+/// workers at once, and with an empty root that is N suites all compiling the
+/// same project. Mix guards a build directory with an inter-process lock
+/// (`Mix.Project.with_build_lock/2`), so the result is correct rather than
+/// racy -- but the losers sit blocked for a full compile printing `Waiting for
+/// lock on the build directory`. Compiling up front is the same shape as
+/// materialising the corpora before the threads start.
+///
+/// Idempotent and cheap once warm: Mix finds nothing stale and returns in
+/// about a second.
+pub(crate) fn compile_package(
+    root: &Path,
+    package: &Package,
+    project: &Path,
+    elixir: &dreamvm_test_toolchain::ElixirInstallation,
+    engine: &str,
+) -> Result<(), String> {
+    let mut command = if engine == "cbeam" {
+        let mut c = Command::new(elixir.executable("mix").map_err(|e| e.to_string())?);
+        c.arg("compile");
+        c
+    } else {
+        let mut c = Command::new(crate::corpus::dream_binary(root)?);
+        c.args(["mix", "compile"]);
+        c
+    };
+    let output = command
+        .current_dir(project)
+        .env("MIX_ENV", "test")
+        .env("MIX_BUILD_ROOT", build_root(engine))
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .output()
+        .map_err(|error| format!("compiling {} under {engine}: {error}", package.name))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "package {} failed to compile under {engine} (exit {:?}); \
+         `cargo xtask ecosystem run {}` fetches its dependencies if that is what is \
+         missing:\n{}{}",
+        package.name,
+        output.status.code(),
+        package.name,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }
 
 /// Resolve a baselined package's checkout and Mix project directory.
