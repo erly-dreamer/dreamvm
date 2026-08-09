@@ -17,6 +17,10 @@ architecture is already integrated. A row leaves this file only when its old
 holder or bridge is deleted. If a holder remains but changes authority, update
 the row in the same commit.
 
+The exact current atomic Slice 5b code cut and its still-unselected physical
+choices are recorded in the
+[Slice 5b production cutover inventory](slice-5b-production-cutover-inventory.md).
+
 ## Scope and exhaustiveness
 
 A holder belongs here when it can retain a term across an expression,
