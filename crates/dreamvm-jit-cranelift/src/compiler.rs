@@ -21136,16 +21136,24 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
 }
 
 /// The factory the top-level VM registers via
-/// [`dreamvm_interp::register_leaf_jit_factory`]. Builds this thread's hook.
+/// [`dreamvm_interp::register_leaf_jit_factory`]. Builds this thread's hook,
+/// or reports that Cranelift is unavailable here.
 ///
-/// # Panics
+/// This used to `expect`, on the reasoning that a working backend is a host
+/// property rather than a runtime condition. It is not: Cranelift reserves and
+/// maps executable memory when it initialises, so an address-space rlimit or a
+/// hardened mapping policy makes it fail on a host that is otherwise perfectly
+/// able to run the VM. A `ulimit -v` was enough to turn an ordinary run into
+/// `PANIC ... Cranelift JIT failed to initialise` and a crashdump.
 ///
-/// Panics if Cranelift cannot initialize (a host or ISA problem, not a
-/// runtime condition). The VM treats hook construction failure as fatal
-/// because a working Cranelift backend is expected on any supported host.
+/// The JIT is an accelerator; the interpreter is the semantics. Declining to
+/// build one must cost throughput, not the node.
 #[cfg(feature = "unsafe-jit")]
-pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
-    Box::new(CraneliftLeafJit::new().expect("Cranelift JIT failed to initialise"))
+pub fn leaf_jit_factory() -> Option<Box<dyn dreamvm_interp::LeafJitHook>> {
+    // The `None` is reported once per thread by the interpreter's
+    // `with_leaf_jit_hook`, which owns the caching and so knows when it is the
+    // first observation rather than the thousandth.
+    Some(Box::new(CraneliftLeafJit::new()?))
 }
 
 /// Number of Y-register slots in a JIT scratch Y-stack. `shim_allocate` deopts

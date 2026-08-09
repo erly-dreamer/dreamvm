@@ -360,6 +360,45 @@ impl Term {
         total
     }
 
+    /// Size in heap words counting each DISTINCT node once, the way OTP's
+    /// `size_shared` does.
+    ///
+    /// [`Self::heap_word_size`] is the flat walk: it counts every occurrence,
+    /// so a term reachable by several paths is counted several times and a
+    /// compact DAG reports its tree size. This one keeps a visited set keyed
+    /// by the term's tagged word -- the same identity `erts_debug:same/2`
+    /// compares -- so a shared subterm contributes once.
+    ///
+    /// The difference is not academic: `mk(N) -> X = mk(N-1), {X, X}` at depth
+    /// 20 is 60 words here and 3 145 725 words flat, and OTP reports exactly
+    /// those two numbers.
+    ///
+    /// Still a lower bound for large maps, for the same reason
+    /// [`Self::heap_word_size`] is: DREAM's `imbl::HashMap` does not expose
+    /// OTP's HAMT node geometry.
+    ///
+    /// OTP source: `erts/emulator/beam/copy.c::size_shared`.
+    pub fn shared_heap_word_size(&self) -> u64 {
+        // Explicit worklist for the same reason the flat walk uses one: a
+        // valid deeply-nested term must not overflow the Rust call stack.
+        let mut pending = SmallVec::<[&Term; 8]>::new();
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut total = 0u64;
+        pending.push(self);
+
+        while let Some(term) = pending.pop() {
+            // Immediates have no heap identity and no size; keying them would
+            // make two equal small integers collide into one "node".
+            if term.shallow_heap_word_size() != 0 && !seen.insert(term.raw_word()) {
+                continue;
+            }
+            total += term.shallow_heap_word_size();
+            push_heap_word_children(term, &mut pending);
+        }
+
+        total
+    }
+
     /// Visit every refcounted binary root structurally reachable from this
     /// term.
     ///

@@ -60,12 +60,15 @@ fn atom_str(s: &'static [u8]) -> Term {
 // Sizing
 // ---------------------------------------------------------------------------
 //
-// The structural term word-size walk is `Term::heap_word_size` in
-// `dreamvm-term` (the canonical home -- the same walk the scheduler's
-// `max_heap_size` mailbox fold uses, mirroring OTP's `size_object` /
-// `erts_msg_attached_data_size`). `flat_size/1`, `size/1`, and `size_shared/1`
-// all delegate to it: DREAM does not share term subtrees structurally, so the
-// three OTP variants collapse to the same flat walk.
+// Two walks live in `dreamvm-term`, which is the canonical home:
+// `Term::heap_word_size` counts every OCCURRENCE (OTP's `size_object`, and the
+// same walk the scheduler's `max_heap_size` mailbox fold uses), and
+// `Term::shared_heap_word_size` counts every distinct NODE once (OTP's
+// `size_shared`). They are not interchangeable -- terms really do share
+// subtrees, both from ordinary Erlang like `X = f(), {X, X}` and from DREAM's
+// sharing-preserving copy -- and the three OTP entry points split across them:
+// `flat_size/1` is the flat walk, `size_shared/1` the shared one, and `size/1`
+// is not a BIF at all.
 
 // ---------------------------------------------------------------------------
 // flat_size/1, size/1
@@ -89,17 +92,20 @@ pub fn bif_erts_debug_flat_size_1(term: Term) -> Result<Term, Exception> {
     Ok(Term::int(term.heap_word_size() as i64))
 }
 
-/// `erts_debug:size/1(Term)` -- size in heap words accounting for sharing.
-///
-/// DREAM does not share term subtrees structurally, so this returns the
-/// same value as `flat_size/1`. BEAM-faithful: any tool comparing the two
-/// will see equal values, which is the right answer for non-shared terms.
-///
-/// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_size_1`.
-#[bif(module = "erts_debug", name = "size", arity = 1, cost = 1)]
-pub fn bif_erts_debug_size_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term::int(term.heap_word_size() as i64))
-}
+// There is deliberately no native `erts_debug:size/1`.
+//
+// It is NOT a BIF in OTP -- `bif.tab` carries `flat_size/1` and
+// `size_shared/1` but not `size/1`, which is ordinary Erlang in
+// `lib/kernel/src/erts_debug.erl`: a recursive walk over a `gb_trees` "seen"
+// set whose membership test is `erts_debug:same/2`. DREAM loads that module
+// and implements `same/2` faithfully, so the real implementation works as
+// written.
+//
+// A native one used to shadow it and answered the FLAT size, which made
+// `erts_debug:size/1` disagree with OTP on any term containing sharing --
+// 3 145 725 against OTP's 60 for a 20-deep shared DAG. Overriding an
+// Erlang-implemented stdlib function with a native approximation is how that
+// happened; the fix was to stop.
 
 // ---------------------------------------------------------------------------
 // same/2
@@ -190,14 +196,24 @@ pub fn bif_erts_debug_unaligned_bitstring_2(
 // size_shared/1, copy_shared/2
 // ---------------------------------------------------------------------------
 
-/// `erts_debug:size_shared/1(Term)` -- size counting shared sub-terms once.
+/// `erts_debug:size_shared/1(Term)` -- size counting each distinct node once.
 ///
-/// DREAM has no structural sharing, so this is identical to `flat_size/1`.
+/// A term reachable by several paths contributes once, so a shared graph
+/// reports its real size instead of the size of its unfolded tree. Verified
+/// against OTP 29.0.5 on `mk(N) -> X = mk(N-1), {X, X}`: at depth 20 both
+/// engines answer 60, where `flat_size/1` answers 3 145 725.
 ///
-/// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_size_shared_1`.
+/// One documented difference remains, and it is not this walk's: OTP skips
+/// anything in a literal pool (`erts_is_literal` in `size_shared`), so a
+/// compile-time constant like `{a, b}` answers 0 there and 3 here. DREAM does
+/// not pool module literals at all -- its own register row -- so there is
+/// nothing to recognise yet; when literal pooling lands this needs the same
+/// exclusion.
+///
+/// OTP source: `erts/emulator/beam/copy.c::size_shared`.
 #[bif(module = "erts_debug", name = "size_shared", arity = 1, cost = 1)]
 pub fn bif_erts_debug_size_shared_1(term: Term) -> Result<Term, Exception> {
-    Ok(Term::int(term.heap_word_size() as i64))
+    Ok(Term::int(term.shared_heap_word_size() as i64))
 }
 
 /// `erts_debug:copy_shared/2(Term, CopyLiterals)` -- copy a term, sharing
@@ -590,14 +606,6 @@ mod tests {
     }
 
     #[test]
-    fn size_returns_same_as_flat_size() {
-        let t = Term::tuple(vec![Term::int(1), Term::binary(b"hello".to_vec())]);
-        let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
-        let sized = bif_erts_debug_size_1_inner(t).unwrap();
-        assert_eq!(flat, sized);
-    }
-
-    #[test]
     fn same_equal_atoms_are_same() {
         let a = atom("hello");
         let b = atom("hello");
@@ -653,12 +661,31 @@ mod tests {
         );
     }
 
+    /// An unshared term sizes the same either way; a shared one does not.
+    ///
+    /// The second half is the whole point: `flat_size/1` counts occurrences and
+    /// `size_shared/1` counts distinct nodes, so a term reachable by two paths
+    /// must differ between them. Verified against OTP 29.0.5, which answers 60
+    /// and 3 145 725 for the depth-20 form of the same shape.
     #[test]
-    fn size_shared_equals_flat_size() {
-        let t = Term::tuple(vec![Term::int(1), Term::int(2)]);
-        let flat = bif_erts_debug_flat_size_1_inner(t.clone()).unwrap();
-        let shared = bif_erts_debug_size_shared_1_inner(t).unwrap();
-        assert_eq!(flat, shared);
+    fn size_shared_counts_a_shared_subterm_once() {
+        let plain = Term::tuple(vec![Term::int(1), Term::int(2)]);
+        assert_eq!(
+            bif_erts_debug_flat_size_1_inner(plain.clone()).unwrap(),
+            bif_erts_debug_size_shared_1_inner(plain).unwrap(),
+            "a term with no sharing sizes identically either way"
+        );
+
+        // `X = {1, 2}, {X, X}` -- one inner tuple, reachable twice.
+        let inner = Term::tuple(vec![Term::int(1), Term::int(2)]);
+        let outer = Term::tuple(vec![inner.clone(), inner]);
+        let flat = bif_erts_debug_flat_size_1_inner(outer.clone()).unwrap();
+        let shared = bif_erts_debug_size_shared_1_inner(outer).unwrap();
+        let (ReprView::Int(flat), ReprView::Int(shared)) = (flat.view(), shared.view()) else {
+            panic!("both sizes must be integers");
+        };
+        assert_eq!(flat, 9, "outer 3 + inner 3 counted twice");
+        assert_eq!(shared, 6, "outer 3 + inner 3 counted once");
     }
 
     #[test]

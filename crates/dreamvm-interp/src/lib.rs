@@ -13056,8 +13056,17 @@ pub trait LeafJitHook {
     }
 }
 
+/// Builds this thread's leaf-JIT hook, or reports that the backend is
+/// unavailable on this host.
+///
+/// `None` is a RUNTIME condition, not a bug: Cranelift needs to reserve and
+/// map executable memory, so an address-space rlimit or a hardened mapping
+/// policy can refuse it on a host that is otherwise fine. The VM interprets
+/// instead. Returning `Option` rather than panicking is the resilience rule in
+/// `docs/stewardship/resilience.md` applied to a component the VM is designed
+/// to run without.
 #[cfg(feature = "unsafe-jit")]
-type LeafJitFactory = fn() -> Box<dyn LeafJitHook>;
+type LeafJitFactory = fn() -> Option<Box<dyn LeafJitHook>>;
 
 #[cfg(feature = "unsafe-jit")]
 static LEAF_JIT_FACTORY: std::sync::OnceLock<LeafJitFactory> = std::sync::OnceLock::new();
@@ -13076,7 +13085,10 @@ thread_local! {
     /// factory on first use. `None` until a factory is registered (the
     /// thread-local gives per-scheduler-thread cache ownership for free, with no
     /// change to the reserved scheduler crate).
-    static LEAF_JIT_HOOK: std::cell::RefCell<Option<Box<dyn LeafJitHook>>> =
+    /// Outer `None` means "not built yet"; inner `None` means "the factory was
+    /// asked and the backend is unavailable on this host", which is cached so
+    /// a refusing host is not re-asked on every leaf call.
+    static LEAF_JIT_HOOK: std::cell::RefCell<Option<Option<Box<dyn LeafJitHook>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -13089,10 +13101,14 @@ fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
     let factory = *LEAF_JIT_FACTORY.get()?;
     LEAF_JIT_HOOK.with(|cell| {
         if cell.borrow().is_none() {
-            *cell.borrow_mut() = Some(factory());
+            let built = factory();
+            if built.is_none() {
+                tracing::warn!("leaf JIT unavailable on this thread; interpreting instead");
+            }
+            *cell.borrow_mut() = Some(built);
         }
         let guard = cell.borrow();
-        guard.as_deref().map(f)
+        guard.as_ref().and_then(Option::as_deref).map(f)
     })
 }
 
@@ -41850,8 +41866,50 @@ mod tests {
         }
     }
     #[cfg(feature = "unsafe-jit")]
-    fn s7_mock_factory() -> Box<dyn LeafJitHook> {
-        Box::new(InterceptS7LeafMock)
+    fn s7_mock_factory() -> Option<Box<dyn LeafJitHook>> {
+        Some(Box::new(InterceptS7LeafMock))
+    }
+
+    /// A factory that reports the backend unavailable, the way Cranelift does
+    /// when it cannot map executable memory. Every leaf call must then
+    /// interpret rather than panic.
+    #[cfg(feature = "unsafe-jit")]
+    fn unavailable_jit_factory() -> Option<Box<dyn LeafJitHook>> {
+        None
+    }
+
+    /// A backend that will not initialise must cost throughput, not the node.
+    ///
+    /// Cranelift reserves and maps executable memory when it starts, so an
+    /// address-space rlimit or a hardened mapping policy makes it fail on a
+    /// host that runs the VM perfectly well. The factory used to `expect`, and
+    /// a `ulimit -v` was enough to turn an ordinary run into
+    /// `PANIC ... Cranelift JIT failed to initialise` plus a crashdump. The
+    /// hook lookup must now answer `None` and let the interpreter carry on.
+    ///
+    /// Runs on its own thread because the hook is cached per thread: sharing
+    /// the test runner's thread would let another test's factory answer first.
+    #[test]
+    #[cfg(feature = "unsafe-jit")]
+    fn an_unavailable_leaf_jit_interprets_rather_than_panicking() {
+        register_leaf_jit_factory(unavailable_jit_factory);
+        let observed = std::thread::spawn(|| with_leaf_jit_hook(|_| "hook ran"))
+            .join()
+            .expect("a refusing JIT factory must not panic the thread");
+        assert_eq!(
+            observed, None,
+            "an unavailable backend must report no hook, so callers interpret"
+        );
+
+        // Cached, not re-asked: the second lookup takes the same path.
+        let again = std::thread::spawn(|| {
+            let first = with_leaf_jit_hook(|_| ());
+            let second = with_leaf_jit_hook(|_| ());
+            (first, second)
+        })
+        .join()
+        .expect("repeated lookups must not panic either");
+        assert_eq!(again, (None, None));
     }
 
     #[cfg(feature = "unsafe-jit")]

@@ -47,23 +47,6 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
-### Two findings from the term-copy investigation
-
-Both surfaced while tracking down the `maps:put` sharing loss (fixed; see the
-intentional-deviations entry in `otp-parity-gaps.md` and the regression gate
-`dream_inline_copy_blowup_diff`), and neither is fixed:
-
-- `erts_debug:size/1` is not sharing-aware. On the shared DAG
-  `mk(N) -> X = mk(N-1), {X, X}` at depth 26, C BEAM reports `flat_size`
-  201 326 589 and `size` 78; DREAM reports the flat size for both. It is also
-  why the sharing questions in that investigation had to be settled with real
-  memory and heap-word measurements instead.
-- A failed Cranelift JIT initialisation panics
-  (`compiler.rs:20094`, "Cranelift JIT failed to initialise") rather than
-  degrading to the interpreter. It is reachable from ordinary memory
-  pressure -- a `ulimit -v` was enough -- and a VM that panics where it could
-  interpret is the failure mode `docs/stewardship/resilience.md` rules out.
-
 <a id="1-the-interop-buildout"></a>
 
 ### The interop buildout
