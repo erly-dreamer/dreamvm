@@ -23972,7 +23972,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let table: &ListsHoBifTable = ctx.lists_ho_bif_table.expect("lookup matched");
                 let result =
                     table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
-                return Handled(self.finish_ho_bif_step(result, is_tail, outer_resume_ip));
+                return Handled(self.finish_ho_bif_step(
+                    result,
+                    is_tail,
+                    outer_resume_ip,
+                    (module_name, func_name, &args),
+                ));
             } else if module_name == "maps"
                 && let Some(idx) = ctx
                     .maps_ho_bif_table
@@ -23987,7 +23992,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let table: &MapsHoBifTable = ctx.maps_ho_bif_table.expect("lookup matched");
                 let result =
                     table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
-                return Handled(self.finish_ho_bif_step(result, is_tail, outer_resume_ip));
+                return Handled(self.finish_ho_bif_step(
+                    result,
+                    is_tail,
+                    outer_resume_ip,
+                    (module_name, func_name, &args),
+                ));
             } else if module_name == "ssl"
                 && let Some(idx) = ctx
                     .ssl_ho_bif_table
@@ -24140,7 +24150,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ),
                         Err(e) => Err(e.into_exception()),
                     };
-                    return Handled(self.finish_ho_bif_step(result, is_tail, outer_resume_ip));
+                    return Handled(self.finish_ho_bif_step(
+                        result,
+                        is_tail,
+                        outer_resume_ip,
+                        (module_name, func_name, &args),
+                    ));
                 }
                 // `ets:Func` that is neither a native ETS BIF nor an ETS HO BIF:
                 // it lives in `ets.beam` (e.g. `ets:whereis/1`, `ets:info/1`'s
@@ -24731,6 +24746,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         result: Result<NativeOutcome, Exception>,
         is_tail: bool,
         outer_resume_ip: usize,
+        mfa: (&str, &str, &[Term]),
     ) -> Result<DispatchStep, InterpError> {
         match result {
             Ok(NativeOutcome::Return(value)) => {
@@ -24770,9 +24786,52 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(NativeOutcome::AwaitMailbox(_)) => {
                 unreachable!("lists/maps/ETS HO BIFs do not await")
             }
-            Ok(NativeOutcome::Except(exc)) => Err(InterpError::Exception(exc)),
-            Err(exc) => Err(InterpError::Exception(exc)),
+            // Stamp the BIF's own MFA on the top frame, as the plain-BIF
+            // dispatch path does.
+            //
+            // Without it a higher-order BIF that raises BEFORE calling its fun
+            // -- `maps:intersect_with(not_a_fun, #{}, #{})` -- produced a trace
+            // whose top frame was the CALLER's closure, so the function that
+            // actually failed did not appear at all. OTP reports
+            // `{maps, intersect_with, [not_a_fun, #{}, #{}]}`, and
+            // `error_info_lib` checks exactly that frame, reporting the
+            // mismatch as `renamed`: 28 of them in `maps_SUITE:error_info`.
+            //
+            // `maps:filter/2` was already right because it is a plain BIF that
+            // applies its fun synchronously and so never reaches this path --
+            // which is why the defect looked like it affected only some
+            // higher-order functions.
+            Ok(NativeOutcome::Except(exc)) => {
+                Err(InterpError::Exception(self.stamp_ho_bif_frame(exc, mfa)))
+            }
+            Err(exc) => Err(InterpError::Exception(self.stamp_ho_bif_frame(exc, mfa))),
         }
+    }
+
+    /// Give a higher-order BIF's exception the `{Mod, Fun, Args}` top frame the
+    /// plain-BIF path synthesises, plus the `error_info` marker when the MFA is
+    /// a genuine `bif.tab` entry.
+    fn stamp_ho_bif_frame(&self, exc: Exception, mfa: (&str, &str, &[Term])) -> Exception {
+        let (module_name, func_name, args) = mfa;
+        let atom =
+            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+        let exc = exc.with_synthetic_top_frame(
+            atom(module_name),
+            atom(func_name),
+            args_list_from_slice(args),
+        );
+        let genuine = module_name == "erlang"
+            || is_genuine_otp_bif(module_name, func_name, args.len() as u32);
+        if exc.top_frame_error_info.is_some() || !genuine {
+            return exc;
+        }
+        let Some(format_module) = bif_format_module(module_name) else {
+            return exc;
+        };
+        exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
+            atom("module"),
+            atom(format_module),
+        )]))
     }
 
     /// call_ext {arity, dest} -- non-tail external call.

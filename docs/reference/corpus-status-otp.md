@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-31 suites, 676 cases, 624 agreeing with C BEAM. 17 suites match completely.
+31 suites, 676 cases, 626 agreeing with C BEAM. 17 suites match completely.
 
 **Coverage: 31 of 263 suites in the fetched corpus have a baseline; 232 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -31,7 +31,7 @@ not DREAM's and is not listed.
 | `io_ansi_SUITE` | 8 | 8 | 0 |
 | `list_bif_SUITE` | 11 | 10 | 1 |
 | `lists_SUITE` | 82 | 80 | 2 |
-| `maps_SUITE` | 34 | 23 | 11 |
+| `maps_SUITE` | 34 | 25 | 9 |
 | `math_SUITE` | 6 | 6 | 0 |
 | `nofrag_SUITE` | 7 | 3 | 4 |
 | `num_bif_SUITE` | 14 | 14 | 0 |
@@ -101,7 +101,7 @@ still needs proof either way.
 
 ### `maps_SUITE`
 
-- **`error_info`** — ADDRESS. 28 `renamed` entries: when a higher-order maps BIF such as maps:intersect_with/3 raises, DREAM's stacktrace top frame names the CALLER's fun (error_info_lib's '-eval_bif_error/6-fun-0-') rather than the maps function that failed. error_info_lib checks the top frame's MFA against the call it made, so the error_info map itself may well be right — the frame identity is what differs. Distinct from the snifs set difference fixed alongside this.
+- **`error_info`** — ADDRESS. 32 `no_explanation` entries. The frame identity is now correct — a higher-order maps BIF names itself rather than its caller's fun — and that uncovered the layer beneath: DREAM's exceptions carry no per-argument `cause`, so `erl_stdlib_errors` renders no `*** argument N: not a map` lines. maps:get(key, {no,map}, default) produces the right class, reason and called-as line and stops there. This is the real error_info work and it is per-BIF: each needs a cause map naming which argument was wrong and why. Note the count rose from 28 to 32 when the frame was fixed — `renamed` was masking four entries, so the earlier number understated it.
 - **`t_from_keys_check_trapping`** — ADDRESS. `other_sched_mismatch`: the case asserts the BIF traps and resumes on the same scheduler. DREAM's yielding design differs; needs a decision on whether the assertion is observable contract or C-BEAM scheduler internals.
 - **`t_from_list_check_trapping`** — ADDRESS. As t_from_keys_check_trapping.
 - **`t_iterator_2`** — ADDRESS. Map iteration order. Related to the erts_internal:map_next/3 path already carried as DEFERRED in the register — DREAM's persistent map has different private geometry — but this case compares observable iteration rather than opaque path values, so it needs its own look before being folded into that row.
@@ -109,8 +109,6 @@ still needs proof either way.
 - **`t_merge_opt`** — ADDRESS. Not yet isolated.
 - **`t_order_consistency`** — ADDRESS. Map ordering across mixed-type keys ([{-1,c},{-1.0,a},{0,d},{0.0,b}]); needs comparison against the BEAM term order rules for integer/float keys.
 - **`t_put_opt`** — ADDRESS. Not yet isolated.
-- **`t_update_with_3`** — ADDRESS. Not yet isolated; maps:update_with/3 is a higher-order BIF, so check the stacktrace-frame cause under error_info first.
-- **`t_update_with_4`** — ADDRESS. As t_update_with_3.
 - **`t_values_trapping`** — ADDRESS. As t_from_keys_check_trapping.
 
 ### `nofrag_SUITE`

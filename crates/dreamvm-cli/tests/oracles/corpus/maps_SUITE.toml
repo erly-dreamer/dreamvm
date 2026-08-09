@@ -19,7 +19,7 @@
 
 otp_version = "29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
-budget_secs = 120
+budget_secs = 141
 
 [[suite]]
 name = "maps_SUITE"
@@ -89,8 +89,8 @@ name = "maps_SUITE"
 "t_order_consistency" = "failed"
 "t_put_opt" = "failed"
 "t_size_1" = "ok"
-"t_update_with_3" = "failed"
-"t_update_with_4" = "failed"
+"t_update_with_3" = "ok"
+"t_update_with_4" = "ok"
 "t_values_kill_process" = "ok"
 "t_values_trapping" = "failed"
 "t_with_2" = "ok"
@@ -105,7 +105,7 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-28 `renamed` entries: when a higher-order maps BIF such as maps:intersect_with/3 raises, DREAM's stacktrace top frame names the CALLER's fun (error_info_lib's '-eval_bif_error/6-fun-0-') rather than the maps function that failed. error_info_lib checks the top frame's MFA against the call it made, so the error_info map itself may well be right -- the frame identity is what differs. Distinct from the snifs set difference fixed alongside this.
+32 `no_explanation` entries. The frame identity is now correct -- a higher-order maps BIF names itself rather than its caller's fun -- and that uncovered the layer beneath: DREAM's exceptions carry no per-argument `cause`, so `erl_stdlib_errors` renders no `*** argument N: not a map` lines. maps:get(key, {no,map}, default) produces the right class, reason and called-as line and stops there. This is the real error_info work and it is per-BIF: each needs a cause map naming which argument was wrong and why. Note the count rose from 28 to 32 when the frame was fixed -- `renamed` was masking four entries, so the earlier number understated it.
 """
 
 [[suite.divergence]]
@@ -169,24 +169,6 @@ dream = "failed"
 classification = "ADDRESS"
 note = """
 Not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "t_update_with_3"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Not yet isolated; maps:update_with/3 is a higher-order BIF, so check the stacktrace-frame cause under error_info first.
-"""
-
-[[suite.divergence]]
-case = "t_update_with_4"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-As t_update_with_3.
 """
 
 [[suite.divergence]]
