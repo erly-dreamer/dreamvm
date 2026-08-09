@@ -1869,7 +1869,7 @@ fn compile_inner_with_minter(
     // (`{ErrString, Position}`), never an option error.
     let flags = match parse_compile_options(options) {
         Some(f) => f,
-        None => return Err(Exception::badarg_no_interner()),
+        None => return Err(re_badopt()),
     };
     // OTP accepts an `iodata()` pattern (re.erl:283), not just a UTF-8
     // string/charlist: flatten + latin1-decode like the subject path. With
@@ -2100,7 +2100,137 @@ pub fn bif_re_run_2(subject: Term, re: Term) -> Result<Term, Exception> {
 ///   Type: `index` (default, `{Start, Length}`), `binary`, `list`.
 #[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 3, cost = 10)]
 pub fn bif_re_run_3(subject: Term, re: Term, options: Term) -> Result<Term, Exception> {
+    // Options first, and strictly: see [`run_options_accepted`]. The internal
+    // entry points (`re:internal_run/4`, and the lists `split`/`replace` build)
+    // deliberately skip this gate -- they pass DREAM-shaped lists, not user
+    // input.
+    if !run_options_accepted(&options) {
+        return Err(re_badopt());
+    }
     run_inner(&subject, &re, &options)
+}
+
+/// `badarg` carrying OTP's `badopt` cause, for an option list `re` does not
+/// recognise.
+///
+/// `erl_stdlib_errors:format_re_error/3` appends the `*** argument N: invalid
+/// options` line only under this cause, and it appends it IN ADDITION to the
+/// explanations it computes for the earlier arguments. So an option error must
+/// be raised with the cause even when another argument is also wrong -- which
+/// is why every option parse below runs before the operand decoding it used to
+/// follow.
+/// Whether `term` is a proper list (`[]`-terminated), regardless of contents.
+///
+/// The discriminator between the two ways `re:split/3` and `re:replace/4` can
+/// reject an option list, which OTP explains DIFFERENTLY. Both are Erlang
+/// wrappers over `re:run`: `process_split_params` / `get_opts_replace` throw
+/// `badopt` only when the list SHAPE defeats them, and hand every item they do
+/// not recognise on to `re:run`, whose own `badarg` arrives as a plain
+/// `badarg_with_info`. So `re:split({a,b}, ".*", [a|b])` explains arguments 1
+/// AND 3, while `re:split({a,b}, ".*", [bad_option])` explains only argument 1.
+/// The BIFs `re:run/3` and `re:compile/2` have no such split -- every
+/// unaccepted option there is `badopt`.
+fn is_proper_list(term: &Term) -> bool {
+    let mut cur = term.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return true,
+            ReprOwned::Cons(_, tail) => cur = tail,
+            _ => return false,
+        }
+    }
+}
+
+fn re_badopt() -> Exception {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
+        (atom("cause"), atom("badopt")),
+        (atom("module"), atom("erl_stdlib_errors")),
+    ]))
+}
+
+/// Whether every item of a `re:run/3` option list is one OTP's `parse_options`
+/// accepts, and the list is proper.
+///
+/// `erl_bif_re.c`'s `parse_options` returns `false` -- which becomes `badarg`
+/// -- for an unrecognised item, a badly shaped `{Key, Value}` tuple, or an
+/// improper tail. DREAM's [`parse_run_options`] deliberately IGNORES what it
+/// does not recognise so that internally-built option lists stay cheap to
+/// thread, which silently accepted a user's typo: `re:run("abc", ".*",
+/// [bad_option])` answered `{match, [{0,3}]}` here and `badarg` on OTP. This is
+/// the acceptance gate for the public `re:run/3` entry point only.
+fn run_options_accepted(options: &Term) -> bool {
+    let mut cur = options.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return true,
+            ReprOwned::Cons(head, tail) => {
+                if !run_option_accepted(&head) {
+                    return false;
+                }
+                cur = tail;
+            }
+            // A non-list options term, or an improper tail.
+            _ => return false,
+        }
+    }
+}
+
+/// One item of a `re:run/3` option list, per `erl_bif_re.c::parse_options`.
+fn run_option_accepted(item: &Term) -> bool {
+    match item.view() {
+        ReprView::Atom(a) => matches!(
+            a.atom().as_str(),
+            "anchored"
+                | "bsr_anycrlf"
+                | "bsr_unicode"
+                | "caseless"
+                | "dollar_endonly"
+                | "dotall"
+                | "dupnames"
+                | "export"
+                | "extended"
+                | "firstline"
+                | "global"
+                | "multiline"
+                | "never_utf"
+                | "no_auto_capture"
+                | "no_start_optimize"
+                | "notbol"
+                | "noteol"
+                | "notempty"
+                | "notempty_atstart"
+                | "report_errors"
+                | "ucp"
+                | "ungreedy"
+                | "unicode"
+        ),
+        // `{capture, Values, Type}` is the one accepted 3-tuple; its payloads
+        // are validated later (`build_capture`), not here.
+        ReprView::Tuple([k, _, _]) => {
+            matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == "capture")
+        }
+        ReprView::Tuple([k, v]) => match k.view() {
+            ReprView::Atom(a) => match a.atom().as_str() {
+                "capture" => true,
+                "offset" | "match_limit" | "match_limit_recursion" => {
+                    matches!(v.view(), ReprView::Int(n) if n >= 0)
+                }
+                "newline" => matches!(
+                    v.view(),
+                    ReprView::Atom(nl)
+                        if matches!(
+                            nl.atom().as_str(),
+                            "cr" | "crlf" | "lf" | "nul" | "anycrlf" | "any"
+                        )
+                ),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
@@ -2967,6 +3097,16 @@ fn replace_inner(
     replacement: &Term,
     options: &Term,
 ) -> Result<Term, Exception> {
+    // Options first: `badopt` is what earns the `*** argument 4: invalid
+    // options` line, and OTP renders it ALONGSIDE the explanations for the
+    // subject, pattern and replacement. See [`re_badopt`].
+    let opts = match parse_replace_options(options) {
+        Some(o) => o,
+        // Shape failure -> `badopt`; an unrecognised ITEM falls through to
+        // `re:run`'s plain `badarg`. See [`is_proper_list`].
+        None if !is_proper_list(options) => return Err(re_badopt()),
+        None => return Err(Exception::badarg_no_interner()),
+    };
     let unicode = options_have_unicode(options);
     let subject_bytes = match term_to_bytes(subject, unicode) {
         Some(b) => b,
@@ -2979,10 +3119,6 @@ fn replace_inner(
     }
     let repl_bytes = match term_to_bytes(replacement, unicode) {
         Some(b) => b,
-        None => return Err(Exception::badarg_no_interner()),
-    };
-    let opts = match parse_replace_options(options) {
-        Some(o) => o,
         None => return Err(Exception::badarg_no_interner()),
     };
     let subj = Subject::decode(&subject_bytes);
@@ -3290,6 +3426,14 @@ fn bytes_to_term(bytes: &[u8], rtype: ReturnType) -> Term {
 }
 
 fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
+    // Options first, for the same reason as `replace_inner`: see [`re_badopt`].
+    let opts = match parse_split_options(options) {
+        Some(o) => o,
+        // Shape failure -> `badopt`; an unrecognised ITEM falls through to
+        // `re:run`'s plain `badarg`. See [`is_proper_list`].
+        None if !is_proper_list(options) => return Err(re_badopt()),
+        None => return Err(Exception::badarg_no_interner()),
+    };
     let unicode = options_have_unicode(options);
     let subject_bytes = match term_to_bytes(subject, unicode) {
         Some(b) => b,
@@ -3300,10 +3444,6 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
     if !unicode_bytes_ok(&subject_bytes, unicode) {
         return Err(Exception::badarg_no_interner());
     }
-    let opts = match parse_split_options(options) {
-        Some(o) => o,
-        None => return Err(Exception::badarg_no_interner()),
-    };
     let subj = Subject::decode(&subject_bytes);
     let text = subj.text.as_bytes();
 

@@ -241,7 +241,22 @@ note = """
 case = "test error_info system_limit on counters"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`counters:new(1 bsl 64, [])` raises `system_limit` on OTP with
+`*** argument 1: counters array size reached a system limit`; DREAM raises
+`badarg` with no explanation, so Elixir's `Exception.format/3` renders a
+different class AND loses the line the test matches.
 
+Two separate defects, both isolated by the `error_info` enumeration (replaying
+every `{Module, Function, Args}` triple the upstream suites cover on both
+engines): the missing `#{module => erl_erts_errors}` marker on the `counters`
+functions OTP implements in Erlang is FIXED and locked by
+`dream_error_info_enumeration_diff`; the `system_limit` CLASS for an oversized
+array is not. `atomics:new/2` shares it, and `atomics_SUITE` / `counters_SUITE`
+carry two more residuals of the same family: `new/2`'s option-list cause
+(`*** argument 2: not a list` / `invalid option in list`), and the `badarith`
+OTP's `sub/3` and `sub_get/3` raise from negating a non-integer decrement
+before `add/3` ever sees it. See the `error_info` row in
+`otp-parity-gaps.md`.
 """

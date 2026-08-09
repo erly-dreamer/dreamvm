@@ -3416,7 +3416,8 @@ fn bif_format_module(module: &str) -> Option<&'static str> {
 /// faults with `erl_erts_errors`, so [`Self::inject_erlang_bif_fault`] stamps
 /// them unconditionally (the handful of `erlang`-module pure-Erlang shims DREAM
 /// registers are not error-raising fault sites).
-/// Stdlib functions OTP implements in ERLANG that still attach `error_info`.
+/// Stdlib and kernel functions OTP implements in ERLANG that still attach
+/// `error_info`.
 ///
 /// A second discriminator beside [`GENUINE_BIF_TAB`], and a necessary one:
 /// `save_stacktrace` synthesises the BIF frame for `bif.tab` entries, but
@@ -3436,6 +3437,16 @@ fn bif_format_module(module: &str) -> Option<&'static str> {
 /// 29.0.5's own sources rather than written by hand, so it can be re-derived
 /// when the pin moves.
 const ERLANG_IMPL_ERROR_INFO: &[(&str, &str, u32)] = &[
+    // `atomics.erl`'s and `counters.erl`'s `error_with_info/2` call sites. Both
+    // modules are in the `erl_erts_errors` arm of the switch, but only part of
+    // `atomics` reaches `bif.tab`: `new/2` wraps `erts_internal:atomics_new/2`
+    // and `sub/3` / `sub_get/3` negate and delegate to `add/3` / `add_get/3`.
+    // `counters` reaches `bif.tab` through `erts_internal:counters_*`
+    // exclusively, so EVERY exported `counters` function is an Erlang wrapper.
+    // DREAM implements all nine natively.
+    ("atomics", "new", 2),
+    ("atomics", "sub", 3),
+    ("atomics", "sub_get", 3),
     // `binary.erl`'s `badarg_with_info/1` and `error_with_info/2` call sites:
     // the nine `binary` functions OTP implements in Erlang rather than as
     // `bif.tab` entries. `binary_module_SUITE:error_info` covers 70 calls
@@ -3451,6 +3462,12 @@ const ERLANG_IMPL_ERROR_INFO: &[(&str, &str, u32)] = &[
     ("binary", "join", 2),
     ("binary", "replace", 3),
     ("binary", "replace", 4),
+    ("counters", "add", 3),
+    ("counters", "get", 2),
+    ("counters", "info", 1),
+    ("counters", "new", 2),
+    ("counters", "put", 3),
+    ("counters", "sub", 3),
     ("maps", "filter", 2),
     ("maps", "filtermap", 2),
     ("maps", "fold", 3),
@@ -3471,6 +3488,30 @@ const ERLANG_IMPL_ERROR_INFO: &[(&str, &str, u32)] = &[
     ("maps", "update_with", 4),
     ("maps", "with", 2),
     ("maps", "without", 2),
+    // `os.erl`'s `badarg_with_info/1` and `badarg_with_cause/2` call sites.
+    // `os:getenv/1`, `putenv/2`, `perf_counter/0` and the rest of the module ARE
+    // `bif.tab` entries; these four are not, and DREAM implements all four
+    // natively. `os` formats through `erl_kernel_errors`, not
+    // `erl_stdlib_errors` -- [`bif_format_module`] picks the module, this table
+    // only decides that a marker applies at all.
+    ("os", "cmd", 1),
+    ("os", "cmd", 2),
+    ("os", "getenv", 2),
+    ("os", "perf_counter", 1),
+    // `re.erl`'s `badarg_with_info/1` and `badarg_with_cause/2` call sites.
+    // `re:run/2,3` and `compile/1,2` are `bif.tab` entries; `replace` and
+    // `split` are Erlang wrappers over `re:run`, and DREAM implements both
+    // natively.
+    ("re", "replace", 3),
+    ("re", "replace", 4),
+    ("re", "split", 2),
+    ("re", "split", 3),
+    // `unicode.erl`'s `error_with_info/2` call sites. Only `/2` of each pair is
+    // in `bif.tab`; the `/1` and `/3` shells are Erlang, and DREAM implements
+    // all five natively.
+    ("unicode", "characters_to_binary", 1),
+    ("unicode", "characters_to_binary", 3),
+    ("unicode", "characters_to_list", 1),
 ];
 
 const GENUINE_BIF_TAB: &[(&str, &str, u32)] = &[
@@ -10744,7 +10785,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     NativeOutcome::ApplyFunCall { .. } => {
                         unreachable!("persistent_term BIFs are not HO BIFs")
                     }
-                    NativeOutcome::Except(exc) => Err(exc),
+                    // Same `save_stacktrace` frame the direct-call intercept
+                    // stamps; this arm reaches the table through an external
+                    // fun instead.
+                    NativeOutcome::Except(exc) => Err(Dispatcher::<P>::maybe_wrap_apply_top_frame(
+                        DispatchSite::CallFun,
+                        exc,
+                        &mod_name,
+                        &fun_name,
+                        args,
+                    )),
                 };
             }
             if let Some(file_outcome) = dispatch_file_bif_accounted(
@@ -21226,7 +21276,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("persistent_term BIFs are not HO BIFs")
             }
-            NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
+            // `persistent_term` is in OTP's `save_stacktrace` switch
+            // (`erl_erts_errors`), so a faulting call names ITSELF as the top
+            // frame with an `error_info` marker. This intercept bypasses the
+            // BIF table, so nothing else would stamp it and
+            // `persistent_term:get(MissingKey)` lost its
+            // `*** argument 1: no persistent term stored with this key`.
+            NativeOutcome::Except(exc) => {
+                Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
+                    if is_tail {
+                        DispatchSite::CallExtOnly
+                    } else {
+                        DispatchSite::CallExt
+                    },
+                    exc,
+                    module_name,
+                    func_name,
+                    &args,
+                )))
+            }
         })
     }
 

@@ -5741,46 +5741,97 @@ pub fn bif_os_env_0() -> Result<Term, Exception> {
 // os:getenv/{1,2}
 // ---------------------------------------------------------------------------
 
-/// Decode a `VarName` operand (charlist or binary) into the host string used
-/// to look up an environment variable. Raises `error:badarg` on anything
-/// other than a proper charlist of Unicode codepoints or a UTF-8 binary.
+/// Decode an environment-variable name or value operand into the host string
+/// the env table is keyed by.
 ///
-/// OTP's `os:getenv/1` accepts a `nonempty_string()` per `os.erl:135`; the
-/// emulator also accepts binaries (Phoenix and `release` config layers pass
-/// binary names) -- both are reduced to the same C-string at the libc
-/// boundary. DREAM mirrors that surface.
-fn term_to_env_name(name: &Term) -> Result<String, Exception> {
-    match name.view() {
-        ReprView::Binary(bytes) => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| Exception::badarg_no_interner()),
-        ReprView::Nil => Err(Exception::badarg_no_interner()), // OTP: nonempty_string
-        ReprView::Cons(_, _) => {
-            let mut buf = String::new();
-            let mut cur = name.clone();
-            loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(cell_h, cell_t) => {
-                        let (head, tail) = (cell_h, cell_t);
-                        let cp = match head.view() {
-                            ReprView::Int(n) if n >= 0 => n as u32,
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
-                        buf.push(ch);
-                        cur = tail;
+/// Accepts a proper, arbitrarily NESTED list of Unicode codepoints and nothing
+/// else. `reject_eq` additionally rejects `=`, which distinguishes a NAME from
+/// a VALUE.
+///
+/// The accepted shape is `erts_native_filename_need` /
+/// `erts_native_filename_put` (`erts/emulator/beam/erl_unicode.c`), reached
+/// through `convert_value_to_native` and `convert_key_to_native` in
+/// `erts/emulator/sys/common/erl_osenv.c`. Three consequences are easy to get
+/// wrong, and all three are pinned by differential:
+///
+/// * **A binary is NOT accepted**, at either the top level or nested inside the
+///   list. `os:getenv(<<"PATH">>)` and `os:putenv("k", <<"v">>)` are `badarg`
+///   on OTP 29.0.5. An earlier note here claimed the emulator took binaries
+///   because "release config layers pass binary names"; replaying the calls
+///   `os_SUITE:error_info` covers on both engines disproved it.
+/// * **A NUL codepoint is `badarg`** wherever it appears -- it would truncate
+///   the C string. `erl_kernel_errors` renders this as `zero_in_list`.
+/// * **An empty list is fine.** `convert_key_to_native` looks like it rejects
+///   one (`if(result == NULL || length == 0)`), but `length` there is the
+///   `Sint *` out-parameter, not `*length`, so the test never fires and
+///   `os:getenv("")` answers `false` rather than raising. See
+///   `upstream-footguns.md`.
+fn term_to_env_charlist(term: &Term, reject_eq: bool) -> Result<String, Exception> {
+    let mut buf = String::new();
+    // Nested lists flatten; `rest` holds the tails suspended by a descent.
+    let mut rest: Vec<Term> = Vec::new();
+    let mut cur = term.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => match rest.pop() {
+                Some(tail) => cur = tail,
+                None => return Ok(buf),
+            },
+            ReprOwned::Cons(head, tail) => match head.view() {
+                ReprView::Int(n) => {
+                    let cp = u32::try_from(n).map_err(|_| Exception::badarg_no_interner())?;
+                    let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
+                    if ch == '\0' || (reject_eq && ch == '=') {
+                        return Err(Exception::badarg_no_interner());
                     }
-                    _ => return Err(Exception::badarg_no_interner()),
+                    buf.push(ch);
+                    cur = tail;
                 }
-            }
-            if buf.is_empty() {
-                return Err(Exception::badarg_no_interner());
-            }
-            Ok(buf)
+                ReprView::Nil | ReprView::Cons(_, _) => {
+                    rest.push(tail);
+                    cur = head;
+                }
+                _ => return Err(Exception::badarg_no_interner()),
+            },
+            _ => return Err(Exception::badarg_no_interner()),
         }
-        _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Decode a `VarName` operand for `os:getenv/1,2`.
+fn term_to_env_name(name: &Term) -> Result<String, Exception> {
+    term_to_env_charlist(name, true)
+}
+
+/// `badarg` carrying OTP's `badopt` cause for an `os` BIF.
+///
+/// The cause selects a whole branch of `erl_kernel_errors:format_os_error/3`,
+/// so it decides WHICH arguments get an explanation, not just the wording:
+/// `os:cmd/2` renders `*** argument 2: not a map` under `badopt` and
+/// `*** argument 1: not a list of characters` without it, and
+/// `os:set_signal/2` renders `*** argument 2: invalid signal handling option`
+/// under `badopt` and `*** argument 1: invalid signal name` without it. The two
+/// branches are mutually exclusive, so a missing cause does not merely lose a
+/// line -- it attributes the fault to the wrong argument.
+fn os_badopt() -> Exception {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
+        (atom("cause"), atom("badopt")),
+        (atom("module"), atom("erl_kernel_errors")),
+    ]))
+}
+
+/// Whether `handler` is one of `os:set_signal/2`'s three handling options.
+///
+/// OTP checks the OPTION before the signal name (`os_set_signal_2` reads
+/// `BIF_ARG_2` into `type` first and jumps to the `badopt` error path), which
+/// is why an all-wrong call explains argument 2 rather than argument 1.
+fn is_signal_handling_option(handler: &Term) -> bool {
+    matches!(
+        handler.view(),
+        ReprView::Atom(idx) if matches!(idx.atom().as_str(), "ignore" | "default" | "handle")
+    )
 }
 
 /// Build a charlist (proper list of small integers, one per Unicode
@@ -5860,62 +5911,18 @@ pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception>
 // os:putenv/2 + os:unsetenv/1 -- mutate the VM-owned env table
 // ---------------------------------------------------------------------------
 
-/// Decode an env *value* (binary or charlist) into a host string. Unlike a
-/// key, a value may be empty.
+/// Decode an env *value* for `os:putenv/2`.
 ///
-/// OTP's `convert_value_to_native` (`erts/emulator/sys/common/erl_osenv.c`)
-/// rejects atoms (`if(is_atom(term)) return NULL;`) -- which becomes `badarg`
-/// in `os_putenv_2` -- and otherwise converts any iolist/binary to native
-/// bytes.  DREAM accepts a UTF-8 binary or a proper charlist of codepoints and
-/// raises `error:badarg` on anything else (atoms included).
+/// Same accepted shape as a name (see [`term_to_env_charlist`]) except that `=`
+/// is allowed: `convert_key_to_native` scans for `=` after running the value
+/// conversion, so only the KEY carries that restriction.
 fn term_to_env_value(value: &Term) -> Result<String, Exception> {
-    match value.view() {
-        ReprView::Binary(bytes) => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| Exception::badarg_no_interner()),
-        // Empty value is valid (`os:putenv("K", "")` returns true in OTP).
-        ReprView::Nil => Ok(String::new()),
-        ReprView::Cons(_, _) => {
-            let mut buf = String::new();
-            let mut cur = value.clone();
-            loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(head, tail) => {
-                        let cp = match head.view() {
-                            ReprView::Int(n) if n >= 0 => n as u32,
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
-                        buf.push(ch);
-                        cur = tail;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-            }
-            Ok(buf)
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
+    term_to_env_charlist(value, false)
 }
 
-/// Decode an env *key* for `putenv`/`unsetenv`. The key follows the same
-/// value-conversion rules (binary or charlist, atoms rejected, *empty
-/// allowed*) but additionally must not contain a `=` character.
-///
-/// OTP source: `convert_key_to_native` in `erts/emulator/sys/common/erl_osenv.c`
-/// runs the value conversion, then scans the result for `=` and returns NULL
-/// (-> `badarg`) if any is found.  On non-Windows there is no leading-`=`
-/// exemption, so *any* `=` in the key is `badarg`.  An empty key is accepted by
-/// OTP (`os:putenv("", "v")` returns true, confirmed against the pinned OTP),
-/// so unlike `term_to_env_name` (which mirrors `getenv`'s `nonempty_string`
-/// spec) this decoder does not reject the empty string.
+/// Decode an env *key* for `os:putenv/2` and `os:unsetenv/1`.
 fn term_to_env_key(key: &Term) -> Result<String, Exception> {
-    let decoded = term_to_env_value(key)?;
-    if decoded.contains('=') {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(decoded)
+    term_to_env_charlist(key, true)
 }
 
 /// `os:putenv/2` -- insert or overwrite `VarName` -> `Value` in the VM env
@@ -6035,8 +6042,9 @@ fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
     let pairs: Vec<(Term, Term)> = match opts_term.view() {
         ReprView::Map(sm) => sm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         ReprView::HamtMap(hamt) => hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        // Only a non-map Options raises badarg (OTP's `_ -> throw(badopt)`).
-        _ => return Err(Exception::badarg_no_interner()),
+        // Only a non-map Options raises badarg (OTP's `_ -> throw(badopt)`),
+        // and it carries the `badopt` cause -- see [`os_badopt`].
+        _ => return Err(os_badopt()),
     };
 
     let mut max_size: Option<usize> = None; // default: infinity
@@ -6243,8 +6251,11 @@ pub fn bif_os_cmd_1(cmd: Term) -> Result<Term, Exception> {
 /// OTP source: `lib/kernel/src/os.erl:582-597` (`cmd/2`); OTP 20.2.3+.
 #[dreamvm_bif_macro::bif(module = "os", name = "cmd", arity = 2, cost = 10)]
 pub fn bif_os_cmd_2(cmd: Term, opts_term: Term) -> Result<Term, Exception> {
-    let cmd_str = term_to_cmd_string(&cmd)?;
+    // Options FIRST: `do_cmd/2` reads `get_option/3` twice before it reaches
+    // `validate(Cmd)`, so a call wrong in both arguments is a `badopt` about
+    // argument 2, never a charlist complaint about argument 1.
     let opts = parse_cmd_opts(&opts_term)?;
+    let cmd_str = term_to_cmd_string(&cmd)?;
     run_cmd(&cmd_str, &opts)
 }
 
@@ -6402,6 +6413,11 @@ pub fn bif_os_getpid_0() -> Result<Term, Exception> {
 #[cfg(unix)]
 #[dreamvm_bif_macro::bif(module = "os", name = "set_signal", arity = 2, cost = 5)]
 pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exception> {
+    // The handling option is checked FIRST, and its failure carries `badopt`.
+    // See [`is_signal_handling_option`] and [`os_badopt`].
+    if !is_signal_handling_option(&handler) {
+        return Err(os_badopt());
+    }
     // Validate and extract the signal name atom.
     let sig_name = match signal.view() {
         ReprView::Atom(idx) => {
@@ -6701,11 +6717,10 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
                 | "sigcont" | "sigwinch" | "siginfo"
             )
     );
-    let valid_handler = matches!(
-        handler.view(),
-        ReprView::Atom(idx) if matches!(idx.atom().as_str(), "ignore" | "default" | "handle")
-    );
-    if !valid_signal || !valid_handler {
+    if !is_signal_handling_option(&handler) {
+        return Err(os_badopt());
+    }
+    if !valid_signal {
         return Err(Exception::badarg_no_interner());
     }
     Ok(atom_ok())
