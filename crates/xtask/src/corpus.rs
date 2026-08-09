@@ -350,6 +350,69 @@ fn sanitise_node_part(suite: &str) -> String {
         .collect()
 }
 
+/// A TOML basic-string key for a case name.
+///
+/// Case names are arbitrary text, and ExUnit's contain quotes verbatim:
+/// `test parse/1 works with "file" scheme`. Wrapping such a name in quotes
+/// without escaping produces a file that will not parse, which takes out every
+/// command that reads baselines -- coverage, status, the run itself.
+fn toml_key(name: &str) -> String {
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Find an Elixir suite anywhere under the materialized corpus.
+fn find_suite_file(corpus: &Path, suite: &str) -> Result<PathBuf, String> {
+    let wanted = if suite.ends_with(".exs") {
+        suite.to_owned()
+    } else {
+        format!("{suite}.exs")
+    };
+    let mut found = Vec::new();
+    collect_named(corpus, &wanted, &mut found);
+    match found.len() {
+        0 => Err(format!("{wanted} is not in the materialized Elixir corpus")),
+        _ => {
+            // Deterministic when a name repeats across apps.
+            found.sort();
+            Ok(found.remove(0))
+        }
+    }
+}
+
+fn collect_named(dir: &Path, wanted: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            collect_named(&path, wanted, out);
+        } else if entry.file_name() == wanted {
+            out.push(path);
+        }
+    }
+}
+
+/// Split an absolute suite path into the app directory to run from and the
+/// path relative to it.
+///
+/// The app is the directory holding the `test/` the file lives under, because
+/// that is where its `test_helper.exs` and fixtures are.
+fn split_at_test_root(corpus: &Path, file: &Path) -> Option<(PathBuf, String)> {
+    let relative = file.strip_prefix(corpus).ok()?;
+    let parts: Vec<_> = relative.components().collect();
+    let test_at = parts
+        .iter()
+        .position(|part| part.as_os_str() == "test" || part.as_os_str() == "scripts")?;
+    let app: PathBuf = corpus.join(parts[..test_at].iter().collect::<PathBuf>());
+    let rest: PathBuf = parts[test_at..].iter().collect();
+    Some((app, rest.to_string_lossy().into_owned()))
+}
+
 /// Whether a suite needs a distributed origin.
 ///
 /// Starting distribution unconditionally is not free: a suite that never asks
@@ -560,11 +623,11 @@ fn write_baseline(
         // ExUnit case names carry spaces, slashes and parens
         // ("doctest Atom.to_string/1 (1)"), none of which are valid bare TOML
         // keys, so every key is quoted regardless of project.
-        body.push_str(&format!("\"{case}\" = \"{}\"\n", verdict.as_str()));
+        body.push_str(&format!("{} = \"{}\"\n", toml_key(case), verdict.as_str()));
     }
     body.push_str("\n[suite.dream]\n");
     for (case, verdict) in dream {
-        body.push_str(&format!("\"{case}\" = \"{}\"\n", verdict.as_str()));
+        body.push_str(&format!("{} = \"{}\"\n", toml_key(case), verdict.as_str()));
     }
 
     // The UNION of both engines' case names, not just DREAM's. A case OTP runs
@@ -602,8 +665,9 @@ fn write_baseline(
                 .cloned()
                 .unwrap_or_else(|| ("UNCLASSIFIED".to_owned(), String::new()));
             body.push_str(&format!(
-                "\n[[suite.divergence]]\ncase = \"{case}\"\notp = \"{}\"\ndream = \"{}\"\n\
+                "\n[[suite.divergence]]\ncase = {}\notp = \"{}\"\ndream = \"{}\"\n\
                  classification = \"{classification}\"\nnote = \"\"\"\n{note}\n\"\"\"\n",
+                toml_key(case),
                 otp.get(*case).map_or("absent", |v| v.as_str()),
                 dream.get(*case).map_or("absent", |v| v.as_str()),
             ));
@@ -889,16 +953,33 @@ fn run_elixir_suite(
         .ok_or("otp-matrix.toml has no [canonical.corpus.elixir]")?;
     let corpus = crate::upstream_corpus::materialize(root, corpus_entry)?;
 
-    // The Elixir suites run from `lib/elixir`; the helper resolves fixture and
-    // scratch paths relative to it.
-    let cwd = corpus.join("lib/elixir");
-    let file = suite.strip_suffix("_test.exs").map_or(suite, |_| suite);
-    let relative = format!("test/elixir/{file}");
-    if !cwd.join(&relative).is_file() {
-        return Err(format!(
-            "{relative} is not in the materialized Elixir corpus"
-        ));
-    }
+    // Locate the file rather than assuming a directory.
+    //
+    // `test/elixir/<name>` is only ONE of the roots: Elixir's tests are spread
+    // across ten of them -- `lib/elixir/test/elixir/kernel`,
+    // `lib/mix/test/mix/tasks`, `lib/ex_unit/test/ex_unit`,
+    // `lib/elixir/test/elixir/calendar` and more. Hardcoding the first made 51
+    // of 182 suites unrecordable with "not in the materialized Elixir corpus"
+    // while the file sat two directories away. Same defect as `locate_suite`'s
+    // hardcoded `lib/{stdlib,kernel}/test`, in the sibling runner.
+    let absolute = find_suite_file(&corpus, suite)?;
+    // Each test root has its own `test_helper.exs`, and ExUnit resolves fixture
+    // and scratch paths relative to the project the helper belongs to, so the
+    // working directory is the app that owns the file rather than `lib/elixir`.
+    let (cwd, relative) = split_at_test_root(&corpus, &absolute).ok_or_else(|| {
+        format!(
+            "{} is not under a recognisable Elixir test root",
+            absolute.display()
+        )
+    })?;
+
+    // Every Elixir app roots its helper at `test/test_helper.exs`, except
+    // `lib/elixir`, which keeps it beside the suites in `test/elixir/`.
+    let helper_relative = ["test/test_helper.exs", "test/elixir/test_helper.exs"]
+        .into_iter()
+        .find(|candidate| cwd.join(candidate).is_file())
+        .ok_or_else(|| format!("no test_helper.exs under {}", cwd.display()))?
+        .to_owned();
 
     let mut command = match engine {
         Engine::CBeam => {
@@ -913,7 +994,10 @@ fn run_elixir_suite(
         }
     };
     command
-        .args(["-r", "test/elixir/test_helper.exs"])
+        // The helper belonging to THIS app, not `lib/elixir`'s: ex_unit and
+        // mix each ship their own, and loading the wrong one leaves the suite
+        // without the fixtures and configuration it expects.
+        .args(["-r", &helper_relative])
         .args(["-e", "ExUnit.configure(trace: true)"])
         .args(["-r", &relative])
         .env("DREAM_LOG", "off")

@@ -9,15 +9,17 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-31 suites, 676 cases, 627 agreeing with C BEAM. 17 suites match completely.
+39 suites, 979 cases, 929 agreeing with C BEAM. 24 suites match completely.
 
-**Coverage: 31 of 263 suites in the fetched corpus have a baseline; 232 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 39 of 263 suites in the fetched corpus have a baseline; 224 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | Cases | Agreeing | Divergent |
 |---|---:|---:|---:|
 | `argparse_SUITE` | 35 | 35 | 0 |
 | `base64_SUITE` | 23 | 23 | 0 |
+| `base64_property_test_SUITE` | 26 | 26 | 0 |
 | `bif_SUITE` | 18 | 10 | 8 |
+| `binary_property_test_SUITE` | 57 | 57 | 0 |
 | `bs_construct_SUITE` | 33 | 30 | 3 |
 | `calendar_SUITE` | 19 | 19 | 0 |
 | `dict_SUITE` | 11 | 11 | 0 |
@@ -28,9 +30,11 @@ not DREAM's and is not listed.
 | `filename_SUITE` | 29 | 29 | 0 |
 | `fun_SUITE` | 20 | 16 | 4 |
 | `guard_SUITE` | 8 | 7 | 1 |
+| `hash_property_test_SUITE` | 5 | 5 | 0 |
 | `io_ansi_SUITE` | 8 | 8 | 0 |
 | `list_bif_SUITE` | 11 | 10 | 1 |
 | `lists_SUITE` | 82 | 80 | 2 |
+| `lists_property_test_SUITE` | 109 | 109 | 0 |
 | `maps_SUITE` | 34 | 26 | 8 |
 | `math_SUITE` | 6 | 6 | 0 |
 | `nofrag_SUITE` | 7 | 3 | 4 |
@@ -39,13 +43,17 @@ not DREAM's and is not listed.
 | `pool_SUITE` | 4 | 4 | 0 |
 | `proplists_SUITE` | 6 | 6 | 0 |
 | `queue_SUITE` | 9 | 9 | 0 |
+| `queue_property_test_SUITE` | 74 | 74 | 0 |
 | `sets_SUITE` | 23 | 23 | 0 |
+| `sets_property_test_SUITE` | 23 | 23 | 0 |
 | `small_SUITE` | 17 | 16 | 1 |
+| `smoke_test_SUITE` | 5 | 4 | 1 |
 | `sofs_SUITE` | 64 | 62 | 2 |
 | `string_SUITE` | 49 | 49 | 0 |
 | `unicode_SUITE` | 23 | 15 | 8 |
 | `unique_SUITE` | 4 | 3 | 1 |
 | `uri_string_SUITE` | 74 | 74 | 0 |
+| `uri_string_property_test_SUITE` | 4 | 4 | 0 |
 
 ## Divergences
 
@@ -124,6 +132,10 @@ still needs proof either way.
 ### `small_SUITE`
 
 - **`test_bsr`** — DEFERRED. Timed out inside compile:do_compile, not on a small-integer result: the case builds and loads a module per shift amount through merl, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. Same shape as op_SUITE:complex_relop. A throughput matter owned by the performance and runtime-architecture programs.
+
+### `smoke_test_SUITE`
+
+- **`native_atomics`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 
 ### `sofs_SUITE`
 
