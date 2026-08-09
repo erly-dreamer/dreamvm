@@ -9,13 +9,29 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-1 suites, 70 cases, 70 agreeing with C BEAM. 1 suites match completely.
+17 suites, 351 cases, 351 agreeing with C BEAM. 17 suites match completely.
 
-**Coverage: 1 of 62 suites in the fetched corpus have a baseline; 61 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 17 of 62 suites in the fetched corpus have a baseline; 45 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
 | `controller_test.exs` | `test/phoenix/controller/controller_test.exs` | 70 | 70 | 0 |
+| `logger_test.exs` | `test/phoenix/logger_test.exs` | 11 | 11 | 0 |
+| `naming_test.exs` | `test/phoenix/naming_test.exs` | 11 | 11 | 0 |
+| `param_test.exs` | `test/phoenix/param_test.exs` | 7 | 7 | 0 |
+| `presence_test.exs` | `test/phoenix/presence_test.exs` | 21 | 21 | 0 |
+| `group_by_test.exs` | `test/phoenix/router/group_by_test.exs` | 3 | 3 | 0 |
+| `helpers_test.exs` | `test/phoenix/router/helpers_test.exs` | 39 | 39 | 0 |
+| `route_test.exs` | `test/phoenix/router/route_test.exs` | 5 | 5 | 0 |
+| `scope_test.exs` | `test/phoenix/router/scope_test.exs` | 16 | 16 | 0 |
+| `message_test.exs` | `test/phoenix/socket/message_test.exs` | 3 | 3 | 0 |
+| `socket_test.exs` | `test/phoenix/socket/socket_test.exs` | 12 | 12 | 0 |
+| `transport_test.exs` | `test/phoenix/socket/transport_test.exs` | 23 | 23 | 0 |
+| `v1_json_serializer_test.exs` | `test/phoenix/socket/v1_json_serializer_test.exs` | 5 | 5 | 0 |
+| `v2_json_serializer_test.exs` | `test/phoenix/socket/v2_json_serializer_test.exs` | 13 | 13 | 0 |
+| `conn_test.exs` | `test/phoenix/test/conn_test.exs` | 47 | 47 | 0 |
+| `token_test.exs` | `test/phoenix/token_test.exs` | 21 | 21 | 0 |
+| `verified_routes_test.exs` | `test/phoenix/verified_routes_test.exs` | 44 | 44 | 0 |
 
 ## Divergences
 
