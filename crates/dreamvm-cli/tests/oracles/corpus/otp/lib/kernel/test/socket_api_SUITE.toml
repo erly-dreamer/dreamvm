@@ -353,484 +353,1190 @@ name = "socket_api_SUITE.erl"
 case = "api_b_open_and_close_seqpL"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_seqp_sctp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_seqp_sctp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_stream_sctp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_stream_sctp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_tcp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_tcp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_tcpL"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_udp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_udp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_open_and_close_udpL"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_send_and_recv_seqpL"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_sendmsg_and_recvmsg_seqpL"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_sendmsg_and_recvmsg_stream_sctp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
 
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
 """
 
 [[suite.divergence]]
 case = "api_b_sendmsg_iov_dgram_inet"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
 
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
 """
 
 [[suite.divergence]]
 case = "api_b_sendmsg_iov_dgram_inet6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
 
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
 """
 
 [[suite.divergence]]
 case = "api_b_sendmsg_iov_dgram_local"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
 
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wd_and_info_tcp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wd_and_info_tcp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wd_and_info_udp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wd_and_info_udp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wod_and_info_tcp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wod_and_info_tcp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wod_and_info_udp4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_ffd_open_wod_and_info_udp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
 
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
 """
 
 [[suite.divergence]]
 case = "api_m_debug"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_m_error_bind"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
 
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
 """
 
 [[suite.divergence]]
 case = "api_opt_ip_add_drop_membership"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_ip_recverr_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_ipv6_mopts_udp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_opt_ipv6_recverr_udp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_opt_ipv6_tclass_udp6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_opt_simple_otp_controlling_process"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_opt_simple_otp_meta_option"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_opt_simple_otp_options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_opt_simple_otp_rcvbuf_option"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
 
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_bindtodevice"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_dontroute"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_oobinline"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_priority_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_priority_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_rcvlowat_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_timestamp_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_timestamp_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_sock_timestampns_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_tcp_congestion_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_tcp_cork_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_tcp_keepcnt_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_tcp_keepidle_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_tcp_keepintvl_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_tcp_maxseg_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_opt_udp_cork_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
 
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
 """
 
 [[suite.divergence]]
 case = "api_to_connect_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "api_to_connect_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
