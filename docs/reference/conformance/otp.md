@@ -12270,6 +12270,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`cache`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12297,6 +12317,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`cache_list`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12324,6 +12364,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`cursor`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12351,6 +12411,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`dets`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12402,6 +12482,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`eval_cache`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12437,6 +12537,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`filesort`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12472,6 +12592,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`fold`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12499,6 +12639,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`info`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12526,6 +12686,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`join_filter`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12569,6 +12749,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`join_sort`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12596,6 +12796,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`keysort`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12623,6 +12843,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`lookup1`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12650,6 +12890,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`lookup2`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
 the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
 generated test and fails the case when the two differ, and DREAM's "before"
@@ -12677,6 +12937,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`manpage`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12712,6 +12992,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`otp_5195`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12747,6 +13047,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`otp_7232`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12790,6 +13110,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 - **`sort`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
 suite on the current build reports it as `recorded failed, observed ok`, so the
 recorded verdict predates fixes that have since landed and the row is waiting
@@ -12825,6 +13165,26 @@ ADDRESS, and worth ranking high: `processes/0` is documented to return every
 process on the local node, nothing raises, and a caller that migrates between
 two calls silently gets two different worlds. Anything that audits, monitors or
 leak-checks by enumeration is affected, not just `qlc`.
+
+FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
+batch and `system_info(process_count)` now read the node-wide live set, and a
+reporter on any of eight schedulers sees all thirty known pids.
+
+The verdict above has NOT been re-recorded, because the suite no longer
+finishes under DREAM inside its 907 s budget, for a second reason the fix
+exposed rather than caused. `pps/0` calls `process_info/2` on every pid
+`processes/0` returns; that list now contains sibling-owned pids, which it
+never did before. Measured on this build at `+S 12`, one `process_info/2`
+call costs 0.5 us against a pid the caller shares a scheduler with and
+1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
+respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
+`pps/0` from 583 us to 23 598 us against OTP's 719 us.
+
+The targets in that measurement are parked in `receive`, which puts the
+remote cost in the same family as the cross-scheduler signal wake already
+fixed for `exit/2`: a parked target appears to serve the introspect request
+at poll latency rather than when its home scheduler is poked. Closing that
+is what should re-record this suite.
 
 ### `rand_SUITE.erl`
 
