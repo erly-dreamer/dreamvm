@@ -9,9 +9,9 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-65 suites, 1526 cases, 1462 agreeing with C BEAM. 42 suites match completely.
+114 suites, 2759 cases, 2290 agreeing with C BEAM. 62 suites match completely.
 
-**Coverage: 65 of 268 suites in the fetched corpus have a baseline; 203 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 114 of 268 suites in the fetched corpus have a baseline; 154 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
@@ -36,29 +36,78 @@ not DREAM's and is not listed.
 | `logger_proxy_SUITE.erl` | `lib/kernel/test/logger_proxy_SUITE.erl` | 10 | 4 | 6 |
 | `logger_simple_h_SUITE.erl` | `lib/kernel/test/logger_simple_h_SUITE.erl` | 8 | 6 | 2 |
 | `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 15 | 0 |
+| `multi_load_SUITE.erl` | `lib/kernel/test/multi_load_SUITE.erl` | 7 | 4 | 3 |
+| `net_SUITE.erl` | `lib/kernel/test/net_SUITE.erl` | 13 | 2 | 11 |
+| `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 7 | 3 |
+| `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 32 | 27 | 5 |
+| `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 41 | 4 |
+| `prim_net_SUITE.erl` | `lib/kernel/test/prim_net_SUITE.erl` | 10 | 8 | 2 |
+| `ram_file_SUITE.erl` | `lib/kernel/test/ram_file_SUITE.erl` | 11 | 11 | 0 |
+| `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 21 | 12 | 9 |
+| `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 10 | 6 |
+| `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 32 | 0 | 34 |
+| `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 4 | 0 | 4 |
+| `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 71 | 0 | 73 |
+| `wrap_log_reader_SUITE.erl` | `lib/kernel/test/wrap_log_reader_SUITE.erl` | 13 | 13 | 0 |
+| `zlib_SUITE.erl` | `lib/kernel/test/zlib_SUITE.erl` | 40 | 19 | 21 |
+| `zzz_SUITE.erl` | `lib/kernel/test/zzz_SUITE.erl` | 3 | 2 | 1 |
 | `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 0 |
+| `array_SUITE.erl` | `lib/stdlib/test/array_SUITE.erl` | 56 | 56 | 0 |
 | `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 0 |
 | `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 0 |
+| `beam_lib_SUITE.erl` | `lib/stdlib/test/beam_lib_SUITE.erl` | 16 | 14 | 2 |
 | `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 16 | 5 |
 | `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 57 | 57 | 0 |
+| `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 16 | 0 |
 | `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 0 |
+| `calendar_prop_SUITE.erl` | `lib/stdlib/test/calendar_prop_SUITE.erl` | 11 | 11 | 0 |
 | `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 0 |
+| `digraph_SUITE.erl` | `lib/stdlib/test/digraph_SUITE.erl` | 15 | 15 | 0 |
+| `digraph_utils_SUITE.erl` | `lib/stdlib/test/digraph_utils_SUITE.erl` | 11 | 10 | 1 |
+| `edlin_context_SUITE.erl` | `lib/stdlib/test/edlin_context_SUITE.erl` | 3 | 3 | 0 |
+| `edlin_expand_SUITE.erl` | `lib/stdlib/test/edlin_expand_SUITE.erl` | 19 | 16 | 3 |
 | `erl_anno_SUITE.erl` | `lib/stdlib/test/erl_anno_SUITE.erl` | 16 | 16 | 0 |
+| `erl_eval_SUITE.erl` | `lib/stdlib/test/erl_eval_SUITE.erl` | 48 | 46 | 2 |
+| `erl_expand_records_SUITE.erl` | `lib/stdlib/test/erl_expand_records_SUITE.erl` | 19 | 19 | 0 |
 | `erl_internal_SUITE.erl` | `lib/stdlib/test/erl_internal_SUITE.erl` | 3 | 3 | 0 |
+| `erl_lint_SUITE.erl` | `lib/stdlib/test/erl_lint_SUITE.erl` | 95 | 95 | 0 |
+| `erl_pp_SUITE.erl` | `lib/stdlib/test/erl_pp_SUITE.erl` | 51 | 50 | 1 |
+| `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 15 | 1 |
+| `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 2 | 4 |
+| `ets_SUITE.erl` | `lib/stdlib/test/ets_SUITE.erl` | 164 | 0 | 166 |
 | `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 0 |
+| `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 2 | 1 |
+| `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 21 | 21 | 0 |
+| `filelib_SUITE.erl` | `lib/stdlib/test/filelib_SUITE.erl` | 24 | 21 | 3 |
 | `filename_SUITE.erl` | `lib/stdlib/test/filename_SUITE.erl` | 29 | 29 | 0 |
+| `fixtable_SUITE.erl` | `lib/stdlib/test/fixtable_SUITE.erl` | 9 | 9 | 0 |
+| `format_SUITE.erl` | `lib/stdlib/test/format_SUITE.erl` | 3 | 2 | 1 |
 | `gb_sets_property_test_SUITE.erl` | `lib/stdlib/test/gb_sets_property_test_SUITE.erl` | 20 | 20 | 0 |
+| `gen_event_SUITE.erl` | `lib/stdlib/test/gen_event_SUITE.erl` | 35 | 32 | 3 |
+| `gen_fsm_SUITE.erl` | `lib/stdlib/test/gen_fsm_SUITE.erl` | 41 | 40 | 1 |
+| `graph_SUITE.erl` | `lib/stdlib/test/graph_SUITE.erl` | 24 | 24 | 0 |
+| `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 3 | 0 |
 | `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 0 |
+| `io_proto_SUITE.erl` | `lib/stdlib/test/io_proto_SUITE.erl` | 30 | 30 | 0 |
+| `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 32 | 0 |
 | `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 80 | 2 |
 | `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 0 |
+| `log_mf_h_SUITE.erl` | `lib/stdlib/test/log_mf_h_SUITE.erl` | 3 | 3 | 0 |
 | `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 30 | 4 |
 | `math_SUITE.erl` | `lib/stdlib/test/math_SUITE.erl` | 6 | 6 | 0 |
+| `ms_transform_SUITE.erl` | `lib/stdlib/test/ms_transform_SUITE.erl` | 30 | 30 | 0 |
 | `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 0 |
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 0 |
 | `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 0 |
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 0 |
+| `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 15 | 18 |
+| `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 5 | 0 |
+| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 12 | 27 |
+| `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 3 | 1 |
+| `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 0 |
 | `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 0 |
+| `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 16 | 0 |
 | `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 103 | 0 |
 | `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 5 | 0 |
 | `slave_SUITE.erl` | `lib/stdlib/test/slave_SUITE.erl` | 6 | 6 | 0 |
@@ -212,6 +261,254 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 - **`start_crash`** — ADDRESS. `{badmatch,nomatch}` from the same early-boot output grep as `start_debug`, on a node deliberately crashed during boot. Recorded separately because it covers the abnormal-exit path: a crash before the default handler is installed must still reach the user through `logger_simple_h`.
 - **`start_debug`** — ADDRESS. `{badmatch,nomatch}`: the case starts a node with `-kernel logger_level debug` and greps its early-boot output for the events `logger_simple_h` should have buffered and printed before the real handler exists. DREAM's node produces output the pattern does not find. The simple handler is the ONLY logging a node has between `kernel` starting and the default handler being installed, so a gap here is invisible until something fails during boot — exactly when the log matters most.
 
+### `multi_load_SUITE.erl`
+
+`lib/kernel/test/multi_load_SUITE.erl`
+
+- **`basic_atomic_load`** — UNCLASSIFIED. 
+- **`basic_errors`** — UNCLASSIFIED. 
+- **`on_load_failing`** — UNCLASSIFIED. 
+
+### `net_SUITE.erl`
+
+`lib/kernel/test/net_SUITE.erl`
+
+- **`api_b_gethostname`** — UNCLASSIFIED. 
+- **`api_b_getifaddrs`** — UNCLASSIFIED. 
+- **`api_b_getservbyname`** — UNCLASSIFIED. 
+- **`api_b_getservbyport`** — UNCLASSIFIED. 
+- **`api_b_name_and_addr_info`** — UNCLASSIFIED. 
+- **`api_b_name_and_index`** — UNCLASSIFIED. 
+- **`api_m_getservbyname_overflow`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+
+### `pdict_SUITE.erl`
+
+`lib/kernel/test/pdict_SUITE.erl`
+
+- **`complicated`** — UNCLASSIFIED. 
+- **`heavy`** — UNCLASSIFIED. 
+- **`mixed`** — UNCLASSIFIED. 
+
+### `pg_SUITE.erl`
+
+`lib/kernel/test/pg_SUITE.erl`
+
+- **`exchange`** — UNCLASSIFIED. 
+- **`foursplit`** — UNCLASSIFIED. 
+- **`monitor_scope`** — UNCLASSIFIED. 
+- **`thundering_herd`** — UNCLASSIFIED. 
+- **`trisplit`** — UNCLASSIFIED. 
+
+### `prim_file_SUITE.erl`
+
+`lib/kernel/test/prim_file_SUITE.erl`
+
+- **`cur_dir_1`** — UNCLASSIFIED. 
+- **`large_write`** — UNCLASSIFIED. 
+- **`make_del_dir`** — UNCLASSIFIED. 
+- **`rename`** — UNCLASSIFIED. 
+
+### `prim_net_SUITE.erl`
+
+`lib/kernel/test/prim_net_SUITE.erl`
+
+- **`if_index2name`** — UNCLASSIFIED. 
+- **`if_name2index`** — UNCLASSIFIED. 
+
+### `rpc_SUITE.erl`
+
+`lib/kernel/test/rpc_SUITE.erl`
+
+- **`block_call`** — UNCLASSIFIED. 
+- **`call`** — UNCLASSIFIED. 
+- **`call_benchmark`** — UNCLASSIFIED. 
+- **`call_reqtmo`** — UNCLASSIFIED. 
+- **`called_dies`** — UNCLASSIFIED. 
+- **`called_node_dies`** — UNCLASSIFIED. 
+- **`called_throws`** — UNCLASSIFIED. 
+- **`multicall_mix`** — UNCLASSIFIED. 
+- **`timeout_limit`** — UNCLASSIFIED. 
+
+### `sendfile_SUITE.erl`
+
+`lib/kernel/test/sendfile_SUITE.erl`
+
+- **`t_sendfile_arguments`** — UNCLASSIFIED. 
+- **`t_sendfile_big_all`** — UNCLASSIFIED. 
+- **`t_sendfile_big_size`** — UNCLASSIFIED. 
+- **`t_sendfile_closeduring`** — UNCLASSIFIED. 
+- **`t_sendfile_recvduring`** — UNCLASSIFIED. 
+- **`t_sendfile_sendduring`** — UNCLASSIFIED. 
+
+### `socket_sctp_SUITE.erl`
+
+`lib/kernel/test/socket_sctp_SUITE.erl`
+
+- **`b_open_and_close_ipv4`** — UNCLASSIFIED. 
+- **`b_open_and_close_ipv6`** — UNCLASSIFIED. 
+- **`b_open_and_info_ipv4`** — UNCLASSIFIED. 
+- **`b_open_and_info_ipv6`** — UNCLASSIFIED. 
+- **`b_open_bind_and_close_ipv4`** — UNCLASSIFIED. 
+- **`b_open_bind_and_close_ipv6`** — UNCLASSIFIED. 
+- **`b_open_connect_and_close_ipv4`** — UNCLASSIFIED. 
+- **`b_open_connect_and_close_ipv6`** — UNCLASSIFIED. 
+- **`b_open_listen_and_close_ipv4`** — UNCLASSIFIED. 
+- **`b_open_listen_and_close_ipv6`** — UNCLASSIFIED. 
+- **`b_simple_open_and_close_ipv4`** — UNCLASSIFIED. 
+- **`b_simple_open_and_close_ipv6`** — UNCLASSIFIED. 
+- **`b_stream`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`m_buffers`** — UNCLASSIFIED. 
+- **`m_min_data_exchange_ipv4`** — UNCLASSIFIED. 
+- **`m_min_data_exchange_ipv6`** — UNCLASSIFIED. 
+- **`m_multihoming_ipv4`** — UNCLASSIFIED. 
+- **`m_multihoming_ipv4_and_ipv6`** — UNCLASSIFIED. 
+- **`m_multihoming_ipv6`** — UNCLASSIFIED. 
+- **`m_peeloff_ipv4`** — UNCLASSIFIED. 
+- **`m_peeloff_ipv6`** — UNCLASSIFIED. 
+- **`m_recv_close`** — UNCLASSIFIED. 
+- **`m_stream_min_data_exchange_ipv4`** — UNCLASSIFIED. 
+- **`m_stream_min_data_exchange_ipv6`** — UNCLASSIFIED. 
+- **`m_unihoming_ipv6`** — UNCLASSIFIED. 
+- **`o_default_sri_ipv4`** — UNCLASSIFIED. 
+- **`t_exchange_mt_ipv4`** — UNCLASSIFIED. 
+- **`t_exchange_mt_ipv6`** — UNCLASSIFIED. 
+- **`t_exchange_st_ipv4`** — UNCLASSIFIED. 
+- **`t_exchange_st_ipv6`** — UNCLASSIFIED. 
+
+### `socket_sctp_example_SUITE.erl`
+
+`lib/kernel/test/socket_sctp_example_SUITE.erl`
+
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+
+### `socket_traffic_SUITE.erl`
+
+`lib/kernel/test/socket_traffic_SUITE.erl`
+
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`traffic_bench_send_and_recv_tcp4`** — UNCLASSIFIED. 
+- **`traffic_bench_send_and_recv_tcp6`** — UNCLASSIFIED. 
+- **`traffic_bench_send_and_recv_tcpL`** — UNCLASSIFIED. 
+- **`traffic_bench_sendv_and_recv_tcp4`** — UNCLASSIFIED. 
+- **`traffic_bench_sendv_and_recv_tcp6`** — UNCLASSIFIED. 
+- **`traffic_bench_sendv_and_recv_tcpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_send_and_recv_sctp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_send_and_recv_sctp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_send_and_recv_tcp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_send_and_recv_tcp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_send_and_recv_tcpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_send_and_recv_sctp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_send_and_recv_sctp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_send_and_recv_tcp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_send_and_recv_tcp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_send_and_recv_tcpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_send_and_recv_sctp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_send_and_recv_sctp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_send_and_recv_tcp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_send_and_recv_tcp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_send_and_recv_tcpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udpL`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udp4`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udp6`** — UNCLASSIFIED. 
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udpL`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_chunks_sctp4`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_chunks_sctp6`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_chunks_tcp4`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_chunks_tcp6`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_chunks_tcpL`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_counters_sctp4`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_counters_sctp6`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_counters_tcp4`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_counters_tcp6`** — UNCLASSIFIED. 
+- **`traffic_send_and_recv_counters_tcpL`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_sctp4`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_sctp6`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_tcp4`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_tcp6`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_tcpL`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_udp4`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_udp6`** — UNCLASSIFIED. 
+- **`traffic_sendmsg_and_recvmsg_counters_udpL`** — UNCLASSIFIED. 
+- **`traffic_sendto_and_recvfrom_counters_udp4`** — UNCLASSIFIED. 
+- **`traffic_sendto_and_recvfrom_counters_udp6`** — UNCLASSIFIED. 
+- **`traffic_sendto_and_recvfrom_counters_udpL`** — UNCLASSIFIED. 
+
+### `zlib_SUITE.erl`
+
+`lib/kernel/test/zlib_SUITE.erl`
+
+- **`api_deflate`** — UNCLASSIFIED. 
+- **`api_deflateEnd`** — UNCLASSIFIED. 
+- **`api_deflateInit`** — UNCLASSIFIED. 
+- **`api_deflateReset`** — UNCLASSIFIED. 
+- **`api_deflateSetDictionary`** — UNCLASSIFIED. 
+- **`api_g_un_zip`** — UNCLASSIFIED. 
+- **`api_inflate2`** — UNCLASSIFIED. 
+- **`api_inflate3`** — UNCLASSIFIED. 
+- **`api_inflateEnd`** — UNCLASSIFIED. 
+- **`api_inflateGetDictionary`** — UNCLASSIFIED. 
+- **`api_inflateInit`** — UNCLASSIFIED. 
+- **`api_inflateSetDictionary`** — UNCLASSIFIED. 
+- **`api_un_compress`** — UNCLASSIFIED. 
+- **`api_un_zip`** — UNCLASSIFIED. 
+- **`chunk_bench_rand`** — UNCLASSIFIED. 
+- **`compress_usage`** — UNCLASSIFIED. 
+- **`deflate_bench_rand`** — UNCLASSIFIED. 
+- **`dictionary_usage`** — UNCLASSIFIED. 
+- **`inflate_bench_rand`** — UNCLASSIFIED. 
+- **`smp`** — UNCLASSIFIED. 
+- **`zip_usage`** — UNCLASSIFIED. 
+
+### `zzz_SUITE.erl`
+
+`lib/kernel/test/zzz_SUITE.erl`
+
+- **`lc_graph`** — UNCLASSIFIED. 
+
+### `beam_lib_SUITE.erl`
+
+`lib/stdlib/test/beam_lib_SUITE.erl`
+
+- **`strip`** — UNCLASSIFIED. 
+- **`strip_add_chunks`** — UNCLASSIFIED. 
+
 ### `binary_module_SUITE.erl`
 
 `lib/stdlib/test/binary_module_SUITE.erl`
@@ -279,6 +576,253 @@ reference implementation by then, so the differential content of the case
 passes; what fails is re-running it under a lowered trap limit. Same root cause and same
 closing condition as `copy` and `longest_common_trap`.
 
+### `digraph_utils_SUITE.erl`
+
+`lib/stdlib/test/digraph_utils_SUITE.erl`
+
+- **`traversals`** — UNCLASSIFIED. 
+
+### `edlin_expand_SUITE.erl`
+
+`lib/stdlib/test/edlin_expand_SUITE.erl`
+
+- **`binding_completion`** — UNCLASSIFIED. 
+- **`function_parameter_completion`** — UNCLASSIFIED. 
+- **`type_completion`** — UNCLASSIFIED. 
+
+### `erl_eval_SUITE.erl`
+
+`lib/stdlib/test/erl_eval_SUITE.erl`
+
+- **`custom_stacktrace`** — UNCLASSIFIED. 
+- **`otp_14826`** — UNCLASSIFIED. 
+
+### `erl_pp_SUITE.erl`
+
+`lib/stdlib/test/erl_pp_SUITE.erl`
+
+- **`otp_10820`** — UNCLASSIFIED. 
+
+### `erl_scan_SUITE.erl`
+
+`lib/stdlib/test/erl_scan_SUITE.erl`
+
+- **`otp_7810`** — UNCLASSIFIED. 
+
+### `error_logger_h_SUITE.erl`
+
+`lib/stdlib/test/error_logger_h_SUITE.erl`
+
+- **`logfile`** — UNCLASSIFIED. 
+- **`logfile_truncated`** — UNCLASSIFIED. 
+- **`tty`** — UNCLASSIFIED. 
+- **`tty_truncated`** — UNCLASSIFIED. 
+
+### `ets_SUITE.erl`
+
+`lib/stdlib/test/ets_SUITE.erl`
+
+- **`bad_table`** — UNCLASSIFIED. 
+- **`baddelete`** — UNCLASSIFIED. 
+- **`badfile`** — UNCLASSIFIED. 
+- **`badinsert`** — UNCLASSIFIED. 
+- **`badlookup`** — UNCLASSIFIED. 
+- **`badnew`** — UNCLASSIFIED. 
+- **`bound_maps`** — UNCLASSIFIED. 
+- **`compress_magic_ref`** — UNCLASSIFIED. 
+- **`default`** — UNCLASSIFIED. 
+- **`delete_elem`** — UNCLASSIFIED. 
+- **`delete_large_named_table`** — UNCLASSIFIED. 
+- **`delete_large_tab`** — UNCLASSIFIED. 
+- **`delete_tab`** — UNCLASSIFIED. 
+- **`delete_unfix_race`** — UNCLASSIFIED. 
+- **`doctests`** — UNCLASSIFIED. 
+- **`dups`** — UNCLASSIFIED. 
+- **`empty`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+- **`ets_all`** — UNCLASSIFIED. 
+- **`evil_delete`** — UNCLASSIFIED. 
+- **`evil_rename`** — UNCLASSIFIED. 
+- **`evil_update_counter`** — UNCLASSIFIED. 
+- **`exit_large_table_owner`** — UNCLASSIFIED. 
+- **`exit_many_large_table_owner`** — UNCLASSIFIED. 
+- **`exit_many_many_tables_owner`** — UNCLASSIFIED. 
+- **`exit_many_tables_owner`** — UNCLASSIFIED. 
+- **`firstnext`** — UNCLASSIFIED. 
+- **`firstnext_concurrent`** — UNCLASSIFIED. 
+- **`firstnext_lookup`** — UNCLASSIFIED. 
+- **`firstnext_lookup_concurrent`** — UNCLASSIFIED. 
+- **`fixtable_insert`** — UNCLASSIFIED. 
+- **`fixtable_iter_bag`** — UNCLASSIFIED. 
+- **`fixtable_next`** — UNCLASSIFIED. 
+- **`fold_badarg`** — UNCLASSIFIED. 
+- **`fold_empty`** — UNCLASSIFIED. 
+- **`foldl`** — UNCLASSIFIED. 
+- **`foldl_ordered`** — UNCLASSIFIED. 
+- **`foldr`** — UNCLASSIFIED. 
+- **`foldr_ordered`** — UNCLASSIFIED. 
+- **`give_away`** — UNCLASSIFIED. 
+- **`grow_pseudo_deleted`** — UNCLASSIFIED. 
+- **`grow_shrink`** — UNCLASSIFIED. 
+- **`hash_clash`** — UNCLASSIFIED. 
+- **`heavy_concurrent`** — UNCLASSIFIED. 
+- **`heavy_lookup`** — UNCLASSIFIED. 
+- **`heavy_lookup_element`** — UNCLASSIFIED. 
+- **`heir`** — UNCLASSIFIED. 
+- **`heir_2`** — UNCLASSIFIED. 
+- **`info`** — UNCLASSIFIED. 
+- **`info_binary_stress`** — UNCLASSIFIED. 
+- **`info_whereis_busy`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`insert_trap_delete`** — UNCLASSIFIED. 
+- **`insert_trap_rename`** — UNCLASSIFIED. 
+- **`interface_equality`** — UNCLASSIFIED. 
+- **`keypos2`** — UNCLASSIFIED. 
+- **`lookup_element_default`** — UNCLASSIFIED. 
+- **`lookup_element_mult`** — UNCLASSIFIED. 
+- **`lookup_order`** — UNCLASSIFIED. 
+- **`massive_ets_all`** — UNCLASSIFIED. 
+- **`match1`** — UNCLASSIFIED. 
+- **`match2`** — UNCLASSIFIED. 
+- **`match_delete`** — UNCLASSIFIED. 
+- **`match_delete3`** — UNCLASSIFIED. 
+- **`match_heavy`** — UNCLASSIFIED. 
+- **`match_object`** — UNCLASSIFIED. 
+- **`match_object2`** — UNCLASSIFIED. 
+- **`member`** — UNCLASSIFIED. 
+- **`memory`** — UNCLASSIFIED. 
+- **`meta_lookup_named_read`** — UNCLASSIFIED. 
+- **`meta_lookup_named_write`** — UNCLASSIFIED. 
+- **`meta_lookup_unnamed_read`** — UNCLASSIFIED. 
+- **`meta_lookup_unnamed_write`** — UNCLASSIFIED. 
+- **`meta_newdel_named`** — UNCLASSIFIED. 
+- **`meta_newdel_unnamed`** — UNCLASSIFIED. 
+- **`meta_wb`** — UNCLASSIFIED. 
+- **`misc1`** — UNCLASSIFIED. 
+- **`ms_excessive_nesting`** — UNCLASSIFIED. 
+- **`named`** — UNCLASSIFIED. 
+- **`ordered`** — UNCLASSIFIED. 
+- **`ordered_match`** — UNCLASSIFIED. 
+- **`otp_10182`** — UNCLASSIFIED. 
+- **`otp_5340`** — UNCLASSIFIED. 
+- **`otp_6338`** — UNCLASSIFIED. 
+- **`otp_6842_select_1000`** — UNCLASSIFIED. 
+- **`otp_7665`** — UNCLASSIFIED. 
+- **`otp_8166`** — UNCLASSIFIED. 
+- **`otp_8732`** — UNCLASSIFIED. 
+- **`otp_9423`** — UNCLASSIFIED. 
+- **`otp_9932`** — UNCLASSIFIED. 
+- **`partly_bound`** — UNCLASSIFIED. 
+- **`privacy`** — UNCLASSIFIED. 
+- **`racy_rename`** — UNCLASSIFIED. 
+- **`rename`** — UNCLASSIFIED. 
+- **`rename_unnamed`** — UNCLASSIFIED. 
+- **`safe_fixtable`** — UNCLASSIFIED. 
+- **`select_bound_chunk`** — UNCLASSIFIED. 
+- **`select_fail`** — UNCLASSIFIED. 
+- **`select_fixtab_owner_change`** — UNCLASSIFIED. 
+- **`select_mbuf_trapping`** — UNCLASSIFIED. 
+- **`setbag`** — UNCLASSIFIED. 
+- **`setopts`** — UNCLASSIFIED. 
+- **`shrink_pseudo_deleted`** — UNCLASSIFIED. 
+- **`slot`** — UNCLASSIFIED. 
+- **`smp_fixed_delete`** — UNCLASSIFIED. 
+- **`smp_insert`** — UNCLASSIFIED. 
+- **`smp_ordered_iteration`** — UNCLASSIFIED. 
+- **`smp_select_delete`** — UNCLASSIFIED. 
+- **`smp_select_replace`** — UNCLASSIFIED. 
+- **`smp_unfix_fix`** — UNCLASSIFIED. 
+- **`t_bucket_disappears`** — UNCLASSIFIED. 
+- **`t_delete_all_objects`** — UNCLASSIFIED. 
+- **`t_delete_all_objects_trap`** — UNCLASSIFIED. 
+- **`t_delete_object`** — UNCLASSIFIED. 
+- **`t_ets_dets`** — UNCLASSIFIED. 
+- **`t_init_table`** — UNCLASSIFIED. 
+- **`t_insert_list`** — UNCLASSIFIED. 
+- **`t_insert_list_bag`** — UNCLASSIFIED. 
+- **`t_insert_list_delete_parallel`** — UNCLASSIFIED. 
+- **`t_insert_list_delete_set`** — UNCLASSIFIED. 
+- **`t_insert_list_duplicate_bag`** — UNCLASSIFIED. 
+- **`t_insert_list_insert_order_preserved`** — UNCLASSIFIED. 
+- **`t_insert_list_kill_process`** — UNCLASSIFIED. 
+- **`t_insert_list_parallel`** — UNCLASSIFIED. 
+- **`t_insert_list_set`** — UNCLASSIFIED. 
+- **`t_insert_new`** — UNCLASSIFIED. 
+- **`t_match_spec_run`** — UNCLASSIFIED. 
+- **`t_named_select`** — UNCLASSIFIED. 
+- **`t_repair_continuation`** — UNCLASSIFIED. 
+- **`t_select_delete`** — UNCLASSIFIED. 
+- **`t_select_flatmap_term_copy_bug`** — UNCLASSIFIED. 
+- **`t_select_hashmap_term_copy_bug`** — UNCLASSIFIED. 
+- **`t_select_pam_stack_overflow_bug`** — UNCLASSIFIED. 
+- **`t_select_replace`** — UNCLASSIFIED. 
+- **`t_select_replace_next_bug`** — UNCLASSIFIED. 
+- **`t_select_reverse`** — UNCLASSIFIED. 
+- **`t_test_ms`** — UNCLASSIFIED. 
+- **`t_whitebox`** — UNCLASSIFIED. 
+- **`tab2file`** — UNCLASSIFIED. 
+- **`tab2file2`** — UNCLASSIFIED. 
+- **`tab2list`** — UNCLASSIFIED. 
+- **`tabfile_ext1`** — UNCLASSIFIED. 
+- **`tabfile_ext2`** — UNCLASSIFIED. 
+- **`tabfile_ext3`** — UNCLASSIFIED. 
+- **`tabfile_ext4`** — UNCLASSIFIED. 
+- **`table_leak`** — UNCLASSIFIED. 
+- **`take`** — UNCLASSIFIED. 
+- **`test_decentralized_counters_setting`** — UNCLASSIFIED. 
+- **`test_delete_table_while_size_snapshot`** — UNCLASSIFIED. 
+- **`test_table_memory_concurrency`** — UNCLASSIFIED. 
+- **`test_table_size_concurrency`** — UNCLASSIFIED. 
+- **`test_throughput_benchmark`** — UNCLASSIFIED. 
+- **`types`** — UNCLASSIFIED. 
+- **`update_counter`** — UNCLASSIFIED. 
+- **`update_counter_table_growth`** — UNCLASSIFIED. 
+- **`update_counter_with_default`** — UNCLASSIFIED. 
+- **`update_counter_with_default_bad_default`** — UNCLASSIFIED. 
+- **`update_counter_with_default_bad_pos`** — UNCLASSIFIED. 
+- **`update_element`** — UNCLASSIFIED. 
+- **`update_element_default`** — UNCLASSIFIED. 
+- **`verybadnew`** — UNCLASSIFIED. 
+- **`whereis_table`** — UNCLASSIFIED. 
+- **`write_concurrency`** — UNCLASSIFIED. 
+
+### `ets_tough_SUITE.erl`
+
+`lib/stdlib/test/ets_tough_SUITE.erl`
+
+- **`ex1`** — UNCLASSIFIED. 
+
+### `filelib_SUITE.erl`
+
+`lib/stdlib/test/filelib_SUITE.erl`
+
+- **`find_source`** — UNCLASSIFIED. 
+- **`find_source_otp`** — UNCLASSIFIED. 
+- **`find_source_subdir`** — UNCLASSIFIED. 
+
+### `format_SUITE.erl`
+
+`lib/stdlib/test/format_SUITE.erl`
+
+- **`hang_1`** — UNCLASSIFIED. 
+
+### `gen_event_SUITE.erl`
+
+`lib/stdlib/test/gen_event_SUITE.erl`
+
+- **`send_request_check_reqid_collection`** — UNCLASSIFIED. 
+- **`send_request_receive_reqid_collection`** — UNCLASSIFIED. 
+- **`start_opt`** — UNCLASSIFIED. 
+
+### `gen_fsm_SUITE.erl`
+
+`lib/stdlib/test/gen_fsm_SUITE.erl`
+
+- **`hibernate`** — UNCLASSIFIED. 
+
 ### `lists_SUITE.erl`
 
 `lib/stdlib/test/lists_SUITE.erl`
@@ -344,6 +888,67 @@ would keep the count at zero even once it does yield.
 - **`t_values_trapping`** — ADDRESS. As t_from_keys_check_trapping, for `maps:values/1`. Same shape as
 `maps:keys/1`: the whole value list is built in one uninterrupted native body,
 and it is blocked on the same two open defects.
+
+### `rand_SUITE.erl`
+
+`lib/stdlib/test/rand_SUITE.erl`
+
+- **`basic_stats_shuffle`** — UNCLASSIFIED. 
+- **`bytes_count`** — UNCLASSIFIED. 
+- **`doctests`** — UNCLASSIFIED. 
+- **`initial_jump`** — UNCLASSIFIED. 
+- **`interval_float`** — UNCLASSIFIED. 
+- **`interval_int`** — UNCLASSIFIED. 
+- **`measure`** — UNCLASSIFIED. 
+- **`measure_shuffle`** — UNCLASSIFIED. 
+- **`plugin`** — UNCLASSIFIED. 
+- **`reference`** — UNCLASSIFIED. 
+- **`reference_jump_procdict`** — UNCLASSIFIED. 
+- **`reference_jump_state`** — UNCLASSIFIED. 
+- **`seed`** — UNCLASSIFIED. 
+- **`short_jump`** — UNCLASSIFIED. 
+- **`shuffle_elements`** — UNCLASSIFIED. 
+- **`shuffle_reference`** — UNCLASSIFIED. 
+- **`stats_standard_normal_box_muller`** — UNCLASSIFIED. 
+- **`uniform_real_conv`** — UNCLASSIFIED. 
+
+### `re_SUITE.erl`
+
+`lib/stdlib/test/re_SUITE.erl`
+
+- **`combined_options`** — UNCLASSIFIED. 
+- **`compile_options`** — UNCLASSIFIED. 
+- **`error_handling`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+- **`global_capture`** — UNCLASSIFIED. 
+- **`import`** — UNCLASSIFIED. 
+- **`kill_yielding`** — UNCLASSIFIED. 
+- **`last_test`** — UNCLASSIFIED. 
+- **`match_limit`** — UNCLASSIFIED. 
+- **`old_pcre1`** — UNCLASSIFIED. 
+- **`opt_dupnames`** — UNCLASSIFIED. 
+- **`opt_never_utf`** — UNCLASSIFIED. 
+- **`opt_no_start_optimize`** — UNCLASSIFIED. 
+- **`pcre2`** — UNCLASSIFIED. 
+- **`pcre2_incompat`** — UNCLASSIFIED. 
+- **`pcre_compile_workspace_overflow`** — UNCLASSIFIED. 
+- **`re_backwards_accented`** — UNCLASSIFIED. 
+- **`re_infinite_loop`** — UNCLASSIFIED. 
+- **`re_version`** — UNCLASSIFIED. 
+- **`replace_autogen`** — UNCLASSIFIED. 
+- **`replace_return`** — UNCLASSIFIED. 
+- **`replace_with_fun`** — UNCLASSIFIED. 
+- **`run_options`** — UNCLASSIFIED. 
+- **`split_autogen`** — UNCLASSIFIED. 
+- **`split_options`** — UNCLASSIFIED. 
+- **`sub_binaries`** — UNCLASSIFIED. 
+- **`yield_on_subject_validation`** — UNCLASSIFIED. 
+
+### `records_SUITE.erl`
+
+`lib/stdlib/test/records_SUITE.erl`
+
+- **`doctests`** — UNCLASSIFIED. 
 
 ### `sofs_SUITE.erl`
 
