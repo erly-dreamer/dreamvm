@@ -73,6 +73,26 @@ reduction-accounting row in
 compatibility gap and a fairness gap; the measurement above says it is not a
 throughput gap.
 
+## The daemon path is a different profile
+
+Everything above runs through `dreamvm run`, which enters the outer scheduler
+loop and hoists the VM-global thread-local install out of the per-slot path.
+The daemon does not: its worker loops enter through `run_one_gated` ->
+`run_one`, which installs and clears the whole registry set on every process
+slot. A 200-process ring passing 400,000 messages under `+S 4` spends 7.0% of
+cycles in `install_vm_globals` and 6.4% in `VmGlobalGuard::drop`, both
+children-inclusive -- 13.4% together, and the largest single item in that
+profile.
+
+Second in that profile, and not previously named: `dreamvm_term::identity::Pid::
+local_parts` is 12.0% children-inclusive, 4.6 points of which is an `arc_swap`
+load. Decoding a local pid consults a swappable structure, and every send,
+delivery, and process-table lookup decodes one.
+
+Neither is addressed here. The first needs the install hoisted out of the
+per-slot path, which reaches the scheduler run loop and the daemon's worker
+loops.
+
 ## Reproduction
 
 The rows are a hand-built fixture rather than a committed one: a module whose
