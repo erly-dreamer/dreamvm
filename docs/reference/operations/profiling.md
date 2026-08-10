@@ -174,6 +174,12 @@ package-level acceptance coverage is still needed.
 One separate limitation remains in `recon_alloc`: DREAM does not expose OTP's
 `alloc_util` carrier accounting because Rust's allocator does not have the same
 internal model. This affects allocator reports, not `recon_trace` call tracing.
+`erlang:system_info({allocator, A})` and `{allocator_sizes, A}` answer for a
+single allocator name or a list of them, matching OTP's shape, but the
+per-allocator instance carries only carrier totals: there is no per-block-type
+`blocks` list to report. `erts_debug:alloc_blocks_size/1` therefore answers
+`undefined` rather than a byte count, which is how OTP reports a build with no
+allocator instrumentation.
 
 ## Choosing a profiler
 

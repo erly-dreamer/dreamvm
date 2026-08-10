@@ -8447,8 +8447,20 @@ fn dispatch_erlang_runtime_bif(
                 // `badarg` for any name outside the known set. DREAM has no
                 // alloc_util allocator, so every known name is `false`; an
                 // unknown name falls through to badarg. The second element must
-                // be an atom in `KNOWN_ALLOCATOR_NAMES`; anything else (non-atom
-                // or unknown atom) is badarg, matching OTP.
+                // be an atom in `KNOWN_ALLOCATOR_NAMES` or a LIST of them;
+                // anything else is badarg, matching OTP.
+                //
+                // The list form is not an extra convenience: it is the primary
+                // one. OTP traps both tuple forms into `erlang:alloc_info/1` /
+                // `erlang:alloc_sizes/1`, where `get_alloc_info(Type, AAtom)`
+                // is *defined* as the single-element list case
+                // (`erts/preloaded/src/erlang.erl`), and the list answer is
+                // `[{Alloc, Result}]`. `erts_debug:alloc_blocks_size/1` --
+                // which `ets_SUITE:get_etsmem/0` calls on the way into every
+                // memory-checked case -- asks for `system_info(
+                // {allocator_sizes, system_info(alloc_util_allocators)})`, a
+                // ten-element list. DREAM answered only the atom form, so that
+                // call raised `badarg` and took the case with it.
                 ReprView::Tuple(elems)
                     if elems.len() == 2
                         && matches!(
@@ -8458,33 +8470,69 @@ fn dispatch_erlang_runtime_bif(
                                     || a.atom().as_str() == "allocator_sizes"
                         ) =>
                 {
+                    // alloc_util allocators get synthetic instance data so
+                    // recon_alloc:memory(usage) can compute a non-zero ratio
+                    // (returning `false` collapses both the used and allocated
+                    // sums to 0, causing a badarith 0/0 crash in memory(usage)).
+                    // sys_alloc/mseg_alloc return the `false` disabled sentinel.
+                    // Everything else (erts_mmap, unknown) raises badarg.
+                    //
+                    // The synthetic instance carries `mbcs`/`sbcs` carrier
+                    // totals but no per-block-type `blocks` list, because DREAM
+                    // has no per-block-type accounting to report. That is what
+                    // makes `erts_debug:alloc_blocks_size/1` answer `undefined`,
+                    // and `undefined` is the answer OTP's own suites read as
+                    // "this VM has no allocator instrumentation, skip the
+                    // memory-leak verification" -- an honest decline rather
+                    // than a fabricated block size.
+                    let per_name = |n: &str| -> Option<Term> {
+                        if dispatch::runtime_system_info::ALLOC_UTIL_NAMES.contains(&n) {
+                            let memory = dispatch::runtime_memory::MemorySnapshot::capture(ctx);
+                            let used = memory.bytes("processes_used");
+                            // Ensure total is at least used + 1 so the ratio < 1.0
+                            // even when memory tracking is thin.
+                            let total = memory.bytes("total").max(used + 1);
+                            dispatch::runtime_system_info::alloc_util_instance(n, used, total)
+                        } else {
+                            dispatch::runtime_system_info::allocator_tuple_info(n)
+                        }
+                    };
                     return match elems[1].view() {
-                        ReprView::Atom(name) => {
-                            let n = name.atom().as_str();
-                            // alloc_util allocators get synthetic instance data so
-                            // recon_alloc:memory(usage) can compute a non-zero ratio
-                            // (returning `false` collapses both the used and allocated
-                            // sums to 0, causing a badarith 0/0 crash in memory(usage)).
-                            // sys_alloc/mseg_alloc return the `false` disabled sentinel.
-                            // Everything else (erts_mmap, unknown) raises badarg.
-                            if dispatch::runtime_system_info::ALLOC_UTIL_NAMES.contains(&n) {
-                                let memory = dispatch::runtime_memory::MemorySnapshot::capture(ctx);
-                                let used = memory.bytes("processes_used");
-                                // Ensure total is at least used + 1 so the ratio < 1.0
-                                // even when memory tracking is thin.
-                                let total = memory.bytes("total").max(used + 1);
-                                match dispatch::runtime_system_info::alloc_util_instance(
-                                    n, used, total,
-                                ) {
-                                    Some(v) => Some(Ok(v)),
-                                    None => Some(Err(Exception::badarg_no_interner())),
-                                }
-                            } else {
-                                match dispatch::runtime_system_info::allocator_tuple_info(n) {
-                                    Some(v) => Some(Ok(v)),
-                                    None => Some(Err(Exception::badarg_no_interner())),
+                        ReprView::Atom(name) => match per_name(name.atom().as_str()) {
+                            Some(v) => Some(Ok(v)),
+                            None => Some(Err(Exception::badarg_no_interner())),
+                        },
+                        // `[{Alloc, Result}]`, one pair per requested name and
+                        // in the requested order (`mk_res_list/1`).
+                        ReprView::Nil | ReprView::Cons(..) => {
+                            let mut names = Vec::new();
+                            let mut cur = elems[1].clone();
+                            loop {
+                                match cur.view() {
+                                    ReprView::Nil => break,
+                                    ReprView::Cons(head, tail) => {
+                                        let ReprView::Atom(a) = head.view() else {
+                                            return Some(Err(Exception::badarg_no_interner()));
+                                        };
+                                        names.push(a.atom().clone());
+                                        let tail = tail.clone();
+                                        cur = tail;
+                                    }
+                                    // Improper list.
+                                    _ => return Some(Err(Exception::badarg_no_interner())),
                                 }
                             }
+                            let mut pairs = Term::nil();
+                            for name in names.iter().rev() {
+                                let Some(value) = per_name(name.as_str()) else {
+                                    return Some(Err(Exception::badarg_no_interner()));
+                                };
+                                pairs = Term::cons(
+                                    Term::tuple(vec![Term::atom(name.clone()), value]),
+                                    pairs,
+                                );
+                            }
+                            Some(Ok(pairs))
                         }
                         _ => Some(Err(Exception::badarg_no_interner())),
                     };

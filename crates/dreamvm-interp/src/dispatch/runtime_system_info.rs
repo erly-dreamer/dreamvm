@@ -953,6 +953,18 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_ets_limit`.
         "ets_limit" => Some(Term::from(8192_i64)),
 
+        // `ets_always_compress` -- whether every ETS table stores compressed
+        // terms, the `+ec` emulator flag. OTP defaults it off
+        // (`erl_bif_info.c::system_info_1` `am_ets_always_compress` ->
+        // `erts_ets_always_compress`, initialised to 0 and set only by `+ec`).
+        //
+        // DREAM has no compressed-term ETS storage and no `+ec` flag, so
+        // `false` is both the truthful answer and the one a stock `erl` gives.
+        // `ets_SUITE:default/1` reads it and asserts `ets:info(T, compressed)`
+        // agrees, so the two answers are a pair: `false` here is only correct
+        // while DREAM's `ets:info/2` also reports uncompressed.
+        "ets_always_compress" => Some(atom("false")),
+
         // `port_count` -- number of currently open ports, read from the live
         // `PortTable` the runtime threads through `ProcessBifCtx`. Falls back
         // to 0 only when no port table is wired (unit-test ctx, single-process
