@@ -3327,6 +3327,40 @@ enum AcceptCapture {
     NotAListener,
 }
 
+/// Whether `rref` is a connected TLS socket allocation that has been closed.
+///
+/// Same tombstone test as [`is_closed_tls_listener`], for the other half of the
+/// surface: closing a socket removes it from the registry, so without this a
+/// later `ssl:recv` on the surviving term is indistinguishable from "never was a
+/// socket" and raises `badarg` where OTP returns `{error, closed}` as a value.
+fn is_closed_tls_socket(rref: &dreamvm_term::ResourceRef) -> bool {
+    rref.is_closed() && Resource::<TlsSocketState>::from_resource_ref(rref).is_ok()
+}
+
+/// Why a receive could not reach its socket.
+///
+/// The split matters because OTP reports the two cases differently: a closed
+/// socket is an error VALUE, a non-socket term is an exception. Mirrors
+/// [`AcceptCapture`] on the listener side.
+enum RecvCapture {
+    /// A connected TLS socket this VM already closed. OTP: `{error, closed}`.
+    Closed,
+    /// Not a live TLS socket term at all. OTP: `badarg`.
+    NotASocket,
+}
+
+/// Look a connected TLS socket up for `ssl:recv/2,3`, reporting the two misses
+/// as distinct cases.
+fn capture_recv_socket(
+    rref: &dreamvm_term::ResourceRef,
+) -> Result<Resource<TlsSocketState>, RecvCapture> {
+    match lookup_tls_socket(rref) {
+        Some(res) => Ok(res),
+        None if is_closed_tls_socket(rref) => Err(RecvCapture::Closed),
+        None => Err(RecvCapture::NotASocket),
+    }
+}
+
 /// Whether `rref` is a TLS listener allocation that has been closed.
 ///
 /// The generic resource closed bit is necessary but not sufficient -- every NIF
@@ -4014,9 +4048,11 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
 ///
 /// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 ///
-/// Raises `error:badarg` when the socket argument is not a live TLS resource:
-/// a term that is not a socket resource at all, or one whose socket has
-/// already been closed.
+/// Raises `error:badarg` when the argument is not a TLS socket at all.
+///
+/// A socket that has already been closed is *not* that case: it answers
+/// `{error, closed}` as a value, whether the close happened before this call or
+/// while this receive was parked on it.
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
@@ -4032,7 +4068,18 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
         _ => return Err(function_clause()),
     };
 
-    let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    // A socket closed under a caller is an error VALUE, not a `badarg`: the
+    // close removed it from the registry, so only the tombstone tells it apart
+    // from a term that was never a socket. See `capture_recv_socket`.
+    let socket_res = match capture_recv_socket(&rref) {
+        Ok(res) => res,
+        Err(RecvCapture::Closed) => {
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_closed()),
+            )));
+        }
+        Err(RecvCapture::NotASocket) => return Err(badarg()),
+    };
 
     // OTP rejects `ssl:recv` on a socket in ACTIVE mode with `{error, einval}`
     // (`ssl_gen_statem` refuses a synchronous recv on a non-passive connection).
@@ -4104,9 +4151,11 @@ fn tls_recv_io_to_term(data: Result<Vec<u8>, std::io::Error>, binary_mode: bool)
 ///
 /// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
 ///
-/// Raises `error:badarg` when the socket argument is not a live TLS resource:
-/// a term that is not a socket resource at all, or one whose socket has
-/// already been closed.
+/// Raises `error:badarg` when the argument is not a TLS socket at all.
+///
+/// A socket that has already been closed is *not* that case: it answers
+/// `{error, closed}` as a value, whether the close happened before this call or
+/// while this receive was parked on it.
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
@@ -4132,7 +4181,16 @@ pub fn bif_recv_3(
         _ => return Err(function_clause()),
     };
 
-    let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+    // A closed socket answers `{error, closed}` as a value (see recv/2).
+    let socket_res = match capture_recv_socket(&rref) {
+        Ok(res) => res,
+        Err(RecvCapture::Closed) => {
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_closed()),
+            )));
+        }
+        Err(RecvCapture::NotASocket) => return Err(badarg()),
+    };
 
     // OTP rejects `ssl:recv` on an active socket with `{error, einval}` (see
     // recv/2). Post-#49 a bare `transport_accept` + `handshake` + `recv` reaches
@@ -4232,6 +4290,10 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
             socket_delivery::deregister(id);
         }
         registry.remove_socket(key);
+        // Leave the surviving term as a tombstone rather than an unrecognised
+        // resource, so a later `ssl:recv` on it answers `{error, closed}` (OTP)
+        // instead of `badarg`. See `is_closed_tls_socket`.
+        rref.close();
         // K1: trap so close_notify goes on the wire without blocking the
         // scheduler thread. OTP: `ssl:close/1` -> `ssl_gen_statem:close/2`.
         return trap_io(async move {
@@ -4533,7 +4595,13 @@ pub fn close_owned_sockets_for_owner(
                 if let Some(id) = delivery_id {
                     socket_delivery::deregister(id);
                 }
-                registry.remove_socket(key);
+                // Tombstone the allocation exactly as `ssl:close/1` does, so a
+                // later `ssl:recv` on a surviving term answers `{error, closed}`
+                // regardless of which path closed the socket. The `inner` clone
+                // below keeps the halves alive independently of the resource.
+                if let Some(res) = registry.remove_socket(key) {
+                    res.close();
+                }
                 // Fire-and-forget: the process is dead; we just need the
                 // close_notify to eventually go on the wire. The `inner` Arc
                 // keeps the halves alive until the spawned task finishes.
@@ -11099,6 +11167,19 @@ mod tests {
         }
     }
 
+    /// Clone the shared inner state out of a TLS socket resource term, the way
+    /// every BIF does before awaiting off-slot.
+    fn inner_of(socket_term: &Term) -> TlsSocketInner {
+        let rref = match socket_term.view() {
+            ReprView::Resource(r) => r.clone(),
+            _ => panic!("expected a TLS socket resource term"),
+        };
+        lookup_tls_socket(&rref)
+            .expect("socket must be registered")
+            .with_value(|ss| ss.clone_inner())
+            .expect("resource open")
+    }
+
     /// Read the recorded controlling pid off a TLS socket resource term.
     fn owner_of(socket_term: &Term) -> Option<dreamvm_term::Pid> {
         let rref = match socket_term.view() {
@@ -11509,6 +11590,146 @@ mod tests {
         data_tx.send(b"data".to_vec()).expect("client data send");
         let got = expect_ok_binary(t_recv_2(server.clone(), int(4)).expect("recv"));
         assert_eq!(got, b"data");
+
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // closing a connected socket ends the receives parked on it
+    // -----------------------------------------------------------------------
+
+    /// Every bound here is deliberate: these regressions are hangs, so an
+    /// unbounded await would trade a fast, named failure for a stuck test run.
+    const CLOSE_WAKE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// `ssl:close/1` must end an `ssl:recv/2` already parked on the socket, and
+    /// the close itself must complete.
+    ///
+    /// The second half is what separates this from the listener-accept and
+    /// datagram-receive defects: `tls_socket_close` takes the very read-half
+    /// guard a parked receive holds, so before the fix the close did not merely
+    /// fail to wake the receive, it queued behind it and neither finished.
+    ///
+    /// Failing-first: with the close signal removed from `tls_socket_recv`'s
+    /// `select!` arms, both awaits below report `Elapsed(())`.
+    #[test]
+    fn closing_a_socket_ends_a_parked_recv_and_the_close_completes() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (listener, server, _data_tx) = tls_connected_server();
+        let inner = inner_of(&server);
+
+        rt.block_on(async {
+            let parked = tokio::spawn({
+                let inner = inner.clone();
+                async move { tls_socket_recv(&inner, 0).await }
+            });
+            // Let the receive reach its park before the close lands; the
+            // interesting race is close-after-park, not close-before-park.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            tokio::time::timeout(CLOSE_WAKE_BOUND, tls_socket_close(&inner))
+                .await
+                .expect("close must not queue behind the receive it is ending");
+
+            let recv = tokio::time::timeout(CLOSE_WAKE_BOUND, parked)
+                .await
+                .expect("a parked recv must not survive its socket's close")
+                .expect("recv task");
+            assert_eq!(
+                recv.expect_err("a closed socket owes the receive an error")
+                    .kind(),
+                std::io::ErrorKind::NotConnected,
+                "the receive must end as `{{error, closed}}`, matching OTP"
+            );
+        });
+
+        let _ = t_close_1(listener);
+    }
+
+    /// A close must reach EVERY receive parked on the socket, not one.
+    ///
+    /// Both receives arm the close signal before contending for the read half,
+    /// so both are registered waiters at once. That is what makes the broadcast
+    /// load-bearing rather than decorative.
+    ///
+    /// Failing-first: with `close_read_side` using `notify_one` in place of
+    /// `notify_waiters`, the first receive wakes, the second inherits the freed
+    /// guard and parks on the read with no signal left to consume, and the close
+    /// then blocks behind it -- `parked recv 2` and the close both report
+    /// `Elapsed(())`.
+    #[test]
+    fn closing_a_socket_ends_every_recv_parked_on_it() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (listener, server, _data_tx) = tls_connected_server();
+        let inner = inner_of(&server);
+
+        rt.block_on(async {
+            let mut parked = Vec::new();
+            for _ in 0..2 {
+                parked.push(tokio::spawn({
+                    let inner = inner.clone();
+                    async move { tls_socket_recv(&inner, 0).await }
+                }));
+                // Stagger them so the first owns the read half and the second is
+                // queued behind it, which is the shape a single-waiter wakeup
+                // gets wrong.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+
+            tokio::time::timeout(CLOSE_WAKE_BOUND, tls_socket_close(&inner))
+                .await
+                .expect("close must not queue behind the receives it is ending");
+
+            for (n, task) in parked.into_iter().enumerate() {
+                let recv = tokio::time::timeout(CLOSE_WAKE_BOUND, task)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("parked recv {n} must not survive its socket's close")
+                    })
+                    .expect("recv task");
+                assert_eq!(
+                    recv.expect_err("a closed socket owes every receive an error")
+                        .kind(),
+                    std::io::ErrorKind::NotConnected
+                );
+            }
+        });
+
+        let _ = t_close_1(listener);
+    }
+
+    /// A close landing *before* a receive arms must still be observed.
+    ///
+    /// `notify_waiters` stores no permit for a waiter that arrives after it
+    /// fires, so the durable flag is the only thing carrying the state across
+    /// this gap. Raising the signal alone (rather than running a full close)
+    /// isolates it: the read half is still present, so nothing but the flag can
+    /// tell the receive its socket is finished.
+    ///
+    /// Failing-first: with the `read_closed` check removed from
+    /// `tls_socket_recv`, this reports `Elapsed(())` against the 5s bound.
+    #[test]
+    fn a_close_raised_before_a_recv_arms_is_still_observed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (listener, server, _data_tx) = tls_connected_server();
+        let inner = inner_of(&server);
+
+        rt.block_on(async {
+            inner.close_read_side();
+
+            let recv = tokio::time::timeout(CLOSE_WAKE_BOUND, tls_socket_recv(&inner, 0))
+                .await
+                .expect("a recv starting after a close must not park on a closed socket");
+            assert_eq!(
+                recv.expect_err("a closed socket owes the receive an error")
+                    .kind(),
+                std::io::ErrorKind::NotConnected
+            );
+        });
 
         let _ = t_close_1(server);
         let _ = t_close_1(listener);

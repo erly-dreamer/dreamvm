@@ -71,6 +71,38 @@ split. If retaining the descriptor used for synchronous socket options fails
 under host descriptor pressure, connection setup returns the host's `emfile`
 or `enfile` POSIX reason and leaves the runtime worker healthy.
 
+Closing a socket or its read direction also *ends every wait already parked on
+the read half*, with `{error, closed}`. This is the same close-wake obligation
+`dreamvm-bif-inet` records for its listeners and datagram sockets — each
+wait-bearing path clones the socket handle out of the resource before awaiting,
+so emptying the resource leaves the wait on a descriptor no BEAM process can
+reach — with one addition that makes it stricter here rather than merely
+similar. `tls_socket_close` and `ssl:shutdown/2` are themselves asynchronous and
+*take the very read-half lock a parked receive holds*, so a missing wakeup does
+not merely strand the receiver: the close queues behind the wait it exists to
+end and neither completes. Waking the receive is a precondition for closing the
+socket at all.
+
+Three rules keep that signal correct, and all three are load-bearing:
+
+- The signal is raised **before** contending for the read half. A close that
+  took the lock first would be waiting on the receive that is waiting on it.
+- The wakeup is a **broadcast** (`Notify::notify_waiters`), because a close is a
+  state transition every waiter must observe. Receives arm the signal before
+  contending for the read half, so more than one is registered at a time and a
+  single-waiter wakeup would leave the rest — and the close behind them — hung.
+- The closed state is **durable** (`TlsSocketInner::read_closed`) and published
+  before the broadcast, because a broadcast stores no permit for a waiter that
+  arrives after it fires. Every waiter arms its `Notified` *before* reading that
+  flag, so a close landing in the gap is caught by one of the two rather than
+  missed by both.
+
+`TlsSocketInner::close_read_side` is the single entry point that raises both
+halves, so a new wait-bearing path on this socket inherits the discipline rather
+than rediscovering it. The post-handshake control channel is deliberately *not*
+part of this: it is a queue signal with one servicer, so it stays `notify_one`
+and keeps its stored permit.
+
 Listeners and accepted sockets retain their controlling pid. Active delivery
 routes to the current owner, and process teardown closes resources still owned
 by the exiting process. A server socket returned by `transport_accept/1,2`
@@ -184,28 +216,14 @@ The following differences are confirmed and remain work:
   extending the tombstone
   (`is_closed_tls_listener`) across the listener query surface, the way
   `dreamvm-bif-inet::tcp::is_closed_handle` already covers `gen_tcp`.
-- **Closing a connected TLS socket does not end an `ssl:recv/2,3` already
-  parked on it.** `tls_socket_recv` holds the read-half guard across its read
-  and selects only on the post-handshake control channel. Its `select!` arms
-  spell this out with `HalfEv::Shutdown => unreachable!("recv does not select
-  on shutdown")`. An `ssl:close/1` from another process therefore leaves the
-  receive parked: measured `parked_forever` against `{error, closed}` on the
-  pinned OTP 29.0.5, both engines, same probe. It is the connected-socket
-  sibling of the `transport_accept` defect fixed on the listener cell, and for
-  an acceptor pool it is the more damaging half: a graceful stop closes the
-  accepted connections, not only the listener.
-
-  It needs its own change rather than a port of the listener fix, for a reason
-  the listener did not have: `tls_socket_close` is itself async and *takes the
-  read-half lock* the parked receive is holding, so it does not merely fail to
-  wake the receive, it blocks behind it. Waking the receive is therefore a
-  precondition for the close completing at all, and the ordering between the
-  signal and the lock acquisition is part of the contract. The wakeup primitive
-  needs deciding rather than copying too: `TlsSocketInner::shutdown` is
-  `notify_one`, whose stored permit is what the current comment relies on, and
-  the datagram path's `notify_waiters`-plus-durable-flag pairing is the
-  alternative. The choice turns on whether a second waiter is reachable once
-  the control channel and the active reader are both in play.
+- **A connected socket's non-receive queries do not carry the tombstone.**
+  `ssl:close/1` now leaves the socket allocation behind so `ssl:recv/2,3`
+  answers `{error, closed}` rather than raising `badarg`, but only the receive
+  path consults it. The same question is open for the connected socket's
+  `getopts` / `setopts` / `sockname` / `peername` surface as for the listener
+  above, and for the same reason: reporting success for an option read on a
+  closed socket is a silent wrong answer. It is one piece of work with the
+  listener entry, not two.
 
 These items must stay visible in the compatibility matrix and user-facing
 limitations until executable parity tests close them. Returning a loud error
@@ -282,6 +300,15 @@ process-BIF aggregation, active delivery, resource cleanup, and TLS-serving
 process placement. The HTTP/2, HTTPS, Phoenix, and Tokenboard acceptance tests
 exercise the crate through OTP's real `ssl` application rather than by calling
 its Rust functions directly.
+
+Close-wake behavior is pinned by two differentials in `dreamvm-cli`:
+`ssl_listener_close_accept_diff` for the listener and
+`ssl_socket_close_recv_diff` for the connected socket. The second runs **one
+shape per VM invocation** on purpose. An earlier draft ran every shape in one
+escript and reported `{error, closed}` for three shapes that, run alone, park
+forever: close traps wedged by earlier shapes changed how later ones behaved, so
+batching turned real hangs into false passes. A probe for a hang must not share a
+VM with another shape that can hang.
 
 When changing BEAM-visible behavior, add a failing differential or live OTP
 probe first. The relevant reference implementations are in

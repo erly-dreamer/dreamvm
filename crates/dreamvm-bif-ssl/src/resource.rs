@@ -705,8 +705,13 @@ pub(crate) struct TlsSocketInner {
     /// Dup of the underlying TCP socket fd for synchronous socket-option
     /// access via `socket2::SockRef`. Captured before `split`.
     pub(crate) socket_fd: Arc<OwnedFd>,
-    /// Signals the active-mode reader to stop.
+    /// Broadcast half of the read-side close signal: wakes every wait parked on
+    /// the read half. Fired only through [`TlsSocketInner::close_read_side`],
+    /// which documents the two rules that keep it correct.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    /// Durable half of the read-side close signal: `true` once the read half has
+    /// been closed. Paired with [`Self::shutdown`], never read without it.
+    pub(crate) read_closed: Arc<AtomicBool>,
     /// Byte/packet counters for `ssl:getstat/1,2`. Shared with
     /// `TlsSocketState::counters` via the same `Arc`.
     pub(crate) counters: Arc<SocketCounters>,
@@ -727,6 +732,42 @@ pub(crate) struct TlsSocketInner {
     /// [`ReadHalf::unsplit`]-ing the stream, running the op against the live
     /// `Connection`, and re-splitting. See [`tls_socket_control`].
     pub(crate) control: Arc<ControlChannel>,
+}
+
+impl TlsSocketInner {
+    /// Publish "this socket's read side is closed" and wake every wait already
+    /// parked on it.
+    ///
+    /// Two rules make the signal correct, and both are load-bearing:
+    ///
+    /// * The wake is a **broadcast** (`Notify::notify_waiters`), because a close
+    ///   is a state transition every waiter must observe. More than one wait can
+    ///   be registered at a time -- two `ssl:recv` calls on one socket both arm
+    ///   this signal before contending for the read half -- and a single-waiter
+    ///   wake would leave the rest hung.
+    /// * The flag is **durable** and published **first**, because a broadcast
+    ///   stores no permit for a waiter that arrives after it fires. Each waiter
+    ///   arms its `Notified` *before* reading the flag, so a close landing in
+    ///   that gap is caught by one of the two rather than missed by both.
+    ///
+    /// Callers must run this *before* contending for `read_half`. A parked
+    /// receive holds that guard for its whole duration, so a close that took the
+    /// lock first would queue behind the very wait it exists to end -- and
+    /// because [`tls_socket_close`] is async and needs the guard itself, waking
+    /// the receive is a precondition for the close completing at all, not merely
+    /// a courtesy to the receiver.
+    pub(crate) fn close_read_side(&self) {
+        self.read_closed.store(true, Ordering::Release);
+        self.shutdown.notify_waiters();
+    }
+}
+
+/// The error a read-side operation owes a caller whose socket is closed.
+///
+/// `ErrorKind::NotConnected` is what `io_error_term` renders as OTP's
+/// `{error, closed}`.
+pub(crate) fn socket_closed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "socket is closed")
 }
 
 /// One RFC 5705 export request: `(label, context, wanted_length)`. `context ==
@@ -965,6 +1006,7 @@ impl ConnectedSocket {
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 socket_fd,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                read_closed: Arc::new(AtomicBool::new(false)),
                 counters: Arc::clone(&counters),
                 binary_mode: Arc::new(AtomicBool::new(binary_mode)),
                 control: ControlChannel::new(),
@@ -1024,6 +1066,7 @@ impl ConnectedSocket {
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 socket_fd,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                read_closed: Arc::new(AtomicBool::new(false)),
                 counters: Arc::clone(&counters),
                 binary_mode: Arc::new(AtomicBool::new(binary_mode)),
                 control: ControlChannel::new(),
@@ -1448,12 +1491,14 @@ pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
 }
 
 /// The outcome of one `select!` iteration over a socket's read half: a
-/// pending control request, a completed read, or (reader task only) a shutdown
-/// signal. Returning a plain value from the `select!` scopes the read future's
-/// borrow of the half to the `select!` expression, so the control arm can then
-/// `take` the half to `unsplit` it. See [`service_control_requests`].
+/// pending control request, a completed read, or a read-side close. Returning a
+/// plain value from the `select!` scopes the read future's borrow of the half to
+/// the `select!` expression, so the control arm can then `take` the half to
+/// `unsplit` it. See [`service_control_requests`].
 enum HalfEv {
-    /// The active-mode reader was asked to stop.
+    /// The read side was closed under this reader: the active-mode reader task
+    /// stops, and a parked passive `recv` ends with `{error, closed}`. Raised by
+    /// [`TlsSocketInner::close_read_side`].
     Shutdown,
     /// A control request is queued; service it, then resume reading.
     Control,
@@ -1651,15 +1696,32 @@ pub fn spawn_tls_socket_reader(
     use tokio::io::AsyncReadExt;
 
     let shutdown = Arc::clone(&inner.shutdown);
+    let read_closed = Arc::clone(&inner.read_closed);
     let counters = Arc::clone(&inner.counters);
     let binary_mode = Arc::clone(&inner.binary_mode);
     let write_half = Arc::clone(&inner.write_half);
     let control = Arc::clone(&inner.control);
     handle.spawn(async move {
+        // Same arm-before-check discipline a passive `recv` uses, and for the
+        // same reason: the wake is a broadcast that stores no permit, so this
+        // task must be a registered waiter before it reads the durable flag.
+        // Arming here also covers the lock acquisition below, which would
+        // otherwise queue behind a passive `recv` parked on the same half.
+        let closed = shutdown.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if read_closed.load(Ordering::Acquire) {
+            return;
+        }
+
         // Take the read half out of the Option under a single lock acquisition.
         // After this the mutex is released and the loop runs lock-free.
         let mut read_half: TlsReadHalf = {
-            let mut guard = inner.read_half.lock().await;
+            let mut guard = tokio::select! {
+                biased;
+                () = closed.as_mut() => return, // closed before this reader started
+                guard = inner.read_half.lock() => guard,
+            };
             match guard.take() {
                 Some(rh) => rh,
                 None => return, // read half already taken (socket closed before reader started)
@@ -1668,14 +1730,14 @@ pub fn spawn_tls_socket_reader(
 
         let mut buf = vec![0u8; 4096];
         loop {
-            // Race one read against the shutdown notify and the control channel.
+            // Race one read against the read-side close and the control channel.
             // The `select!` yields a plain `HalfEv` so the read future's borrow of
             // `read_half` ends here, letting the control arm move the half into
             // `service_control_requests` (which must `unsplit` it). Neither branch
             // holds a mutex across the read: the half is owned by this task.
             let ev = tokio::select! {
                 biased;
-                _ = shutdown.notified() => HalfEv::Shutdown,
+                () = closed.as_mut() => HalfEv::Shutdown,
                 _ = control.notify.notified() => HalfEv::Control,
                 r = read_half.read(&mut buf) => HalfEv::Read(r),
             };
@@ -1756,10 +1818,7 @@ pub async fn tls_socket_send(inner: &TlsSocketInner, data: Vec<u8>) -> Result<()
             inner.counters.record_send(n as u64);
             Ok(())
         }
-        None => Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            "socket is closed",
-        )),
+        None => Err(socket_closed_error()),
     }
 }
 
@@ -1768,24 +1827,46 @@ pub async fn tls_socket_send(inner: &TlsSocketInner, data: Vec<u8>) -> Result<()
 /// - `length == 0`: block until some data arrives, then drain buffered bytes.
 /// - `length > 0`: read exactly `length` bytes.
 ///
+/// A close arriving while this is parked ends it with `{error, closed}`, which
+/// is also what lets that close finish: see [`TlsSocketInner::close_read_side`].
+///
 /// OTP: `ssl:recv/2,3` -- `lib/ssl/src/ssl.erl:recv/2,3`.
 pub async fn tls_socket_recv(
     inner: &TlsSocketInner,
     length: usize,
 ) -> Result<Vec<u8>, std::io::Error> {
     use tokio::io::AsyncReadExt;
+
+    // Arm the close signal BEFORE reading the durable flag, and before touching
+    // the read half at all. A close landing between these two statements is
+    // caught by the flag; one landing after them is caught by the broadcast.
+    // See `TlsSocketInner::close_read_side` for why both halves are needed.
+    let closed = inner.shutdown.notified();
+    tokio::pin!(closed);
+    closed.as_mut().enable();
+    if inner.read_closed.load(Ordering::Acquire) {
+        return Err(socket_closed_error());
+    }
+
     // Hold the read-half guard for the whole recv so concurrent recvs serialize
     // (as before). While parked on a read we also `select!` over the control
     // channel: a queued `ssl:export_key_materials` / `update_keys` is serviced
     // between reads by briefly taking the half out, so even an infinite `recv`
     // never wedges a control op (Design A). `read` is cancel-safe, so dropping
     // the read future to service control loses no bytes.
-    let mut guard = inner.read_half.lock().await;
+    //
+    // The close signal races the guard ACQUISITION as well as the read, so a
+    // second receive queued behind a parked first one learns about the close
+    // directly rather than only via the mutex handoff. `tls_socket_close` wants
+    // this same guard, so every party that can hold or queue for it has to be
+    // reachable by the signal or the close cannot finish.
+    let mut guard = tokio::select! {
+        biased;
+        () = closed.as_mut() => return Err(socket_closed_error()),
+        guard = inner.read_half.lock() => guard,
+    };
     if guard.is_none() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            "socket is closed",
-        ));
+        return Err(socket_closed_error());
     }
 
     if length == 0 {
@@ -1797,6 +1878,7 @@ pub async fn tls_socket_recv(
                 let rh = guard.as_mut().expect("read half present");
                 tokio::select! {
                     biased;
+                    () = closed.as_mut() => HalfEv::Shutdown,
                     _ = inner.control.notify.notified() => HalfEv::Control,
                     r = rh.read(&mut out) => HalfEv::Read(r),
                 }
@@ -1809,7 +1891,9 @@ pub async fn tls_socket_recv(
                     *guard = Some(back);
                 }
                 HalfEv::Read(r) => break r?,
-                HalfEv::Shutdown => unreachable!("recv does not select on shutdown"),
+                // The socket was closed under this receive. Ending here is what
+                // releases the read-half guard `tls_socket_close` is waiting on.
+                HalfEv::Shutdown => return Err(socket_closed_error()),
             }
         };
         if n == 0 {
@@ -1849,6 +1933,7 @@ pub async fn tls_socket_recv(
                 let rh = guard.as_mut().expect("read half present");
                 tokio::select! {
                     biased;
+                    () = closed.as_mut() => HalfEv::Shutdown,
                     _ = inner.control.notify.notified() => HalfEv::Control,
                     r = rh.read(&mut buf[filled..]) => HalfEv::Read(r),
                 }
@@ -1870,7 +1955,9 @@ pub async fn tls_socket_recv(
                     }
                     filled += m;
                 }
-                HalfEv::Shutdown => unreachable!("recv does not select on shutdown"),
+                // The socket was closed under this receive. Ending here is what
+                // releases the read-half guard `tls_socket_close` is waiting on.
+                HalfEv::Shutdown => return Err(socket_closed_error()),
             }
         }
         inner.counters.record_recv(length as u64);
@@ -1891,10 +1978,12 @@ pub async fn tls_socket_recv(
 /// `lib/ssl/src/ssl.erl:close/1`.
 pub async fn tls_socket_close(inner: &TlsSocketInner) {
     use tokio::io::AsyncWriteExt;
-    // Signal the active-mode reader to stop before contending for the read-half
-    // lock (see `dreamvm_bif_inet::resource::socket_close`). `notify_one`
-    // latches so the signal is not lost to a race.
-    inner.shutdown.notify_one();
+    // End every wait already parked on the read half BEFORE contending for that
+    // half's lock. This is not merely courtesy to the receiver: the final step
+    // of this function takes the read-half guard a parked `ssl:recv` holds for
+    // its whole duration, so without this the close queues behind the very wait
+    // it exists to end and neither ever finishes.
+    inner.close_read_side();
     // Fail any queued post-handshake control requests: once the halves drop, no
     // party can reach the `Connection` to service them, so a caller parked on
     // `tls_socket_control` would otherwise hang. Draining here replies `closed`.
@@ -1988,9 +2077,11 @@ pub async fn tls_socket_shutdown(inner: &TlsSocketInner, how: ShutdownHow) {
     use tokio::io::AsyncWriteExt;
     match how {
         ShutdownHow::Read => {
-            // Signal the active-mode reader to stop and drop the read half so
-            // the read direction is closed; leave the write half intact.
-            inner.shutdown.notify_one();
+            // End every wait parked on the read half, then drop the half so the
+            // read direction is closed; leave the write half intact. Signalling
+            // first is mandatory for the same reason as in `tls_socket_close`:
+            // the `take` below wants the guard a parked `ssl:recv` is holding.
+            inner.close_read_side();
             let _ = inner.read_half.lock().await.take();
         }
         ShutdownHow::Write => {
@@ -2002,10 +2093,10 @@ pub async fn tls_socket_shutdown(inner: &TlsSocketInner, how: ShutdownHow) {
             }
         }
         ShutdownHow::ReadWrite => {
-            // Both directions: emit close_notify on the write side and stop the
-            // reader. This is the same effect as a full close but without
+            // Both directions: emit close_notify on the write side and end the
+            // read side. This is the same effect as a full close but without
             // removing the socket from the tables.
-            inner.shutdown.notify_one();
+            inner.close_read_side();
             if let Some(mut s) = inner.write_half.lock().await.take() {
                 let _ = s.shutdown().await;
             }
