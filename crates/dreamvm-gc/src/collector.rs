@@ -389,7 +389,7 @@ pub(crate) fn cheney_collect_regions<'a>(
     // an interior cons might land in `to_space`, but a to-space address is never
     // in `from_regions`, so the captured ranges stay correct for the scan).
     debug_assert!(from_regions.len() <= 2);
-    let ranges: Vec<(usize, usize, usize)> = from_regions
+    let mut ranges: Vec<(usize, usize, usize)> = from_regions
         .iter()
         .enumerate()
         .flat_map(|(source, region)| {
@@ -399,10 +399,28 @@ pub(crate) fn cheney_collect_regions<'a>(
                 .map(move |(lo, hi)| (lo, hi, source))
         })
         .collect();
+    // Sorted by base so the predicate can BINARY-search rather than walk every
+    // slab. This is the collector's single hottest instruction sequence: `from`
+    // runs once per cons word the scan touches, and a region holds one slab per
+    // `REGION_SLAB_CELLS` cells, so a linear walk costs O(live cells / slab
+    // cells) per word and the whole collection O(live cells^2 / slab cells).
+    // A process retaining tens of millions of cons cells therefore spent minutes
+    // inside one collection -- and because a collection is a plain Rust loop
+    // outside reduction accounting, nothing can preempt it: `receive after`,
+    // `erlang:send_after/3`, a supervisor's shutdown timeout and Common Test's
+    // timetrap all stall for its whole duration. Slabs come from the allocator
+    // in no particular address order, so the sort is required rather than
+    // incidental; the ranges are disjoint, which is what makes the search exact.
+    ranges.sort_unstable_by_key(|&(lo, _, _)| lo);
     let from = move |addr: usize| {
-        ranges
-            .iter()
-            .find_map(|&(lo, hi, source)| (addr >= lo && addr < hi).then_some(source))
+        // The last range whose base is <= `addr` is the only one that can
+        // contain it, because the ranges are disjoint and sorted.
+        let candidate = ranges
+            .partition_point(|&(lo, _, _)| lo <= addr)
+            .checked_sub(1)?;
+        let (lo, hi, source) = ranges[candidate];
+        debug_assert!(lo <= addr);
+        (addr < hi).then_some(source)
     };
     cheney_collect_with_origins(roots, from, to_space, scan_start)
 }
@@ -2392,5 +2410,66 @@ mod tests {
             "the original's box is independent and intact after the copy drops"
         );
         drop(original);
+    }
+
+    /// One collection must not cost O(live cells x slabs).
+    ///
+    /// `cheney_collect_regions` consults its from-space predicate once per cons
+    /// word the scan touches, and a region holds one slab per
+    /// `REGION_SLAB_CELLS` cells. Testing membership by walking the slab ranges
+    /// therefore makes a single collection quadratic in the live set, which is
+    /// invisible on the small heaps most tests build and fatal on a real one:
+    /// `binary_SUITE`'s iolist cases retain tens of millions of cons cells, and
+    /// there DREAM sat at 100% CPU inside `evacuate_word` for minutes at a time.
+    ///
+    /// The consequence is worse than slowness. A collection is a plain Rust loop
+    /// with no reduction accounting and no yield point, so for its whole duration
+    /// nothing else on that scheduler thread runs: `receive after`, timers,
+    /// a supervisor's shutdown timeout and Common Test's four-minute timetrap all
+    /// stall behind it. A VM that cannot be preempted out of its own collector
+    /// cannot honour any of those, which `docs/stewardship/resilience.md` requires
+    /// it to.
+    ///
+    /// The assertion is a wall-clock ceiling because the defect is a complexity
+    /// class rather than a value: at this size the sorted search finishes in tens
+    /// of milliseconds and the linear walk takes tens of seconds, so any threshold
+    /// between them separates them unambiguously on any host. The ceiling is set
+    /// far above the honest cost and far below the defective one, and it is a
+    /// ceiling rather than a hang so that a recurrence FAILS instead of wedging
+    /// the test binary.
+    #[test]
+    fn one_collection_does_not_walk_every_slab_per_cons_word() {
+        // The cost the test is bounding is cells x slabs, so the cheap axis to
+        // push is SLABS. `with_slab_cells` exists for exactly this: eight cells
+        // per slab turns half a million cells -- 8 MB, not the hundreds of
+        // megabytes a default 4096-cell slab would need for the same slab count
+        // -- into sixty thousand slabs, the granularity a process retaining tens
+        // of millions of cells reaches in production.
+        const SLAB_CELLS: usize = 8;
+        const CELLS: usize = 500_000;
+        // Two orders of magnitude above the honest cost and well under the
+        // linear walk's, so neither a slow host nor a fast one can flip it.
+        const CEILING: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let mut young = Region::with_slab_cells(SLAB_CELLS);
+        let mut word = into_word(Term::nil());
+        for value in 0..CELLS {
+            word = cons_in(value as i64, word, &mut young);
+        }
+        let mut root = unsafe { from_word(word) };
+        let mut old = Region::new();
+
+        let started = std::time::Instant::now();
+        cheney_collect_regions([&mut root], &[&young], &mut old);
+        let took = started.elapsed();
+
+        assert_eq!(old.len(), CELLS, "every live cell is promoted");
+        assert!(
+            took < CEILING,
+            "one minor collection over {CELLS} cells took {took:?}, over the \
+             {CEILING:?} ceiling: the from-space predicate is walking every slab \
+             per cons word again, which makes collection quadratic in the live \
+             set and unpreemptible for its whole duration"
+        );
     }
 }
