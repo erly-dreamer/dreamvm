@@ -65,16 +65,48 @@ name = "prim_net_SUITE.erl"
 case = "if_index2name"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
+suite and it still matches this baseline, so the divergence is live rather
+than stale.
 
+What is already known, and what is NOT: both entry points EXIST and are
+dispatched -- `prim_net:if_index2name/1` is `bif_pn_if_index2name_1` in
+`dreamvm-bif-inet/src/net_nif.rs`, registered in that crate's `dispatch.rs`,
+and a unit test round-trips `lo` through both directions. So this is not the
+missing-BIF shape, and it must not be recorded as one. The CT reason line was
+not captured during this run, so the actual failure -- wrong error term, wrong
+success shape, or an interface the case expects that this host does not have --
+is unmeasured.
+
+VERIFY rather than ADDRESS deliberately: the case may be asserting on host
+network interfaces that vary by machine, which would make it an environment
+property rather than a DREAM defect. Capture the CT reason on both engines
+before classifying further; do not upgrade this to ADDRESS without it.
 """
 
 [[suite.divergence]]
 case = "if_name2index"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
+suite and it still matches this baseline, so the divergence is live rather
+than stale.
 
+What is already known, and what is NOT: both entry points EXIST and are
+dispatched -- `prim_net:if_name2index/1` is `bif_pn_if_name2index_1` in
+`dreamvm-bif-inet/src/net_nif.rs`, registered in that crate's `dispatch.rs`,
+and a unit test round-trips `lo` through both directions. So this is not the
+missing-BIF shape, and it must not be recorded as one. The CT reason line was
+not captured during this run, so the actual failure -- wrong error term, wrong
+success shape, or an interface the case expects that this host does not have --
+is unmeasured.
+
+VERIFY rather than ADDRESS deliberately: the case may be asserting on host
+network interfaces that vary by machine, which would make it an environment
+property rather than a DREAM defect. Capture the CT reason on both engines
+before classifying further; do not upgrade this to ADDRESS without it.
 """
