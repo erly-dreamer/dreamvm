@@ -298,12 +298,24 @@ RegionSet convergence uses these review boundaries:
   leaves the source owner byte-for-byte authoritative. It remains private and
   has no `ProcessHeap` consumer, attachment arm, public facade, B4 peer,
   quarantine, or leak terminal.
+- [x] Expand the private B5 record and relocation table through exact typed
+  big-int, float, ref, port, pid, flat-map, and native-record descriptors. The
+  locator codes match `owner-descriptor-v1`; identity values retain their exact
+  leases, and resident containers expose every child. The table exhaustively
+  classifies `MigrationTermFamily::ALL` and returns exact dependency rejections
+  for fun, magic-ref, resource, HAMT, binary, bit-binary, and match-context
+  families. Checked nonrecursive relocation preserves mixed cycles, DAG
+  aliases, source authority, original roots, and exact record-drop prefixes.
+  This closes only the expanded typed subset, not the production holder or
+  unrestricted family cut.
 - [ ] Complete unrestricted valid-graph and DAG admission, collection, the
-  remaining direct and descriptor scanner table, map, atom, HAMT, and all five
-  binary-vheap policy laws. The maintained 112-byte `ProcessHeap`, 824-byte
-  `Process`, and 64-byte heap-policy model are current layout baselines, not a
-  claim that this precursor implements those laws. Rerun allocator, 10K, and
-  100K density after the laws and production owner are complete.
+  callable-generation and code lease for funs, concrete magic and resource
+  manifest carriers, `PersistentMapStore` HAMT join, binary, bit-binary, and
+  match-context descriptors, and all five binary-vheap policy laws. The
+  maintained 112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte heap-policy
+  model are current layout baselines, not a claim that this precursor implements
+  those laws. Rerun allocator, 10K, and 100K density after the laws and
+  production owner are complete.
 - [ ] Delete B4 source, feature, selector, candidate report and session, hot
   ledger, observation, quarantine, attachment-initialization, fault, and
   tournament scaffolding before production authorization. Retain only the safe

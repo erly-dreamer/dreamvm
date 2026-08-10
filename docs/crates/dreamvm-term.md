@@ -347,17 +347,23 @@ and one-allocation construction, exact initialized-prefix rollback,
 provenance-derived direct and qualified cold-record projection, retained
 deallocation layout, checked spare capacity, and exactly-once close,
 exhaustion, and drop terminals. It also closes consuming stopped growth and
-pre-swap rollback for the admitted tuple and cons direct objects plus resident
-flat-map and native-record children. That transaction validates every admitted
-root and interior reference, rebuilds direct words from replacement
-provenance, preserves the three clocks and descriptor generations, and commits
-with one owner-handle replacement only after complete candidate validation.
-The source owner and original roots remain authoritative on every failure.
-The precursor remains unreachable from `ProcessHeap` and exposes no production
-constructor. Complete valid-graph admission, collection, remaining term-family
-scanners, all five binary-vheap policy laws, and final density, allocator, and
-workload evidence remain open. The maintained 64-byte policy baseline is a
-layout obligation, not an implementation claim for this precursor.
+pre-swap rollback for tuple and cons direct objects plus exact typed big-int,
+float, ref, port, pid, flat-map, and native-record descriptors. The descriptor
+codes match `owner-descriptor-v1`; identity records retain their exact VM or
+external-node lease, while flat-map and native-record records expose every
+resident child. An exhaustive family table rejects direct descriptor families
+and reports exact dependencies for magic refs, funs, resources, HAMTs,
+binaries, bit binaries, and match contexts. The admitted transaction validates
+every root and interior reference, rewrites mixed cycles and DAG aliases from
+replacement provenance without recursive traversal, preserves the three
+clocks and descriptor generations, and commits with one owner-handle
+replacement only after complete candidate validation. The source owner and
+original roots remain authoritative on every failure. The precursor remains
+unreachable from `ProcessHeap` and exposes no production constructor.
+Unrestricted valid-graph admission, collection, the deferred family joins, all
+five binary-vheap policy laws, and final density, allocator, and workload
+evidence remain open. The maintained 64-byte policy baseline is a layout
+obligation, not an implementation claim for this precursor.
 
 The policy result rejects an ADR 0009 representation fork because no safe
 physical fallback satisfies the production structural bounds. ADR 0046 now
@@ -1000,11 +1006,13 @@ contains its audited tagged-pointer kernel.
   still-live backing without claiming deallocation. ADR 0049 already selects
   B5 as the sole 64-bit production representation. Its private production
   module now closes fresh-owner allocation, qualified projection, terminal
-  teardown, and the checked stopped-growth transaction for admitted tuple,
-  cons, resident flat-map, and resident native-record graphs. The transaction
-  rewrites roots and interiors from replacement provenance and rolls back
-  before the sole handle swap. Complete valid-graph admission, collection,
-  remaining family scanners, all five binary-vheap policy laws, final density,
+  teardown, and checked stopped growth for tuple and cons plus exact typed
+  big-int, float, ref, port, pid, flat-map, and native-record descriptors. Its
+  exhaustive family table gives every other current family a typed dependency
+  rejection. The transaction rewrites roots and interiors, including mixed
+  cycles and shared DAG aliases, from replacement provenance and rolls back
+  before the sole handle swap. Unrestricted valid-graph admission, collection,
+  the deferred family joins, all five binary-vheap policy laws, final density,
   allocator usable-size observation, and representative workloads remain
   implementation and admission gaps. The current 64-byte policy baseline is
   retained arithmetic only. B4, the feature, and tournament scaffolding are
@@ -1289,7 +1297,10 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_fault_matrix_drops_only_the_initialized_cold_prefix \
   execution_word::region_set::storage::tests::b5_miri_live_base_projection_and_drop_use_strict_provenance \
   execution_word::region_set::storage::tests::b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance \
-  execution_word::region_set::storage::tests::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots
+  execution_word::region_set::storage::tests::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots \
+  execution_word::region_set::storage::tests::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases \
+  execution_word::region_set::storage::tests::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes \
+  execution_word::region_set::storage::tests::b5_miri_expanded_build_faults_drop_only_initialized_typed_records
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
     cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \

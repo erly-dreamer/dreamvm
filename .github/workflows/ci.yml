@@ -298,6 +298,9 @@ jobs:
             execution_word::region_set::storage::tests::b5_miri_live_base_projection_and_drop_use_strict_provenance
             execution_word::region_set::storage::tests::b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance
             execution_word::region_set::storage::tests::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots
+            execution_word::region_set::storage::tests::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases
+            execution_word::region_set::storage::tests::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes
+            execution_word::region_set::storage::tests::b5_miri_expanded_build_faults_drop_only_initialized_typed_records
           )
           for test_name in "${b5_tests[@]}"; do
             cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \

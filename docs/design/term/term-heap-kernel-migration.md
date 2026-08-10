@@ -592,6 +592,21 @@ names; its children are values in definition order. These family-specific
 layouts are the scanner contract, not conventions interpreted by a generic
 payload visitor.
 
+The private selected B5 precursor now realizes the exact resident subset for
+big ints, finite floats, ordinary refs, ports, pids, flat maps, and native
+records. Its locator codes are the corresponding `owner-descriptor-v1` codes.
+Big-int digits and native-record field names clone fallibly before
+publication; identity records clone the concrete identity value and therefore
+retain its exact VM or external-node lease without lookup. The scanner table
+is exhaustive across `MigrationTermFamily::ALL`. It admits tuple and cons
+direct storage, admits only those concrete descriptor records, and returns a
+typed dependency rejection for every other family. Fun remains deferred until
+the final callable-generation and code lease exists; magic refs and resources
+need concrete manifest carriers; HAMTs need `PersistentMapStore`; and binary,
+bit-binary, and match-context admission remains joined to the five binary-vheap
+policy laws. This is current private implementation evidence, not a production
+constructor, holder cutover, or claim of unrestricted family closure.
+
 Every field in a migrated cons or tuple can contain any BEAM term, so every
 deferred family must have its descriptor before the first constructor changes.
 A descriptor with mutable execution-word interiors exposes them to the exact
@@ -1988,17 +2003,19 @@ work.
   feature under the mandatory admission matrix and selected neither candidate.
   ADR 0049 subsequently selected B5 as the sole 64-bit production
   representation. Its private selected precursor now supplies checked fresh
-  and spare-capacity layout plus consuming stopped growth for the admitted
-  tuple, cons, resident flat-map, and resident native-record subset. It scans
-  every root and interior in that subset, derives replacement pointers from
-  live candidate provenance, preserves the three clocks, and leaves source
-  owner projections and original roots unchanged on every pre-swap failure.
-  Full valid-graph and family scanner coverage, collection, all five
-  binary-vheap policy laws, final density, and allocator evidence remain before
-  the durable-owner proof can close. The maintained 64-byte heap-policy model
-  is a layout obligation only. The ordered work then deletes B4 and tournament
-  scaffolding before the atomic heap-only 5b holder conversion. Optional
-  attachment remains separate 5c work.
+  and spare-capacity layout plus consuming stopped growth for tuple and cons
+  direct storage and exact big-int, float, ref, port, pid, flat-map, and
+  native-record descriptors. Its exhaustive table gives each deferred family
+  an exact dependency rejection. The admitted scanner handles mixed cycles and
+  DAG aliases with checked bounded nonrecursive work, derives replacement
+  pointers from live candidate provenance, preserves the three clocks, and
+  leaves source owner projections and original roots unchanged on every
+  pre-swap failure. Unrestricted valid-graph and deferred family coverage,
+  collection, all five binary-vheap policy laws, final density, and allocator
+  evidence remain before the durable-owner proof can close. The maintained
+  64-byte heap-policy model is a layout obligation only. The ordered work then
+  deletes B4 and tournament scaffolding before the atomic heap-only 5b holder
+  conversion. Optional attachment remains separate 5c work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the proof-only owners, the `Term`-based
   `Rootset<'_>`, young and old vectors, old `HeapRegions`, and snapshot
@@ -2021,14 +2038,15 @@ work.
   attachment remains a separate possible 5c opening.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
-  evidence, not production descriptors. The fun, flat-map, and native-record
-  child layouts and detached-only `PersistentMapStore` HAMT bridge must exist
-  before arbitrary nested values can cross. Persistent keys and independently
-  replaceable values must use independently retireable Fragment backings and
-  manifests.
-- Concrete binary, resource, magic, identity, literal, and deferred-family
-  adapters have not yet joined real descriptor locations, Fragment storage,
-  and the consuming manifest nucleus.
+  evidence, not production descriptors. The private B5 precursor now proves
+  resident flat-map and native-record child layouts, but the fun code lease and
+  detached-only `PersistentMapStore` HAMT bridge must exist before arbitrary
+  nested values can cross. Persistent keys and independently replaceable
+  values must use independently retireable Fragment backings and manifests.
+- Private exact ref, port, and pid records now retain their concrete identity
+  leases. Production binary, resource, magic, identity, literal, and other
+  deferred-family adapters still have not joined Fragment storage and the
+  consuming manifest nucleus.
 - Every arbitrary-term interpreter holder named in the
   [holder inventory](execution-word-holder-inventory.md) must be ready to
   change in the same 5b holder slice.

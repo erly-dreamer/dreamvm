@@ -4,10 +4,11 @@
 //! ADR 0049 selects for the eventual production `RegionSetOwner`. It remains
 //! unreachable from `ProcessHeap`: only module-local tests can construct it.
 //! The packet closes fresh allocation, checked spare capacity, qualified
-//! cold-record projection, stopped growth and relocation for tuple, cons,
-//! resident flat-map, and resident native-record children, pre-swap rollback,
-//! and terminal teardown. It deliberately does not claim collection,
-//! attachment, complete graph admission, or complete term-family coverage.
+//! cold-record projection, stopped growth and relocation for tuple, cons, and
+//! the exact typed big-int, float, ref, port, pid, flat-map, and native-record
+//! descriptor subset, pre-swap rollback, and terminal teardown. It deliberately
+//! does not claim collection, attachment, unrestricted graph admission, or
+//! complete term-family coverage.
 
 #![allow(
     dead_code,
@@ -21,7 +22,7 @@ use core::ptr::NonNull;
 use std::alloc::{Layout, alloc, dealloc};
 use std::num::NonZeroU32;
 
-use crate::AtomIndex;
+use crate::{AtomIndex, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port, Ref};
 
 use super::super::term_domain::{
     PublicationTargetMarker, SchedulerTermLease, TermDomainClockRejection,
@@ -83,6 +84,84 @@ impl ResidentChildren {
     fn len(&self) -> usize {
         self.slots.len()
     }
+}
+
+/// Canonical sign retained by the temporary typed bignum descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ResidentBigIntSign {
+    Positive = 1,
+    Negative = 2,
+}
+
+/// Exact temporary owner for one normalized bignum magnitude.
+#[repr(C)]
+struct ResidentBigIntDescriptor {
+    limbs: Box<[u64]>,
+    sign: ResidentBigIntSign,
+}
+
+impl ResidentBigIntDescriptor {
+    fn new(sign: ResidentBigIntSign, limbs: Box<[u64]>) -> Result<Self, DescriptorInputRejection> {
+        let descriptor = Self { limbs, sign };
+        descriptor
+            .validate()
+            .map_err(DescriptorInputRejection::BigInt)?;
+        Ok(descriptor)
+    }
+
+    fn validate(&self) -> Result<(), BigIntPayloadRejection> {
+        match self.limbs.last() {
+            None => Err(BigIntPayloadRejection::EmptyMagnitude),
+            Some(0) => Err(BigIntPayloadRejection::LeadingZeroLimb),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+/// Exact typed bits for one finite floating-point value.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct ResidentFloatDescriptor {
+    bits: u64,
+}
+
+impl ResidentFloatDescriptor {
+    fn new(value: f64) -> Result<Self, DescriptorInputRejection> {
+        let descriptor = Self {
+            bits: value.to_bits(),
+        };
+        descriptor
+            .validate()
+            .map_err(DescriptorInputRejection::Float)?;
+        Ok(descriptor)
+    }
+
+    fn validate(&self) -> Result<(), FloatPayloadRejection> {
+        if f64::from_bits(self.bits).is_finite() {
+            Ok(())
+        } else {
+            Err(FloatPayloadRejection::NonFinite)
+        }
+    }
+}
+
+/// Temporary exact owner for one ordinary reference identity.
+#[repr(transparent)]
+struct ResidentRefDescriptor {
+    identity: Ref,
+}
+
+/// Temporary exact owner for one port identity.
+#[repr(transparent)]
+struct ResidentPortDescriptor {
+    identity: Port,
+}
+
+/// Temporary exact owner for one process identity.
+#[repr(transparent)]
+struct ResidentPidDescriptor {
+    identity: Pid,
 }
 
 /// Physical order retained by a resident flat map.
@@ -187,6 +266,11 @@ impl ResidentNativeRecordDescriptor {
 /// The enum is consumed while the raw allocation is private. The published
 /// owner contains concrete records at their checked offsets, not this enum.
 enum ResidentDescriptorInput {
+    BigInt(ResidentBigIntDescriptor),
+    Float(ResidentFloatDescriptor),
+    Ref(ResidentRefDescriptor),
+    Port(ResidentPortDescriptor),
+    Pid(ResidentPidDescriptor),
     FlatMap(ResidentFlatMapDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
 }
@@ -194,6 +278,11 @@ enum ResidentDescriptorInput {
 impl ResidentDescriptorInput {
     const fn kind(&self) -> DescriptorRecordKind {
         match self {
+            Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
+            Self::Float(_) => DescriptorRecordKind::ResidentFloat,
+            Self::Ref(_) => DescriptorRecordKind::ResidentRef,
+            Self::Port(_) => DescriptorRecordKind::ResidentPort,
+            Self::Pid(_) => DescriptorRecordKind::ResidentPid,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
         }
@@ -202,13 +291,30 @@ impl ResidentDescriptorInput {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "the resident prefix distinguishes process records from immutable owner descriptors"
+)]
 enum DescriptorRecordKind {
-    ResidentFlatMap = 1,
-    ResidentNativeRecord = 2,
+    ResidentBigInt = 0x81,
+    ResidentFloat = 0x82,
+    ResidentRef = 0x83,
+    ResidentPort = 0x86,
+    ResidentPid = 0x88,
+    ResidentFlatMap = 0x8a,
+    ResidentNativeRecord = 0x8f,
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 2] = [Self::ResidentFlatMap, Self::ResidentNativeRecord];
+    const ALL: [Self; 7] = [
+        Self::ResidentBigInt,
+        Self::ResidentFloat,
+        Self::ResidentRef,
+        Self::ResidentPort,
+        Self::ResidentPid,
+        Self::ResidentFlatMap,
+        Self::ResidentNativeRecord,
+    ];
 
     const fn code(self) -> u8 {
         self as u8
@@ -223,9 +329,102 @@ impl DescriptorRecordKind {
 
     const fn layout(self) -> Layout {
         match self {
+            Self::ResidentBigInt => Layout::new::<ResidentBigIntDescriptor>(),
+            Self::ResidentFloat => Layout::new::<ResidentFloatDescriptor>(),
+            Self::ResidentRef => Layout::new::<ResidentRefDescriptor>(),
+            Self::ResidentPort => Layout::new::<ResidentPortDescriptor>(),
+            Self::ResidentPid => Layout::new::<ResidentPidDescriptor>(),
             Self::ResidentFlatMap => Layout::new::<ResidentFlatMapDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
         }
+    }
+}
+
+/// Exact dependency that keeps one family outside this relocation packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredFamilyDependency {
+    ConcreteMagicManifestCarrier,
+    CallableGenerationCodeLease,
+    ConcreteResourceManifestCarrier,
+    PersistentMapStore,
+    BinaryManifestAndVHeapLaws,
+    PinnedMatchContextAndVHeapLaws,
+}
+
+/// Closed B5 placement decision for every current term family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum B5FamilyAdmission {
+    Immediate,
+    DirectCons,
+    DirectTuple,
+    ResidentDescriptor(DescriptorRecordKind),
+    Deferred(DeferredFamilyDependency),
+}
+
+const fn b5_family_admission(family: MigrationTermFamily) -> B5FamilyAdmission {
+    match family {
+        MigrationTermFamily::Immediate => B5FamilyAdmission::Immediate,
+        MigrationTermFamily::Cons => B5FamilyAdmission::DirectCons,
+        MigrationTermFamily::BigInt => {
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt)
+        }
+        MigrationTermFamily::Float => {
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFloat)
+        }
+        MigrationTermFamily::Ref => {
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef)
+        }
+        MigrationTermFamily::MagicRef => {
+            B5FamilyAdmission::Deferred(DeferredFamilyDependency::ConcreteMagicManifestCarrier)
+        }
+        MigrationTermFamily::Fun => {
+            B5FamilyAdmission::Deferred(DeferredFamilyDependency::CallableGenerationCodeLease)
+        }
+        MigrationTermFamily::Port => {
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort)
+        }
+        MigrationTermFamily::Resource => {
+            B5FamilyAdmission::Deferred(DeferredFamilyDependency::ConcreteResourceManifestCarrier)
+        }
+        MigrationTermFamily::Pid => {
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid)
+        }
+        MigrationTermFamily::Tuple => B5FamilyAdmission::DirectTuple,
+        MigrationTermFamily::FlatMap => {
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap)
+        }
+        MigrationTermFamily::HamtMap => {
+            B5FamilyAdmission::Deferred(DeferredFamilyDependency::PersistentMapStore)
+        }
+        MigrationTermFamily::Binary | MigrationTermFamily::BitBinary => {
+            B5FamilyAdmission::Deferred(DeferredFamilyDependency::BinaryManifestAndVHeapLaws)
+        }
+        MigrationTermFamily::MatchContext => {
+            B5FamilyAdmission::Deferred(DeferredFamilyDependency::PinnedMatchContextAndVHeapLaws)
+        }
+        MigrationTermFamily::NativeRecord => {
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentNativeRecord)
+        }
+    }
+}
+
+const fn object_family(kind: ObjectKind) -> MigrationTermFamily {
+    match kind {
+        ObjectKind::Tuple => MigrationTermFamily::Tuple,
+        ObjectKind::Float => MigrationTermFamily::Float,
+        ObjectKind::BigInt => MigrationTermFamily::BigInt,
+        ObjectKind::Ref => MigrationTermFamily::Ref,
+        ObjectKind::MagicRef => MigrationTermFamily::MagicRef,
+        ObjectKind::Fun => MigrationTermFamily::Fun,
+        ObjectKind::Port => MigrationTermFamily::Port,
+        ObjectKind::Resource => MigrationTermFamily::Resource,
+        ObjectKind::Pid => MigrationTermFamily::Pid,
+        ObjectKind::FlatMap => MigrationTermFamily::FlatMap,
+        ObjectKind::HamtMap => MigrationTermFamily::HamtMap,
+        ObjectKind::Binary => MigrationTermFamily::Binary,
+        ObjectKind::BitBinary => MigrationTermFamily::BitBinary,
+        ObjectKind::MatchContext => MigrationTermFamily::MatchContext,
+        ObjectKind::NativeRecord => MigrationTermFamily::NativeRecord,
     }
 }
 
@@ -279,11 +478,28 @@ struct ColdDescriptorSlot {
 }
 
 const _: () = {
+    assert!(DescriptorRecordKind::ResidentBigInt as u8 == OwnerDescriptorFamilyCode::BigInt as u8);
+    assert!(DescriptorRecordKind::ResidentFloat as u8 == OwnerDescriptorFamilyCode::Float as u8);
+    assert!(DescriptorRecordKind::ResidentRef as u8 == OwnerDescriptorFamilyCode::Ref as u8);
+    assert!(DescriptorRecordKind::ResidentPort as u8 == OwnerDescriptorFamilyCode::Port as u8);
+    assert!(DescriptorRecordKind::ResidentPid as u8 == OwnerDescriptorFamilyCode::Pid as u8);
+    assert!(
+        DescriptorRecordKind::ResidentFlatMap as u8 == OwnerDescriptorFamilyCode::FlatMap as u8
+    );
+    assert!(
+        DescriptorRecordKind::ResidentNativeRecord as u8
+            == OwnerDescriptorFamilyCode::NativeRecord as u8
+    );
     assert!(size_of::<DescriptorSlotGeneration>() == 8);
     assert!(size_of::<PackedDescriptorRecordLocator>() == 8);
     assert!(size_of::<ColdDescriptorSlot>() == 16);
     assert!(align_of::<ColdDescriptorSlot>() == 8);
     assert!(size_of::<ResidentChildren>() == 16);
+    assert!(size_of::<ResidentBigIntDescriptor>() == 24);
+    assert!(size_of::<ResidentFloatDescriptor>() == 8);
+    assert!(size_of::<ResidentRefDescriptor>() == 40);
+    assert!(size_of::<ResidentPortDescriptor>() == 24);
+    assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
     assert!(size_of::<ResidentNativeRecordDescriptor>() == 88);
 };
@@ -964,6 +1180,32 @@ impl<'owner> LiveB5Source<'owner> {
         }
         let (_, plan, record) = self.record_pointer(index)?;
         match plan.kind {
+            DescriptorRecordKind::ResidentBigInt => {
+                // SAFETY: the trusted slot kind and exact record plan select
+                // the concrete initialized payload.
+                unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() }
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BigInt)?;
+            }
+            DescriptorRecordKind::ResidentFloat => {
+                // SAFETY: same trusted concrete-record premise.
+                unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() }
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::Float)?;
+            }
+            DescriptorRecordKind::ResidentRef => {
+                // SAFETY: same trusted concrete-record premise. Borrowing the
+                // typed identity proves that its retained lease remains live.
+                let _ = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
+            }
+            DescriptorRecordKind::ResidentPort => {
+                // SAFETY: same trusted concrete-record premise.
+                let _ = unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
+            }
+            DescriptorRecordKind::ResidentPid => {
+                // SAFETY: same trusted concrete-record premise.
+                let _ = unsafe { &*record.cast::<ResidentPidDescriptor>().as_ptr() };
+            }
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // the concrete initialized payload.
@@ -1174,6 +1416,8 @@ enum DirectSpace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorInputRejection {
     ChildCountOverflow,
+    BigInt(BigIntPayloadRejection),
+    Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
     NativeRecordChildCount { field_names: usize, children: usize },
 }
@@ -1181,8 +1425,21 @@ enum DescriptorInputRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorPayloadRejection {
     ChildCountOverflow,
+    BigInt(BigIntPayloadRejection),
+    Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
     NativeRecordChildCount { field_names: usize, children: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BigIntPayloadRejection {
+    EmptyMagnitude,
+    LeadingZeroLimb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatPayloadRejection {
+    NonFinite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1309,10 +1566,17 @@ enum B5RelocationRejection {
         requested: usize,
     },
     NoCapacityGrowth,
-    UnsupportedDirectObjectKind {
+    DirectFamilyRequiresDescriptor {
         space: DirectSpace,
         index: usize,
-        kind: ObjectKind,
+        family: MigrationTermFamily,
+        descriptor: DescriptorRecordKind,
+    },
+    DeferredFamily {
+        space: DirectSpace,
+        index: usize,
+        family: MigrationTermFamily,
+        dependency: DeferredFamilyDependency,
     },
     InvalidDirectStart {
         space: DirectSpace,
@@ -1400,6 +1664,7 @@ enum RelocationFaultPoint {
     BeforeRootAllocation,
     AfterRootRewrite(usize),
     BeforeDescriptorAllocation(usize),
+    AfterDescriptorPayloadClone(usize),
     AfterDescriptorChildRewrite {
         one_based_slot: usize,
         completed: usize,
@@ -2205,6 +2470,41 @@ impl B5Owner {
             });
         }
         match observed_kind {
+            DescriptorRecordKind::ResidentBigInt => {
+                // SAFETY: the qualified slot kind, exact checked record start,
+                // alignment, and complete extent select this concrete type.
+                let descriptor = unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() };
+                descriptor
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BigInt)?;
+                Ok(ResidentDescriptorView::BigInt(descriptor))
+            }
+            DescriptorRecordKind::ResidentFloat => {
+                // SAFETY: same qualified concrete-record premise.
+                let descriptor = unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() };
+                descriptor
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::Float)?;
+                Ok(ResidentDescriptorView::Float(descriptor))
+            }
+            DescriptorRecordKind::ResidentRef => {
+                // SAFETY: same qualified concrete-record premise.
+                Ok(ResidentDescriptorView::Ref(unsafe {
+                    &*record.cast::<ResidentRefDescriptor>().as_ptr()
+                }))
+            }
+            DescriptorRecordKind::ResidentPort => {
+                // SAFETY: same qualified concrete-record premise.
+                Ok(ResidentDescriptorView::Port(unsafe {
+                    &*record.cast::<ResidentPortDescriptor>().as_ptr()
+                }))
+            }
+            DescriptorRecordKind::ResidentPid => {
+                // SAFETY: same qualified concrete-record premise.
+                Ok(ResidentDescriptorView::Pid(unsafe {
+                    &*record.cast::<ResidentPidDescriptor>().as_ptr()
+                }))
+            }
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: the qualified slot kind, exact checked record start,
                 // alignment, and complete extent select this concrete type.
@@ -2480,6 +2780,13 @@ impl B5Owner {
     ) -> Result<(), B5ProjectionRejection> {
         let (_, kind, record) = self.validated_descriptor_locus(one_based_slot)?;
         let children = match kind {
+            DescriptorRecordKind::ResidentBigInt
+            | DescriptorRecordKind::ResidentFloat
+            | DescriptorRecordKind::ResidentRef
+            | DescriptorRecordKind::ResidentPort
+            | DescriptorRecordKind::ResidentPid => {
+                return Err(B5ProjectionRejection::IndexOutOfBounds);
+            }
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: the validated locus selects this concrete record and
                 // exclusive owner access permits mutating its child owner.
@@ -2594,6 +2901,11 @@ struct DescriptorReference {
 }
 
 enum ResidentDescriptorView<'owner> {
+    BigInt(&'owner ResidentBigIntDescriptor),
+    Float(&'owner ResidentFloatDescriptor),
+    Ref(&'owner ResidentRefDescriptor),
+    Port(&'owner ResidentPortDescriptor),
+    Pid(&'owner ResidentPidDescriptor),
     FlatMap(&'owner ResidentFlatMapDescriptor),
     NativeRecord(&'owner ResidentNativeRecordDescriptor),
 }
@@ -2653,12 +2965,28 @@ fn initialize_relocated_direct_space(
                         });
                     }
                 };
-                if header.kind() != ObjectKind::Tuple {
-                    return Err(B5RelocationRejection::UnsupportedDirectObjectKind {
-                        space,
-                        index,
-                        kind: header.kind(),
-                    });
+                let family = object_family(header.kind());
+                match b5_family_admission(family) {
+                    B5FamilyAdmission::DirectTuple => {}
+                    B5FamilyAdmission::ResidentDescriptor(descriptor) => {
+                        return Err(B5RelocationRejection::DirectFamilyRequiresDescriptor {
+                            space,
+                            index,
+                            family,
+                            descriptor,
+                        });
+                    }
+                    B5FamilyAdmission::Deferred(dependency) => {
+                        return Err(B5RelocationRejection::DeferredFamily {
+                            space,
+                            index,
+                            family,
+                            dependency,
+                        });
+                    }
+                    B5FamilyAdmission::Immediate | B5FamilyAdmission::DirectCons => {
+                        unreachable!("a header kind cannot classify as an immediate or cons")
+                    }
                 }
                 let end = usize::try_from(
                     header
@@ -2946,6 +3274,60 @@ fn initialize_relocated_descriptors(
         faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(index + 1))?;
         let (source_slot, source_plan, source_record) = source.record_pointer(index)?;
         let record = match source_plan.kind {
+            DescriptorRecordKind::ResidentBigInt => {
+                // SAFETY: the validated source plan selects this complete
+                // concrete record for the duration of the source borrow.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentBigIntDescriptor>().as_ptr() };
+                source_descriptor
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BigInt)?;
+                let mut limbs = Vec::new();
+                limbs
+                    .try_reserve_exact(source_descriptor.limbs.len())
+                    .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure {
+                        one_based_slot,
+                    })?;
+                limbs.extend_from_slice(&source_descriptor.limbs);
+                ResidentDescriptorInput::BigInt(ResidentBigIntDescriptor {
+                    limbs: limbs.into_boxed_slice(),
+                    sign: source_descriptor.sign,
+                })
+            }
+            DescriptorRecordKind::ResidentFloat => {
+                // SAFETY: same validated concrete-record premise.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentFloatDescriptor>().as_ptr() };
+                source_descriptor
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::Float)?;
+                ResidentDescriptorInput::Float(*source_descriptor)
+            }
+            DescriptorRecordKind::ResidentRef => {
+                // SAFETY: same validated concrete-record premise. Cloning the
+                // exact identity retains its VM or external-incarnation lease.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentRefDescriptor>().as_ptr() };
+                ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                    identity: source_descriptor.identity.clone(),
+                })
+            }
+            DescriptorRecordKind::ResidentPort => {
+                // SAFETY: same validated concrete-record premise.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentPortDescriptor>().as_ptr() };
+                ResidentDescriptorInput::Port(ResidentPortDescriptor {
+                    identity: source_descriptor.identity.clone(),
+                })
+            }
+            DescriptorRecordKind::ResidentPid => {
+                // SAFETY: same validated concrete-record premise.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentPidDescriptor>().as_ptr() };
+                ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                    identity: source_descriptor.identity.clone(),
+                })
+            }
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: the validated source plan selects this complete
                 // concrete record for the duration of the source borrow.
@@ -3001,6 +3383,7 @@ fn initialize_relocated_descriptors(
                 })
             }
         };
+        faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(index + 1))?;
 
         let destination_plan = draft.plan.records[index];
         // SAFETY: the replacement plan reserves one exact concrete record at
@@ -3231,8 +3614,59 @@ unsafe fn write_descriptor_record(
     plan: DescriptorRecordPlan,
     record: ResidentDescriptorInput,
 ) {
-    match (plan.kind, record) {
-        (DescriptorRecordKind::ResidentFlatMap, ResidentDescriptorInput::FlatMap(record)) => {
+    assert_eq!(
+        plan.kind,
+        record.kind(),
+        "the safe preparation plan fixes each concrete record kind"
+    );
+    match record {
+        ResidentDescriptorInput::BigInt(record) => {
+            // SAFETY: caller validated the concrete kind, exact offset,
+            // alignment, extent, and one-time initialization.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentBigIntDescriptor>()
+                    .write(record);
+            }
+        }
+        ResidentDescriptorInput::Float(record) => {
+            // SAFETY: same checked concrete-record premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentFloatDescriptor>()
+                    .write(record);
+            }
+        }
+        ResidentDescriptorInput::Ref(record) => {
+            // SAFETY: same checked concrete-record premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentRefDescriptor>()
+                    .write(record);
+            }
+        }
+        ResidentDescriptorInput::Port(record) => {
+            // SAFETY: same checked concrete-record premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentPortDescriptor>()
+                    .write(record);
+            }
+        }
+        ResidentDescriptorInput::Pid(record) => {
+            // SAFETY: same checked concrete-record premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentPidDescriptor>()
+                    .write(record);
+            }
+        }
+        ResidentDescriptorInput::FlatMap(record) => {
             // SAFETY: caller validated the concrete kind, exact offset,
             // alignment, extent, and one-time initialization.
             unsafe {
@@ -3242,10 +3676,7 @@ unsafe fn write_descriptor_record(
                     .write(record);
             }
         }
-        (
-            DescriptorRecordKind::ResidentNativeRecord,
-            ResidentDescriptorInput::NativeRecord(record),
-        ) => {
+        ResidentDescriptorInput::NativeRecord(record) => {
             // SAFETY: caller validated the concrete kind, exact offset,
             // alignment, extent, and one-time initialization.
             unsafe {
@@ -3255,12 +3686,57 @@ unsafe fn write_descriptor_record(
                     .write(record);
             }
         }
-        _ => unreachable!("the safe preparation plan fixes each concrete record kind"),
     }
 }
 
 unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) {
     match plan.kind {
+        DescriptorRecordKind::ResidentBigInt => {
+            // SAFETY: caller's exact initialized prefix proves this concrete
+            // value remains live at the checked record start.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentBigIntDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentFloat => {
+            // SAFETY: same exact initialized-prefix premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentFloatDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentRef => {
+            // SAFETY: same exact initialized-prefix premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentRefDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentPort => {
+            // SAFETY: same exact initialized-prefix premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentPortDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentPid => {
+            // SAFETY: same exact initialized-prefix premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentPidDescriptor>()
+                    .drop_in_place();
+            }
+        }
         DescriptorRecordKind::ResidentFlatMap => {
             // SAFETY: caller's exact initialized prefix proves this concrete
             // value remains live at the checked record start.
@@ -3357,6 +3833,7 @@ mod tests {
     use crate::{VmIdentityDomain, VmIdentityRuntimeOwner};
 
     struct Domain {
+        vm: VmIdentityDomain,
         _runtime_owner: VmIdentityRuntimeOwner,
         owner: super::super::super::term_domain::TermDomainOwner,
         lease: SchedulerTermLease,
@@ -3364,9 +3841,11 @@ mod tests {
 
     impl Domain {
         fn new() -> Self {
-            let runtime_owner = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let vm = VmIdentityDomain::new();
+            let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
             let (owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
             Self {
+                vm,
                 _runtime_owner: runtime_owner,
                 owner,
                 lease,
@@ -3386,6 +3865,34 @@ mod tests {
             0,
             0,
         )
+    }
+
+    fn big_int(sign: ResidentBigIntSign, limbs: &[u64]) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::BigInt(
+            ResidentBigIntDescriptor::new(sign, limbs.to_vec().into_boxed_slice()).unwrap(),
+        )
+    }
+
+    fn float(value: f64) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::Float(ResidentFloatDescriptor::new(value).unwrap())
+    }
+
+    fn reference(domain: &Domain, ids: [u32; 3]) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+            identity: domain.vm.mint_ref(ids).unwrap(),
+        })
+    }
+
+    fn port(domain: &Domain, id: u64) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::Port(ResidentPortDescriptor {
+            identity: domain.vm.mint_port(id).unwrap(),
+        })
+    }
+
+    fn pid(domain: &Domain, id: u32, serial: u32) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+            identity: domain.vm.mint_pid(id, serial).unwrap(),
+        })
     }
 
     fn nil_word() -> ExecutionWord {
@@ -3472,11 +3979,39 @@ mod tests {
         }
     }
 
+    fn all_admitted_input(domain: &Domain) -> FreshB5Input {
+        FreshB5Input {
+            young: direct_input_with_capacity(4, 6, DirectStartShape::Boxed),
+            old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+            descriptors: vec![
+                Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
+                Some(float(42.25)),
+                Some(reference(domain, [7, 8, 9])),
+                Some(port(domain, 13)),
+                Some(pid(domain, 17, 19)),
+                Some(flat_map(2)),
+                Some(native_record(2)),
+            ]
+            .into_boxed_slice(),
+            descriptor_capacity: 9,
+        }
+    }
+
     const RELOCATION_GROWTH: B5Growth = B5Growth {
         young_capacity: 9,
         old_capacity: 7,
         cold_capacity: 5,
     };
+
+    const ALL_ADMITTED_GROWTH: B5Growth = B5Growth {
+        young_capacity: 10,
+        old_capacity: 8,
+        cold_capacity: 12,
+    };
+
+    fn external_word(one_based_slot: u32) -> ExecutionWord {
+        ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0).unwrap()
+    }
 
     fn relocation_fixture(domain: &Domain) -> (B5Owner, Box<[ExecutionWord]>) {
         let input = FreshB5Input {
@@ -3542,8 +4077,96 @@ mod tests {
         (owner, roots)
     }
 
+    fn all_admitted_relocation_fixture(domain: &Domain) -> (B5Owner, Box<[ExecutionWord]>) {
+        let mut owner = B5Owner::build(&domain.lease, all_admitted_input(domain)).unwrap();
+        let young = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let old = owner
+            .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+            .unwrap();
+        let big_int = external_word(1);
+        let float = external_word(2);
+        let reference = external_word(3);
+        let port = external_word(4);
+        let pid = external_word(5);
+        let flat_map = external_word(6);
+        let native_record = external_word(7);
+
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 2, flat_map)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 3, young)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Old, 0, young)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Old, 1, native_record)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 0, old)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 1, big_int)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 2, native_record)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 3, flat_map)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 0, young)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 1, flat_map)
+            .unwrap();
+
+        let roots = vec![
+            young,
+            young,
+            old,
+            big_int,
+            float,
+            reference,
+            port,
+            pid,
+            flat_map,
+            native_record,
+            big_int,
+        ]
+        .into_boxed_slice();
+        (owner, roots)
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum DescriptorProjectionState {
+        BigInt {
+            reference: DescriptorReference,
+            sign: ResidentBigIntSign,
+            limbs: Box<[u64]>,
+        },
+        Float {
+            reference: DescriptorReference,
+            bits: u64,
+        },
+        Ref {
+            reference: DescriptorReference,
+            identity: Ref,
+        },
+        Port {
+            reference: DescriptorReference,
+            identity: Port,
+        },
+        Pid {
+            reference: DescriptorReference,
+            identity: Pid,
+        },
         FlatMap {
             reference: DescriptorReference,
             pair_count: usize,
@@ -3592,6 +4215,27 @@ mod tests {
             let one_based_slot = NonZeroU32::new((index + 1) as u32).unwrap();
             let reference = owner.descriptor_reference(one_based_slot).unwrap();
             descriptors.push(match owner.project_descriptor(reference).unwrap() {
+                ResidentDescriptorView::BigInt(descriptor) => DescriptorProjectionState::BigInt {
+                    reference,
+                    sign: descriptor.sign,
+                    limbs: descriptor.limbs.clone(),
+                },
+                ResidentDescriptorView::Float(descriptor) => DescriptorProjectionState::Float {
+                    reference,
+                    bits: descriptor.bits,
+                },
+                ResidentDescriptorView::Ref(descriptor) => DescriptorProjectionState::Ref {
+                    reference,
+                    identity: descriptor.identity.clone(),
+                },
+                ResidentDescriptorView::Port(descriptor) => DescriptorProjectionState::Port {
+                    reference,
+                    identity: descriptor.identity.clone(),
+                },
+                ResidentDescriptorView::Pid(descriptor) => DescriptorProjectionState::Pid {
+                    reference,
+                    identity: descriptor.identity.clone(),
+                },
                 ResidentDescriptorView::FlatMap(descriptor) => DescriptorProjectionState::FlatMap {
                     reference,
                     pair_count: descriptor.pair_count,
@@ -3695,6 +4339,55 @@ mod tests {
             plan.records[1].offset + size_of::<ResidentNativeRecordDescriptor>()
                 <= plan.allocation.size()
         );
+    }
+
+    #[test]
+    fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
+        assert_eq!(
+            MigrationTermFamily::ALL.map(b5_family_admission),
+            [
+                B5FamilyAdmission::Immediate,
+                B5FamilyAdmission::DirectCons,
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt,),
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFloat),
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef),
+                B5FamilyAdmission::Deferred(DeferredFamilyDependency::ConcreteMagicManifestCarrier,),
+                B5FamilyAdmission::Deferred(DeferredFamilyDependency::CallableGenerationCodeLease,),
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPort),
+                B5FamilyAdmission::Deferred(
+                    DeferredFamilyDependency::ConcreteResourceManifestCarrier,
+                ),
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
+                B5FamilyAdmission::DirectTuple,
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap),
+                B5FamilyAdmission::Deferred(DeferredFamilyDependency::PersistentMapStore),
+                B5FamilyAdmission::Deferred(DeferredFamilyDependency::BinaryManifestAndVHeapLaws,),
+                B5FamilyAdmission::Deferred(DeferredFamilyDependency::BinaryManifestAndVHeapLaws,),
+                B5FamilyAdmission::Deferred(
+                    DeferredFamilyDependency::PinnedMatchContextAndVHeapLaws,
+                ),
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentNativeRecord,),
+            ]
+        );
+        assert_eq!(
+            DescriptorRecordKind::ALL.map(DescriptorRecordKind::code),
+            [0x81, 0x82, 0x83, 0x86, 0x88, 0x8a, 0x8f]
+        );
+
+        let domain = Domain::new();
+        let input = all_admitted_input(&domain);
+        let plan = B5LayoutPlan::prepare(&input).unwrap();
+        assert_eq!(
+            plan.records
+                .iter()
+                .map(|record| record.kind)
+                .collect::<Vec<_>>(),
+            DescriptorRecordKind::ALL
+        );
+        for record in &plan.records {
+            assert_eq!(record.offset % record.kind.layout().align(), 0);
+            assert!(record.offset + record.kind.layout().size() <= plan.allocation.size());
+        }
     }
 
     #[test]
@@ -3849,13 +4542,23 @@ mod tests {
                 descriptor.children.slots.as_ref(),
                 [young, old, old, native_record]
             ),
-            ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(native_record_reference).unwrap() {
             ResidentDescriptorView::NativeRecord(descriptor) => {
                 assert_eq!(descriptor.children.slots.as_ref(), [old, flat_map]);
             }
-            ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
         }
 
         let relocated = LiveB5Source::open(&owner).unwrap();
@@ -3898,6 +4601,157 @@ mod tests {
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.deallocations, 2);
         assert_eq!(snapshot.initialized_records_dropped, 4);
+        assert_eq!(snapshot.close_terminalizations, 1);
+    }
+
+    #[test]
+    fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
+        let domain = Domain::new();
+        let (owner, roots) = all_admitted_relocation_fixture(&domain);
+        let before = owner_projection_state(&owner);
+        let original_base = before.base_address;
+        let original_roots_address = roots.as_ptr().addr();
+        let original_external_roots = roots[3..].to_vec();
+        let references = (1..=7)
+            .map(|slot| {
+                owner
+                    .descriptor_reference(NonZeroU32::new(slot).unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        reset_test_lifecycle();
+
+        let B5RelocationSuccess {
+            owner,
+            roots,
+            report,
+        } = owner
+            .grow_stopped(roots, ALL_ADMITTED_GROWTH)
+            .ok()
+            .expect("the expanded exact typed graph relocates");
+        let after = owner_projection_state(&owner);
+        assert_ne!(after.base_address, original_base);
+        assert_ne!(roots.as_ptr().addr(), original_roots_address);
+        assert_eq!(&after.descriptors[..5], &before.descriptors[..5]);
+        assert_eq!(roots[0], roots[1]);
+        assert_eq!(&roots[3..], original_external_roots);
+
+        let young = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let old = owner
+            .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+            .unwrap();
+        let big_int = external_word(1);
+        let flat_map = external_word(6);
+        let native_record = external_word(7);
+        assert_eq!(roots[0], young);
+        assert_eq!(roots[2], old);
+        assert_eq!(execution_at(&owner, DirectSpace::Young, 1), old);
+        assert_eq!(execution_at(&owner, DirectSpace::Young, 2), flat_map);
+        assert_eq!(execution_at(&owner, DirectSpace::Young, 3), young);
+        assert_eq!(execution_at(&owner, DirectSpace::Old, 0), young);
+        assert_eq!(execution_at(&owner, DirectSpace::Old, 1), native_record);
+
+        match owner.project_descriptor(references[0]).unwrap() {
+            ResidentDescriptorView::BigInt(descriptor) => {
+                assert_eq!(descriptor.sign, ResidentBigIntSign::Negative);
+                assert_eq!(descriptor.limbs.as_ref(), [0x1234, 0x5678]);
+            }
+            ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[1]).unwrap() {
+            ResidentDescriptorView::Float(descriptor) => {
+                assert_eq!(f64::from_bits(descriptor.bits), 42.25);
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[2]).unwrap() {
+            ResidentDescriptorView::Ref(descriptor) => {
+                assert_eq!(
+                    descriptor.identity.local_parts(&domain.vm),
+                    Some(&[7, 8, 9][..])
+                );
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[3]).unwrap() {
+            ResidentDescriptorView::Port(descriptor) => {
+                assert_eq!(descriptor.identity.local_parts(&domain.vm), Some(13));
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[4]).unwrap() {
+            ResidentDescriptorView::Pid(descriptor) => {
+                assert_eq!(descriptor.identity.local_parts(&domain.vm), Some((17, 19)));
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[5]).unwrap() {
+            ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
+                descriptor.children.slots.as_ref(),
+                [old, big_int, native_record, flat_map]
+            ),
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[6]).unwrap() {
+            ResidentDescriptorView::NativeRecord(descriptor) => {
+                assert_eq!(descriptor.children.slots.as_ref(), [young, flat_map]);
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
+        }
+
+        assert_eq!(report.roots_rewritten, 11);
+        assert_eq!(report.interior_words_rewritten, 11);
+        assert_eq!(report.direct_references_rewritten, 8);
+        assert_eq!(report.cold_references_validated, 14);
+        assert_eq!(report.region_set_allocations_live_before_swap, 2);
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.allocation_attempts, 1);
+        assert_eq!(snapshot.allocations, 1);
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 7);
+        assert_eq!(snapshot.relocation_attempts, 1);
+        assert_eq!(snapshot.relocation_commits, 1);
+        owner.close();
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.deallocations, 2);
+        assert_eq!(snapshot.initialized_records_dropped, 14);
         assert_eq!(snapshot.close_terminalizations, 1);
     }
 
@@ -4297,10 +5151,11 @@ mod tests {
             .expect("a family without an exact scanner cannot relocate");
         assert!(matches!(
             unsupported_failure.rejection,
-            B5RelocationRejection::UnsupportedDirectObjectKind {
+            B5RelocationRejection::DirectFamilyRequiresDescriptor {
                 space: DirectSpace::Young,
                 index: 0,
-                kind: ObjectKind::Float,
+                family: MigrationTermFamily::Float,
+                descriptor: DescriptorRecordKind::ResidentFloat,
             }
         ));
         assert_eq!(
@@ -4308,6 +5163,153 @@ mod tests {
             unsupported_before
         );
         unsupported_failure.owner.close();
+    }
+
+    #[test]
+    fn b5_direct_scanner_rejects_every_descriptor_and_deferred_family_typed() {
+        let domain = Domain::new();
+        let input_for = |kind| FreshB5Input {
+            young: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::header(kind, 1).unwrap(),
+                    ObjectStorageWord::execution(nil_word()),
+                ]
+                .into_boxed_slice(),
+                starts: vec![DirectStartShape::Boxed, DirectStartShape::Interior]
+                    .into_boxed_slice(),
+                capacity: 2,
+            },
+            old: FreshDirectInput::empty(),
+            descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        };
+        let growth = B5Growth {
+            young_capacity: 3,
+            old_capacity: 0,
+            cold_capacity: 0,
+        };
+
+        for (kind, family, descriptor) in [
+            (
+                ObjectKind::BigInt,
+                MigrationTermFamily::BigInt,
+                DescriptorRecordKind::ResidentBigInt,
+            ),
+            (
+                ObjectKind::Float,
+                MigrationTermFamily::Float,
+                DescriptorRecordKind::ResidentFloat,
+            ),
+            (
+                ObjectKind::Ref,
+                MigrationTermFamily::Ref,
+                DescriptorRecordKind::ResidentRef,
+            ),
+            (
+                ObjectKind::Port,
+                MigrationTermFamily::Port,
+                DescriptorRecordKind::ResidentPort,
+            ),
+            (
+                ObjectKind::Pid,
+                MigrationTermFamily::Pid,
+                DescriptorRecordKind::ResidentPid,
+            ),
+            (
+                ObjectKind::FlatMap,
+                MigrationTermFamily::FlatMap,
+                DescriptorRecordKind::ResidentFlatMap,
+            ),
+            (
+                ObjectKind::NativeRecord,
+                MigrationTermFamily::NativeRecord,
+                DescriptorRecordKind::ResidentNativeRecord,
+            ),
+        ] {
+            let owner = B5Owner::build(&domain.lease, input_for(kind)).unwrap();
+            let before = owner_projection_state(&owner);
+            let failure = owner
+                .grow_stopped(Box::new([]), growth)
+                .err()
+                .expect("a descriptor family cannot remain in direct storage");
+            match failure.rejection {
+                B5RelocationRejection::DirectFamilyRequiresDescriptor {
+                    space,
+                    index,
+                    family: observed_family,
+                    descriptor: observed_descriptor,
+                } => {
+                    assert_eq!(space, DirectSpace::Young);
+                    assert_eq!(index, 0);
+                    assert_eq!(observed_family, family);
+                    assert_eq!(observed_descriptor, descriptor);
+                }
+                rejection => panic!("unexpected typed rejection: {rejection:?}"),
+            }
+            assert_eq!(owner_projection_state(&failure.owner), before);
+            failure.owner.close();
+        }
+
+        for (kind, family, dependency) in [
+            (
+                ObjectKind::MagicRef,
+                MigrationTermFamily::MagicRef,
+                DeferredFamilyDependency::ConcreteMagicManifestCarrier,
+            ),
+            (
+                ObjectKind::Fun,
+                MigrationTermFamily::Fun,
+                DeferredFamilyDependency::CallableGenerationCodeLease,
+            ),
+            (
+                ObjectKind::Resource,
+                MigrationTermFamily::Resource,
+                DeferredFamilyDependency::ConcreteResourceManifestCarrier,
+            ),
+            (
+                ObjectKind::HamtMap,
+                MigrationTermFamily::HamtMap,
+                DeferredFamilyDependency::PersistentMapStore,
+            ),
+            (
+                ObjectKind::Binary,
+                MigrationTermFamily::Binary,
+                DeferredFamilyDependency::BinaryManifestAndVHeapLaws,
+            ),
+            (
+                ObjectKind::BitBinary,
+                MigrationTermFamily::BitBinary,
+                DeferredFamilyDependency::BinaryManifestAndVHeapLaws,
+            ),
+            (
+                ObjectKind::MatchContext,
+                MigrationTermFamily::MatchContext,
+                DeferredFamilyDependency::PinnedMatchContextAndVHeapLaws,
+            ),
+        ] {
+            let owner = B5Owner::build(&domain.lease, input_for(kind)).unwrap();
+            let before = owner_projection_state(&owner);
+            let failure = owner
+                .grow_stopped(Box::new([]), growth)
+                .err()
+                .expect("a deferred family cannot publish a replacement");
+            match failure.rejection {
+                B5RelocationRejection::DeferredFamily {
+                    space,
+                    index,
+                    family: observed_family,
+                    dependency: observed_dependency,
+                } => {
+                    assert_eq!(space, DirectSpace::Young);
+                    assert_eq!(index, 0);
+                    assert_eq!(observed_family, family);
+                    assert_eq!(observed_dependency, dependency);
+                }
+                rejection => panic!("unexpected typed rejection: {rejection:?}"),
+            }
+            assert_eq!(owner_projection_state(&failure.owner), before);
+            failure.owner.close();
+        }
     }
 
     #[test]
@@ -4332,6 +5334,7 @@ mod tests {
                 completed,
             },
         ));
+        faults.push(RelocationFaultPoint::AfterDescriptorPayloadClone(1));
         faults.push(RelocationFaultPoint::AfterDescriptorRecord(1));
         faults.push(RelocationFaultPoint::AfterDescriptorSlot(1));
         faults.push(RelocationFaultPoint::BeforeDescriptorAllocation(2));
@@ -4341,6 +5344,7 @@ mod tests {
                 completed,
             },
         ));
+        faults.push(RelocationFaultPoint::AfterDescriptorPayloadClone(2));
         faults.push(RelocationFaultPoint::AfterDescriptorRecord(2));
         faults.push(RelocationFaultPoint::AfterDescriptorSlot(2));
         faults.push(RelocationFaultPoint::BeforeSwap);
@@ -4375,6 +5379,7 @@ mod tests {
                 RelocationFaultPoint::AfterDescriptorRecord(1)
                 | RelocationFaultPoint::AfterDescriptorSlot(1)
                 | RelocationFaultPoint::BeforeDescriptorAllocation(2)
+                | RelocationFaultPoint::AfterDescriptorPayloadClone(2)
                 | RelocationFaultPoint::AfterDescriptorChildRewrite {
                     one_based_slot: 2, ..
                 } => 1,
@@ -4403,6 +5408,107 @@ mod tests {
     }
 
     #[test]
+    fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
+        let domain = Domain::new();
+        let mut faults = Vec::new();
+        for one_based_slot in 1..=7 {
+            faults.push((
+                RelocationFaultPoint::BeforeDescriptorAllocation(one_based_slot),
+                one_based_slot - 1,
+            ));
+            faults.push((
+                RelocationFaultPoint::AfterDescriptorPayloadClone(one_based_slot),
+                one_based_slot - 1,
+            ));
+            faults.push((
+                RelocationFaultPoint::AfterDescriptorRecord(one_based_slot),
+                one_based_slot,
+            ));
+            faults.push((
+                RelocationFaultPoint::AfterDescriptorSlot(one_based_slot),
+                one_based_slot,
+            ));
+        }
+
+        for (fault, expected_candidate_drops) in faults {
+            let (owner, roots) = all_admitted_relocation_fixture(&domain);
+            let before = owner_projection_state(&owner);
+            let original_roots = roots.clone();
+            let original_roots_address = roots.as_ptr().addr();
+            reset_test_lifecycle();
+
+            let B5RelocationFailure {
+                owner,
+                roots,
+                rejection,
+            } = owner
+                .grow_stopped_with_fault(roots, ALL_ADMITTED_GROWTH, fault)
+                .err()
+                .expect("every selected record boundary precedes publication");
+            assert!(matches!(
+                rejection,
+                B5RelocationRejection::Injected(actual) if actual == fault
+            ));
+            assert_eq!(roots, original_roots);
+            assert_eq!(roots.as_ptr().addr(), original_roots_address);
+            assert_eq!(owner_projection_state(&owner), before);
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.allocation_attempts, 1);
+            assert_eq!(snapshot.allocations, 1);
+            assert_eq!(snapshot.deallocations, 1);
+            assert_eq!(
+                snapshot.initialized_records_dropped,
+                expected_candidate_drops
+            );
+            assert_eq!(snapshot.relocation_attempts, 1);
+            assert_eq!(snapshot.relocation_commits, 0);
+
+            owner.close();
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.deallocations, 2);
+            assert_eq!(
+                snapshot.initialized_records_dropped,
+                expected_candidate_drops + 7
+            );
+            assert_eq!(snapshot.close_terminalizations, 1);
+        }
+    }
+
+    #[test]
+    fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
+        let domain = Domain::new();
+        let mut faults = Vec::new();
+        for one_based_slot in 1..=7 {
+            faults.push((
+                BuildFaultPoint::AfterDescriptorRecord(one_based_slot),
+                one_based_slot,
+            ));
+            faults.push((
+                BuildFaultPoint::AfterDescriptorSlot(one_based_slot),
+                one_based_slot,
+            ));
+        }
+        faults.push((BuildFaultPoint::BeforePublication, 7));
+
+        for (fault, expected_drops) in faults {
+            reset_test_lifecycle();
+            let rejection =
+                B5Owner::build_with_fault(&domain.lease, all_admitted_input(&domain), fault)
+                    .err()
+                    .expect("every selected build boundary precedes publication");
+            assert!(matches!(rejection, B5BuildRejection::Injected(actual) if actual == fault));
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.allocation_attempts, 1);
+            assert_eq!(snapshot.allocations, 1);
+            assert_eq!(snapshot.deallocations, 1);
+            assert_eq!(snapshot.initialized_records_dropped, expected_drops);
+            assert_eq!(snapshot.close_terminalizations, 0);
+            assert_eq!(snapshot.drop_terminalizations, 0);
+            assert_eq!(snapshot.exhaustion_terminalizations, 0);
+        }
+    }
+
+    #[test]
     fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
         let domain = Domain::new();
         let owner = B5Owner::build(&domain.lease, inhabited_input()).unwrap();
@@ -4416,7 +5522,12 @@ mod tests {
                 assert_eq!(descriptor.children.len(), 4);
                 assert_eq!(descriptor.order, FlatMapPhysicalOrder::CanonicalAtBuild);
             }
-            ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
         }
 
         let stale = DescriptorReference {
@@ -4465,7 +5576,12 @@ mod tests {
                 assert_eq!(descriptor.field_names.len(), 2);
                 assert_eq!(descriptor.children.len(), 2);
             }
-            ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
         }
         owner.close();
     }
@@ -4656,7 +5772,12 @@ mod tests {
                         prop_assert_eq!(descriptor.pair_count, pairs);
                         prop_assert_eq!(descriptor.children.len(), pairs * 2);
                     }
-                    ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
+                    ResidentDescriptorView::BigInt(_)
+                    | ResidentDescriptorView::Float(_)
+                    | ResidentDescriptorView::Ref(_)
+                    | ResidentDescriptorView::Port(_)
+                    | ResidentDescriptorView::Pid(_)
+                    | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
                 }
             }
             owner.close();
@@ -4760,8 +5881,83 @@ mod tests {
                         prop_assert_eq!(descriptor.pair_count, pairs);
                         prop_assert_eq!(descriptor.children.len(), pairs * 2);
                     }
-                    ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
+                    ResidentDescriptorView::BigInt(_)
+                    | ResidentDescriptorView::Float(_)
+                    | ResidentDescriptorView::Ref(_)
+                    | ResidentDescriptorView::Port(_)
+                    | ResidentDescriptorView::Pid(_)
+                    | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
                 }
+            }
+            success.owner.close();
+        }
+
+        #[test]
+        fn b5_expanded_leaf_payloads_round_trip_checked_relocation(
+            mut limbs in prop::collection::vec(any::<u64>(), 1..8),
+            positive in any::<bool>(),
+            float_bits in any::<u64>().prop_filter(
+                "finite floating-point bits",
+                |bits| f64::from_bits(*bits).is_finite(),
+            ),
+        ) {
+            let domain = Domain::new();
+            *limbs.last_mut().unwrap() |= 1;
+            let sign = if positive {
+                ResidentBigIntSign::Positive
+            } else {
+                ResidentBigIntSign::Negative
+            };
+            let mut input = all_admitted_input(&domain);
+            input.descriptors[0] = Some(big_int(sign, &limbs));
+            input.descriptors[1] = Some(float(f64::from_bits(float_bits)));
+            let owner = B5Owner::build(&domain.lease, input).unwrap();
+            let young = owner
+                .direct_execution_word_for_test(
+                    DirectSpace::Young,
+                    0,
+                    DirectKind::Boxed,
+                )
+                .unwrap();
+            let roots = std::iter::once(young)
+                .chain((1..=7).map(external_word))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let success = owner
+                .grow_stopped(roots, ALL_ADMITTED_GROWTH)
+                .ok()
+                .expect("normalized typed leaves relocate");
+
+            let big_int_reference = success
+                .owner
+                .descriptor_reference(NonZeroU32::new(1).unwrap())
+                .unwrap();
+            match success.owner.project_descriptor(big_int_reference).unwrap() {
+                ResidentDescriptorView::BigInt(descriptor) => {
+                    prop_assert_eq!(descriptor.sign, sign);
+                    prop_assert_eq!(descriptor.limbs.as_ref(), limbs.as_slice());
+                }
+                ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
+            }
+            let float_reference = success
+                .owner
+                .descriptor_reference(NonZeroU32::new(2).unwrap())
+                .unwrap();
+            match success.owner.project_descriptor(float_reference).unwrap() {
+                ResidentDescriptorView::Float(descriptor) => {
+                    prop_assert_eq!(descriptor.bits, float_bits);
+                }
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
             }
             success.owner.close();
         }
@@ -4769,6 +5965,27 @@ mod tests {
 
     #[test]
     fn descriptor_inputs_reject_inexact_child_ownership() {
+        assert!(matches!(
+            ResidentBigIntDescriptor::new(ResidentBigIntSign::Positive, Box::new([])),
+            Err(DescriptorInputRejection::BigInt(
+                BigIntPayloadRejection::EmptyMagnitude
+            ))
+        ));
+        assert!(matches!(
+            ResidentBigIntDescriptor::new(
+                ResidentBigIntSign::Negative,
+                vec![7, 0].into_boxed_slice(),
+            ),
+            Err(DescriptorInputRejection::BigInt(
+                BigIntPayloadRejection::LeadingZeroLimb
+            ))
+        ));
+        assert!(matches!(
+            ResidentFloatDescriptor::new(f64::INFINITY),
+            Err(DescriptorInputRejection::Float(
+                FloatPayloadRejection::NonFinite
+            ))
+        ));
         assert!(matches!(
             ResidentFlatMapDescriptor::new(
                 2,
