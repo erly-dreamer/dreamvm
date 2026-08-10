@@ -4787,23 +4787,23 @@ mod tests {
     #[test]
     fn mixed_fixture_seals_one_exact_closed_artifact() {
         let artifact = mixed_fixture();
-        assert_eq!(artifact.object().len(), 6_856);
+        assert_eq!(artifact.object().len(), 6_464);
         let hooks = TestHooks::recording();
         let before = hooks.accounting_snapshot();
         let (object, manifest) = artifact.into_parts();
         let draft = load_parts_with_hooks(object, manifest, &hooks).expect("safe fixture load");
 
-        assert_eq!(draft.facts.temporary_object_bytes, 6_856);
+        assert_eq!(draft.facts.temporary_object_bytes, 6_464);
         assert_eq!(draft.facts.layout_scratch_peak_bytes, 3_064);
         assert_eq!(draft.facts.target_page_size, 4_096);
         assert_eq!(
             draft.facts.text,
             MapLayout {
-                content_bytes: 3_686,
-                logical_bytes: 3_688,
+                content_bytes: 3_294,
+                logical_bytes: 3_296,
                 mapped_bytes: 4_096,
                 internal_padding_bytes: 2,
-                tail_padding_bytes: 408,
+                tail_padding_bytes: 800,
                 section_count: 5,
             }
         );
@@ -4887,7 +4887,7 @@ mod tests {
             PlatformUnwindDisposition::NotRegisteredForProduct
         );
         assert_eq!(draft.facts.unavailable_costs, UNAVAILABLE_LOAD_COSTS);
-        assert_eq!(draft.text.bytes().len(), 3_688);
+        assert_eq!(draft.text.bytes().len(), 3_296);
         assert_eq!(
             draft.material.as_ref().map(|map| map.bytes().len()),
             Some(278)
@@ -5005,8 +5005,8 @@ mod tests {
                 build_failures: 0,
                 successful_loads: 1,
                 drafts_constructed: 1,
-                object_bytes_received: 6_856,
-                object_bytes_retired: 6_856,
+                object_bytes_received: 6_464,
+                object_bytes_retired: 6_464,
                 scratch_owners_received: 1,
                 scratch_owners_retired: 1,
                 maps_created: 2,
@@ -5036,11 +5036,11 @@ mod tests {
         );
         let ledger = artifact.descriptor.ledger();
         assert_eq!(ledger.target_page_size(), 4_096);
-        assert_eq!(ledger.text().content_bytes(), 3_686);
-        assert_eq!(ledger.text().logical_bytes(), 3_688);
+        assert_eq!(ledger.text().content_bytes(), 3_294);
+        assert_eq!(ledger.text().logical_bytes(), 3_296);
         assert_eq!(ledger.text().mapped_bytes(), 4_096);
         assert_eq!(ledger.text().internal_padding_bytes(), 2);
-        assert_eq!(ledger.text().tail_padding_bytes(), 408);
+        assert_eq!(ledger.text().tail_padding_bytes(), 800);
         assert_eq!(ledger.text().section_count(), 5);
         let material_ledger = ledger.material().expect("mixed material ledger");
         assert_eq!(material_ledger.content_bytes(), 278);
@@ -5049,9 +5049,9 @@ mod tests {
         assert_eq!(material_ledger.internal_padding_bytes(), 0);
         assert_eq!(material_ledger.tail_padding_bytes(), 3_818);
         assert_eq!(material_ledger.section_count(), 1);
-        assert_eq!(ledger.logical_bytes(), 3_966);
+        assert_eq!(ledger.logical_bytes(), 3_574);
         assert_eq!(ledger.mapped_bytes(), 8_192);
-        assert_eq!(ledger.padding_bytes(), 4_228);
+        assert_eq!(ledger.padding_bytes(), 4_620);
         assert_eq!(
             ledger.canonical_descriptor_bytes(),
             u64::try_from(expected_manifest.len()).expect("manifest length fits")
@@ -5115,7 +5115,7 @@ mod tests {
         assert_eq!(ledger.source_map_bytes(), 0);
         assert_eq!(ledger.material_bytes(), 278);
         assert_eq!(ledger.relocation_bytes(), 12);
-        assert_eq!(ledger.temporary_object_bytes(), 6_856);
+        assert_eq!(ledger.temporary_object_bytes(), 6_464);
         assert_eq!(ledger.build_scratch_peak_bytes(), 3_064);
         assert!(ledger.seal_scratch_peak_bytes() > 0);
         assert_eq!(
@@ -6937,8 +6937,8 @@ mod tests {
         assert_eq!(delta.maps_created, 0);
         assert_eq!(delta.scratch_owners_received, 1);
         assert_eq!(delta.scratch_owners_retired, 1);
-        assert_eq!(delta.object_bytes_received, 6_856);
-        assert_eq!(delta.object_bytes_retired, 6_856);
+        assert_eq!(delta.object_bytes_received, 6_464);
+        assert_eq!(delta.object_bytes_retired, 6_464);
 
         let (mut object, manifest) = mixed_fixture().into_parts();
         object.truncate(16);

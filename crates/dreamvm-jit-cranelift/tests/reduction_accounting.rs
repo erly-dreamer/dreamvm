@@ -173,8 +173,9 @@ fn jit_leaf_charges_same_reductions_as_interpreter() {
     let bif = BifTable::new();
     let budget = 4000;
 
-    // Sweep several region sizes: the charge must track the executed op count and
-    // match the interpreter at every size (not merely be non-zero).
+    // Sweep several region sizes: the charge must match the interpreter at every
+    // size, and (since reductions are charged per call, not per instruction) must
+    // be the SAME at every size.
     for n in [1usize, 3, 8, 32] {
         let (module, func) = straight_line_leaf(&table, &bif, n);
         let args = [Term::int(10)];
@@ -206,10 +207,15 @@ fn jit_leaf_charges_same_reductions_as_interpreter() {
             "n={n}: JIT reductions ({jit_reds}) must equal interpreter reductions \
              ({interp_reds}) -- the #207 accounting differential"
         );
-        // The charge tracks region size: a larger region charges strictly more.
-        assert!(
-            jit_reds >= n as i32,
-            "n={n}: at least one reduction per increment op, got {jit_reds}"
+        // And the charge is INVARIANT in the region's size. A reduction is a
+        // call, not an instruction, so `n` extra guard-BIF increments add
+        // nothing: the region's only call boundary is its `Return`. Pinning the
+        // invariance is what pins the model -- the earlier `jit_reds >= n`
+        // asserted the per-instruction charging that OTP does not do.
+        assert_eq!(
+            jit_reds, 1,
+            "n={n}: a straight-line leaf charges exactly its one `Return`, \
+             however many non-call instructions the body holds"
         );
     }
 }
@@ -300,6 +306,8 @@ fn branchy_fn(
 /// equality this asserts.
 #[test]
 fn jit_branchy_charges_only_the_taken_arm() {
+    use dreamvm_interp::{CostModel, StandardCost};
+
     let table = AtomTable::default();
     let bif = BifTable::new();
     let budget = 4000;
@@ -331,15 +339,26 @@ fn jit_branchy_charges_only_the_taken_arm() {
          -- only the taken (short) arm is charged"
     );
 
-    // The load-bearing asymmetry: the two branches charge DIFFERENT amounts. If
-    // the charge were still the static both-arms sum, these would be equal (and
-    // both would mismatch the interpreter above).
+    // The load-bearing gap: each branch charges strictly LESS than the static
+    // sum over the whole body. Reductions are charged per call, so what
+    // separates the two models here is not arm length in instructions (the
+    // increments are guard BIFs and charge nothing on either) but the second
+    // arm's `Return`: a taken path crosses ONE call boundary, the static
+    // both-arms sum counts TWO. Charge the static sum and this fails, and the
+    // per-branch equalities above fail with it.
     let (_, pass_reds) = jit_reductions(&module, &func, &pass_args, 2, &bif, budget);
     let (_, fail_reds) = jit_reductions(&module, &func, &fail_args, 2, &bif, budget);
+    let static_both_arms: i32 = module
+        .instructions
+        .iter()
+        .map(|i| StandardCost::cost(i) as i32)
+        .sum();
+    assert_eq!(static_both_arms, 2, "one `Return` per arm, nothing else");
     assert!(
-        pass_reds > fail_reds,
-        "the long arm must charge strictly more than the short arm \
-         (pass={pass_reds}, fail={fail_reds}); an over-charging static sum would tie them"
+        pass_reds < static_both_arms && fail_reds < static_both_arms,
+        "each taken path must charge strictly below the static both-arms sum \
+         (pass={pass_reds}, fail={fail_reds}, static={static_both_arms}); an \
+         over-charging static sum would tie them at {static_both_arms}"
     );
 }
 
@@ -626,11 +645,16 @@ fn jit_inlined_callee_charges_the_spliced_body() {
             "m={m}: JIT reductions ({j_reds}) must equal interpreter ({i_reds}) \
              -- the inlined callee body IS charged"
         );
-        // The inlined body dominates the charge: at least the callee's increments
-        // plus the head's Call + both Returns + the two entry labels.
-        assert!(
-            j_reds >= m as i32 + 3,
-            "m={m}: the charge must include the spliced callee body, got {j_reds}"
+        // And the charge proves the callee body was spliced in. The head slice
+        // alone ([L2, Call, Return]) crosses two call boundaries; the executed
+        // path crosses three, because the callee's own `Return` is on it. The
+        // pre-CFG entry-sum charged the head slice and stopped at 2. (It is the
+        // callee's `Return`, not its increments, that carries the evidence now:
+        // the increments are guard BIFs and charge nothing at any `m`.)
+        assert_eq!(
+            j_reds, 3,
+            "m={m}: Call + the spliced callee's Return + the head's Return; \
+             a head-only sum stops at 2"
         );
     }
 }
@@ -689,9 +713,18 @@ fn jit_recursion_charges_same_reductions_as_interpreter() {
     let fact_mod = load_fixture("factorial", &atoms, &bif);
     let fact = atoms.intern("fact").expect("fact");
 
-    // fib(N): N <= 25 keeps every intermediate in fixnum/i64 range (fib(25) =
-    // 75025) and depth <= 25 (< the 256 slab bound), so it completes natively.
-    for n in [0i64, 1, 5, 10, 18, 25] {
+    // fib(N): N <= 20 keeps every intermediate in fixnum/i64 range and depth
+    // <= 20 (< the 256 slab bound), so it completes natively.
+    //
+    // The ceiling is 20 rather than 25 because the budget is no longer the only
+    // thing that ends an interpreter slot. Reductions are charged per call, so a
+    // huge budget no longer implies a huge instruction allowance, and the
+    // interpreter's `SLOT_STEP_CAP` ends a slot after 500,000 dispatched
+    // instructions whatever the budget says. `fib(25)` is roughly a quarter of a
+    // million calls and dispatches several times that many instructions, so the
+    // interpreter half of the differential yields mid-recursion and there is no
+    // single-burst total to compare. `fib(20)` stays well inside the cap.
+    for n in [0i64, 1, 5, 10, 18, 20] {
         let args = [Term::int(n)];
         let (iv, ir) = interp_reductions(&fib_mod, &fib, &args, 1, &bif, budget);
         let (jv, jr) = jit_reductions(&fib_mod, &fib, &args, 1, &bif, budget);

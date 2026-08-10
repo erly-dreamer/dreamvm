@@ -42,6 +42,15 @@ struct OracleCase {
     function: AtomIndex,
     args: Vec<Term>,
     otp_value: Term,
+    /// DREAM's own charge for the path, which both engines must agree on.
+    ///
+    /// A reduction is a call, so these count call boundaries and not
+    /// bit-syntax instructions: `sum32/2` over a 40-byte binary charges 11,
+    /// one per self tail call across the ten 32-bit fields plus the final
+    /// `Return`, and the 42-byte subject charges the same because its
+    /// two-byte tail adds no iteration. The `rollback_commands/3` failure
+    /// path charges 1, its own `Return`. Under the earlier per-instruction
+    /// model these read 76, 76 and 7.
     dream_reductions: i32,
 }
 
@@ -120,14 +129,14 @@ fn bitmatch_paths_match_otp_values_and_charge_exact_tier_reductions() {
             function: atoms.intern("sum32").expect("sum32 atom"),
             args: vec![seeded_binary(40), Term::int(0)],
             otp_value: Term::int(3_032_402_130),
-            dream_reductions: 76,
+            dream_reductions: 11,
         },
         OracleCase {
             name: "aligned_fields_and_short_tail",
             function: atoms.intern("sum32").expect("sum32 atom"),
             args: vec![seeded_binary(42), Term::int(0)],
             otp_value: Term::int(3_032_402_130),
-            dream_reductions: 76,
+            dream_reductions: 11,
         },
         OracleCase {
             name: "rollback_after_deferred_writes",
@@ -136,7 +145,7 @@ fn bitmatch_paths_match_otp_values_and_charge_exact_tier_reductions() {
                 .expect("rollback_commands atom"),
             args: vec![rollback_subject.clone(), Term::int(99), rollback_subject],
             otp_value: Term::tuple(vec![Term::atom_indexed(failed), Term::int(99)]),
-            dream_reductions: 7,
+            dream_reductions: 1,
         },
     ];
 

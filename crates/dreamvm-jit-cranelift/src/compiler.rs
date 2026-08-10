@@ -22365,16 +22365,16 @@ mod tests {
             "bacdba2e68d84816979f05e6c3cf2d8633aaa81a380db26336ef1c989996fc16"
         );
 
-        assert_eq!(product.object().len(), 6_856);
+        assert_eq!(product.object().len(), 6_464);
         assert_eq!(
             digest(product.object()).to_string(),
-            "291c182420bba6e4f62aeb6681b78987dd6d679ac6b480ec7f79122b221fc927"
+            "8c5d711d92ac1630848f91ce68bdc75a21bab65e0cbfac0686d4962d3bd29d65"
         );
         let manifest = product.manifest().canonical_bytes();
         assert_eq!(manifest.len(), 1_109);
         assert_eq!(
             digest(&manifest).to_string(),
-            "6bb434f76aebe3285e9fec96b3d3983ca196aa79a9fa62ccb395f190d233a323"
+            "11ac47a5ed3282587f6d0035dc3e35c0be1fd563beccd0bcf50991be6e78c936"
         );
 
         let materials = product
@@ -23320,12 +23320,12 @@ mod tests {
             fixture: "arith",
             key_bytes: 328,
             key_sha256: "9ba67236465e538c3a0e4984fd6a208fe62ead875ff0f49a47ba434d119db3ca",
-            object_bytes: 2_504,
-            object_sha256: "074501eba3f18aed423ece20c57a32eeb8186ca1853206c25c91b3f4bb20d515",
+            object_bytes: 2_392,
+            object_sha256: "6424e34b263e96f3d73494ab0ef5e8fdf9dab900b94450aee02d325bcc6edbd9",
             manifest_bytes: 668,
-            manifest_sha256: "afa0aa6b0fa48bfcfe705d00ff80cc5e615f425a75a10a131824933cee0d8cd6",
+            manifest_sha256: "706980774e5e4104093a0d65e81dfc926664d546fe0788dd34c0422bb2f2b839",
             definition_descriptor_count: 5,
-            definition_descriptor_sha256: "b6ed861fb4b4074b8cbf33646da245bf837296ae49456634141642ae972ab419",
+            definition_descriptor_sha256: "27f5b435e8a7b2eb40f9fb58cd5fdf4411679519e031c5ee1a9714cc887a6a58",
             relocation_count: 0,
             relocation_sha256: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
             rejected_entries: &[12, 14],
@@ -23334,12 +23334,12 @@ mod tests {
             fixture: "rec_mutual",
             key_bytes: 328,
             key_sha256: "2fcf8c4209cdf34c0179f1ef3dd07030edaaae625f29211f3c64b2d825d6d875",
-            object_bytes: 24_688,
-            object_sha256: "a8b9a298b510cb731b7a462391ff0cc0c3abc3c93f27f5b9c9e7670d135e20ea",
+            object_bytes: 23_296,
+            object_sha256: "aa4be407ab74627f0798954b5922dc59ca9eb25a9704d4f6f4ee33684e76b7da",
             manifest_bytes: 1_611,
-            manifest_sha256: "941f3f163ab04a91ee531494f0ed665866bc2cd332eed697155ae8026ba7003e",
+            manifest_sha256: "06617bbd13b963faaedb651264959d6bece5c2c41e78e36ed393c17d05d9c119",
             definition_descriptor_count: 19,
-            definition_descriptor_sha256: "d795a2c2b8849f47ef8efbb120d9cab0552a7ea2d96f94bbf02f4c8c821f756f",
+            definition_descriptor_sha256: "8f61a9bdec8ba9f5a63f17865a557a588aedde31bc67d17a0d080e87c2d7b4ac",
             relocation_count: 13,
             relocation_sha256: "549cdbce1e822a31b8651ddd96b62392bf7288823b71e7f6a6ce9656396ec4fe",
             rejected_entries: &[31, 40, 48, 50],
@@ -23348,28 +23348,28 @@ mod tests {
             fixture: "sieve",
             key_bytes: 328,
             key_sha256: "4d08d785735ccde8841ea63d0308dab938acabb6a277d7b7c9ea89234a3b051c",
-            object_bytes: 2_152,
-            object_sha256: "591282f49bc74ed197c5f7521c7646dcde623abf49d470a978d05e7f5153482a",
+            object_bytes: 2_040,
+            object_sha256: "df11da187ba6b728f877d4c45b7ff4e7d99c493789651f088f2d15a6f2057922",
             manifest_bytes: 599,
-            manifest_sha256: "26390397bf527e2513a5d25c66acdd7ddaa67c2e7532d56ee468e259317e76c4",
+            manifest_sha256: "a5a181df495caa7d6efbd09a65b0810fa44f8d84ce2d48563ad36e0f9e72cc51",
             definition_descriptor_count: 2,
-            definition_descriptor_sha256: "2c4e4ce2b4c51c9f32a2e6f2a6ac9502c082d58d0403a93daf6291a6773fafb0",
+            definition_descriptor_sha256: "147c4d98d9ec54809030e0de5a721d257cc7a45a5991311665ad9b22f8f697b7",
             relocation_count: 1,
-            relocation_sha256: "0a4ddd180c5afd2572c35158b165f6185bff62b79b62405221f36e243633a530",
+            relocation_sha256: "273640413c48815304c936cc6f7762105abee9d1287f6644a7cece6e6c2cff17",
             rejected_entries: &[2, 8, 10],
         },
         BaseArtifactGolden {
             fixture: "jit_shared_callout_literals",
             key_bytes: 328,
             key_sha256: "a06d3607a828fcbdc1c978425295e6db74a50fc7d82b4baacd4cebf25d469134",
-            object_bytes: 6_856,
-            object_sha256: "291c182420bba6e4f62aeb6681b78987dd6d679ac6b480ec7f79122b221fc927",
+            object_bytes: 6_464,
+            object_sha256: "8c5d711d92ac1630848f91ce68bdc75a21bab65e0cbfac0686d4962d3bd29d65",
             manifest_bytes: 1_109,
-            manifest_sha256: "6bb434f76aebe3285e9fec96b3d3983ca196aa79a9fa62ccb395f190d233a323",
+            manifest_sha256: "11ac47a5ed3282587f6d0035dc3e35c0be1fd563beccd0bcf50991be6e78c936",
             definition_descriptor_count: 5,
-            definition_descriptor_sha256: "25766b3c6a440d89b4ddcfce3a1a65ae0aaffc81a775f973c946f19625dec32d",
+            definition_descriptor_sha256: "c552f4da1e41d92762406e8b63672526c88fbff9a06ecbd23c75a2318c77c806",
             relocation_count: 3,
-            relocation_sha256: "a5aece57cb6372a7ddde78dd7abd1c5221386b839c086732629fa9823f6dc161",
+            relocation_sha256: "942d224525a16e40b550ee8948433b460b438726e51865107a4f385b909d3662",
             rejected_entries: &[12, 15, 23, 25],
         },
     ];
@@ -23755,13 +23755,13 @@ mod tests {
             local_binding_count: 0,
             recipe_member_count: 0,
             identity_heap_payload_bytes: 1_281,
-            object_bytes: 2_504,
+            object_bytes: 2_392,
             text: TextArtifactMapBudgetGolden {
-                content_bytes: 1_020,
-                logical_bytes: 1_020,
+                content_bytes: 910,
+                logical_bytes: 910,
                 mapped_bytes: 4_096,
                 internal_padding_bytes: 0,
-                tail_padding_bytes: 3_076,
+                tail_padding_bytes: 3_186,
                 section_count: 5,
             },
             material: None,
@@ -23777,7 +23777,7 @@ mod tests {
             relocation_field_bytes: 0,
             p1_build_scratch_peak_bytes: 1_336,
             p2_seal_scratch_peak_bytes: 1_456,
-            transient_peak_bytes: 3_840,
+            transient_peak_bytes: 3_728,
         },
         TextArtifactBudgetGolden {
             fixture: "rec_mutual",
@@ -23787,13 +23787,13 @@ mod tests {
             local_binding_count: 13,
             recipe_member_count: 13,
             identity_heap_payload_bytes: 4_143,
-            object_bytes: 24_688,
+            object_bytes: 23_296,
             text: TextArtifactMapBudgetGolden {
-                content_bytes: 19_504,
-                logical_bytes: 19_504,
+                content_bytes: 18_112,
+                logical_bytes: 18_112,
                 mapped_bytes: 20_480,
                 internal_padding_bytes: 0,
-                tail_padding_bytes: 976,
+                tail_padding_bytes: 2_368,
                 section_count: 19,
             },
             material: None,
@@ -23809,7 +23809,7 @@ mod tests {
             relocation_field_bytes: 52,
             p1_build_scratch_peak_bytes: 5_550,
             p2_seal_scratch_peak_bytes: 3_624,
-            transient_peak_bytes: 30_238,
+            transient_peak_bytes: 28_846,
         },
         TextArtifactBudgetGolden {
             fixture: "sieve",
@@ -23819,13 +23819,13 @@ mod tests {
             local_binding_count: 1,
             recipe_member_count: 1,
             identity_heap_payload_bytes: 734,
-            object_bytes: 2_152,
+            object_bytes: 2_040,
             text: TextArtifactMapBudgetGolden {
-                content_bytes: 1_117,
-                logical_bytes: 1_117,
+                content_bytes: 1_008,
+                logical_bytes: 1_008,
                 mapped_bytes: 4_096,
                 internal_padding_bytes: 0,
-                tail_padding_bytes: 2_979,
+                tail_padding_bytes: 3_088,
                 section_count: 2,
             },
             material: None,
@@ -23841,7 +23841,7 @@ mod tests {
             relocation_field_bytes: 4,
             p1_build_scratch_peak_bytes: 804,
             p2_seal_scratch_peak_bytes: 1_264,
-            transient_peak_bytes: 2_956,
+            transient_peak_bytes: 2_844,
         },
         TextArtifactBudgetGolden {
             fixture: "jit_shared_callout_literals",
@@ -23851,13 +23851,13 @@ mod tests {
             local_binding_count: 3,
             recipe_member_count: 2,
             identity_heap_payload_bytes: 1_333,
-            object_bytes: 6_856,
+            object_bytes: 6_464,
             text: TextArtifactMapBudgetGolden {
-                content_bytes: 3_686,
-                logical_bytes: 3_688,
+                content_bytes: 3_294,
+                logical_bytes: 3_296,
                 mapped_bytes: 4_096,
                 internal_padding_bytes: 2,
-                tail_padding_bytes: 408,
+                tail_padding_bytes: 800,
                 section_count: 5,
             },
             material: Some(TextArtifactMapBudgetGolden {
@@ -23880,7 +23880,7 @@ mod tests {
             relocation_field_bytes: 12,
             p1_build_scratch_peak_bytes: 3_064,
             p2_seal_scratch_peak_bytes: 2_360,
-            transient_peak_bytes: 9_920,
+            transient_peak_bytes: 9_528,
         },
     ];
 
@@ -24120,7 +24120,7 @@ mod tests {
         let module = lowered_fixture_module("arith", &bif_table);
         let key = persistent_test_key(module.metadata.source_identity);
 
-        let rejected = observe_text_artifact_budget(&module, &key, &bif_table, Some(2_503));
+        let rejected = observe_text_artifact_budget(&module, &key, &bif_table, Some(2_391));
         assert!(matches!(
             rejected.terminal,
             TextArtifactBudgetTerminal::Rejected(ref failure)
@@ -24129,8 +24129,8 @@ mod tests {
         assert_eq!(
             rejected.object_reservation,
             Some(TextArtifactObjectReservationObservation {
-                exact_serialized_bytes: Some(2_504),
-                diagnostic_limit_bytes: Some(2_503),
+                exact_serialized_bytes: Some(2_392),
+                diagnostic_limit_bytes: Some(2_391),
                 allocation_attempted_before_exact_size: false,
                 allocation_attempted_after_exact_size: false,
                 terminal: TextArtifactObjectReservationTerminal::RejectedByLimit,
@@ -24140,7 +24140,7 @@ mod tests {
         assert_eq!(rejected.actuals, None);
         assert_eq!(rejected.accounting_after_drop, None);
 
-        let accepted = observe_text_artifact_budget(&module, &key, &bif_table, Some(2_504));
+        let accepted = observe_text_artifact_budget(&module, &key, &bif_table, Some(2_392));
         assert_eq!(accepted.terminal, TextArtifactBudgetTerminal::Completed);
         assert_eq!(
             accepted
@@ -24176,7 +24176,7 @@ mod tests {
             Some(
                 crate::text_artifact_observation::TextArtifactBudgetFailureWitness::P1Load(
                     crate::text_artifact_observation::TextArtifactP1FailureWitness {
-                        object_bytes: 2_504,
+                        object_bytes: 2_392,
                         text: None,
                         material: None,
                         applied_relocation_count: 0,
@@ -24191,8 +24191,8 @@ mod tests {
             build_failures: 1,
             successful_loads: 0,
             drafts_constructed: 0,
-            object_bytes_received: 2_504,
-            object_bytes_retired: 2_504,
+            object_bytes_received: 2_392,
+            object_bytes_retired: 2_392,
             scratch_owners_received: 1,
             scratch_owners_retired: 1,
             ..TextArtifactAccountingObservation::default()
@@ -26634,7 +26634,9 @@ mod tests {
         assert_eq!(raw.a_x, 0);
         assert_eq!(raw.b_x, 1);
         assert_eq!(raw.dst_x, 0);
-        assert_eq!(raw.reduction_cost, 3);
+        // One reduction, the `Return`: the two `is_integer` guards and the
+        // `GcBif2` are not call boundaries and charge nothing.
+        assert_eq!(raw.reduction_cost, 1);
     }
 
     #[test]

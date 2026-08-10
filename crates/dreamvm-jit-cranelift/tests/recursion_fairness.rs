@@ -164,7 +164,13 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
 
     // Heap-holding recursion under the same tiny budget: the tuple held in Y must
     // survive spill + reconstruction across every yield/resume slot boundary.
-    let (hold_got, hold_yields) = drive_preemptible(&hold_mod, &hold, &hold_args, &bif, 64);
+    // Budget 24, not 64: `hold/2` at depth 150 crosses 150 calls and 150
+    // returns, so its whole run costs a few hundred reductions rather than the
+    // few thousand a per-instruction charge would have made it. A 64-reduction
+    // slot now covers a quarter of the recursion and yields only four times,
+    // which says nothing about fairness; 24 keeps the slot small relative to the
+    // work, which is the property under test.
+    let (hold_got, hold_yields) = drive_preemptible(&hold_mod, &hold, &hold_args, &bif, 24);
     assert_eq!(
         hold_got, heap,
         "the held heap term must survive intact across many yield/resume slots"
@@ -183,7 +189,10 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
     // alternating ev/od native chain to unwind, reconstruct, YIELD, and resume
     // across many slots to the exact result -- the mutual-recursion fairness
     // property (a deep mutual recursion never monopolises a slot).
-    let (ev_got, ev_yields) = drive_preemptible(&mut_mod, &ev, &[Term::int(300)], &bif, 200);
+    // Budget 40, not 200: 300 cross-calls plus their returns is a few hundred
+    // reductions now that only calls charge, so a 200-reduction slot would swallow
+    // most of the chain and yield three times.
+    let (ev_got, ev_yields) = drive_preemptible(&mut_mod, &ev, &[Term::int(300)], &bif, 40);
     assert_eq!(
         ev_got, ev_ref,
         "preemptible ev(300) must match the interpreter"
@@ -196,7 +205,7 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
 
     // Heap-holding MUTUAL recursion: the term held in both members' Y frames must
     // survive spill + reconstruction across every yield/resume slot boundary.
-    let (hev_got, hev_yields) = drive_preemptible(&mut_mod, &hev, &hev_args, &bif, 64);
+    let (hev_got, hev_yields) = drive_preemptible(&mut_mod, &hev, &hev_args, &bif, 24);
     assert_eq!(
         hev_got, mut_heap,
         "the mutual-held heap term must survive across many yield/resume slots"
