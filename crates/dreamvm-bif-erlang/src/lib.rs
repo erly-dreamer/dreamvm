@@ -158,6 +158,9 @@ pub use lifecycle::{
 };
 /// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
 pub use stdlib::arm_signal_watcher;
+/// Wall-clock microseconds since the Unix epoch, honouring a test VM's virtual
+/// clock. The unit the emulator stamps its own log events with.
+pub use time_calendar::os_system_time_us;
 // The process-aware BIF registration types live in `dreamvm-process` (shared
 // with `dreamvm-bif-ssl`, which cannot depend on this crate). Re-exported here
 // for backward compatibility with downstream consumers that referenced

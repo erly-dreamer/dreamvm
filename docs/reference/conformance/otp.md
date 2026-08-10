@@ -15,7 +15,7 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-114 suites, 2625 cases. **2515 actually compared**, of which 2217 agree with C BEAM. 53 suites are fully compared and fully agreeing.
+114 suites, 2625 cases. **2515 actually compared**, of which 2220 agree with C BEAM. 53 suites are fully compared and fully agreeing.
 
 **110 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -42,7 +42,7 @@ count is how a suite that measured nothing reports as perfect.
 | `logger_formatter_SUITE.erl` | `lib/kernel/test/logger_formatter_SUITE.erl` | 20 | 20 | 20 | 0 | 0 |
 | `logger_legacy_SUITE.erl` | `lib/kernel/test/logger_legacy_SUITE.erl` | 10 | 10 | 10 | 0 | 0 |
 | `logger_olp_SUITE.erl` | `lib/kernel/test/logger_olp_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
-| `logger_proxy_SUITE.erl` | `lib/kernel/test/logger_proxy_SUITE.erl` | 10 | 10 | 6 | 4 | 0 |
+| `logger_proxy_SUITE.erl` | `lib/kernel/test/logger_proxy_SUITE.erl` | 10 | 10 | 8 | 2 | 0 |
 | `logger_simple_h_SUITE.erl` | `lib/kernel/test/logger_simple_h_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
 | `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 1 | 1 | 0 | 14 |
 | `multi_load_SUITE.erl` | `lib/kernel/test/multi_load_SUITE.erl` | 7 | 7 | 4 | 3 | 0 |
@@ -82,7 +82,7 @@ count is how a suite that measured nothing reports as perfect.
 | `erl_lint_SUITE.erl` | `lib/stdlib/test/erl_lint_SUITE.erl` | 95 | 95 | 95 | 0 | 0 |
 | `erl_pp_SUITE.erl` | `lib/stdlib/test/erl_pp_SUITE.erl` | 51 | 51 | 50 | 1 | 0 |
 | `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
-| `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 2 | 4 | 0 |
+| `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 3 | 3 | 0 |
 | `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 21 | 21 | 21 | 0 | 0 |
@@ -255,10 +255,8 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 
 `lib/kernel/test/logger_proxy_SUITE.erl`
 
-- **`emulator`** — ADDRESS. An emulator-generated log event reaches the handler with the wrong shape. The suite asserts the event the EMULATOR itself logs, and DREAM delivers `{error, #{pid => _}, #{error_logger => #{tag => error}, gl => _, pid => _, report_cb => fun error_logger:_/_, time => _}}` where OTP delivers the emulator's own form. So the event is produced and routed — the proxy works — but it is dressed as an `error_logger` report rather than as an emulator event, which is what `logger_proxy` exists to distinguish. `remote_emulator` fails identically across a node boundary, so the defect is in how the emulator event is CONSTRUCTED, not in how it is forwarded.
 - **`remote`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP cannot start this case's peer under the corpus harness (`{badmatch,...}` on the peer bring-up) while DREAM's run reports `ok`. A pass that the reference engine cannot itself reproduce is not evidence of parity, so this is recorded rather than counted. Re-check once the harness provides the peer setup this suite wants; the verdict then either becomes a real match or a real divergence.
 - **`remote_disconnect`** — VERIFY. Same harness-side peer gap as `remote`: OTP fails the case under the corpus harness and DREAM reports `ok`. Recorded so the pair stays visible rather than being read as DREAM outperforming the reference.
-- **`remote_emulator`** — ADDRESS. Same defect as `emulator`, observed across a node boundary: the emulator's own log event is delivered as an `error_logger`-tagged report instead of an emulator event. Recorded separately because a fix that only corrected the local path would leave this one failing.
 
 ### `logger_simple_h_SUITE.erl`
 
@@ -629,7 +627,6 @@ makes this case that row's standing regression test.
 - **`logfile`** — UNCLASSIFIED. 
 - **`logfile_truncated`** — UNCLASSIFIED. 
 - **`tty`** — UNCLASSIFIED. 
-- **`tty_truncated`** — UNCLASSIFIED. 
 
 ### `ets_tough_SUITE.erl`
 

@@ -49,26 +49,17 @@ name = "logger_proxy_SUITE.erl"
 [suite.dream]
 "basic" = "ok"
 "config" = "ok"
-"emulator" = "failed"
+"emulator" = "ok"
 "end_per_suite" = "ok"
 "init_per_suite" = "ok"
 "remote" = "ok"
 "remote_disconnect" = "ok"
-"remote_emulator" = "failed"
+"remote_emulator" = "ok"
 "restart_after" = "ok"
 "terminate" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "emulator"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-An emulator-generated log event reaches the handler with the wrong shape. The suite asserts the event the EMULATOR itself logs, and DREAM delivers `{error, #{pid => _}, #{error_logger => #{tag => error}, gl => _, pid => _, report_cb => fun error_logger:_/_, time => _}}` where OTP delivers the emulator's own form. So the event is produced and routed -- the proxy works -- but it is dressed as an `error_logger` report rather than as an emulator event, which is what `logger_proxy` exists to distinguish. `remote_emulator` fails identically across a node boundary, so the defect is in how the emulator event is CONSTRUCTED, not in how it is forwarded.
-"""
 
 [[suite.divergence]]
 case = "remote"
@@ -86,13 +77,4 @@ dream = "ok"
 classification = "VERIFY"
 note = """
 Same harness-side peer gap as `remote`: OTP fails the case under the corpus harness and DREAM reports `ok`. Recorded so the pair stays visible rather than being read as DREAM outperforming the reference.
-"""
-
-[[suite.divergence]]
-case = "remote_emulator"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Same defect as `emulator`, observed across a node boundary: the emulator's own log event is delivered as an `error_logger`-tagged report instead of an emulator event. Recorded separately because a fix that only corrected the local path would leave this one failing.
 """

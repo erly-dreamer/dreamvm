@@ -525,79 +525,163 @@ impl Scheduler {
         }
     }
 
-    /// Emit the emulator-level uncaught-error crash report for a dying process.
+    /// Resolve where this VM's emulator-generated log events go right now.
+    ///
+    /// The `system_logger` flag holds one of three values -- the atom `logger`
+    /// (the boot value, meaning "whatever process is registered as `logger`"),
+    /// the atom `undefined` (drop the event), or the pid that claimed the role,
+    /// in practice `logger_proxy`. `None` means the event has nowhere to go and
+    /// is dropped, which is a real state: `logger_proxy` parks the flag on
+    /// `undefined` while in drop mode and after an overload kill, precisely so
+    /// the emulator stops producing load it cannot absorb.
+    ///
+    /// A stored pid that is no longer alive resets the flag to `logger` and
+    /// falls back to the registered `logger` process, mirroring the recovery in
+    /// OTP's dispatcher (`erl_trace.c` `SYS_MSG_TYPE_ERRLGR`: "Bad logger
+    /// process, send to kernel 'logger' process"). Without that reset a crashed
+    /// proxy would silence every later emulator report.
+    fn resolve_system_logger(&self) -> Option<DreamPid> {
+        let registered_logger = |me: &Self| -> Option<DreamPid> {
+            let idx = me.env.atom_table.intern("logger").ok()?;
+            match me.kernel.table.whereis_name(&idx)? {
+                dreamvm_process::RegName::Pid(pid) => Some(pid),
+                // The emulator enqueues into a mailbox; a port registered under
+                // this name is not a system-logger destination.
+                dreamvm_process::RegName::Port(_) => None,
+            }
+        };
+        let flag = self.env.vm_registries.system_flags.system_logger();
+        match flag.view() {
+            ReprView::Pid(pid) if self.kernel.table.is_alive_observed(pid) => Some(pid.clone()),
+            ReprView::Pid(_) => {
+                self.env
+                    .vm_registries
+                    .system_flags
+                    .swap_system_logger(&Term::atom(
+                        erly_symbols::Atom::from_utf8(b"logger").expect("static atom"),
+                    ));
+                registered_logger(self)
+            }
+            ReprView::Atom(a) if a.atom().as_str() == "logger" => registered_logger(self),
+            // `undefined`, or anything `system_flag` could not have stored.
+            _ => None,
+        }
+    }
+
+    /// Emit the emulator-level uncaught-error log event for a dying process.
     ///
     /// Mirrors C BEAM's `beam_common.c::terminate_proc`: when a process dies
     /// with an uncaught *error*-class exception (the `EXF_LOG` flag), the
-    /// emulator sends an `=ERROR REPORT====` to the process's group leader
-    /// formatted as `"Error in process ~p with exit value:~n~p~n"` with args
-    /// `[Pid, Reason]` (`erts_send_error_term_to_logger`). DREAM reaches the
-    /// same rendering through `error_logger:error_msg/2` -> `logger:log/3` ->
-    /// the default handler, matching the output from the pinned OTP runtime.
+    /// emulator logs `"Error in process ~p with exit value:~n~p~n"` with args
+    /// `[Pid, Reason]` -- or the `on node ~p` variant with `[Pid, Node, Reason]`
+    /// once distribution is up (`erts_is_alive`).
     ///
-    /// The report is enqueued as a fresh internal process running
-    /// `error_logger:error_msg/2`; the dying process's heap is about to be
-    /// reclaimed, so `pid_term` and `reason_term` (already off-heap-independent
-    /// at the call site) are placed in the
-    /// spawned process's argument vector.
+    /// The emulator builds the log event ITSELF and enqueues it straight into
+    /// the system logger's mailbox; it calls no Erlang logging API. That is what
+    /// makes an emulator event distinguishable from an `error_logger` report,
+    /// and `logger_proxy` exists to make the distinction: it receives
     ///
-    /// A no-op when `error_logger` is not loaded (the bare-VM unit-test path
-    /// without a kernel boot): there is no logger to route to, matching the
-    /// graceful-degradation posture for an unwired logging subsystem.
+    /// ```text
+    /// {log, error, Format, Args,
+    ///  #{error_logger => #{emulator => true, tag => error},
+    ///    gl => GroupLeader, pid => Pid, time => MicrosSinceEpoch}}
+    /// ```
+    ///
+    /// and re-emits it through `logger:log/4`, so the handler sees the DYING
+    /// process in `pid` and its group leader in `gl`. Routing the report through
+    /// `error_logger:error_msg/2` on a freshly spawned process instead would
+    /// name that helper process in the metadata and stamp it with
+    /// `report_cb => fun error_logger:_/_`, which is not an emulator event.
+    ///
+    /// OTP source: `utils.c::do_send_logger_message` builds the 5-tuple and the
+    /// metadata map; `erl_trace.c::erts_queue_error_logger_message` enqueues it
+    /// to `erts_get_system_logger()`.
+    ///
+    /// A no-op when no system logger is reachable (the bare-VM unit-test path
+    /// without a kernel boot, or a proxy parked on `undefined`): there is
+    /// nowhere to route to, matching OTP's `drop_sys_msg`.
     fn emit_uncaught_error_report(&mut self, erl_pid: &DreamPid, reason_term: &Term) {
-        // Resolve `error_logger`; absent without a kernel boot -> nothing to do.
-        let Some(error_logger_idx) = self.env.atom_table.intern("error_logger").ok() else {
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom"))
+        };
+
+        let Some(target) = self.resolve_system_logger() else {
             return;
         };
-        let module_arc = self
+
+        // The dying process's identity: the `~p` argument, the metadata `pid`,
+        // and its group leader. A process that never had one explicitly set is
+        // its own group leader, matching `erlang:group_leader/0`'s fallback.
+        let Some((pid_term, gl_term)) = self.kernel.table.get(erl_pid).map(|p| {
+            let pid = Term::from(p.pid.clone());
+            let gl = p
+                .group_leader
+                .clone()
+                .map_or_else(|| pid.clone(), Term::from);
+            (pid, gl)
+        }) else {
+            return;
+        };
+
+        // The node-qualified format is not cosmetic: OTP switches on
+        // `erts_is_alive`, so a distributed node's report names the node the
+        // process died on. `remote_emulator` in `logger_proxy_SUITE` crosses
+        // exactly that boundary.
+        let alive = self
             .env
-            .modules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&error_logger_idx)
-            .map(Arc::clone);
-        let Some(module) = module_arc else {
-            return;
+            .vm_registries
+            .is_alive
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let (format, args_vec) = if alive {
+            let node = Term::atom(match pid_term.view() {
+                ReprView::Pid(p) => p.node_atom(),
+                _ => erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom"),
+            });
+            (
+                "Error in process ~p on node ~p with exit value:~n~p~n",
+                vec![pid_term.clone(), node, reason_term.clone()],
+            )
+        } else {
+            (
+                "Error in process ~p with exit value:~n~p~n",
+                vec![pid_term.clone(), reason_term.clone()],
+            )
         };
-
-        // The dying process's pid term (the `~p` first arg).
-        let Some(pid_term) = self
-            .kernel
-            .table
-            .get(erl_pid)
-            .map(|p| Term::from(p.pid.clone()))
-        else {
-            return;
-        };
-
-        // Format string as an Erlang charlist, matching the C emulator's
-        // `"Error in process ~p with exit value:~n~p~n"`.
-        const FORMAT: &str = "Error in process ~p with exit value:~n~p~n";
-        let format_term = FORMAT
+        let format_term = format
             .bytes()
             .rev()
             .fold(Term::nil(), |tail, b| Term::cons(Term::int(b as i64), tail));
+        let args_list = args_vec
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, arg| Term::cons(arg, tail));
 
-        // Args list `[Pid, Reason]` for `error_logger:error_msg(Format, Args)`.
-        let args_list = Term::cons(pid_term, Term::cons(reason_term.clone(), Term::nil()));
+        // `time` is microseconds since the Unix epoch, the unit `logger`'s
+        // formatters expect (`ERTS_MONOTONIC_TO_USEC(erts_os_system_time())`).
+        let meta = Term::map_from_pairs(vec![
+            (
+                atom(b"error_logger"),
+                Term::map_from_pairs(vec![
+                    (atom(b"emulator"), atom(b"true")),
+                    (atom(b"tag"), atom(b"error")),
+                ]),
+            ),
+            (atom(b"gl"), gl_term),
+            (atom(b"pid"), pid_term),
+            (
+                atom(b"time"),
+                Term::int(dreamvm_bif_erlang::os_system_time_us()),
+            ),
+        ]);
 
-        let error_msg_idx = self
-            .env
-            .atom_table
-            .intern("error_msg")
-            .expect("atom table cap exceeded for 'error_msg'");
-
-        // Enqueue the report emitter. `spawn` only registers + enqueues a Task;
-        // it does not re-enter the run loop, so this is safe inside the exiting
-        // process's slot-tail handling.
-        self.spawn(
-            (*module).clone(),
-            EntryPoint {
-                function: error_msg_idx,
-                args: vec![format_term, args_list],
-            },
-            SpawnOpts::default(),
-        );
+        let message = Term::tuple(vec![
+            atom(b"log"),
+            atom(b"error"),
+            format_term,
+            args_list,
+            meta,
+        ]);
+        self.kernel.table.deliver_routed(&target, message);
     }
 
     /// Spawn a new process that will execute `entry` against `module`.
@@ -4343,7 +4427,7 @@ impl Scheduler {
                         .as_deref()
                         .cloned()
                         .unwrap_or_else(Term::nil);
-                    self.route_transient_apply_exception(
+                    let caller_took_the_exception = self.route_transient_apply_exception(
                         &erl_pid,
                         exc.class,
                         exc.value.clone(),
@@ -4388,7 +4472,17 @@ impl Scheduler {
                         // plain-`spawn` error, none for the OTP-process path.
                         // `promoted_to_error` covers the uncaught throw promoted to
                         // `error:{nocatch, V}` just above.
-                        if exc.class == ExceptionClass::Error || promoted_to_error {
+                        //
+                        // `caller_took_the_exception` is the same exemption OTP
+                        // gets for free: a transient applier with a waiting
+                        // caller is DREAM's `erpc:execute_call`, and an
+                        // exception a `try ... catch` consumes never sets
+                        // `EXF_LOG`. Measured on the pinned OTP 29.0.5,
+                        // `erpc:call(node(), erlang, error, [boom])` returns the
+                        // exception to its caller and prints nothing.
+                        if !caller_took_the_exception
+                            && (exc.class == ExceptionClass::Error || promoted_to_error)
+                        {
                             self.emit_uncaught_error_report(&erl_pid, &reason_term);
                         }
                         // An abnormal master exit takes the node down for

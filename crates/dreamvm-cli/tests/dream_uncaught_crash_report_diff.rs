@@ -255,3 +255,101 @@ fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
          OTP output:\n{otp}"
     );
 }
+
+/// The emulator builds its own log event and enqueues it into the system
+/// logger's mailbox; it does not call any Erlang logging API. This test reads
+/// that event at the boundary by claiming the system-logger role
+/// (`erlang:system_flag(system_logger, self())`, exactly what `logger_proxy`
+/// does in its `init/1`) and comparing the raw 5-tuple against OTP's.
+///
+/// The rendered `=ERROR REPORT====` above cannot catch this class of defect:
+/// DREAM used to reach an identical rendering by spawning a helper that called
+/// `error_logger:error_msg/2`, which produced a correctly formatted report
+/// whose metadata named the HELPER process, carried
+/// `report_cb => fun error_logger:_/_`, and omitted `emulator => true`. Every
+/// consumer that routes on the metadata rather than the text -- `logger_proxy`
+/// first among them -- saw an `error_logger` report where an emulator event
+/// belonged.
+///
+/// Pinned: the tag and level, that `pid` is the DYING process and `gl` its
+/// group leader, the `error_logger` sub-map, the exact metadata key set (so a
+/// stray key such as `report_cb` fails), and the un-aliased argument count.
+///
+/// OTP source: `utils.c::do_send_logger_message`;
+/// `erl_trace.c::erts_queue_error_logger_message`.
+#[test]
+fn dream_emulator_log_event_shape_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_emulator_log_event_shape_matches_otp requires mise OTP 29.0.5");
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("emulator_event.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20   Prev = erlang:system_flag(system_logger, self()),\n\
+         \x20   io:format(\"RES:prev_is_pid=~p~n\", [is_pid(Prev)]),\n\
+         \x20   Pid = spawn(fun() -> error(sweep_meta_boom) end),\n\
+         \x20   receive\n\
+         \x20       {log, Level, Format, [_, {sweep_meta_boom, _}] = Args, Meta} ->\n\
+         \x20           io:format(\"RES:level=~p~n\", [Level]),\n\
+         \x20           io:format(\"RES:pid_is_dead_proc=~p~n\",\n\
+         \x20                     [maps:get(pid, Meta, missing) =:= Pid]),\n\
+         \x20           io:format(\"RES:gl_is_group_leader=~p~n\",\n\
+         \x20                     [maps:get(gl, Meta, missing) =:= group_leader()]),\n\
+         \x20           io:format(\"RES:error_logger=~p~n\",\n\
+         \x20                     [maps:get(error_logger, Meta, missing)]),\n\
+         \x20           io:format(\"RES:time_is_integer=~p~n\",\n\
+         \x20                     [is_integer(maps:get(time, Meta, missing))]),\n\
+         \x20           io:format(\"RES:meta_keys=~p~n\", [lists:sort(maps:keys(Meta))]),\n\
+         \x20           io:format(\"RES:format_is_list=~p~n\", [is_list(Format)]),\n\
+         \x20           io:format(\"RES:args_len=~p~n\", [length(Args)])\n\
+         \x20   after 3000 -> io:format(\"RES:timeout~n\")\n\
+         \x20   end,\n\
+         \x20   _ = erlang:system_flag(system_logger, Prev),\n\
+         \x20   halt(0).\n",
+    )
+    .expect("write emulator_event escript");
+
+    let result_lines = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter(|l| l.starts_with("RES:"))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let otp = run_otp_escript(&otp_root, &script);
+    let dream = run_dream_escript(&otp_root, &script);
+    let otp_lines = result_lines(&otp);
+    let dream_lines = result_lines(&dream);
+
+    // Oracle sanity: pin what OTP itself reports, so a toolchain bump that
+    // changes the emulator event shape fails here rather than silently
+    // re-teaching DREAM the wrong shape.
+    assert_eq!(
+        otp_lines,
+        vec![
+            "RES:prev_is_pid=true".to_string(),
+            "RES:level=error".to_string(),
+            "RES:pid_is_dead_proc=true".to_string(),
+            "RES:gl_is_group_leader=true".to_string(),
+            "RES:error_logger=#{emulator => true,tag => error}".to_string(),
+            "RES:time_is_integer=true".to_string(),
+            "RES:meta_keys=[error_logger,gl,pid,time]".to_string(),
+            "RES:format_is_list=true".to_string(),
+            "RES:args_len=2".to_string(),
+        ],
+        "OTP 29.0.5 oracle drifted on the emulator log event\nOTP output:\n{otp}"
+    );
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM's emulator-generated log event does not match OTP's. The event must be \
+         built by the emulator and enqueued into the system logger's mailbox, naming the \
+         dying process in `pid` and its group leader in `gl` -- not routed through \
+         `error_logger:error_msg/2` on a helper process.\nDREAM output:\n{dream}\n---\n\
+         OTP output:\n{otp}"
+    );
+}

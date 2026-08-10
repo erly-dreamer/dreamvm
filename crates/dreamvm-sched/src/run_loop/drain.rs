@@ -4710,6 +4710,15 @@ impl Scheduler {
     /// it into OTP `catch`'s `{'EXIT', Reason}` shape. Eval callers receive the
     /// class, reason, and stacktrace separately; legacy apply consumers retain
     /// their existing catch-shaped result.
+    ///
+    /// Returns whether a waiting caller took delivery of the exception. That
+    /// answer decides whether the emulator also logs an uncaught-error report:
+    /// a transient applier with a route is DREAM's `erpc:execute_call`, whose
+    /// `try ... catch` is what keeps C BEAM's `EXF_LOG` clear. Measured against
+    /// the pinned OTP 29.0.5: `erpc:call(node(), erlang, error, [boom])` returns
+    /// the exception to its caller and prints no crash report. A routeless
+    /// applier -- nobody is waiting -- is an ordinary uncaught death and is
+    /// reported.
     pub(super) fn route_transient_apply_exception(
         &mut self,
         pid: &DreamPid,
@@ -4717,15 +4726,15 @@ impl Scheduler {
         reason: Term,
         stacktrace: Term,
         caught_reason: Term,
-    ) {
+    ) -> bool {
         if self.io.apply_result_routes.is_empty() {
-            return;
+            return false;
         }
         let Some(key) = self.apply_result_route_key(pid) else {
-            return;
+            return false;
         };
         let Some(route) = self.io.apply_result_routes.remove(&key) else {
-            return;
+            return false;
         };
         match route {
             crate::io::ApplyResultRoute::EvalAlias { alias } => {
@@ -4739,6 +4748,7 @@ impl Scheduler {
                 self.deliver_apply_outcome(route, caught);
             }
         }
+        true
     }
 
     fn deliver_fiber_eval_return(&mut self, fiber: DreamPid, result: Term) {
