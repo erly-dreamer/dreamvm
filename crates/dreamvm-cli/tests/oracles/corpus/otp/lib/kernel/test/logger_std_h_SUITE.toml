@@ -141,16 +141,36 @@ name = "logger_std_h_SUITE.erl"
 case = "op_switch_to_flush_tty"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A 100000-message burst does not drain inside the case's own five minute
+timetrap: `logger_std_h_SUITE:'-send_n_burst/4-fun-1-'` exceeds
+`{timetrap_timeout,300000}` (`logger_std_h_SUITE.erl:1958`). Nothing about the
+flush-mode switch under test is contradicted, the burst simply does not finish.
 
+ADDRESS, and it belongs with the interpreter-throughput row the parity register
+already carries rather than with the logger: the sibling `op_switch_to_sync`
+and `op_switch_to_drop` cases in this suite pass, and they burst fewer
+messages.
 """
 
 [[suite.divergence]]
 case = "sync"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The repeated filesync timer does not drive the handler at the configured rate.
+The case sets `filesync_repeat_interval => 1000`, waits 4500 ms, and expects
+four traced `logger_h_common:handle_info(_, {timeout,_,repeated_filesync})`
+calls; DREAM's tracer gives up with `{test_case_failed,{timeout,tracer}}`. The
+match spec here is `[{[{timeout,'_',repeated_filesync},'_'],[],[]}]`, with an
+empty body, so this is NOT the `{caller_line}` rejection that stops the same
+case name in `logger_disk_log_h_SUITE`.
 
+ADDRESS. The suite reads `filesync_repeat_interval` back out of the handler's
+`cb_state` and gets 1000, so the option is stored; what is unproven is whether
+the periodic timer fires at all or whether it fires and is not traced. The
+neighbouring `filesync` case, which syncs on demand rather than on a timer,
+passes.
 """

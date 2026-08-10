@@ -173,313 +173,868 @@ name = "interactive_shell_SUITE.erl"
 case = "ctrl_keys"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
 
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
 case = "end_per_group"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "exit_initial"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
 
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
 case = "external_editor"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "external_editor_unicode"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "external_editor_visual"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "get_columns_and_rows"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
 
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
 case = "init_per_group"
 otp = "skipped"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "job_control_local"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "job_control_remote"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "job_control_remote_noshell"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "remsh_basic"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "remsh_dont_terminate_remote"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "remsh_error"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "remsh_longnames"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "remsh_no_epmd"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_escape_sequence_end_of_prompt_followed_by_unicode"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "shell_get_password"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
 
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
 case = "shell_help"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "shell_history"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_corrupt"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_custom"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_custom_errors"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_eaccess"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_repair"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_repair_corrupt"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_resize"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_history_toggle"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
 
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
 """
 
 [[suite.divergence]]
 case = "shell_ignore_pager_commands"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "shell_invalid_ansi"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
 
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 """
 
 [[suite.divergence]]
 case = "shell_invalid_unicode"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "shell_output_automatic_newline_ansi_escape_sequence"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "shell_suspend"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "test_invalid_keymap"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """
 
 [[suite.divergence]]
 case = "test_valid_keymap"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
+`init_per_group` for the tmux groups and auto-skips every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`), and DREAM answers:
 
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
+raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
+element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
+one thing: DREAM flattens no further than the top level, where OTP takes any
+iolist of characters.
+
+ADDRESS, and cheap relative to what it gates: this one argument conversion is
+the whole reason the tty and editor groups never start, here and in
+`io_ansi_SUITE`.
 """

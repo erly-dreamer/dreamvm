@@ -107,43 +107,108 @@ name = "logger_disk_log_h_SUITE.erl"
 case = "disk_log_events"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The handler's traced `handle_info/3` calls do not reach the tracer. Each case
+installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
+`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
+`disk_log_events` sends the handler seven `disk_log` events and receives
+`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
+`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
+`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
 
+ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
+cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
+correctly, `global` and `local` patterns both fire (including through
+`apply/3` and a variable module), and installing a pattern on an
+already-hot function still traces it. So this is narrower than "dbg does not
+work", and the next step is whether the handler process runs
+`logger_disk_log_h:handle_info/3` at all under DREAM.
 """
 
 [[suite.divergence]]
 case = "disk_log_full"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The handler's traced `handle_info/3` calls do not reach the tracer. Each case
+installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
+`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
+`disk_log_events` sends the handler seven `disk_log` events and receives
+`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
+`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
+`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
 
+ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
+cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
+correctly, `global` and `local` patterns both fire (including through
+`apply/3` and a variable module), and installing a pattern on an
+already-hot function still traces it. So this is narrower than "dbg does not
+work", and the next step is whether the handler process runs
+`logger_disk_log_h:handle_info/3` at all under DREAM.
 """
 
 [[suite.divergence]]
 case = "disk_log_wrap"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The handler's traced `handle_info/3` calls do not reach the tracer. Each case
+installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
+`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
+`disk_log_events` sends the handler seven `disk_log` events and receives
+`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
+`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
+`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
 
+ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
+cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
+correctly, `global` and `local` patterns both fire (including through
+`apply/3` and a variable module), and installing a pattern on an
+already-hot function still traces it. So this is narrower than "dbg does not
+work", and the next step is whether the handler process runs
+`logger_disk_log_h:handle_info/3` at all under DREAM.
 """
 
 [[suite.divergence]]
 case = "op_switch_to_flush"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports `op_switch_to_flush: recorded failed,
+observed ok`, so the recorded `failed` predates the cross-scheduler wake fix
+and the row is waiting for a re-record rather than for a fix.
 
+VERIFY rather than a deletion, because one green run under a loaded host is
+not the same evidence as a clean re-record: what settles it is
+`cargo xtask corpus regen otp/lib/kernel/test/logger_disk_log_h_SUITE.erl`,
+which drops this entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "sync"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's match-spec compiler rejects `{caller_line}`, which is what `dbg`'s `c`
+shorthand expands to in OTP 29, so the suite cannot install its tracer.
+`start_tracer/2` calls `dbg:tpl(M, F, A, c)` (`_SUITE.erl:1604`) and gets back:
 
+    {error,[{error,"clause 0 body: Tuple([Atom(Atom { inner: \\"caller_line\\" })])
+      is neither a supported function call nor a tuple in expr position ..."}]}
+
+Isolated on both engines with `erlang:match_spec_test/3`. Body terms
+`{caller}`, `{return_trace}` and `{process_dump}` compile on both;
+`{caller_line}` and `{current_stacktrace}` compile on OTP 29.0.5 and are
+rejected here. `dbg` builds `[{'_',[],[{message,{caller_line}}]}]` for `c` and
+adds `{return_trace}` for `cx` (`dbg.erl:2801` and `:2808` in OTP 29.0.5), so
+every `dbg:tp`/`dbg:tpl` call using those two shorthands is unusable on DREAM.
+
+ADDRESS. Two missing body pseudo-functions, and the case under test (handler
+filesync) never gets to run.
 """
