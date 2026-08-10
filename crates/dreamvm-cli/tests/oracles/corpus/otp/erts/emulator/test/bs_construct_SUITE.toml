@@ -124,11 +124,42 @@ What actually diverges is `process_info(Pid, binary)`: DREAM answers `[]` for
 every process. OTP walks `MSO(rp)` and `rp->wrt_bins` (`erl_bif_info.c`,
 ERTS_PI_IX_BINARY) and reports `{Ptr, Size, RefCount}` per off-heap binary.
 DREAM's large binaries are `Arc<[u8]>`, which has a faithful analogue for all
-three fields, so the gap is the TRAVERSAL, not the representation: answering
-this key means walking a process's live terms (heap, mailbox, dictionary,
-registers), and DREAM exposes no such whole-process walk (`term_roots_mut`
-covers continuations only). Building one lands inside the process- and
-heap-residency contracts the runtime architecture program is re-plumbing, so it
-is sequenced behind that work rather than racing it. The same `[]` answer is
-noted at its source in `dreamvm-bif-erlang/src/process.rs`.
+three fields (identity, `len()`, `Arc::strong_count`), so the gap is the
+TRAVERSAL, not the representation.
+
+The traversal EXISTS. `dreamvm-sched`'s `root_inventory` is "the scheduler's
+single process-GC root schema", and `dreamvm-gc`'s `Rootset` documents the
+categories it covers: X registers and Y stack, the process dictionary, the
+on-heap mailbox, caught stacktrace and exception terms, parked continuations,
+and a sequence-trace token's label. That is the same set OTP's `setup_rootset`
+walks, and the schema already carries a `Taskless` lifecycle for "process
+record with no interpreter task", which is exactly the shape `process_info/2`
+needs when it is asked about ANOTHER process.
+
+So the blocker is narrower than "no whole-process walk exists", and it is
+three specific things rather than a program:
+
+1. Direction. `Rootset` yields `&mut Term` slots so a collector can rewrite
+   them in place; `process_info/2` needs an immutable read of the same
+   categories and must not mutate the inspected process.
+2. Layering. `root_inventory` is a private module of `dreamvm-sched`, and
+   `dreamvm-sched` depends on `dreamvm-bif-erlang`, not the reverse, so the
+   BIF cannot reach the schema. It has to be handed the walk rather than call
+   it.
+3. Timing. The schema is driven at a GC point on the running process;
+   `process_info/2` asks off a GC point, about a process that may be parked.
+   The `Taskless` lifecycle is the closest existing answer to that.
+
+Checked against `feat(dreamvm-term): model B5 binary lease ownership`, which
+is NOT this walk despite reading like it: `scan_binary_vheap(&self, roots:
+&[ExecutionWord])` takes the root set as an ARGUMENT, so it is a graph walk
+from supplied roots rather than a root enumeration, and the crate's own scope
+doc records that the precursor "remains unreachable from `ProcessHeap` and
+exposes no production constructor" with "production binary-vheap accounting"
+still open. It would be the counting half once a root enumeration hands it
+roots; it is not the enumeration.
+
+The same `[]` answer is noted at its source in
+`dreamvm-bif-erlang/src/process.rs`, whose comment carries the older and now
+too-general claim.
 """
