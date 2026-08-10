@@ -2431,7 +2431,7 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     }
     if !partial.is_empty() {
         out.push_str(&format!(
-            "**{} of those entries are partial records: the suite has a file, but the run \
+            "**{} of those entries are partial record(s): the suite has a file, but the run \
              behind it aborted.** Coverage counts them because a suite DREAM cannot finish is \
              data about the suite and belongs in the corpus. Nothing else does: they report no \
              agreement, no divergence, and `cargo xtask corpus run` will not compare against \
@@ -2496,11 +2496,15 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
             } else {
                 &incomplete.classification
             };
-            out.push_str(&format!("- {classification}. "));
+            // The note is its own paragraph rather than a list item. A note
+            // explaining why a suite cannot run is several sentences and often
+            // several paragraphs, and hanging that off a bullet turns its blank
+            // lines into a broken list.
+            out.push_str(&format!("\n**{classification}.** "));
             // Baseline notes are written in the Rust/TOML house style, which
             // spells an em-dash `--`; this page is checked by `check-doc-style`.
             out.push_str(&incomplete.note.trim().replace(" -- ", " — "));
-            out.push_str("\n\n");
+            out.push('\n');
         }
     }
 
@@ -2903,8 +2907,8 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
             .count();
         partial_total += partial;
         report.push_str(&format!(
-            "  {project}: {} of {} suites baselined, {missing} without one, {partial} of the \
-             baselines are partial records of a run that did not finish\n",
+            "  {project}: {} of {} suites baselined, {missing} without one, {partial} partial \
+             record(s) of a run that did not finish\n",
             ids.len() - missing,
             ids.len(),
         ));
@@ -2920,8 +2924,8 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
     eprint!("corpus coverage:\n{report}");
     if partial_total > 0 {
         eprintln!(
-            "  {partial_total} of the baselines above are PARTIAL: the suite is represented, \
-             but the run behind it aborted, so it measures nothing. `cargo xtask corpus-status` \
+            "  {partial_total} of those baseline(s) are PARTIAL: the suite is represented, but \
+             the run behind it aborted, so it measures nothing. `cargo xtask corpus-status` \
              lists them under \"Suites that did not finish\"."
         );
     }
