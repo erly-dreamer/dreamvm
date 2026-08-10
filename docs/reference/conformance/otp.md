@@ -9,126 +9,132 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-114 suites, 2759 cases, 2290 agreeing with C BEAM. 62 suites match completely.
+A case both engines *skip* is counted separately, because agreeing and being
+compared are not the same thing. DREAM matched C BEAM there, so it is no
+divergence — but nothing was measured either, and folding those into the
+agreement count is how a suite that tested nothing reports as perfect.
 
-**Coverage: 114 of 268 suites in the fetched corpus have a baseline; 154 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+113 suites, 2597 cases. **2142 actually compared**, of which 1843 agree with C BEAM. 43 suites are fully compared and fully agreeing.
 
-| Suite | In corpus | Cases | Agreeing | Divergent |
-|---|---|---:|---:|---:|
-| `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 1 |
-| `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 5 | 5 |
-| `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 16 | 4 |
-| `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 7 | 1 |
-| `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 5 | 5 | 0 |
-| `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 10 | 1 |
-| `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 3 | 4 |
-| `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 0 |
-| `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 12 | 1 |
-| `ref_SUITE.erl` | `erts/emulator/test/ref_SUITE.erl` | 7 | 6 | 1 |
-| `small_SUITE.erl` | `erts/emulator/test/small_SUITE.erl` | 17 | 16 | 1 |
-| `smoke_test_SUITE.erl` | `erts/emulator/test/smoke_test_SUITE.erl` | 5 | 4 | 1 |
-| `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 3 | 1 |
-| `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 10 | 8 |
-| `error_handler_SUITE.erl` | `lib/kernel/test/error_handler_SUITE.erl` | 3 | 3 | 0 |
-| `logger_formatter_SUITE.erl` | `lib/kernel/test/logger_formatter_SUITE.erl` | 20 | 20 | 0 |
-| `logger_legacy_SUITE.erl` | `lib/kernel/test/logger_legacy_SUITE.erl` | 10 | 10 | 0 |
-| `logger_olp_SUITE.erl` | `lib/kernel/test/logger_olp_SUITE.erl` | 3 | 3 | 0 |
-| `logger_proxy_SUITE.erl` | `lib/kernel/test/logger_proxy_SUITE.erl` | 10 | 4 | 6 |
-| `logger_simple_h_SUITE.erl` | `lib/kernel/test/logger_simple_h_SUITE.erl` | 8 | 6 | 2 |
-| `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 15 | 0 |
-| `multi_load_SUITE.erl` | `lib/kernel/test/multi_load_SUITE.erl` | 7 | 4 | 3 |
-| `net_SUITE.erl` | `lib/kernel/test/net_SUITE.erl` | 13 | 2 | 11 |
-| `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 7 | 3 |
-| `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 32 | 27 | 5 |
-| `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 41 | 4 |
-| `prim_net_SUITE.erl` | `lib/kernel/test/prim_net_SUITE.erl` | 10 | 8 | 2 |
-| `ram_file_SUITE.erl` | `lib/kernel/test/ram_file_SUITE.erl` | 11 | 11 | 0 |
-| `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 21 | 12 | 9 |
-| `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 10 | 6 |
-| `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 32 | 0 | 34 |
-| `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 4 | 0 | 4 |
-| `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 71 | 0 | 73 |
-| `wrap_log_reader_SUITE.erl` | `lib/kernel/test/wrap_log_reader_SUITE.erl` | 13 | 13 | 0 |
-| `zlib_SUITE.erl` | `lib/kernel/test/zlib_SUITE.erl` | 40 | 19 | 21 |
-| `zzz_SUITE.erl` | `lib/kernel/test/zzz_SUITE.erl` | 3 | 2 | 1 |
-| `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 0 |
-| `array_SUITE.erl` | `lib/stdlib/test/array_SUITE.erl` | 56 | 56 | 0 |
-| `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 0 |
-| `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 0 |
-| `beam_lib_SUITE.erl` | `lib/stdlib/test/beam_lib_SUITE.erl` | 16 | 14 | 2 |
-| `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 16 | 5 |
-| `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 57 | 57 | 0 |
-| `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 16 | 0 |
-| `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 0 |
-| `calendar_prop_SUITE.erl` | `lib/stdlib/test/calendar_prop_SUITE.erl` | 11 | 11 | 0 |
-| `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 0 |
-| `digraph_SUITE.erl` | `lib/stdlib/test/digraph_SUITE.erl` | 15 | 15 | 0 |
-| `digraph_utils_SUITE.erl` | `lib/stdlib/test/digraph_utils_SUITE.erl` | 11 | 10 | 1 |
-| `edlin_context_SUITE.erl` | `lib/stdlib/test/edlin_context_SUITE.erl` | 3 | 3 | 0 |
-| `edlin_expand_SUITE.erl` | `lib/stdlib/test/edlin_expand_SUITE.erl` | 19 | 16 | 3 |
-| `erl_anno_SUITE.erl` | `lib/stdlib/test/erl_anno_SUITE.erl` | 16 | 16 | 0 |
-| `erl_eval_SUITE.erl` | `lib/stdlib/test/erl_eval_SUITE.erl` | 48 | 46 | 2 |
-| `erl_expand_records_SUITE.erl` | `lib/stdlib/test/erl_expand_records_SUITE.erl` | 19 | 19 | 0 |
-| `erl_internal_SUITE.erl` | `lib/stdlib/test/erl_internal_SUITE.erl` | 3 | 3 | 0 |
-| `erl_lint_SUITE.erl` | `lib/stdlib/test/erl_lint_SUITE.erl` | 95 | 95 | 0 |
-| `erl_pp_SUITE.erl` | `lib/stdlib/test/erl_pp_SUITE.erl` | 51 | 50 | 1 |
-| `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 15 | 1 |
-| `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 2 | 4 |
-| `ets_SUITE.erl` | `lib/stdlib/test/ets_SUITE.erl` | 164 | 0 | 166 |
-| `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 0 |
-| `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 2 | 1 |
-| `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 21 | 21 | 0 |
-| `filelib_SUITE.erl` | `lib/stdlib/test/filelib_SUITE.erl` | 24 | 21 | 3 |
-| `filename_SUITE.erl` | `lib/stdlib/test/filename_SUITE.erl` | 29 | 29 | 0 |
-| `fixtable_SUITE.erl` | `lib/stdlib/test/fixtable_SUITE.erl` | 9 | 9 | 0 |
-| `format_SUITE.erl` | `lib/stdlib/test/format_SUITE.erl` | 3 | 2 | 1 |
-| `gb_sets_property_test_SUITE.erl` | `lib/stdlib/test/gb_sets_property_test_SUITE.erl` | 20 | 20 | 0 |
-| `gen_event_SUITE.erl` | `lib/stdlib/test/gen_event_SUITE.erl` | 35 | 32 | 3 |
-| `gen_fsm_SUITE.erl` | `lib/stdlib/test/gen_fsm_SUITE.erl` | 41 | 40 | 1 |
-| `graph_SUITE.erl` | `lib/stdlib/test/graph_SUITE.erl` | 24 | 24 | 0 |
-| `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 3 | 0 |
-| `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 0 |
-| `io_proto_SUITE.erl` | `lib/stdlib/test/io_proto_SUITE.erl` | 30 | 30 | 0 |
-| `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 32 | 0 |
-| `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 80 | 2 |
-| `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 0 |
-| `log_mf_h_SUITE.erl` | `lib/stdlib/test/log_mf_h_SUITE.erl` | 3 | 3 | 0 |
-| `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 30 | 4 |
-| `math_SUITE.erl` | `lib/stdlib/test/math_SUITE.erl` | 6 | 6 | 0 |
-| `ms_transform_SUITE.erl` | `lib/stdlib/test/ms_transform_SUITE.erl` | 30 | 30 | 0 |
-| `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 0 |
-| `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 0 |
-| `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 0 |
-| `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 0 |
-| `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 15 | 18 |
-| `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 5 | 0 |
-| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 12 | 27 |
-| `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 3 | 1 |
-| `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 0 |
-| `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 0 |
-| `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 0 |
-| `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 16 | 0 |
-| `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 103 | 0 |
-| `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 5 | 0 |
-| `slave_SUITE.erl` | `lib/stdlib/test/slave_SUITE.erl` | 6 | 6 | 0 |
-| `sofs_SUITE.erl` | `lib/stdlib/test/sofs_SUITE.erl` | 64 | 62 | 2 |
-| `stdlib_SUITE.erl` | `lib/stdlib/test/stdlib_SUITE.erl` | 5 | 5 | 0 |
-| `stdlib_bench_SUITE.erl` | `lib/stdlib/test/stdlib_bench_SUITE.erl` | 51 | 51 | 0 |
-| `string_SUITE.erl` | `lib/stdlib/test/string_SUITE.erl` | 49 | 49 | 0 |
-| `supervisor_SUITE.erl` | `lib/stdlib/test/supervisor_SUITE.erl` | 100 | 99 | 1 |
-| `supervisor_bridge_SUITE.erl` | `lib/stdlib/test/supervisor_bridge_SUITE.erl` | 9 | 9 | 0 |
-| `sys_SUITE.erl` | `lib/stdlib/test/sys_SUITE.erl` | 9 | 9 | 0 |
-| `tar_SUITE.erl` | `lib/stdlib/test/tar_SUITE.erl` | 30 | 29 | 1 |
-| `timer_SUITE.erl` | `lib/stdlib/test/timer_SUITE.erl` | 3 | 3 | 0 |
-| `timer_simple_SUITE.erl` | `lib/stdlib/test/timer_simple_SUITE.erl` | 52 | 52 | 0 |
-| `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 15 | 8 |
-| `unicode_util_SUITE.erl` | `lib/stdlib/test/unicode_util_SUITE.erl` | 19 | 19 | 0 |
-| `uri_string_SUITE.erl` | `lib/stdlib/test/uri_string_SUITE.erl` | 74 | 74 | 0 |
-| `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 0 |
-| `win32reg_SUITE.erl` | `lib/stdlib/test/win32reg_SUITE.erl` | 8 | 8 | 0 |
-| `y2k_SUITE.erl` | `lib/stdlib/test/y2k_SUITE.erl` | 10 | 10 | 0 |
-| `zstd_SUITE.erl` | `lib/stdlib/test/zstd_SUITE.erl` | 14 | 11 | 3 |
-| `zzz_SUITE.erl` | `lib/stdlib/test/zzz_SUITE.erl` | 3 | 2 | 1 |
+**455 case(s) were skipped by BOTH engines and so measured nothing.** That is not a divergence and not a defect on its own, but it is not coverage: a symmetric skip is only free when the symmetry is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Skipped both` column below says which suites carry it.
+
+**Coverage: 113 of 268 suites in the fetched corpus have a baseline; 155 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+
+| Suite | In corpus | Cases | Skipped both | Compared | Agreeing | Divergent |
+|---|---|---:|---:|---:|---:|---:|
+| `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 1 | 32 | 31 | 1 |
+| `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 0 | 10 | 5 | 5 |
+| `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 0 | 20 | 16 | 4 |
+| `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 0 | 8 | 7 | 1 |
+| `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 5 | 5 | 0 | 0 | 0 |
+| `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 0 | 11 | 10 | 1 |
+| `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 0 | 7 | 3 | 4 |
+| `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 0 | 14 | 14 | 0 |
+| `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 0 | 13 | 12 | 1 |
+| `ref_SUITE.erl` | `erts/emulator/test/ref_SUITE.erl` | 7 | 0 | 7 | 6 | 1 |
+| `small_SUITE.erl` | `erts/emulator/test/small_SUITE.erl` | 17 | 0 | 17 | 16 | 1 |
+| `smoke_test_SUITE.erl` | `erts/emulator/test/smoke_test_SUITE.erl` | 5 | 0 | 5 | 4 | 1 |
+| `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 0 | 4 | 3 | 1 |
+| `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 0 | 18 | 10 | 8 |
+| `error_handler_SUITE.erl` | `lib/kernel/test/error_handler_SUITE.erl` | 3 | 0 | 3 | 3 | 0 |
+| `logger_formatter_SUITE.erl` | `lib/kernel/test/logger_formatter_SUITE.erl` | 20 | 0 | 20 | 20 | 0 |
+| `logger_legacy_SUITE.erl` | `lib/kernel/test/logger_legacy_SUITE.erl` | 10 | 0 | 10 | 10 | 0 |
+| `logger_olp_SUITE.erl` | `lib/kernel/test/logger_olp_SUITE.erl` | 3 | 0 | 3 | 3 | 0 |
+| `logger_proxy_SUITE.erl` | `lib/kernel/test/logger_proxy_SUITE.erl` | 10 | 0 | 10 | 4 | 6 |
+| `logger_simple_h_SUITE.erl` | `lib/kernel/test/logger_simple_h_SUITE.erl` | 8 | 0 | 8 | 6 | 2 |
+| `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 14 | 1 | 1 | 0 |
+| `multi_load_SUITE.erl` | `lib/kernel/test/multi_load_SUITE.erl` | 7 | 0 | 7 | 4 | 3 |
+| `net_SUITE.erl` | `lib/kernel/test/net_SUITE.erl` | 13 | 4 | 9 | 0 | 11 |
+| `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 0 | 10 | 7 | 3 |
+| `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 32 | 9 | 23 | 18 | 5 |
+| `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 0 | 45 | 41 | 4 |
+| `prim_net_SUITE.erl` | `lib/kernel/test/prim_net_SUITE.erl` | 10 | 4 | 6 | 4 | 2 |
+| `ram_file_SUITE.erl` | `lib/kernel/test/ram_file_SUITE.erl` | 11 | 1 | 10 | 10 | 0 |
+| `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 21 | 4 | 17 | 8 | 9 |
+| `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 0 | 16 | 10 | 6 |
+| `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 32 | 0 | 32 | 0 | 34 |
+| `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 3 | 3 | 3 | 0 |
+| `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 71 | 0 | 71 | 0 | 73 |
+| `wrap_log_reader_SUITE.erl` | `lib/kernel/test/wrap_log_reader_SUITE.erl` | 13 | 0 | 13 | 13 | 0 |
+| `zlib_SUITE.erl` | `lib/kernel/test/zlib_SUITE.erl` | 40 | 0 | 40 | 19 | 21 |
+| `zzz_SUITE.erl` | `lib/kernel/test/zzz_SUITE.erl` | 3 | 0 | 3 | 2 | 1 |
+| `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 0 | 35 | 35 | 0 |
+| `array_SUITE.erl` | `lib/stdlib/test/array_SUITE.erl` | 56 | 27 | 29 | 29 | 0 |
+| `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 0 | 23 | 23 | 0 |
+| `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 0 | 0 | 0 |
+| `beam_lib_SUITE.erl` | `lib/stdlib/test/beam_lib_SUITE.erl` | 16 | 0 | 16 | 14 | 2 |
+| `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 0 | 21 | 16 | 5 |
+| `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 57 | 57 | 0 | 0 | 0 |
+| `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 0 | 16 | 16 | 0 |
+| `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 0 | 19 | 19 | 0 |
+| `calendar_prop_SUITE.erl` | `lib/stdlib/test/calendar_prop_SUITE.erl` | 11 | 11 | 0 | 0 | 0 |
+| `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 0 | 11 | 11 | 0 |
+| `digraph_SUITE.erl` | `lib/stdlib/test/digraph_SUITE.erl` | 15 | 0 | 15 | 15 | 0 |
+| `digraph_utils_SUITE.erl` | `lib/stdlib/test/digraph_utils_SUITE.erl` | 11 | 0 | 11 | 10 | 1 |
+| `edlin_context_SUITE.erl` | `lib/stdlib/test/edlin_context_SUITE.erl` | 3 | 0 | 3 | 3 | 0 |
+| `edlin_expand_SUITE.erl` | `lib/stdlib/test/edlin_expand_SUITE.erl` | 19 | 0 | 19 | 16 | 3 |
+| `erl_anno_SUITE.erl` | `lib/stdlib/test/erl_anno_SUITE.erl` | 16 | 0 | 16 | 16 | 0 |
+| `erl_eval_SUITE.erl` | `lib/stdlib/test/erl_eval_SUITE.erl` | 48 | 0 | 48 | 46 | 2 |
+| `erl_expand_records_SUITE.erl` | `lib/stdlib/test/erl_expand_records_SUITE.erl` | 19 | 0 | 19 | 19 | 0 |
+| `erl_internal_SUITE.erl` | `lib/stdlib/test/erl_internal_SUITE.erl` | 3 | 0 | 3 | 3 | 0 |
+| `erl_lint_SUITE.erl` | `lib/stdlib/test/erl_lint_SUITE.erl` | 95 | 0 | 95 | 95 | 0 |
+| `erl_pp_SUITE.erl` | `lib/stdlib/test/erl_pp_SUITE.erl` | 51 | 0 | 51 | 50 | 1 |
+| `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 0 | 16 | 15 | 1 |
+| `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 0 | 6 | 2 | 4 |
+| `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 0 | 0 | 0 |
+| `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 0 | 3 | 2 | 1 |
+| `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 21 | 0 | 21 | 21 | 0 |
+| `filelib_SUITE.erl` | `lib/stdlib/test/filelib_SUITE.erl` | 24 | 0 | 24 | 21 | 3 |
+| `filename_SUITE.erl` | `lib/stdlib/test/filename_SUITE.erl` | 29 | 0 | 29 | 29 | 0 |
+| `fixtable_SUITE.erl` | `lib/stdlib/test/fixtable_SUITE.erl` | 9 | 0 | 9 | 9 | 0 |
+| `format_SUITE.erl` | `lib/stdlib/test/format_SUITE.erl` | 3 | 0 | 3 | 2 | 1 |
+| `gb_sets_property_test_SUITE.erl` | `lib/stdlib/test/gb_sets_property_test_SUITE.erl` | 20 | 20 | 0 | 0 | 0 |
+| `gen_event_SUITE.erl` | `lib/stdlib/test/gen_event_SUITE.erl` | 35 | 0 | 35 | 32 | 3 |
+| `gen_fsm_SUITE.erl` | `lib/stdlib/test/gen_fsm_SUITE.erl` | 41 | 0 | 41 | 40 | 1 |
+| `graph_SUITE.erl` | `lib/stdlib/test/graph_SUITE.erl` | 24 | 0 | 24 | 24 | 0 |
+| `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 0 | 3 | 3 | 0 |
+| `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 7 | 1 | 1 | 0 |
+| `io_proto_SUITE.erl` | `lib/stdlib/test/io_proto_SUITE.erl` | 30 | 29 | 1 | 1 | 0 |
+| `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 7 | 25 | 25 | 0 |
+| `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 0 | 82 | 80 | 2 |
+| `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 0 | 0 | 0 |
+| `log_mf_h_SUITE.erl` | `lib/stdlib/test/log_mf_h_SUITE.erl` | 3 | 0 | 3 | 3 | 0 |
+| `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 0 | 34 | 30 | 4 |
+| `math_SUITE.erl` | `lib/stdlib/test/math_SUITE.erl` | 6 | 0 | 6 | 6 | 0 |
+| `ms_transform_SUITE.erl` | `lib/stdlib/test/ms_transform_SUITE.erl` | 30 | 0 | 30 | 30 | 0 |
+| `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 0 | 4 | 4 | 0 |
+| `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 0 | 6 | 6 | 0 |
+| `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 0 | 9 | 9 | 0 |
+| `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 0 | 0 | 0 |
+| `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 0 | 33 | 15 | 18 |
+| `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 0 | 5 | 5 | 0 |
+| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 0 | 39 | 12 | 27 |
+| `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 0 | 4 | 3 | 1 |
+| `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 0 | 4 | 4 | 0 |
+| `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 0 | 23 | 23 | 0 |
+| `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 0 | 0 | 0 |
+| `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 1 | 15 | 15 | 0 |
+| `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 0 | 103 | 103 | 0 |
+| `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 0 | 5 | 5 | 0 |
+| `slave_SUITE.erl` | `lib/stdlib/test/slave_SUITE.erl` | 6 | 0 | 6 | 6 | 0 |
+| `sofs_SUITE.erl` | `lib/stdlib/test/sofs_SUITE.erl` | 64 | 0 | 64 | 62 | 2 |
+| `stdlib_SUITE.erl` | `lib/stdlib/test/stdlib_SUITE.erl` | 5 | 1 | 4 | 4 | 0 |
+| `stdlib_bench_SUITE.erl` | `lib/stdlib/test/stdlib_bench_SUITE.erl` | 51 | 0 | 51 | 51 | 0 |
+| `string_SUITE.erl` | `lib/stdlib/test/string_SUITE.erl` | 49 | 0 | 49 | 49 | 0 |
+| `supervisor_SUITE.erl` | `lib/stdlib/test/supervisor_SUITE.erl` | 100 | 0 | 100 | 99 | 1 |
+| `supervisor_bridge_SUITE.erl` | `lib/stdlib/test/supervisor_bridge_SUITE.erl` | 9 | 0 | 9 | 9 | 0 |
+| `sys_SUITE.erl` | `lib/stdlib/test/sys_SUITE.erl` | 9 | 0 | 9 | 9 | 0 |
+| `tar_SUITE.erl` | `lib/stdlib/test/tar_SUITE.erl` | 30 | 0 | 30 | 29 | 1 |
+| `timer_SUITE.erl` | `lib/stdlib/test/timer_SUITE.erl` | 3 | 0 | 3 | 3 | 0 |
+| `timer_simple_SUITE.erl` | `lib/stdlib/test/timer_simple_SUITE.erl` | 52 | 0 | 52 | 52 | 0 |
+| `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 0 | 23 | 15 | 8 |
+| `unicode_util_SUITE.erl` | `lib/stdlib/test/unicode_util_SUITE.erl` | 19 | 0 | 19 | 19 | 0 |
+| `uri_string_SUITE.erl` | `lib/stdlib/test/uri_string_SUITE.erl` | 74 | 0 | 74 | 74 | 0 |
+| `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 0 | 0 | 0 |
+| `win32reg_SUITE.erl` | `lib/stdlib/test/win32reg_SUITE.erl` | 8 | 8 | 0 | 0 | 0 |
+| `y2k_SUITE.erl` | `lib/stdlib/test/y2k_SUITE.erl` | 10 | 0 | 10 | 10 | 0 |
+| `zstd_SUITE.erl` | `lib/stdlib/test/zstd_SUITE.erl` | 14 | 0 | 14 | 11 | 3 |
+| `zzz_SUITE.erl` | `lib/stdlib/test/zzz_SUITE.erl` | 3 | 0 | 3 | 2 | 1 |
 
 ## Divergences
 
@@ -383,15 +389,6 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 - **`t_exchange_st_ipv4`** — UNCLASSIFIED. 
 - **`t_exchange_st_ipv6`** — UNCLASSIFIED. 
 
-### `socket_sctp_example_SUITE.erl`
-
-`lib/kernel/test/socket_sctp_example_SUITE.erl`
-
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`init_per_suite`** — UNCLASSIFIED. 
-
 ### `socket_traffic_SUITE.erl`
 
 `lib/kernel/test/socket_traffic_SUITE.erl`
@@ -617,177 +614,6 @@ closing condition as `copy` and `longest_common_trap`.
 - **`logfile_truncated`** — UNCLASSIFIED. 
 - **`tty`** — UNCLASSIFIED. 
 - **`tty_truncated`** — UNCLASSIFIED. 
-
-### `ets_SUITE.erl`
-
-`lib/stdlib/test/ets_SUITE.erl`
-
-- **`bad_table`** — UNCLASSIFIED. 
-- **`baddelete`** — UNCLASSIFIED. 
-- **`badfile`** — UNCLASSIFIED. 
-- **`badinsert`** — UNCLASSIFIED. 
-- **`badlookup`** — UNCLASSIFIED. 
-- **`badnew`** — UNCLASSIFIED. 
-- **`bound_maps`** — UNCLASSIFIED. 
-- **`compress_magic_ref`** — UNCLASSIFIED. 
-- **`default`** — UNCLASSIFIED. 
-- **`delete_elem`** — UNCLASSIFIED. 
-- **`delete_large_named_table`** — UNCLASSIFIED. 
-- **`delete_large_tab`** — UNCLASSIFIED. 
-- **`delete_tab`** — UNCLASSIFIED. 
-- **`delete_unfix_race`** — UNCLASSIFIED. 
-- **`doctests`** — UNCLASSIFIED. 
-- **`dups`** — UNCLASSIFIED. 
-- **`empty`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`error_info`** — UNCLASSIFIED. 
-- **`ets_all`** — UNCLASSIFIED. 
-- **`evil_delete`** — UNCLASSIFIED. 
-- **`evil_rename`** — UNCLASSIFIED. 
-- **`evil_update_counter`** — UNCLASSIFIED. 
-- **`exit_large_table_owner`** — UNCLASSIFIED. 
-- **`exit_many_large_table_owner`** — UNCLASSIFIED. 
-- **`exit_many_many_tables_owner`** — UNCLASSIFIED. 
-- **`exit_many_tables_owner`** — UNCLASSIFIED. 
-- **`firstnext`** — UNCLASSIFIED. 
-- **`firstnext_concurrent`** — UNCLASSIFIED. 
-- **`firstnext_lookup`** — UNCLASSIFIED. 
-- **`firstnext_lookup_concurrent`** — UNCLASSIFIED. 
-- **`fixtable_insert`** — UNCLASSIFIED. 
-- **`fixtable_iter_bag`** — UNCLASSIFIED. 
-- **`fixtable_next`** — UNCLASSIFIED. 
-- **`fold_badarg`** — UNCLASSIFIED. 
-- **`fold_empty`** — UNCLASSIFIED. 
-- **`foldl`** — UNCLASSIFIED. 
-- **`foldl_ordered`** — UNCLASSIFIED. 
-- **`foldr`** — UNCLASSIFIED. 
-- **`foldr_ordered`** — UNCLASSIFIED. 
-- **`give_away`** — UNCLASSIFIED. 
-- **`grow_pseudo_deleted`** — UNCLASSIFIED. 
-- **`grow_shrink`** — UNCLASSIFIED. 
-- **`hash_clash`** — UNCLASSIFIED. 
-- **`heavy_concurrent`** — UNCLASSIFIED. 
-- **`heavy_lookup`** — UNCLASSIFIED. 
-- **`heavy_lookup_element`** — UNCLASSIFIED. 
-- **`heir`** — UNCLASSIFIED. 
-- **`heir_2`** — UNCLASSIFIED. 
-- **`info`** — UNCLASSIFIED. 
-- **`info_binary_stress`** — UNCLASSIFIED. 
-- **`info_whereis_busy`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`init_per_suite`** — UNCLASSIFIED. 
-- **`insert_trap_delete`** — UNCLASSIFIED. 
-- **`insert_trap_rename`** — UNCLASSIFIED. 
-- **`interface_equality`** — UNCLASSIFIED. 
-- **`keypos2`** — UNCLASSIFIED. 
-- **`lookup_element_default`** — UNCLASSIFIED. 
-- **`lookup_element_mult`** — UNCLASSIFIED. 
-- **`lookup_order`** — UNCLASSIFIED. 
-- **`massive_ets_all`** — UNCLASSIFIED. 
-- **`match1`** — UNCLASSIFIED. 
-- **`match2`** — UNCLASSIFIED. 
-- **`match_delete`** — UNCLASSIFIED. 
-- **`match_delete3`** — UNCLASSIFIED. 
-- **`match_heavy`** — UNCLASSIFIED. 
-- **`match_object`** — UNCLASSIFIED. 
-- **`match_object2`** — UNCLASSIFIED. 
-- **`member`** — UNCLASSIFIED. 
-- **`memory`** — UNCLASSIFIED. 
-- **`meta_lookup_named_read`** — UNCLASSIFIED. 
-- **`meta_lookup_named_write`** — UNCLASSIFIED. 
-- **`meta_lookup_unnamed_read`** — UNCLASSIFIED. 
-- **`meta_lookup_unnamed_write`** — UNCLASSIFIED. 
-- **`meta_newdel_named`** — UNCLASSIFIED. 
-- **`meta_newdel_unnamed`** — UNCLASSIFIED. 
-- **`meta_wb`** — UNCLASSIFIED. 
-- **`misc1`** — UNCLASSIFIED. 
-- **`ms_excessive_nesting`** — UNCLASSIFIED. 
-- **`named`** — UNCLASSIFIED. 
-- **`ordered`** — UNCLASSIFIED. 
-- **`ordered_match`** — UNCLASSIFIED. 
-- **`otp_10182`** — UNCLASSIFIED. 
-- **`otp_5340`** — UNCLASSIFIED. 
-- **`otp_6338`** — UNCLASSIFIED. 
-- **`otp_6842_select_1000`** — UNCLASSIFIED. 
-- **`otp_7665`** — UNCLASSIFIED. 
-- **`otp_8166`** — UNCLASSIFIED. 
-- **`otp_8732`** — UNCLASSIFIED. 
-- **`otp_9423`** — UNCLASSIFIED. 
-- **`otp_9932`** — UNCLASSIFIED. 
-- **`partly_bound`** — UNCLASSIFIED. 
-- **`privacy`** — UNCLASSIFIED. 
-- **`racy_rename`** — UNCLASSIFIED. 
-- **`rename`** — UNCLASSIFIED. 
-- **`rename_unnamed`** — UNCLASSIFIED. 
-- **`safe_fixtable`** — UNCLASSIFIED. 
-- **`select_bound_chunk`** — UNCLASSIFIED. 
-- **`select_fail`** — UNCLASSIFIED. 
-- **`select_fixtab_owner_change`** — UNCLASSIFIED. 
-- **`select_mbuf_trapping`** — UNCLASSIFIED. 
-- **`setbag`** — UNCLASSIFIED. 
-- **`setopts`** — UNCLASSIFIED. 
-- **`shrink_pseudo_deleted`** — UNCLASSIFIED. 
-- **`slot`** — UNCLASSIFIED. 
-- **`smp_fixed_delete`** — UNCLASSIFIED. 
-- **`smp_insert`** — UNCLASSIFIED. 
-- **`smp_ordered_iteration`** — UNCLASSIFIED. 
-- **`smp_select_delete`** — UNCLASSIFIED. 
-- **`smp_select_replace`** — UNCLASSIFIED. 
-- **`smp_unfix_fix`** — UNCLASSIFIED. 
-- **`t_bucket_disappears`** — UNCLASSIFIED. 
-- **`t_delete_all_objects`** — UNCLASSIFIED. 
-- **`t_delete_all_objects_trap`** — UNCLASSIFIED. 
-- **`t_delete_object`** — UNCLASSIFIED. 
-- **`t_ets_dets`** — UNCLASSIFIED. 
-- **`t_init_table`** — UNCLASSIFIED. 
-- **`t_insert_list`** — UNCLASSIFIED. 
-- **`t_insert_list_bag`** — UNCLASSIFIED. 
-- **`t_insert_list_delete_parallel`** — UNCLASSIFIED. 
-- **`t_insert_list_delete_set`** — UNCLASSIFIED. 
-- **`t_insert_list_duplicate_bag`** — UNCLASSIFIED. 
-- **`t_insert_list_insert_order_preserved`** — UNCLASSIFIED. 
-- **`t_insert_list_kill_process`** — UNCLASSIFIED. 
-- **`t_insert_list_parallel`** — UNCLASSIFIED. 
-- **`t_insert_list_set`** — UNCLASSIFIED. 
-- **`t_insert_new`** — UNCLASSIFIED. 
-- **`t_match_spec_run`** — UNCLASSIFIED. 
-- **`t_named_select`** — UNCLASSIFIED. 
-- **`t_repair_continuation`** — UNCLASSIFIED. 
-- **`t_select_delete`** — UNCLASSIFIED. 
-- **`t_select_flatmap_term_copy_bug`** — UNCLASSIFIED. 
-- **`t_select_hashmap_term_copy_bug`** — UNCLASSIFIED. 
-- **`t_select_pam_stack_overflow_bug`** — UNCLASSIFIED. 
-- **`t_select_replace`** — UNCLASSIFIED. 
-- **`t_select_replace_next_bug`** — UNCLASSIFIED. 
-- **`t_select_reverse`** — UNCLASSIFIED. 
-- **`t_test_ms`** — UNCLASSIFIED. 
-- **`t_whitebox`** — UNCLASSIFIED. 
-- **`tab2file`** — UNCLASSIFIED. 
-- **`tab2file2`** — UNCLASSIFIED. 
-- **`tab2list`** — UNCLASSIFIED. 
-- **`tabfile_ext1`** — UNCLASSIFIED. 
-- **`tabfile_ext2`** — UNCLASSIFIED. 
-- **`tabfile_ext3`** — UNCLASSIFIED. 
-- **`tabfile_ext4`** — UNCLASSIFIED. 
-- **`table_leak`** — UNCLASSIFIED. 
-- **`take`** — UNCLASSIFIED. 
-- **`test_decentralized_counters_setting`** — UNCLASSIFIED. 
-- **`test_delete_table_while_size_snapshot`** — UNCLASSIFIED. 
-- **`test_table_memory_concurrency`** — UNCLASSIFIED. 
-- **`test_table_size_concurrency`** — UNCLASSIFIED. 
-- **`test_throughput_benchmark`** — UNCLASSIFIED. 
-- **`types`** — UNCLASSIFIED. 
-- **`update_counter`** — UNCLASSIFIED. 
-- **`update_counter_table_growth`** — UNCLASSIFIED. 
-- **`update_counter_with_default`** — UNCLASSIFIED. 
-- **`update_counter_with_default_bad_default`** — UNCLASSIFIED. 
-- **`update_counter_with_default_bad_pos`** — UNCLASSIFIED. 
-- **`update_element`** — UNCLASSIFIED. 
-- **`update_element_default`** — UNCLASSIFIED. 
-- **`verybadnew`** — UNCLASSIFIED. 
-- **`whereis_table`** — UNCLASSIFIED. 
-- **`write_concurrency`** — UNCLASSIFIED. 
 
 ### `ets_tough_SUITE.erl`
 

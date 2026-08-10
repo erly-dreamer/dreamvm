@@ -1291,6 +1291,20 @@ struct SuiteStatus {
     path: String,
     cases: usize,
     agreeing: usize,
+    /// Cases BOTH engines skipped.
+    ///
+    /// These are not divergences -- DREAM did exactly what C BEAM did -- but
+    /// they are not coverage either, and counting them as agreement is how a
+    /// suite that measured nothing reports as perfect. `lists_property_test_SUITE`
+    /// read "109 cases, 109 agreeing, 0 divergent" while skipping all 109 for
+    /// want of an installed property-testing tool.
+    ///
+    /// The tier's own principle is that a symmetric failure costs nothing to
+    /// carry *only when the symmetry is genuinely environmental*. When it comes
+    /// from setup the harness does not perform, it converts real coverage into
+    /// silence. Separating the two counts is what lets a reader tell which they
+    /// are looking at.
+    symmetric_skips: usize,
     divergences: Vec<(String, String, String)>,
 }
 
@@ -1410,6 +1424,21 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
         .get("dream")
         .and_then(toml::Value::as_table)
         .map_or(0, toml::map::Map::len);
+    let verdicts = |key: &str| {
+        entry
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (otp_v, dream_v) = (verdicts("otp"), verdicts("dream"));
+    let symmetric_skips = dream_v
+        .iter()
+        .filter(|(case, verdict)| {
+            verdict.as_str() == Some("skipped")
+                && otp_v.get(*case).and_then(toml::Value::as_str) == Some("skipped")
+        })
+        .count();
     let divergences: Vec<(String, String, String)> = entry
         .get("divergence")
         .and_then(toml::Value::as_array)
@@ -1432,7 +1461,14 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
         name: suite.name().to_owned(),
         path: suite.path.clone(),
         cases,
-        agreeing: cases.saturating_sub(divergences.len()),
+        // Agreement is over COMPARED cases only. A symmetric skip is neither
+        // an agreement nor a divergence -- counting it as the former is the
+        // bug this column exists to expose, and leaving it in the subtraction
+        // would have the page claim more agreements than comparisons.
+        agreeing: cases
+            .saturating_sub(symmetric_skips)
+            .saturating_sub(divergences.len()),
+        symmetric_skips,
         divergences,
     })
 }
@@ -1446,7 +1482,12 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     };
     let total_cases: usize = suites.iter().map(|s| s.cases).sum();
     let total_agree: usize = suites.iter().map(|s| s.agreeing).sum();
-    let clean = suites.iter().filter(|s| s.divergences.is_empty()).count();
+    let total_skipped: usize = suites.iter().map(|s| s.symmetric_skips).sum();
+    let total_compared = total_cases.saturating_sub(total_skipped);
+    let clean = suites
+        .iter()
+        .filter(|s| s.divergences.is_empty() && s.symmetric_skips == 0)
+        .count();
 
     let mut out = String::new();
     out.push_str(&format!("# {label} conformance status\n\n"));
@@ -1465,13 +1506,27 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
         "Each suite below is {label}'s **own** test suite, run unmodified on both C BEAM and\n\
          DREAM. A case only appears as a divergence when the two engines *disagree*: anything\n\
          that fails identically on both — a missing host capability, an absent C artifact — is\n\
-         not DREAM's and is not listed.\n\n"
+         not DREAM's and is not listed.\n\n\
+         A case both engines *skip* is counted separately, because agreeing and being\n\
+         compared are not the same thing. DREAM matched C BEAM there, so it is no\n\
+         divergence — but nothing was measured either, and folding those into the\n\
+         agreement count is how a suite that tested nothing reports as perfect.\n\n"
     ));
     out.push_str(&format!(
-        "{} suites, {total_cases} cases, {total_agree} agreeing with C BEAM. \
-         {clean} suites match completely.\n\n",
+        "{} suites, {total_cases} cases. **{total_compared} actually compared**, of which \
+         {total_agree} agree with C BEAM. {clean} suites are fully compared and fully \
+         agreeing.\n\n",
         suites.len()
     ));
+    if total_skipped > 0 {
+        out.push_str(&format!(
+            "**{total_skipped} case(s) were skipped by BOTH engines and so measured nothing.** \
+             That is not a divergence and not a defect on its own, but it is not coverage: a \
+             symmetric skip is only free when the symmetry is genuinely environmental, and when \
+             it comes from setup this harness does not perform it turns real coverage into \
+             silence. The `Skipped both` column below says which suites carry it.\n\n"
+        ));
+    }
     if available > suites.len() {
         out.push_str(&format!(
             "**Coverage: {} of {available} suites in the fetched corpus have a baseline; \
@@ -1487,14 +1542,17 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     // table keyed by basename alone would show the same row label twice with
     // no way to tell which suite each one is.
     out.push_str(
-        "| Suite | In corpus | Cases | Agreeing | Divergent |\n|---|---|---:|---:|---:|\n",
+        "| Suite | In corpus | Cases | Skipped both | Compared | Agreeing | Divergent |\n\
+         |---|---|---:|---:|---:|---:|---:|\n",
     );
     for suite in suites {
         out.push_str(&format!(
-            "| `{}` | `{}` | {} | {} | {} |\n",
+            "| `{}` | `{}` | {} | {} | {} | {} | {} |\n",
             suite.name,
             suite.path,
             suite.cases,
+            suite.symmetric_skips,
+            suite.cases.saturating_sub(suite.symmetric_skips),
             suite.agreeing,
             suite.divergences.len()
         ));
