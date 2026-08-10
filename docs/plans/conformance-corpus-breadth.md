@@ -500,6 +500,29 @@ for months without it.
   the corpus never builds (23 of 24 cases), and `lib/kernel/test/logger_stress_SUITE`
   skips 14 of 15 for a different reason that this change does not touch.
 
+  What the newly running cases say, measured against the pinned toolchain:
+
+  - `io_ansi_SUITE` now runs all 8 cases on the oracle, up from 1, and all 8 are
+    divergent for one reason. DREAM's `os:cmd/1` rejects a deep character list.
+    `shell_test_lib:tmux/1` calls `os:cmd(["tmux ", "-V"])`, a two element list
+    of strings, and DREAM raises `badarg` with "argument 1: not a list of
+    characters" where the pinned OTP runs the command. `os:command()` is
+    `atom() | io_lib:chars()` and `io_lib:chars()` is a deep list, so flattening
+    is the contract. The whole suite is skipped behind that one `badarg`, which
+    is why 7 cases that had never run against DREAM are now recorded as
+    `ADDRESS` in the baseline rather than sitting in the `Unknown` column.
+  - `io_proto_SUITE` now runs 30 verdicts on the oracle, up from 1, with 29 `ok`
+    and one shell expect that lost a race (`logging_gl`). It still cannot be
+    recorded, for a new and better reason: DREAM aborts the run partway through
+    `unicode_options_gen` with `driver wedged after the run queue drained`. The
+    stall dump is the interesting part. Every process is `Waiting`, including
+    `test_server_sup:timetrap/4`, and the case's own process is parked in
+    `io_proto_SUITE:done/1` with `mbox=2`. A parked process holding two queued
+    messages is not a drained run queue, it is a missed wake, and it is a
+    different arm from the cross-scheduler signal wake that was fixed
+    separately. Until that is reduced, `io_proto_SUITE` has no baseline to hold
+    its findings, which is the same shape as the `io_SUITE` entry below.
+
 - **`io_SUITE` cannot be recorded at all, so it has no baseline to hold its own
   findings.** With the io-device hang fixed the suite gets much further, but
   `cargo xtask corpus regen otp/lib/stdlib/test/io_SUITE.erl` still times out;

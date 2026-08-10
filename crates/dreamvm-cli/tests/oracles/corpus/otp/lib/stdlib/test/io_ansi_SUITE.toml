@@ -61,70 +61,70 @@ name = "io_ansi_SUITE.erl"
 case = "doctests"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 """
 
 [[suite.divergence]]
 case = "enabled"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 """
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 """
 
 [[suite.divergence]]
 case = "format_color_option"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 """
 
 [[suite.divergence]]
 case = "format_no_color_env"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 """
 
 [[suite.divergence]]
 case = "fwrite"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 """
 
 [[suite.divergence]]
 case = "init_per_suite"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+DREAM's `os:cmd/1` rejects a deep character list. `shell_test_lib:tmux/1` calls `os:cmd(["tmux ", "-V"])`, a two element list of strings, and DREAM raises `badarg` with "argument 1: not a list of characters" where the pinned OTP runs the command. `os:command()` is `atom() | io_lib:chars()`, and `io_lib:chars()` is a deep list, so flattening is the contract and DREAM only accepts an already flat list. `init_per_suite` dies at `shell_test_lib:start_tmux/1` (shell_test_lib.erl:217), which skips the whole suite.
 """
 
 [[suite.divergence]]
 case = "scan"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 """
