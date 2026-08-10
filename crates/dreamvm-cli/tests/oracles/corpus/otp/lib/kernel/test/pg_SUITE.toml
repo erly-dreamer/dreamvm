@@ -109,43 +109,148 @@ name = "pg_SUITE.erl"
 case = "exchange"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
 
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
 """
 
 [[suite.divergence]]
 case = "foursplit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
 
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
 """
 
 [[suite.divergence]]
 case = "monitor_scope"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
 
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
 """
 
 [[suite.divergence]]
 case = "thundering_herd"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
 
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
 """
 
 [[suite.divergence]]
 case = "trisplit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
 
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
 """

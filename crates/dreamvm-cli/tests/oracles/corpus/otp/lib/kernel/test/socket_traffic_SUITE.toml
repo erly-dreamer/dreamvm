@@ -189,655 +189,1677 @@ name = "socket_traffic_SUITE.erl"
 case = "end_per_group"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "init_per_group"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "init_per_suite"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_bench_send_and_recv_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_bench_send_and_recv_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_bench_send_and_recv_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_bench_sendv_and_recv_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_bench_sendv_and_recv_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_bench_sendv_and_recv_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_send_and_recv_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_send_and_recv_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_send_and_recv_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_send_and_recv_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_send_and_recv_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_sendmsg_and_recvmsg_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_sendmsg_and_recvmsg_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_sendmsg_and_recvmsg_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_sendmsg_and_recvmsg_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_large_sendmsg_and_recvmsg_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_send_and_recv_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_send_and_recv_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_send_and_recv_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_send_and_recv_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_send_and_recv_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_udp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendmsg_and_recvmsg_udpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendto_and_recvfrom_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendto_and_recvfrom_udp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_medium_sendto_and_recvfrom_udpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_send_and_recv_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_send_and_recv_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_send_and_recv_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_send_and_recv_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_send_and_recv_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_udp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendmsg_and_recvmsg_udpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendto_and_recvfrom_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendto_and_recvfrom_udp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_ping_pong_small_sendto_and_recvfrom_udpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_chunks_sctp4"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_chunks_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_chunks_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_chunks_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_chunks_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_counters_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_counters_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_counters_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_counters_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_send_and_recv_counters_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_sctp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_sctp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_tcp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_tcp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_tcpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_udp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendmsg_and_recvmsg_counters_udpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendto_and_recvfrom_counters_udp4"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendto_and_recvfrom_counters_udp6"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """
 
 [[suite.divergence]]
 case = "traffic_sendto_and_recvfrom_counters_udpL"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
 
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 """

@@ -59,7 +59,14 @@ name = "ref_SUITE.erl"
 case = "external_size"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
 
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
 """
