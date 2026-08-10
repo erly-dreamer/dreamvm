@@ -1995,6 +1995,43 @@ pub(crate) enum BoundedCommandError {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     },
+    /// The child's resident set crossed [`RSS_CEILING_KIB`] and it was killed.
+    ///
+    /// A wall-clock bound does not catch a runaway allocation: the run is
+    /// making progress right up until the kernel intervenes. On 2026-08-10 a
+    /// single `dreamvm` reached 216 GB resident on a 219 GB host under
+    /// `logger_std_h_SUITE`, and the OOM killer took the whole session with
+    /// it -- four agent lanes and an unfinished harvest. Killing one suite is
+    /// strictly better than losing the host, and a named failure is evidence
+    /// where an OOM is a mystery.
+    OutOfMemory {
+        peak_kib: u64,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+}
+
+/// Resident-set ceiling for a bounded child, in KiB.
+///
+/// Deliberately far above any healthy suite and far below a host's memory: the
+/// point is to separate "this workload is large" from "this workload does not
+/// stop". 16 GiB is roughly two orders of magnitude above what a corpus suite
+/// actually uses and an order of magnitude below the smallest host anyone runs
+/// this on, so it cannot fire on ordinary work and cannot fail to fire on a
+/// runaway.
+const RSS_CEILING_KIB: u64 = 16 * 1024 * 1024;
+
+/// The child's current resident set, in KiB, from `/proc/<pid>/statm`.
+///
+/// Linux-only by construction; anywhere else this returns `None` and the
+/// ceiling is simply not enforced, which is the pre-existing behaviour rather
+/// than a new failure mode.
+fn resident_kib(pid: u32) -> Option<u64> {
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    // Field 2 is resident pages. Pages, not bytes -- reading it as bytes
+    // under-reports by the page size and would never trip the ceiling.
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages.saturating_mul(4))
 }
 
 impl std::fmt::Display for BoundedCommandError {
@@ -2008,6 +2045,20 @@ impl std::fmt::Display for BoundedCommandError {
             } => write!(
                 formatter,
                 "timed out after {timeout:?}:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(stdout),
+                String::from_utf8_lossy(stderr)
+            ),
+            Self::OutOfMemory {
+                peak_kib,
+                stdout,
+                stderr,
+            } => write!(
+                formatter,
+                "killed after its resident set reached {} MiB (ceiling {} MiB): a run that grows \
+                 without bound is a defect in what is being run, not a slow run\nstdout:\n{}\n\
+                 stderr:\n{}",
+                peak_kib / 1024,
+                RSS_CEILING_KIB / 1024,
                 String::from_utf8_lossy(stdout),
                 String::from_utf8_lossy(stderr)
             ),
@@ -2043,11 +2094,27 @@ pub(crate) fn run_command_bounded(
 
     let deadline = std::time::Instant::now() + timeout;
     let mut timed_out = false;
+    let mut peak_kib = 0u64;
+    let mut out_of_memory = false;
     let mut poll_error = None;
     loop {
         match child.try_wait() {
             Ok(Some(_status)) => break,
             Ok(None) => {
+                // Sampled on the same 10 ms tick as the deadline check. A
+                // runaway allocation takes seconds to reach the ceiling, so
+                // sampling cannot miss it, and reading one small proc file per
+                // tick costs nothing next to running a BEAM suite.
+                if let Some(kib) = resident_kib(child.id()) {
+                    peak_kib = peak_kib.max(kib);
+                    if kib > RSS_CEILING_KIB {
+                        out_of_memory = true;
+                        if let Err(source) = child.kill() {
+                            poll_error = Some(source);
+                        }
+                        break;
+                    }
+                }
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     timed_out = true;
@@ -2077,6 +2144,13 @@ pub(crate) fn run_command_bounded(
         return Err(BoundedCommandError::Io(source));
     }
     let status = status?;
+    if out_of_memory {
+        return Err(BoundedCommandError::OutOfMemory {
+            peak_kib,
+            stdout,
+            stderr,
+        });
+    }
     if timed_out {
         return Err(BoundedCommandError::TimedOut {
             timeout,
