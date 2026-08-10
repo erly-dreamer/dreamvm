@@ -183,16 +183,15 @@ pub use pending_work_limits::{
     PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit, PendingWorkLimitError,
     PendingWorkLimits,
 };
-#[cfg(feature = "test-observability")]
-#[doc(hidden)]
-pub use pid_directory::PidMigrationObservation;
 #[doc(hidden)]
 pub use pid_directory::{
     ExactRouteKey, FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory,
-    PidMigration, PidMigrationError, PidReserveError, PidRouteUpdateError,
-    PreparedPidMigrationActivation, PreparedPidMigrationRestoration, ResolvedPidRoute,
-    ResolvedPidRouteState,
+    PidMigrationError, PidReserveError, PidRouteUpdateError, ResolvedPidRoute,
+    ResolvedPidRouteSourcePhase, ResolvedPidRouteState,
 };
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use pid_directory::{PidLifecycleObservation, PidMigrationObservation};
 pub use pid_gen::{PidAllocationError, PidGenerator};
 #[doc(hidden)]
 pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};

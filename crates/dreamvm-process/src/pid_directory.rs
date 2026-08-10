@@ -12,12 +12,16 @@ use dreamvm_term::{Pid, VmIdentityDomain};
 
 use crate::inbox::InboxProducer;
 use crate::inbox_directory::InboxDirectory;
+#[cfg(feature = "test-observability")]
+use crate::live_set::LifecycleObservation;
+#[cfg(feature = "test-observability")]
+use crate::live_set::RouteMigrationAbandonment;
 use crate::live_set::{
-    DirectoryGeneration, PendingSpawnActivationError, PreparedPendingSpawnActivation,
-    PreparedProcessPublication, PreparedRouteHomeUpdate, PreparedRouteMigrationActivation,
-    PreparedRouteMigrationRestoration, PublicationPhase, ResolvedRoute, ResolvedRoutePhase,
-    RouteEpoch, RouteMigrationCleanup, RouteMigrationError, RouteUpdateError, SharedLiveSet,
-    StartedRouteMigration, new_shared,
+    ClosingProcessPublication, DirectoryGeneration, PendingSpawnActivationError,
+    PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteHomeUpdate,
+    PreparedRouteMigrationActivation, PreparedRouteMigrationRestoration, PublicationPhase,
+    ResolvedRoute, ResolvedRoutePhase, RouteEpoch, RouteMigrationError, RouteUpdateError,
+    SharedLiveSet, StartedRouteMigration, new_shared,
 };
 use crate::pid_gen::{PidAllocationError, PidGenerator};
 use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
@@ -66,6 +70,19 @@ impl PidDirectory {
         let _: &PidMigrationCounters = migration_counters;
         let _: fn(&PidGenerator) = PidGenerator::assert_gc_field_contract;
         let _: fn(&ProcessAdmission) = ProcessAdmission::assert_gc_field_contract;
+        // Route movement remains an inactive, process-private precursor until
+        // a later resident-owner cutover can consume it. Retain compile-time
+        // coverage without publishing a capability facade outside this crate.
+        let _ = Self::begin_migration;
+        let _ = PidMigration::pid;
+        let _ = PidMigration::generation;
+        let _ = PidMigration::epoch;
+        let _ = PidMigration::source;
+        let _ = PidMigration::destination;
+        let _ = PidMigration::prepare_activation;
+        let _ = PidMigration::prepare_source_restoration;
+        let _ = PreparedPidMigrationActivation::publish;
+        let _ = PreparedPidMigrationRestoration::publish;
     }
 
     /// Reserve one private process identity and one VM process slot.
@@ -185,7 +202,8 @@ impl PidDirectory {
     /// C3-D2 follow-up scheduler commits replace this with [`Self::begin_migration`]
     /// and [`PidMigration::prepare_activation`]. Keeping the seam named avoids
     /// silently claiming production adoption while still advancing epochs for
-    /// old-scheduler home changes.
+    /// old-scheduler home changes. Epoch exhaustion terminalizes routing in
+    /// `Closing`; resident cleanup must then finish the ordinary close ledger.
     pub(crate) fn prepare_route_home_update(
         &self,
         pid: &Pid,
@@ -201,10 +219,11 @@ impl PidDirectory {
     ///
     /// One coherent arrival-cell read selects the exact PID, directory
     /// generation, route epoch, exhaustive visible phase, and stable producer.
-    /// The immutable result is optimistic input only. Its producer is the
-    /// existing delivery handle, but the resolution neither pins the cell nor
-    /// grants process admission, resident access, or movement authority. It can
-    /// become stale immediately after this method returns.
+    /// The immutable result is optimistic input only. It pins the stable cell
+    /// and therefore its existing delivery handle through terminal cleanup, but
+    /// grants no process admission, resident access, or movement authority. Its
+    /// visible key and state can become stale immediately after this method
+    /// returns.
     #[doc(hidden)]
     pub fn resolve_route(&self, pid: &Pid) -> Result<ResolvedPidRoute, PidMigrationError> {
         let result = self
@@ -222,23 +241,25 @@ impl PidDirectory {
     /// Re-resolve one observed route and classify its relation to the current one.
     ///
     /// The comparison performs one fresh coherent arrival-cell read. Its result
-    /// remains observational: even [`crate::PidRouteRelation::Current`] neither
-    /// pins the cell nor grants delivery, resident, wake, or movement authority.
-    /// A superseded observation must be rejected before a consumer retries with
-    /// the returned current resolution.
+    /// remains observational: the fresh resolution pins its exact stable cell,
+    /// but even [`crate::PidRouteRelation::Current`] grants no admission,
+    /// resident, wake, or movement authority. A superseded observation must be
+    /// rejected before a consumer retries with the returned current resolution.
     #[doc(hidden)]
     #[must_use]
     pub fn re_resolve_route(&self, observed: &ResolvedPidRoute) -> crate::PidRouteRelation {
         crate::pid_route::classify_re_resolution(observed, self.resolve_route(observed.key().pid()))
     }
 
-    /// Begin one exact `Active(e) -> Moving(e + 1)` route transition.
+    /// Begin one exact visible-phase route transition to `Moving(e + 1)`.
     ///
     /// Every field of the complete observational resolution is revalidated
-    /// under the PID shard. Success returns the only capability that can
-    /// prepare destination activation or source restoration. Any decline
-    /// leaves the cell, route, producer, and process-admission reservation
-    /// unchanged.
+    /// under the PID shard. This process-private precursor is not resident
+    /// ownership authority. Abandonment restores the exact source phase.
+    /// Stale, invalid, or unsupported input leaves the cell, route, producer,
+    /// and admission reservation unchanged. Route-epoch exhaustion instead
+    /// enters fail-closed `Closing` and retains admission until resident
+    /// cleanup.
     ///
     /// # Errors
     ///
@@ -246,7 +267,7 @@ impl PidDirectory {
     /// epoch, source, producer, lifecycle, destination, topology, or exhausted
     /// epoch input.
     #[doc(hidden)]
-    pub fn begin_migration(
+    pub(crate) fn begin_migration(
         self: &Arc<Self>,
         resolved: ResolvedPidRoute,
         destination: usize,
@@ -311,27 +332,46 @@ impl PidDirectory {
         self.admission.limit()
     }
 
-    #[cfg(feature = "fault-inject")]
+    #[cfg(any(test, feature = "fault-inject"))]
     pub(crate) fn admitted_count(&self) -> u32 {
         self.admission.count()
     }
 
-    pub(crate) fn remove(&self, pid: &Pid) -> bool {
-        if self.live_set.remove(pid) {
-            self.admission.release();
-            true
-        } else {
-            false
-        }
+    /// Snapshot lifecycle counters and physical directory state after workers stop.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn lifecycle_observation(&self) -> PidLifecycleObservation {
+        PidLifecycleObservation::from_inner(
+            self.live_set.lifecycle_observation(),
+            self.admission.count(),
+        )
     }
 
-    pub(crate) fn remove_for_vm_halt(&self, pid: &Pid) -> bool {
-        if self.live_set.remove_for_vm_halt(pid) {
-            self.admission.release();
-            true
-        } else {
-            false
-        }
+    pub(crate) fn begin_close(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
+        self.begin_close_exact(pid, None, true)
+    }
+
+    pub(crate) fn begin_close_for_vm_halt(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
+        self.begin_close_exact(pid, None, false)
+    }
+
+    fn begin_close_exact(
+        self: &Arc<Self>,
+        pid: &Pid,
+        generation: Option<DirectoryGeneration>,
+        notify_resources: bool,
+    ) -> Option<ClosingPid> {
+        self.live_set
+            .begin_close(pid, generation, notify_resources)
+            .map(|inner| ClosingPid {
+                owner: Arc::clone(self),
+                inner: Some(inner),
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove(self: &Arc<Self>, pid: &Pid) -> bool {
+        self.begin_close(pid).is_some_and(ClosingPid::finish)
     }
 
     /// Validate and pin one exact `PendingSpawn` generation for activation.
@@ -358,8 +398,34 @@ impl PidDirectory {
             owner: Arc::clone(self),
             pid: pid.clone(),
             generation,
-            active: true,
         })
+    }
+}
+
+/// Move-only completion authority for one exact `Closing` generation.
+///
+/// `finish` publishes `Dead` after the caller removes the resident, releases
+/// the VM's `+P` slot exactly once, and only then drops the final cleanup pin.
+/// Older route observations can retain the weak directory tombstone, but they
+/// no longer consume process admission.
+pub(crate) struct ClosingPid {
+    owner: Arc<PidDirectory>,
+    inner: Option<ClosingProcessPublication>,
+}
+
+impl ClosingPid {
+    pub(crate) fn finish(mut self) -> bool {
+        let published = self
+            .inner
+            .as_mut()
+            .expect("an unfinished close retains its exact cell")
+            .publish_dead();
+        if !published {
+            return false;
+        }
+        self.owner.admission.release();
+        drop(self.inner.take());
+        true
     }
 }
 
@@ -395,6 +461,34 @@ impl ExactRouteKey {
     }
 }
 
+/// Visible phase which a moving route must restore or publish at destination.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolvedPidRouteSourcePhase {
+    /// The process is published but not yet activated for execution.
+    PendingSpawn,
+    /// The process is active.
+    Active,
+}
+
+impl From<PublicationPhase> for ResolvedPidRouteSourcePhase {
+    fn from(value: PublicationPhase) -> Self {
+        match value {
+            PublicationPhase::PendingSpawn => Self::PendingSpawn,
+            PublicationPhase::Active => Self::Active,
+        }
+    }
+}
+
+impl From<ResolvedPidRouteSourcePhase> for PublicationPhase {
+    fn from(value: ResolvedPidRouteSourcePhase) -> Self {
+        match value {
+            ResolvedPidRouteSourcePhase::PendingSpawn => Self::PendingSpawn,
+            ResolvedPidRouteSourcePhase::Active => Self::Active,
+        }
+    }
+}
+
 /// Exhaustive visible phase of one resolved route.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -404,22 +498,26 @@ pub enum ResolvedPidRouteState {
     /// The exact generation is active at one scheduler home.
     Active { home: usize },
     /// The exact generation is between one source and destination home.
-    Moving { source: usize, destination: usize },
+    Moving {
+        source: usize,
+        destination: usize,
+        source_phase: ResolvedPidRouteSourcePhase,
+    },
 }
 
 /// One coherent, optimistic observation of a complete PID route.
 ///
-/// The value includes the stable producer selected by the same arrival-cell
-/// read as its exact key and phase. It deliberately contains no admission
-/// reservation, cell pin, resident reference, or movement authority. Cloning
-/// it does not create lifecycle or movement authority, and every consuming
-/// operation must revalidate all fields.
+/// The value pins the generation's stable arrival cell selected by the same
+/// coherent read as its exact key and phase. The cell retains the producer
+/// through `Closing` and `Dead`, but the observation grants no admission,
+/// resident, or movement authority. Every consuming operation revalidates the
+/// visible fields and exact cell under the PID shard.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct ResolvedPidRoute {
     key: ExactRouteKey,
     state: ResolvedPidRouteState,
-    producer: Arc<InboxProducer>,
+    route: ResolvedRoute,
 }
 
 impl ResolvedPidRoute {
@@ -434,9 +532,11 @@ impl ResolvedPidRoute {
             ResolvedRoutePhase::Moving {
                 source,
                 destination,
+                source_phase,
             } => ResolvedPidRouteState::Moving {
                 source: usize::from(source),
                 destination: usize::from(destination),
+                source_phase: source_phase.into(),
             },
         };
         Self {
@@ -446,7 +546,7 @@ impl ResolvedPidRoute {
                 route_epoch: route.epoch,
             },
             state,
-            producer: route.producer,
+            route,
         }
     }
 
@@ -461,21 +561,19 @@ impl ResolvedPidRoute {
             ResolvedPidRouteState::Moving {
                 source,
                 destination,
+                source_phase,
             } => ResolvedRoutePhase::Moving {
                 source: u16::try_from(source).map_err(|_| PidMigrationError::HomeOutOfRange)?,
                 destination: u16::try_from(destination)
                     .map_err(|_| PidMigrationError::HomeOutOfRange)?,
+                source_phase: source_phase.into(),
             },
         };
-        Ok((
-            self.key.pid,
-            ResolvedRoute {
-                generation: self.key.directory_generation,
-                epoch: self.key.route_epoch,
-                phase,
-                producer: self.producer,
-            },
-        ))
+        let mut route = self.route;
+        route.generation = self.key.directory_generation;
+        route.epoch = self.key.route_epoch;
+        route.phase = phase;
+        Ok((self.key.pid, route))
     }
 
     /// Exact route identity selected by the arrival cell.
@@ -492,8 +590,8 @@ impl ResolvedPidRoute {
 
     /// Stable producer selected by the same coherent arrival-cell read.
     #[must_use]
-    pub const fn producer(&self) -> &Arc<InboxProducer> {
-        &self.producer
+    pub fn producer(&self) -> &Arc<InboxProducer> {
+        self.route.producer()
     }
 }
 
@@ -502,16 +600,14 @@ impl std::fmt::Debug for ResolvedPidRoute {
         f.debug_struct("ResolvedPidRoute")
             .field("key", &self.key)
             .field("state", &self.state)
-            .field("producer", &Arc::as_ptr(&self.producer))
+            .field("producer", &Arc::as_ptr(self.route.producer()))
             .finish()
     }
 }
 
 impl PartialEq for ResolvedPidRoute {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-            && self.state == other.state
-            && Arc::ptr_eq(&self.producer, &other.producer)
+        self.key == other.key && self.state == other.state && self.route.same_cell(&other.route)
     }
 }
 
@@ -529,7 +625,7 @@ pub enum PidMigrationError {
     NotLive,
     /// The live generation has no cross-scheduler route.
     MissingRoute,
-    /// Only an active route can begin this movement.
+    /// Only a visible pending-spawn or active route can begin movement.
     NotActive,
     /// The directory generation changed after observation.
     StaleGeneration,
@@ -537,8 +633,6 @@ pub enum PidMigrationError {
     StaleEpoch,
     /// The source home changed after observation.
     StaleSource,
-    /// The stable producer does not match the movement request.
-    StaleProducer,
     /// The prepared movement's destination no longer matches.
     StaleDestination,
     /// Source and destination are the same scheduler home.
@@ -562,7 +656,6 @@ impl From<RouteMigrationError> for PidMigrationError {
             RouteMigrationError::StaleGeneration => Self::StaleGeneration,
             RouteMigrationError::StaleEpoch => Self::StaleEpoch,
             RouteMigrationError::StaleSource => Self::StaleSource,
-            RouteMigrationError::StaleProducer => Self::StaleProducer,
             RouteMigrationError::StaleDestination => Self::StaleDestination,
             RouteMigrationError::SameDestination => Self::SameDestination,
             RouteMigrationError::HomeOutOfRange => Self::HomeOutOfRange,
@@ -579,11 +672,10 @@ impl std::fmt::Display for PidMigrationError {
             Self::RoutesDisabled => "cross-scheduler routes are disabled",
             Self::NotLive => "the pid has no live directory generation",
             Self::MissingRoute => "the live pid has no cross-scheduler route",
-            Self::NotActive => "the exact route is not active",
+            Self::NotActive => "the exact route is not in a movable visible phase",
             Self::StaleGeneration => "the observed directory generation is stale",
             Self::StaleEpoch => "the observed route epoch is stale",
             Self::StaleSource => "the observed source home is stale",
-            Self::StaleProducer => "the resolved inbox producer is stale",
             Self::StaleDestination => "the movement destination is stale",
             Self::SameDestination => "source and destination homes are identical",
             Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
@@ -596,10 +688,10 @@ impl std::fmt::Display for PidMigrationError {
 
 impl std::error::Error for PidMigrationError {}
 
-/// Move-only authority for one exact route movement.
+/// Process-private precursor for one exact route movement.
 #[doc(hidden)]
-#[must_use = "a begun migration must be activated, restored, or exact-terminalized"]
-pub struct PidMigration {
+#[must_use = "a begun migration must be activated, restored, or abandoned"]
+pub(crate) struct PidMigration {
     owner: Arc<PidDirectory>,
     pid: Pid,
     migration: StartedRouteMigration,
@@ -609,47 +701,47 @@ pub struct PidMigration {
 impl PidMigration {
     /// Exact PID being moved.
     #[must_use]
-    pub fn pid(&self) -> &Pid {
+    pub(crate) fn pid(&self) -> &Pid {
         &self.pid
     }
 
     /// Exact directory generation retained by this movement.
     #[must_use]
-    pub fn generation(&self) -> DirectoryGeneration {
+    pub(crate) fn generation(&self) -> DirectoryGeneration {
         self.migration.generation
     }
 
     /// Epoch published when this movement entered `Moving`.
     #[must_use]
-    pub fn epoch(&self) -> RouteEpoch {
+    pub(crate) fn epoch(&self) -> RouteEpoch {
         self.migration.epoch
     }
 
     /// Validated source scheduler home.
     #[must_use]
-    pub fn source(&self) -> usize {
+    pub(crate) fn source(&self) -> usize {
         usize::from(self.migration.source)
     }
 
     /// Validated destination scheduler home.
     #[must_use]
-    pub fn destination(&self) -> usize {
+    pub(crate) fn destination(&self) -> usize {
         usize::from(self.migration.destination)
     }
 
-    /// Prepare the exact `Moving -> Active(destination)` transition while
-    /// pinning its shard.
+    /// Prepare the exact phase-preserving `Moving -> destination` transition
+    /// while pinning its shard.
     ///
     /// The destination must seat the resident privately before consuming the
     /// returned token. Dropping the token leaves this capability active and
-    /// the route in `Moving`; dropping the capability then exact-terminalizes
-    /// that matching movement.
+    /// the route in `Moving`; dropping the precursor restores the exact source
+    /// phase and retains process admission.
     ///
     /// # Errors
     ///
     /// Returns [`PidMigrationError`] if another terminal transition already
     /// removed or changed the exact movement.
-    pub fn prepare_activation(
+    pub(crate) fn prepare_activation(
         &mut self,
     ) -> Result<PreparedPidMigrationActivation<'_>, PidMigrationError> {
         let inner = self
@@ -674,14 +766,14 @@ impl PidMigration {
     ///
     /// The source must retain or reseat the resident privately before
     /// consuming the returned token. Publication changes only the matching
-    /// `Moving(e)` route to `Active(source, e)` and retains the incremented
+    /// `Moving(e)` route to its exact source phase and retains the incremented
     /// epoch. Dropping the prepared token leaves this movement active.
     ///
     /// # Errors
     ///
     /// Returns [`PidMigrationError`] if another terminal transition already
     /// removed or changed the exact movement.
-    pub fn prepare_source_restoration(
+    pub(crate) fn prepare_source_restoration(
         &mut self,
     ) -> Result<PreparedPidMigrationRestoration<'_>, PidMigrationError> {
         let inner = self
@@ -711,6 +803,7 @@ impl std::fmt::Debug for PidMigration {
             .field("epoch", &self.migration.epoch)
             .field("source", &self.migration.source)
             .field("destination", &self.migration.destination)
+            .field("source_phase", &self.migration.source_phase)
             .finish_non_exhaustive()
     }
 }
@@ -720,24 +813,23 @@ impl Drop for PidMigration {
         if !self.active {
             return;
         }
-        let cleanup = self
+        let abandonment = self
             .owner
             .live_set
             .abandon_route_migration(&self.pid, &self.migration);
-        if matches!(cleanup, RouteMigrationCleanup::Won) {
-            self.owner.admission.release();
-        }
+        #[cfg(not(feature = "test-observability"))]
+        let _ = abandonment;
         #[cfg(feature = "test-observability")]
         self.owner
             .migration_counters
-            .record_terminalization(cleanup);
+            .record_abandonment(abandonment);
     }
 }
 
 /// Exact activation tail for a begun route movement.
 #[doc(hidden)]
 #[must_use = "a prepared migration remains Moving until published"]
-pub struct PreparedPidMigrationActivation<'a> {
+pub(crate) struct PreparedPidMigrationActivation<'a> {
     inner: PreparedRouteMigrationActivation<'a>,
     active: &'a mut bool,
     #[cfg(feature = "test-observability")]
@@ -745,8 +837,8 @@ pub struct PreparedPidMigrationActivation<'a> {
 }
 
 impl PreparedPidMigrationActivation<'_> {
-    /// Publish the destination route and consume movement authority.
-    pub fn publish(self) {
+    /// Publish the exact source phase at the destination route.
+    pub(crate) fn publish(self) {
         self.inner.publish();
         *self.active = false;
         #[cfg(feature = "test-observability")]
@@ -757,7 +849,7 @@ impl PreparedPidMigrationActivation<'_> {
 /// Exact source-restoration tail for a begun route movement.
 #[doc(hidden)]
 #[must_use = "a prepared migration remains Moving until restored"]
-pub struct PreparedPidMigrationRestoration<'a> {
+pub(crate) struct PreparedPidMigrationRestoration<'a> {
     inner: PreparedRouteMigrationRestoration<'a>,
     active: &'a mut bool,
     #[cfg(feature = "test-observability")]
@@ -765,8 +857,8 @@ pub struct PreparedPidMigrationRestoration<'a> {
 }
 
 impl PreparedPidMigrationRestoration<'_> {
-    /// Publish the retained source route and consume movement authority.
-    pub fn publish(self) {
+    /// Publish the exact source phase at the retained source route.
+    pub(crate) fn publish(self) {
         self.inner.publish();
         *self.active = false;
         #[cfg(feature = "test-observability")]
@@ -784,10 +876,10 @@ struct PidMigrationCounters {
     declines: std::sync::atomic::AtomicU64,
     destination_activations: std::sync::atomic::AtomicU64,
     source_restorations: std::sync::atomic::AtomicU64,
-    terminalizations: std::sync::atomic::AtomicU64,
-    terminalization_cleanup_won: std::sync::atomic::AtomicU64,
-    terminalization_already_terminal: std::sync::atomic::AtomicU64,
-    terminalization_cleanup_inconclusive: std::sync::atomic::AtomicU64,
+    abandonments: std::sync::atomic::AtomicU64,
+    abandonment_source_restorations: std::sync::atomic::AtomicU64,
+    abandonment_already_settled: std::sync::atomic::AtomicU64,
+    abandonment_inconclusive: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "test-observability")]
@@ -812,15 +904,17 @@ impl PidMigrationCounters {
         self.increment(&self.source_restorations);
     }
 
-    fn record_terminalization(&self, cleanup: RouteMigrationCleanup) {
-        self.increment(&self.terminalizations);
-        match cleanup {
-            RouteMigrationCleanup::Won => self.increment(&self.terminalization_cleanup_won),
-            RouteMigrationCleanup::AlreadyTerminal => {
-                self.increment(&self.terminalization_already_terminal);
+    fn record_abandonment(&self, abandonment: RouteMigrationAbandonment) {
+        self.increment(&self.abandonments);
+        match abandonment {
+            RouteMigrationAbandonment::RestoredSource => {
+                self.increment(&self.abandonment_source_restorations);
             }
-            RouteMigrationCleanup::Inconclusive => {
-                self.increment(&self.terminalization_cleanup_inconclusive);
+            RouteMigrationAbandonment::AlreadySettled => {
+                self.increment(&self.abandonment_already_settled);
+            }
+            RouteMigrationAbandonment::Inconclusive => {
+                self.increment(&self.abandonment_inconclusive);
                 self.mark_inconclusive();
             }
         }
@@ -862,14 +956,12 @@ impl PidMigrationCounters {
             declines: self.declines.load(Ordering::Relaxed),
             destination_activations: self.destination_activations.load(Ordering::Relaxed),
             source_restorations: self.source_restorations.load(Ordering::Relaxed),
-            terminalizations: self.terminalizations.load(Ordering::Relaxed),
-            terminalization_cleanup_won: self.terminalization_cleanup_won.load(Ordering::Relaxed),
-            terminalization_already_terminal: self
-                .terminalization_already_terminal
+            abandonments: self.abandonments.load(Ordering::Relaxed),
+            abandonment_source_restorations: self
+                .abandonment_source_restorations
                 .load(Ordering::Relaxed),
-            terminalization_cleanup_inconclusive: self
-                .terminalization_cleanup_inconclusive
-                .load(Ordering::Relaxed),
+            abandonment_already_settled: self.abandonment_already_settled.load(Ordering::Relaxed),
+            abandonment_inconclusive: self.abandonment_inconclusive.load(Ordering::Relaxed),
         }
     }
 }
@@ -886,10 +978,10 @@ pub struct PidMigrationObservation {
     declines: u64,
     destination_activations: u64,
     source_restorations: u64,
-    terminalizations: u64,
-    terminalization_cleanup_won: u64,
-    terminalization_already_terminal: u64,
-    terminalization_cleanup_inconclusive: u64,
+    abandonments: u64,
+    abandonment_source_restorations: u64,
+    abandonment_already_settled: u64,
+    abandonment_inconclusive: u64,
 }
 
 #[cfg(feature = "test-observability")]
@@ -909,17 +1001,17 @@ impl PidMigrationObservation {
     pub const fn source_restorations(self) -> u64 {
         self.source_restorations
     }
-    pub const fn terminalizations(self) -> u64 {
-        self.terminalizations
+    pub const fn abandonments(self) -> u64 {
+        self.abandonments
     }
-    pub const fn terminalization_cleanup_won(self) -> u64 {
-        self.terminalization_cleanup_won
+    pub const fn abandonment_source_restorations(self) -> u64 {
+        self.abandonment_source_restorations
     }
-    pub const fn terminalization_already_terminal(self) -> u64 {
-        self.terminalization_already_terminal
+    pub const fn abandonment_already_settled(self) -> u64 {
+        self.abandonment_already_settled
     }
-    pub const fn terminalization_cleanup_inconclusive(self) -> u64 {
-        self.terminalization_cleanup_inconclusive
+    pub const fn abandonment_inconclusive(self) -> u64 {
+        self.abandonment_inconclusive
     }
     pub const fn is_saturated(self) -> bool {
         self.saturated
@@ -937,7 +1029,7 @@ impl PidMigrationObservation {
         else {
             return None;
         };
-        match outcomes.checked_add(self.terminalizations) {
+        match outcomes.checked_add(self.abandonments) {
             Some(outcomes) => Some(self.begins == outcomes),
             None => None,
         }
@@ -955,24 +1047,210 @@ impl PidMigrationObservation {
         else {
             return None;
         };
-        let Some(move_outcomes) = move_outcomes.checked_add(self.terminalizations) else {
+        let Some(move_outcomes) = move_outcomes.checked_add(self.abandonments) else {
             return None;
         };
-        let Some(cleanup_observations) = self
-            .terminalization_cleanup_won
-            .checked_add(self.terminalization_already_terminal)
+        let Some(abandonment_outcomes) = self
+            .abandonment_source_restorations
+            .checked_add(self.abandonment_already_settled)
         else {
             return None;
         };
-        let Some(cleanup_observations) =
-            cleanup_observations.checked_add(self.terminalization_cleanup_inconclusive)
+        let Some(abandonment_outcomes) =
+            abandonment_outcomes.checked_add(self.abandonment_inconclusive)
         else {
             return None;
         };
         Some(
             self.attempts == attempt_outcomes
                 && self.begins == move_outcomes
-                && self.terminalizations == cleanup_observations,
+                && self.abandonments == abandonment_outcomes,
+        )
+    }
+}
+
+/// Load-tolerant lifecycle counters plus a stopped-worker directory scan.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PidLifecycleObservation {
+    saturated: bool,
+    inconclusive: bool,
+    reservations: u64,
+    publications: u64,
+    rollbacks: u64,
+    close_begins: u64,
+    close_claims: u64,
+    dead_publications: u64,
+    reclamations: u64,
+    lookup_pin_acquisitions: u64,
+    lookup_pin_releases: u64,
+    generation_exhaustions: u64,
+    route_exhaustions: u64,
+    reserved_entries: u64,
+    pending_spawn_entries: u64,
+    active_entries: u64,
+    moving_entries: u64,
+    closing_entries: u64,
+    dead_entries: u64,
+    dead_cell_pins: u64,
+    admitted_processes: u32,
+    arrival_cell_bytes: usize,
+    publication_entry_bytes: usize,
+}
+
+#[cfg(feature = "test-observability")]
+impl PidLifecycleObservation {
+    fn from_inner(inner: LifecycleObservation, admitted_processes: u32) -> Self {
+        Self {
+            saturated: inner.saturated,
+            inconclusive: inner.inconclusive,
+            reservations: inner.reservations,
+            publications: inner.publications,
+            rollbacks: inner.rollbacks,
+            close_begins: inner.close_begins,
+            close_claims: inner.close_claims,
+            dead_publications: inner.dead_publications,
+            reclamations: inner.reclamations,
+            lookup_pin_acquisitions: inner.lookup_pin_acquisitions,
+            lookup_pin_releases: inner.lookup_pin_releases,
+            generation_exhaustions: inner.generation_exhaustions,
+            route_exhaustions: inner.route_exhaustions,
+            reserved_entries: inner.reserved_entries,
+            pending_spawn_entries: inner.pending_spawn_entries,
+            active_entries: inner.active_entries,
+            moving_entries: inner.moving_entries,
+            closing_entries: inner.closing_entries,
+            dead_entries: inner.dead_entries,
+            dead_cell_pins: inner.dead_cell_pins,
+            admitted_processes,
+            arrival_cell_bytes: inner.arrival_cell_bytes,
+            publication_entry_bytes: inner.publication_entry_bytes,
+        }
+    }
+
+    pub const fn reservations(self) -> u64 {
+        self.reservations
+    }
+    pub const fn publications(self) -> u64 {
+        self.publications
+    }
+    pub const fn rollbacks(self) -> u64 {
+        self.rollbacks
+    }
+    pub const fn close_begins(self) -> u64 {
+        self.close_begins
+    }
+    pub const fn close_claims(self) -> u64 {
+        self.close_claims
+    }
+    pub const fn dead_publications(self) -> u64 {
+        self.dead_publications
+    }
+    pub const fn reclamations(self) -> u64 {
+        self.reclamations
+    }
+    pub const fn lookup_pin_acquisitions(self) -> u64 {
+        self.lookup_pin_acquisitions
+    }
+    pub const fn lookup_pin_releases(self) -> u64 {
+        self.lookup_pin_releases
+    }
+    pub const fn generation_exhaustions(self) -> u64 {
+        self.generation_exhaustions
+    }
+    pub const fn route_exhaustions(self) -> u64 {
+        self.route_exhaustions
+    }
+    pub const fn reserved_entries(self) -> u64 {
+        self.reserved_entries
+    }
+    pub const fn pending_spawn_entries(self) -> u64 {
+        self.pending_spawn_entries
+    }
+    pub const fn active_entries(self) -> u64 {
+        self.active_entries
+    }
+    pub const fn moving_entries(self) -> u64 {
+        self.moving_entries
+    }
+    pub const fn closing_entries(self) -> u64 {
+        self.closing_entries
+    }
+    pub const fn dead_entries(self) -> u64 {
+        self.dead_entries
+    }
+    pub const fn dead_cell_pins(self) -> u64 {
+        self.dead_cell_pins
+    }
+    pub const fn admitted_processes(self) -> u32 {
+        self.admitted_processes
+    }
+    pub const fn arrival_cell_bytes(self) -> usize {
+        self.arrival_cell_bytes
+    }
+    pub const fn publication_entry_bytes(self) -> usize {
+        self.publication_entry_bytes
+    }
+    pub const fn is_saturated(self) -> bool {
+        self.saturated
+    }
+    pub const fn is_inconclusive(self) -> bool {
+        self.inconclusive || self.saturated
+    }
+
+    pub const fn outstanding_lookup_pins(self) -> Option<u64> {
+        self.lookup_pin_acquisitions
+            .checked_sub(self.lookup_pin_releases)
+    }
+
+    pub const fn conservation_holds(self) -> Option<bool> {
+        if self.is_inconclusive() {
+            return None;
+        }
+        let reservation_outcomes = match self.publications.checked_add(self.rollbacks) {
+            Some(value) => value,
+            None => return None,
+        };
+        let reservation_outcomes = match reservation_outcomes.checked_add(self.reserved_entries) {
+            Some(value) => value,
+            None => return None,
+        };
+        let published_live = match self.pending_spawn_entries.checked_add(self.active_entries) {
+            Some(value) => value,
+            None => return None,
+        };
+        let published_live = match published_live.checked_add(self.moving_entries) {
+            Some(value) => value,
+            None => return None,
+        };
+        let publication_outcomes = match self.close_begins.checked_add(published_live) {
+            Some(value) => value,
+            None => return None,
+        };
+        let close_outcomes = match self.dead_publications.checked_add(self.closing_entries) {
+            Some(value) => value,
+            None => return None,
+        };
+        let dead_outcomes = match self.reclamations.checked_add(self.dead_entries) {
+            Some(value) => value,
+            None => return None,
+        };
+        let admitted_entries = match self.reserved_entries.checked_add(published_live) {
+            Some(value) => value,
+            None => return None,
+        };
+        let admitted_entries = match admitted_entries.checked_add(self.closing_entries) {
+            Some(value) => value,
+            None => return None,
+        };
+        Some(
+            self.reservations == reservation_outcomes
+                && self.publications == publication_outcomes
+                && self.close_begins == close_outcomes
+                && self.dead_publications == dead_outcomes
+                && self.admitted_processes as u64 == admitted_entries
+                && self.lookup_pin_acquisitions >= self.lookup_pin_releases,
         )
     }
 }
@@ -1162,12 +1440,15 @@ impl std::fmt::Debug for FreshPidReservation {
     }
 }
 
-/// Generation-bound ownership while a process record is between tables.
+/// Process-private generation ownership while a resident is between tables.
+///
+/// This token cannot terminalize independently. Its enclosing compatibility
+/// flight either transfers it with the seated process or explicitly begins a
+/// close transaction before destroying that process.
 pub(crate) struct MigrationPidReservation {
     owner: Arc<PidDirectory>,
     pid: Pid,
     generation: DirectoryGeneration,
-    active: bool,
 }
 
 impl MigrationPidReservation {
@@ -1183,30 +1464,26 @@ impl MigrationPidReservation {
         self.generation
     }
 
-    pub(crate) fn commit(mut self) {
-        self.active = false;
-    }
-}
+    /// Transfer the exact generation back to a seated resident.
+    pub(crate) fn commit(self) {}
 
-impl Drop for MigrationPidReservation {
-    fn drop(&mut self) {
-        if self.active {
-            let removed = self
-                .owner
-                .live_set
-                .remove_generation(&self.pid, self.generation);
-            assert!(
-                removed,
-                "an abandoned migration must retain its exact live directory generation"
-            );
-            self.owner.admission.release();
-        }
+    /// Claim the exact generation for compatibility-flight cleanup.
+    ///
+    /// The enclosing flight must obtain this transaction before dropping its
+    /// process record. No fallback `Drop` path releases admission: an internal
+    /// protocol bug therefore fails closed instead of declaring a still-owned
+    /// process dead.
+    pub(crate) fn begin_close(self) -> ClosingPid {
+        self.owner
+            .begin_close_exact(&self.pid, Some(self.generation), true)
+            .expect("a compatibility flight retains its exact close authority")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::Term;
     use proptest::prelude::*;
 
     use crate::pid_route::classify_re_resolution;
@@ -1289,7 +1566,14 @@ mod tests {
         let replacement = directory(1);
         let (pid, _, _) = publish_routed(&replacement, 0, PublicationPhase::Active);
         let old = replacement.resolve_route(&pid).expect("old generation");
+        let old_generation = old.key().directory_generation();
         assert!(replacement.remove(&pid));
+        assert_eq!(
+            replacement.reserve_existing(pid.clone()).unwrap_err(),
+            PidReserveError::Publication,
+            "a pinned Dead generation blocks same-key reuse"
+        );
+        drop(old);
         let mut reservation = replacement
             .reserve_existing(pid.clone())
             .expect("replacement generation");
@@ -1298,8 +1582,10 @@ mod tests {
             .prepare_publication(Some((1, producer)), PublicationPhase::Active)
             .expect("replacement route");
         reservation.publish();
+        let mut stale = replacement.resolve_route(&pid).expect("replacement route");
+        stale.key.directory_generation = old_generation;
         assert_eq!(
-            replacement.re_resolve_route(&old),
+            replacement.re_resolve_route(&stale),
             crate::PidRouteRelation::StaleGeneration
         );
 
@@ -1325,15 +1611,16 @@ mod tests {
         let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
         let observed = directory.resolve_route(&pid).expect("active route");
 
-        let mut stale_producer = observed.clone();
-        stale_producer.producer = crate::inbox::Inbox::new().producer();
+        let (other_pid, other_generation, _) =
+            publish_routed(&directory, 1, PublicationPhase::Active);
+        let mut stale_producer = directory.resolve_route(&other_pid).unwrap();
+        stale_producer.key = observed.key.clone();
+        stale_producer.state = observed.state;
         assert_eq!(
             classify_re_resolution(&observed, Ok(stale_producer)),
             crate::PidRouteRelation::StaleProducer
         );
 
-        let (other_pid, other_generation, _) =
-            publish_routed(&directory, 1, PublicationPhase::Active);
         let mut stale_generation = observed.clone();
         stale_generation.key.directory_generation = other_generation;
         assert_ne!(other_pid, pid);
@@ -1366,6 +1653,7 @@ mod tests {
         moving.state = ResolvedPidRouteState::Moving {
             source: 0,
             destination: 1,
+            source_phase: ResolvedPidRouteSourcePhase::Active,
         };
         assert_eq!(
             classify_re_resolution(&old, Ok(moving)),
@@ -1550,7 +1838,8 @@ mod tests {
                 .state(),
             ResolvedPidRouteState::Moving {
                 source: 2,
-                destination: 7
+                destination: 7,
+                source_phase: ResolvedPidRouteSourcePhase::Active,
             }
         );
         let (moving_home, moving_producer) = routes.get(&pid).expect("stable moving route");
@@ -1611,6 +1900,116 @@ mod tests {
     }
 
     #[test]
+    fn pending_spawn_movement_preserves_phase_at_destination() {
+        let directory = directory(1);
+        let (pid, generation, producer) =
+            publish_routed(&directory, 2, PublicationPhase::PendingSpawn);
+        let mut migration = directory
+            .begin_migration(directory.resolve_route(&pid).unwrap(), 7)
+            .expect("pending publication can move before activation");
+
+        assert_eq!(
+            directory.resolve_route(&pid).unwrap().state(),
+            ResolvedPidRouteState::Moving {
+                source: 2,
+                destination: 7,
+                source_phase: ResolvedPidRouteSourcePhase::PendingSpawn,
+            }
+        );
+        migration.prepare_activation().unwrap().publish();
+        drop(migration);
+
+        let destination = directory.resolve_route(&pid).unwrap();
+        assert_eq!(destination.key().route_epoch().get(), 2);
+        assert_eq!(
+            destination.state(),
+            ResolvedPidRouteState::PendingSpawn { home: 7 }
+        );
+        assert!(Arc::ptr_eq(destination.producer(), &producer));
+        directory
+            .prepare_pending_spawn_activation(&pid, generation)
+            .unwrap()
+            .publish();
+        assert_eq!(
+            directory.resolve_route(&pid).unwrap().state(),
+            ResolvedPidRouteState::Active { home: 7 }
+        );
+    }
+
+    #[test]
+    fn pending_spawn_source_restoration_preserves_phase_and_epoch() {
+        let directory = directory(1);
+        let (pid, _, _) = publish_routed(&directory, 3, PublicationPhase::PendingSpawn);
+        let mut migration = directory
+            .begin_migration(directory.resolve_route(&pid).unwrap(), 8)
+            .unwrap();
+        migration.prepare_source_restoration().unwrap().publish();
+        drop(migration);
+
+        let restored = directory.resolve_route(&pid).unwrap();
+        assert_eq!(restored.key().route_epoch().get(), 2);
+        assert_eq!(
+            restored.state(),
+            ResolvedPidRouteState::PendingSpawn { home: 3 }
+        );
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit
+        );
+    }
+
+    #[test]
+    fn pending_spawn_abandonment_restores_source_without_releasing_admission() {
+        let directory = directory(1);
+        let (pid, _, _) = publish_routed(&directory, 4, PublicationPhase::PendingSpawn);
+        let migration = directory
+            .begin_migration(directory.resolve_route(&pid).unwrap(), 9)
+            .unwrap();
+        drop(migration);
+
+        let restored = directory.resolve_route(&pid).unwrap();
+        assert_eq!(restored.key().route_epoch().get(), 2);
+        assert_eq!(
+            restored.state(),
+            ResolvedPidRouteState::PendingSpawn { home: 4 }
+        );
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit
+        );
+    }
+
+    #[test]
+    fn pending_spawn_route_exhaustion_closes_with_honest_source_phase() {
+        let directory = directory(1);
+        let (pid, _, producer) = publish_routed(&directory, 0, PublicationPhase::PendingSpawn);
+        directory.live_set.set_route_epoch(&pid, RouteEpoch::MAX);
+        let pinned = directory.resolve_route(&pid).unwrap();
+
+        assert_eq!(
+            directory.begin_migration(pinned.clone(), 1).unwrap_err(),
+            PidMigrationError::RouteEpochExhausted
+        );
+        assert_eq!(
+            directory.live_set.closing_source_phase(&pid),
+            Some(PublicationPhase::PendingSpawn)
+        );
+        assert!(producer.reserve_nif_send().is_none());
+        assert!(!producer.try_stage_message_token(
+            Term::int(1),
+            crate::process::MsgToken::Undefined,
+            false
+        ));
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit
+        );
+        assert!(directory.remove(&pid));
+        assert!(directory.reserve_fresh().is_ok());
+        drop(pinned);
+    }
+
+    #[test]
     fn prepared_activation_revalidates_every_exact_movement_field() {
         let directory = directory(2);
         let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
@@ -1658,13 +2057,13 @@ mod tests {
         );
         migration.migration.destination = exact_destination;
 
-        let exact_producer = Arc::clone(&migration.migration.producer);
-        migration.migration.producer = crate::inbox::Inbox::new().producer();
+        let exact_source_phase = migration.migration.source_phase;
+        migration.migration.source_phase = PublicationPhase::PendingSpawn;
         assert_eq!(
             migration.prepare_activation().err(),
-            Some(PidMigrationError::StaleProducer)
+            Some(PidMigrationError::CorruptState)
         );
-        migration.migration.producer = exact_producer;
+        migration.migration.source_phase = exact_source_phase;
 
         migration.prepare_activation().unwrap().publish();
         assert_eq!(
@@ -1731,6 +2130,7 @@ mod tests {
                 ResolvedPidRouteState::Moving {
                     source: usize::from(source),
                     destination: usize::from(destination),
+                    source_phase: ResolvedPidRouteSourcePhase::Active,
                 }
             );
             prop_assert!(Arc::ptr_eq(moving.producer(), &producer));
@@ -1815,12 +2215,6 @@ mod tests {
             PidMigrationError::StaleSource
         );
 
-        let mut wrong_producer = resolved.clone();
-        wrong_producer.producer = crate::inbox::Inbox::new().producer();
-        assert_eq!(
-            directory.begin_migration(wrong_producer, 4).unwrap_err(),
-            PidMigrationError::StaleProducer
-        );
         assert_eq!(
             directory.begin_migration(resolved.clone(), 3).unwrap_err(),
             PidMigrationError::SameDestination
@@ -1880,7 +2274,7 @@ mod tests {
 
     #[cfg(feature = "test-observability")]
     #[test]
-    fn corrupt_moving_terminalization_makes_counter_evidence_sticky_inconclusive() {
+    fn corrupt_moving_abandonment_makes_counter_evidence_sticky_inconclusive() {
         let directory = directory(1);
         let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
         let migration = directory
@@ -1894,10 +2288,10 @@ mod tests {
         assert_eq!(counters.begins(), 1);
         assert_eq!(counters.destination_activations(), 0);
         assert_eq!(counters.source_restorations(), 0);
-        assert_eq!(counters.terminalizations(), 1);
-        assert_eq!(counters.terminalization_cleanup_won(), 0);
-        assert_eq!(counters.terminalization_already_terminal(), 0);
-        assert_eq!(counters.terminalization_cleanup_inconclusive(), 1);
+        assert_eq!(counters.abandonments(), 1);
+        assert_eq!(counters.abandonment_source_restorations(), 0);
+        assert_eq!(counters.abandonment_already_settled(), 0);
+        assert_eq!(counters.abandonment_inconclusive(), 1);
         assert!(counters.is_inconclusive());
         assert_eq!(counters.begun_outcomes_conserve(), None);
         assert_eq!(counters.conservation_holds(), None);
@@ -1929,7 +2323,7 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_route_epoch_declines_before_mutation_and_never_wraps() {
+    fn exhausted_route_epoch_closes_before_cleanup_and_never_wraps() {
         let directory = directory(1);
         let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
         directory.live_set.set_route_epoch(&pid, RouteEpoch::MAX);
@@ -1942,16 +2336,128 @@ mod tests {
             directory.begin_migration(terminal.clone(), 1).unwrap_err(),
             PidMigrationError::RouteEpochExhausted
         );
-        assert_eq!(directory.resolve_route(&pid).unwrap(), terminal);
+        assert!(!directory.live_set.contains(&pid));
+        assert_eq!(
+            directory.resolve_route(&pid).unwrap_err(),
+            PidMigrationError::NotLive
+        );
         assert_eq!(
             directory.reserve_fresh().unwrap_err(),
             PidReserveError::ProcessLimit,
-            "epoch exhaustion does not release the live +P reservation"
+            "epoch exhaustion cannot release +P before resident cleanup"
         );
+        #[cfg(feature = "test-observability")]
+        assert_eq!(directory.lifecycle_observation().route_exhaustions(), 1);
+        assert!(directory.remove(&pid), "cleanup claims terminal Closing");
+        assert!(
+            directory.reserve_fresh().is_ok(),
+            "cleanup releases +P even while the old route pin retains Dead"
+        );
+        drop(terminal);
     }
 
     #[test]
-    fn abandoned_exact_movement_terminalizes_once_and_releases_one_slot() {
+    fn exhausted_home_update_enters_the_same_terminal_close_protocol() {
+        let directory = directory(1);
+        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
+        directory.live_set.set_route_epoch(&pid, RouteEpoch::MAX);
+
+        assert_eq!(
+            directory
+                .prepare_route_home_update(&pid, generation, &producer)
+                .err(),
+            Some(PidRouteUpdateError::RouteEpochExhausted)
+        );
+        assert!(!directory.live_set.contains(&pid));
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit
+        );
+        assert!(directory.remove(&pid));
+        assert!(directory.reserve_fresh().is_ok());
+    }
+
+    #[test]
+    fn dead_lookup_pin_blocks_key_reuse_without_holding_process_admission() {
+        let directory = directory(2);
+        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let pinned = directory.resolve_route(&pid).unwrap();
+
+        let closing = directory.begin_close(&pid).expect("one close owner");
+        assert!(directory.begin_close(&pid).is_none());
+        assert!(closing.finish());
+        assert_eq!(
+            directory.live_set.dead_tombstone(&pid),
+            Some((generation, 1))
+        );
+        assert!(Arc::ptr_eq(pinned.producer(), &producer));
+
+        let fresh = directory
+            .reserve_fresh()
+            .expect("cleanup releases +P before the old pin settles");
+        assert_eq!(
+            directory.reserve_existing(pid.clone()).unwrap_err(),
+            PidReserveError::Publication,
+            "same-key reuse waits for reclamation, not process admission"
+        );
+        drop(pinned);
+        assert!(!directory.live_set.directory_entry_exists(&pid));
+
+        let replacement = directory
+            .reserve_existing(pid.clone())
+            .expect("last-pin reclamation permits a new exact generation");
+        assert_ne!(replacement.generation(), Some(generation));
+        drop(replacement);
+        drop(fresh);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn lifecycle_counters_conserve_admission_pins_and_reclamation() {
+        let directory = directory(2);
+        drop(directory.reserve_fresh().unwrap());
+        let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let first_pin = directory.resolve_route(&pid).unwrap();
+        let second_pin = first_pin.clone();
+        assert!(directory.begin_close(&pid).unwrap().finish());
+
+        let pinned = directory.lifecycle_observation();
+        assert_eq!(pinned.reservations(), 2);
+        assert_eq!(pinned.publications(), 1);
+        assert_eq!(pinned.rollbacks(), 1);
+        assert_eq!(pinned.close_begins(), 1);
+        assert_eq!(pinned.close_claims(), 1);
+        assert_eq!(pinned.dead_publications(), 1);
+        assert_eq!(pinned.reclamations(), 0);
+        assert_eq!(pinned.lookup_pin_acquisitions(), 2);
+        assert_eq!(pinned.lookup_pin_releases(), 0);
+        assert_eq!(pinned.outstanding_lookup_pins(), Some(2));
+        assert_eq!(pinned.dead_entries(), 1);
+        assert_eq!(pinned.dead_cell_pins(), 2);
+        assert_eq!(pinned.admitted_processes(), 0);
+        if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            assert_eq!(pinned.arrival_cell_bytes(), 72);
+            assert_eq!(pinned.publication_entry_bytes(), 16);
+        } else {
+            assert!(pinned.arrival_cell_bytes() <= 128);
+            assert!(pinned.publication_entry_bytes() <= 32);
+        }
+        assert_eq!(pinned.conservation_holds(), Some(true));
+
+        drop(second_pin);
+        drop(first_pin);
+        let reclaimed = directory.lifecycle_observation();
+        assert_eq!(reclaimed.lookup_pin_releases(), 2);
+        assert_eq!(reclaimed.outstanding_lookup_pins(), Some(0));
+        assert_eq!(reclaimed.dead_entries(), 0);
+        assert_eq!(reclaimed.reclamations(), 1);
+        assert_eq!(reclaimed.conservation_holds(), Some(true));
+        assert!(!reclaimed.is_saturated());
+        assert!(!reclaimed.is_inconclusive());
+    }
+
+    #[test]
+    fn abandoned_exact_movement_restores_source_and_retains_admission() {
         let directory = directory(1);
         let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
         let resolved = directory.resolve_route(&pid).unwrap();
@@ -1960,30 +2466,22 @@ mod tests {
             .expect("movement begins");
         drop(migration);
 
-        assert!(!directory.live_set.contains(&pid));
-        assert!(
-            !directory.remove(&pid),
-            "terminalization is exact and one-shot"
+        assert!(directory.live_set.contains(&pid));
+        assert_eq!(
+            directory.resolve_route(&pid).unwrap().state(),
+            ResolvedPidRouteState::Active { home: 0 }
         );
-        assert!(directory.reserve_fresh().is_ok(), "one +P slot is restored");
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            PidReserveError::ProcessLimit,
+            "abandonment cannot release the resident's +P slot"
+        );
+        assert!(directory.remove(&pid));
+        assert!(directory.reserve_fresh().is_ok());
     }
 
     #[test]
-    fn pending_spawn_and_same_scheduler_routes_do_not_mint_move_authority() {
-        let pending = directory(1);
-        let (pending_pid, _, pending_producer) =
-            publish_routed(&pending, 0, PublicationPhase::PendingSpawn);
-        let pending_route = pending.resolve_route(&pending_pid).unwrap();
-        assert_eq!(
-            pending_route.state(),
-            ResolvedPidRouteState::PendingSpawn { home: 0 }
-        );
-        assert!(Arc::ptr_eq(pending_route.producer(), &pending_producer));
-        assert_eq!(
-            pending.begin_migration(pending_route, 1).unwrap_err(),
-            PidMigrationError::NotActive
-        );
-
+    fn same_scheduler_routes_do_not_resolve_cross_scheduler_authority() {
         let single = directory(1);
         let mut reservation = single.reserve_fresh().unwrap();
         let pid = reservation.pid().clone();
@@ -1999,7 +2497,7 @@ mod tests {
 
     #[cfg(feature = "test-observability")]
     #[test]
-    fn movement_counters_reconcile_every_begin_terminal() {
+    fn movement_counters_reconcile_every_begin_outcome() {
         let directory = directory(3);
         let (activated_pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
         let activated_route = directory.resolve_route(&activated_pid).unwrap();
@@ -2031,10 +2529,10 @@ mod tests {
         assert_eq!(counters.declines(), 1);
         assert_eq!(counters.destination_activations(), 1);
         assert_eq!(counters.source_restorations(), 1);
-        assert_eq!(counters.terminalizations(), 1);
-        assert_eq!(counters.terminalization_cleanup_won(), 1);
-        assert_eq!(counters.terminalization_already_terminal(), 0);
-        assert_eq!(counters.terminalization_cleanup_inconclusive(), 0);
+        assert_eq!(counters.abandonments(), 1);
+        assert_eq!(counters.abandonment_source_restorations(), 1);
+        assert_eq!(counters.abandonment_already_settled(), 0);
+        assert_eq!(counters.abandonment_inconclusive(), 0);
         assert!(!counters.is_inconclusive());
         assert_eq!(counters.begun_outcomes_conserve(), Some(true));
         assert_eq!(counters.conservation_holds(), Some(true));
@@ -2042,7 +2540,7 @@ mod tests {
 
     #[cfg(feature = "test-observability")]
     #[test]
-    fn old_move_outcome_cannot_clean_or_release_a_reinserted_pid_generation() {
+    fn old_move_pin_blocks_reuse_and_cannot_release_the_later_generation() {
         let directory = directory(1);
         let routes = directory.enable_inbox_routes();
         let (pid, old_generation, _) = publish_routed(&directory, 0, PublicationPhase::Active);
@@ -2050,6 +2548,14 @@ mod tests {
         let old_migration = directory.begin_migration(old_route, 1).unwrap();
 
         assert!(directory.remove(&pid), "exit terminalizes the moving cell");
+        assert_eq!(
+            directory.reserve_existing(pid.clone()).unwrap_err(),
+            PidReserveError::Publication,
+            "the old movement pin prevents generation reuse"
+        );
+        drop(old_migration);
+        assert!(!directory.live_set.directory_entry_exists(&pid));
+
         let mut replacement = directory.reserve_existing(pid.clone()).unwrap();
         let replacement_producer = crate::inbox::Inbox::new().producer();
         let replacement_generation = replacement
@@ -2061,7 +2567,6 @@ mod tests {
         assert_ne!(replacement_generation, old_generation);
         replacement.publish();
 
-        drop(old_migration);
         let replacement_route = directory.resolve_route(&pid).unwrap();
         assert_eq!(
             replacement_route.key().directory_generation(),
@@ -2084,10 +2589,10 @@ mod tests {
         assert_eq!(counters.begins(), 1);
         assert_eq!(counters.destination_activations(), 0);
         assert_eq!(counters.source_restorations(), 0);
-        assert_eq!(counters.terminalizations(), 1);
-        assert_eq!(counters.terminalization_cleanup_won(), 0);
-        assert_eq!(counters.terminalization_already_terminal(), 1);
-        assert_eq!(counters.terminalization_cleanup_inconclusive(), 0);
+        assert_eq!(counters.abandonments(), 1);
+        assert_eq!(counters.abandonment_source_restorations(), 0);
+        assert_eq!(counters.abandonment_already_settled(), 1);
+        assert_eq!(counters.abandonment_inconclusive(), 0);
         assert_eq!(counters.begun_outcomes_conserve(), Some(true));
         assert_eq!(counters.conservation_holds(), Some(true));
 
@@ -2120,7 +2625,7 @@ mod tests {
             saturated: false,
             begins: u64::MAX,
             destination_activations: u64::MAX,
-            terminalizations: 1,
+            abandonments: 1,
             ..PidMigrationObservation::default()
         };
         assert_eq!(overflow.begun_outcomes_conserve(), None);

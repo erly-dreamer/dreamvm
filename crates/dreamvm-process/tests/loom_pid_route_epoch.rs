@@ -1,633 +1,645 @@
-//! Bounded model for the C3-D2 exact-route and movement foundation.
+//! Bounded model for the C3 PID-directory lifecycle.
 //!
-//! Production uses the PID shard plus one arrival-cell lock. This deliberately
-//! small shadow keeps the complete resolved tuple and terminal state machine so
-//! Loom can cover coherent resolution, competing begins, destination
-//! activation, source restoration, exact terminalization, and PID reuse.
+//! Production stores an `Arc<ArrivalCell>` in a live shard entry, replaces it
+//! with a `Weak<ArrivalCell>` tombstone at cleanup completion, and lets the
+//! final cell pin reclaim that tombstone. Loom 0.7 does not provide `Weak`, so
+//! `WeakTombstone` models its essential property directly: it retains exact
+//! generation identity but no strong cell reference. The live entry, route
+//! lookup pins, movement-flight pins, and close-claim pin all use Loom `Arc`.
+//! `owner_alive` models whether the cell's production weak owner back-reference
+//! upgrades while the last pin races VM-owner teardown.
 
 #![cfg(loom)]
 
-use loom::sync::atomic::{AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::sync::{Arc, Mutex};
 use loom::thread;
 
-const PID: u64 = 5;
-const GENERATION: u64 = 11;
+const FIRST_GENERATION: usize = 11;
 const PRODUCER: usize = 17;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourcePhase {
+    PendingSpawn,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
-    PendingSpawn { home: u16 },
-    Active { home: u16 },
-    Moving { source: u16, destination: u16 },
-    Dead,
+    PendingSpawn {
+        home: u16,
+    },
+    Active {
+        home: u16,
+    },
+    Moving {
+        source_phase: SourcePhase,
+        source: u16,
+        destination: u16,
+    },
+    Closing {
+        source_phase: SourcePhase,
+    },
+    Dead {
+        source_phase: SourcePhase,
+    },
+}
+
+impl Phase {
+    fn visible(self) -> Option<(SourcePhase, u16)> {
+        match self {
+            Self::PendingSpawn { home } => Some((SourcePhase::PendingSpawn, home)),
+            Self::Active { home } => Some((SourcePhase::Active, home)),
+            Self::Moving { .. } | Self::Closing { .. } | Self::Dead { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct State {
-    generation: u64,
+struct CellState {
     epoch: u32,
-    producer: usize,
     phase: Phase,
+    close_claimed: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ExactRouteKey {
-    pid: u64,
-    directory_generation: u64,
-    route_epoch: u32,
+struct Producer {
+    identity: usize,
+    admission_open: AtomicBool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ResolvedRoute {
-    key: ExactRouteKey,
-    phase: Phase,
-    producer: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RouteRelation {
-    Current,
-    Superseded,
-    NotLive,
-    StaleGeneration,
-    StaleProducer,
-    FutureEpoch,
-    CorruptTransition,
-    UnexpectedMoving,
-}
-
-fn classify_route(observed: ResolvedRoute, current: Option<ResolvedRoute>) -> RouteRelation {
-    let Some(current) = current else {
-        return RouteRelation::NotLive;
-    };
-    if observed.key.pid != current.key.pid {
-        return RouteRelation::CorruptTransition;
-    }
-    if observed.key.directory_generation != current.key.directory_generation {
-        return RouteRelation::StaleGeneration;
-    }
-    if observed.producer != current.producer {
-        return RouteRelation::StaleProducer;
-    }
-    if matches!(observed.phase, Phase::Moving { .. })
-        || matches!(current.phase, Phase::Moving { .. })
-    {
-        return RouteRelation::UnexpectedMoving;
-    }
-    if observed.key.route_epoch > current.key.route_epoch {
-        return RouteRelation::FutureEpoch;
-    }
-    if observed.key.route_epoch == current.key.route_epoch {
-        if observed.phase == current.phase {
-            return RouteRelation::Current;
+impl Producer {
+    fn new(identity: usize) -> Self {
+        Self {
+            identity,
+            admission_open: AtomicBool::new(true),
         }
-        return match (observed.phase, current.phase) {
-            (Phase::PendingSpawn { home: old }, Phase::Active { home: new }) if old == new => {
-                RouteRelation::Superseded
-            }
-            _ => RouteRelation::CorruptTransition,
+    }
+
+    fn close(&self) {
+        self.admission_open.store(false, Ordering::Release);
+    }
+
+    fn admits(&self) -> bool {
+        self.admission_open.load(Ordering::Acquire)
+    }
+}
+
+/// The identity-only payload of the production `Weak<ArrivalCell>` entry.
+///
+/// It intentionally owns no `Arc<Cell>`. A same-key reserve therefore remains
+/// blocked while this marker exists, but the marker cannot keep the cell alive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WeakTombstone {
+    generation: usize,
+}
+
+enum Entry {
+    Vacant,
+    Live(Arc<Cell>),
+    Dead(WeakTombstone),
+}
+
+struct Core {
+    entry: Mutex<Entry>,
+    admitted: AtomicUsize,
+    admission_releases: AtomicUsize,
+    next_generation: AtomicUsize,
+    reclamations: AtomicUsize,
+    owner_alive: AtomicBool,
+}
+
+impl Core {
+    fn reclaim(&self, generation: usize) {
+        if !self.owner_alive.load(Ordering::Acquire) {
+            return;
+        }
+        let mut entry = self.entry.lock().unwrap();
+        if matches!(
+            *entry,
+            Entry::Dead(WeakTombstone {
+                generation: current
+            }) if current == generation
+        ) {
+            *entry = Entry::Vacant;
+            self.reclamations.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct Cell {
+    generation: usize,
+    producer: Producer,
+    state: Mutex<CellState>,
+    /// Allocation-stable stand-in for the production weak owner back-reference.
+    core: Arc<Core>,
+}
+
+impl Drop for Cell {
+    fn drop(&mut self) {
+        self.core.reclaim(self.generation);
+    }
+}
+
+struct Directory {
+    core: Arc<Core>,
+}
+
+impl Directory {
+    fn new(phase: SourcePhase, epoch: u32) -> Self {
+        let core = Arc::new(Core {
+            entry: Mutex::new(Entry::Vacant),
+            admitted: AtomicUsize::new(0),
+            admission_releases: AtomicUsize::new(0),
+            next_generation: AtomicUsize::new(FIRST_GENERATION),
+            reclamations: AtomicUsize::new(0),
+            owner_alive: AtomicBool::new(true),
+        });
+        let directory = Self { core };
+        assert_eq!(directory.reserve(phase, epoch), Some(FIRST_GENERATION));
+        directory
+    }
+
+    fn reserve(&self, phase: SourcePhase, epoch: u32) -> Option<usize> {
+        let mut entry = self.core.entry.lock().unwrap();
+        if !matches!(*entry, Entry::Vacant) {
+            return None;
+        }
+        if self
+            .core
+            .admitted
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let generation = self.core.next_generation.fetch_add(1, Ordering::AcqRel);
+        assert_ne!(generation, usize::MAX, "model generations never wrap");
+        let phase = match phase {
+            SourcePhase::PendingSpawn => Phase::PendingSpawn { home: 0 },
+            SourcePhase::Active => Phase::Active { home: 0 },
         };
+        *entry = Entry::Live(Arc::new(Cell {
+            generation,
+            producer: Producer::new(PRODUCER + generation - FIRST_GENERATION),
+            state: Mutex::new(CellState {
+                epoch,
+                phase,
+                close_claimed: false,
+            }),
+            core: Arc::clone(&self.core),
+        }));
+        Some(generation)
     }
-    match (observed.phase, current.phase) {
-        (Phase::PendingSpawn { .. } | Phase::Active { .. }, Phase::Active { .. }) => {
-            RouteRelation::Superseded
+
+    fn resolve(&self) -> Option<LookupPin> {
+        let entry = self.core.entry.lock().unwrap();
+        let Entry::Live(cell) = &*entry else {
+            return None;
+        };
+        let snapshot = *cell.state.lock().unwrap();
+        if matches!(snapshot.phase, Phase::Closing { .. } | Phase::Dead { .. }) {
+            return None;
         }
-        _ => RouteRelation::CorruptTransition,
+        Some(LookupPin {
+            cell: Arc::clone(cell),
+            generation: cell.generation,
+            epoch: snapshot.epoch,
+            phase: snapshot.phase,
+            producer: cell.producer.identity,
+        })
+    }
+
+    fn begin_movement(&self, observed: LookupPin, destination: u16) -> Result<Flight, Decline> {
+        let (source_phase, source) = observed.phase.visible().ok_or(Decline::NotVisible)?;
+        if source == destination {
+            return Err(Decline::SameDestination);
+        }
+        let entry = self.core.entry.lock().unwrap();
+        let Entry::Live(cell) = &*entry else {
+            return Err(Decline::NotLive);
+        };
+        if !Arc::ptr_eq(cell, &observed.cell) || cell.generation != observed.generation {
+            return Err(Decline::StaleGeneration);
+        }
+        let mut state = cell.state.lock().unwrap();
+        if state.epoch != observed.epoch {
+            return Err(Decline::StaleEpoch);
+        }
+        if state.phase.visible() != Some((source_phase, source)) {
+            return Err(Decline::NotVisible);
+        }
+        if cell.producer.identity != observed.producer {
+            return Err(Decline::StaleProducer);
+        }
+        let Some(epoch) = state.epoch.checked_add(1) else {
+            cell.producer.close();
+            state.phase = Phase::Closing { source_phase };
+            state.close_claimed = false;
+            return Err(Decline::Exhausted);
+        };
+        state.epoch = epoch;
+        state.phase = Phase::Moving {
+            source_phase,
+            source,
+            destination,
+        };
+        Ok(Flight {
+            core: Arc::clone(&self.core),
+            cell: Arc::clone(cell),
+            started: StartedMovement {
+                generation: cell.generation,
+                epoch,
+                source_phase,
+                source,
+                destination,
+            },
+            active: true,
+        })
+    }
+
+    fn begin_close(&self) -> Option<CloseClaim> {
+        let entry = self.core.entry.lock().unwrap();
+        let Entry::Live(cell) = &*entry else {
+            return None;
+        };
+        let mut state = cell.state.lock().unwrap();
+        let source_phase = match state.phase {
+            Phase::PendingSpawn { .. } => SourcePhase::PendingSpawn,
+            Phase::Active { .. } => SourcePhase::Active,
+            Phase::Moving { source_phase, .. } | Phase::Closing { source_phase } => source_phase,
+            Phase::Dead { .. } => return None,
+        };
+        if matches!(state.phase, Phase::Closing { .. }) && state.close_claimed {
+            return None;
+        }
+        cell.producer.close();
+        state.phase = Phase::Closing { source_phase };
+        state.close_claimed = true;
+        Some(CloseClaim {
+            core: Arc::clone(&self.core),
+            cell: Arc::clone(cell),
+            generation: cell.generation,
+            source_phase,
+            complete: false,
+        })
+    }
+
+    fn entry_kind(&self) -> EntryKind {
+        match &*self.core.entry.lock().unwrap() {
+            Entry::Vacant => EntryKind::Vacant,
+            Entry::Live(cell) => EntryKind::Live(cell.generation),
+            Entry::Dead(dead) => EntryKind::Dead(dead.generation),
+        }
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        self.core.owner_alive.store(false, Ordering::Release);
+        let mut entry = self.core.entry.lock().unwrap();
+        *entry = Entry::Vacant;
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryKind {
+    Vacant,
+    Live(usize),
+    Dead(usize),
+}
+
+struct LookupPin {
+    cell: Arc<Cell>,
+    generation: usize,
+    epoch: u32,
+    phase: Phase,
+    producer: usize,
+}
+
+impl Clone for LookupPin {
+    fn clone(&self) -> Self {
+        Self {
+            cell: Arc::clone(&self.cell),
+            generation: self.generation,
+            epoch: self.epoch,
+            phase: self.phase,
+            producer: self.producer,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct StartedMovement {
-    key: ExactRouteKey,
+    generation: usize,
+    epoch: u32,
+    source_phase: SourcePhase,
     source: u16,
     destination: u16,
-    producer: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Decline {
-    NotActive,
+    NotLive,
+    NotVisible,
     StaleGeneration,
     StaleEpoch,
-    StaleSource,
     StaleProducer,
     SameDestination,
     Exhausted,
 }
 
 #[derive(Clone, Copy)]
-enum Finish {
+enum MovementFinish {
     Destination,
     Source,
-    Terminal,
 }
 
-struct Directory {
-    state: Mutex<State>,
-    admitted: AtomicUsize,
-    begins: AtomicUsize,
-    destination_activations: AtomicUsize,
-    source_restorations: AtomicUsize,
-    terminalizations: AtomicUsize,
-    terminalization_cleanup_won: AtomicUsize,
-    terminalization_already_terminal: AtomicUsize,
-    terminalization_cleanup_inconclusive: AtomicUsize,
-}
-
-impl Directory {
-    fn active(epoch: u32) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(State {
-                generation: GENERATION,
-                epoch,
-                producer: PRODUCER,
-                phase: Phase::Active { home: 0 },
-            }),
-            admitted: AtomicUsize::new(1),
-            begins: AtomicUsize::new(0),
-            destination_activations: AtomicUsize::new(0),
-            source_restorations: AtomicUsize::new(0),
-            terminalizations: AtomicUsize::new(0),
-            terminalization_cleanup_won: AtomicUsize::new(0),
-            terminalization_already_terminal: AtomicUsize::new(0),
-            terminalization_cleanup_inconclusive: AtomicUsize::new(0),
-        })
-    }
-
-    fn resolve(&self) -> ResolvedRoute {
-        let state = *self.state.lock().unwrap();
-        assert!(!matches!(state.phase, Phase::Dead));
-        ResolvedRoute {
-            key: ExactRouteKey {
-                pid: PID,
-                directory_generation: state.generation,
-                route_epoch: state.epoch,
-            },
-            phase: state.phase,
-            producer: state.producer,
-        }
-    }
-
-    fn begin(
-        owner: &Arc<Self>,
-        resolved: ResolvedRoute,
-        destination: u16,
-    ) -> Result<Move, Decline> {
-        let Phase::Active { home: source } = resolved.phase else {
-            return Err(Decline::NotActive);
-        };
-        if source == destination {
-            return Err(Decline::SameDestination);
-        }
-        let mut state = owner.state.lock().unwrap();
-        if state.generation != resolved.key.directory_generation {
-            return Err(Decline::StaleGeneration);
-        }
-        let Phase::Active { home } = state.phase else {
-            return Err(Decline::NotActive);
-        };
-        if state.epoch != resolved.key.route_epoch {
-            return Err(Decline::StaleEpoch);
-        }
-        if home != source {
-            return Err(Decline::StaleSource);
-        }
-        if state.producer != resolved.producer {
-            return Err(Decline::StaleProducer);
-        }
-        let epoch = state.epoch.checked_add(1).ok_or(Decline::Exhausted)?;
-        state.epoch = epoch;
-        state.phase = Phase::Moving {
-            source: home,
-            destination,
-        };
-        owner.begins.fetch_add(1, Ordering::AcqRel);
-        Ok(Move {
-            owner: Arc::clone(owner),
-            started: StartedMovement {
-                key: ExactRouteKey {
-                    pid: PID,
-                    directory_generation: state.generation,
-                    route_epoch: epoch,
-                },
-                source: home,
-                destination,
-                producer: resolved.producer,
-            },
-            active: true,
-        })
-    }
-
-    fn try_finish(&self, movement: StartedMovement, finish: Finish) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if movement.key.pid != PID
-            || state.generation != movement.key.directory_generation
-            || state.epoch != movement.key.route_epoch
-            || state.producer != movement.producer
-            || state.phase
-                != (Phase::Moving {
-                    source: movement.source,
-                    destination: movement.destination,
-                })
-        {
-            return false;
-        }
-        match finish {
-            Finish::Destination => {
-                state.phase = Phase::Active {
-                    home: movement.destination,
-                };
-                self.destination_activations.fetch_add(1, Ordering::AcqRel);
-            }
-            Finish::Source => {
-                state.phase = Phase::Active {
-                    home: movement.source,
-                };
-                self.source_restorations.fetch_add(1, Ordering::AcqRel);
-            }
-            Finish::Terminal => {
-                state.phase = Phase::Dead;
-                assert_eq!(self.admitted.fetch_sub(1, Ordering::AcqRel), 1);
-                self.terminalizations.fetch_add(1, Ordering::AcqRel);
-                self.terminalization_cleanup_won
-                    .fetch_add(1, Ordering::AcqRel);
-            }
-        }
-        true
-    }
-
-    fn replace_for_resolution(&self) {
-        let mut state = self.state.lock().unwrap();
-        *state = State {
-            generation: GENERATION + 1,
-            epoch: 1,
-            producer: PRODUCER + 1,
-            phase: Phase::PendingSpawn { home: 7 },
-        };
-    }
-
-    fn advance_active_route(&self) {
-        let mut state = self.state.lock().unwrap();
-        assert!(matches!(state.phase, Phase::Active { .. }));
-        state.epoch += 1;
-        state.phase = Phase::Active { home: 7 };
-    }
-
-    fn activate_pending_spawn(&self) {
-        let mut state = self.state.lock().unwrap();
-        let Phase::PendingSpawn { home } = state.phase else {
-            panic!("only a pending route can activate");
-        };
-        state.phase = Phase::Active { home };
-    }
-
-    fn terminalize_and_reinsert(&self) {
-        let mut state = self.state.lock().unwrap();
-        if matches!(state.phase, Phase::Moving { .. }) {
-            state.phase = Phase::Dead;
-            assert_eq!(self.admitted.fetch_sub(1, Ordering::AcqRel), 1);
-        }
-        assert_eq!(state.phase, Phase::Dead);
-        state.generation += 1;
-        state.epoch = 1;
-        state.producer = PRODUCER + 1;
-        state.phase = Phase::Active { home: 7 };
-        assert_eq!(self.admitted.fetch_add(1, Ordering::AcqRel), 0);
-    }
-}
-
-struct Move {
-    owner: Arc<Directory>,
+struct Flight {
+    core: Arc<Core>,
+    cell: Arc<Cell>,
     started: StartedMovement,
     active: bool,
 }
 
-impl Move {
-    fn activate(mut self) {
-        assert!(self.owner.try_finish(self.started, Finish::Destination));
-        self.active = false;
+impl Flight {
+    fn try_finish(
+        core: &Core,
+        cell: &Arc<Cell>,
+        started: StartedMovement,
+        how: MovementFinish,
+    ) -> bool {
+        let entry = core.entry.lock().unwrap();
+        let Entry::Live(current) = &*entry else {
+            return false;
+        };
+        if !Arc::ptr_eq(current, cell) || current.generation != started.generation {
+            return false;
+        }
+        let mut state = cell.state.lock().unwrap();
+        if state.epoch != started.epoch
+            || state.phase
+                != (Phase::Moving {
+                    source_phase: started.source_phase,
+                    source: started.source,
+                    destination: started.destination,
+                })
+        {
+            return false;
+        }
+        let home = match how {
+            MovementFinish::Destination => started.destination,
+            MovementFinish::Source => started.source,
+        };
+        state.phase = match started.source_phase {
+            SourcePhase::PendingSpawn => Phase::PendingSpawn { home },
+            SourcePhase::Active => Phase::Active { home },
+        };
+        true
     }
 
-    fn restore(mut self) {
-        assert!(self.owner.try_finish(self.started, Finish::Source));
+    fn publish(mut self, how: MovementFinish) {
+        assert!(Self::try_finish(&self.core, &self.cell, self.started, how));
         self.active = false;
-    }
-
-    fn into_started(mut self) -> StartedMovement {
-        self.active = false;
-        self.started
     }
 }
 
-impl Drop for Move {
+impl Drop for Flight {
     fn drop(&mut self) {
         if !self.active {
             return;
         }
-        self.owner.terminalizations.fetch_add(1, Ordering::AcqRel);
-        let mut state = self.owner.state.lock().unwrap();
-        if state.generation != self.started.key.directory_generation
-            || matches!(state.phase, Phase::Dead)
+        let _ = Self::try_finish(&self.core, &self.cell, self.started, MovementFinish::Source);
+    }
+}
+
+struct CloseClaim {
+    core: Arc<Core>,
+    cell: Arc<Cell>,
+    generation: usize,
+    source_phase: SourcePhase,
+    complete: bool,
+}
+
+impl CloseClaim {
+    fn finish(mut self) -> bool {
+        let mut entry = self.core.entry.lock().unwrap();
+        let Entry::Live(current) = &*entry else {
+            return false;
+        };
+        if !Arc::ptr_eq(current, &self.cell) || current.generation != self.generation {
+            return false;
+        }
+        let mut state = self.cell.state.lock().unwrap();
+        if *state
+            != (CellState {
+                epoch: state.epoch,
+                phase: Phase::Closing {
+                    source_phase: self.source_phase,
+                },
+                close_claimed: true,
+            })
         {
-            self.owner
-                .terminalization_already_terminal
-                .fetch_add(1, Ordering::AcqRel);
+            return false;
+        }
+        state.phase = Phase::Dead {
+            source_phase: self.source_phase,
+        };
+        state.close_claimed = false;
+        drop(state);
+        *entry = Entry::Dead(WeakTombstone {
+            generation: self.generation,
+        });
+        drop(entry);
+
+        assert_eq!(self.core.admitted.fetch_sub(1, Ordering::AcqRel), 1);
+        self.core.admission_releases.fetch_add(1, Ordering::AcqRel);
+        self.complete = true;
+        true
+    }
+}
+
+impl Drop for CloseClaim {
+    fn drop(&mut self) {
+        if self.complete {
             return;
         }
-        if state.epoch != self.started.key.route_epoch
-            || state.producer != self.started.producer
-            || state.phase
-                != (Phase::Moving {
-                    source: self.started.source,
-                    destination: self.started.destination,
-                })
-        {
-            self.owner
-                .terminalization_cleanup_inconclusive
-                .fetch_add(1, Ordering::AcqRel);
+        let entry = self.core.entry.lock().unwrap();
+        let Entry::Live(current) = &*entry else {
+            return;
+        };
+        if !Arc::ptr_eq(current, &self.cell) {
             return;
         }
-        state.phase = Phase::Dead;
-        assert_eq!(self.owner.admitted.fetch_sub(1, Ordering::AcqRel), 1);
-        self.owner
-            .terminalization_cleanup_won
-            .fetch_add(1, Ordering::AcqRel);
+        let mut state = self.cell.state.lock().unwrap();
+        if matches!(state.phase, Phase::Closing { .. }) {
+            state.close_claimed = false;
+        }
     }
 }
 
 #[test]
-fn one_cell_read_never_mixes_exact_key_phase_and_producer() {
+fn competing_close_claims_release_once_and_lookup_pin_gates_reuse() {
     loom::model(|| {
-        let directory = Directory::active(1);
-        let writer = Arc::clone(&directory);
-        let replace = thread::spawn(move || writer.replace_for_resolution());
-        let reader = Arc::clone(&directory);
-        let resolve = thread::spawn(move || reader.resolve());
-        replace.join().unwrap();
-        let resolved = resolve.join().unwrap();
-
-        let before = ResolvedRoute {
-            key: ExactRouteKey {
-                pid: PID,
-                directory_generation: GENERATION,
-                route_epoch: 1,
-            },
-            phase: Phase::Active { home: 0 },
-            producer: PRODUCER,
-        };
-        let after = ResolvedRoute {
-            key: ExactRouteKey {
-                pid: PID,
-                directory_generation: GENERATION + 1,
-                route_epoch: 1,
-            },
-            phase: Phase::PendingSpawn { home: 7 },
-            producer: PRODUCER + 1,
-        };
-        assert!(resolved == before || resolved == after);
-    });
-}
-
-#[test]
-fn re_resolution_racing_an_active_route_advance_is_current_or_superseded() {
-    loom::model(|| {
-        let directory = Directory::active(1);
-        let observed = directory.resolve();
-        let writer = Arc::clone(&directory);
-        let advance = thread::spawn(move || writer.advance_active_route());
-        let reader = Arc::clone(&directory);
-        let classify = thread::spawn(move || classify_route(observed, Some(reader.resolve())));
-        advance.join().unwrap();
-        let relation = classify.join().unwrap();
-        assert!(matches!(
-            relation,
-            RouteRelation::Current | RouteRelation::Superseded
-        ));
-    });
-}
-
-#[test]
-fn re_resolution_racing_pending_activation_accepts_the_same_epoch_transition() {
-    loom::model(|| {
-        let directory = Directory::active(1);
-        directory.state.lock().unwrap().phase = Phase::PendingSpawn { home: 0 };
-        let observed = directory.resolve();
-        let writer = Arc::clone(&directory);
-        let activate = thread::spawn(move || writer.activate_pending_spawn());
-        let reader = Arc::clone(&directory);
-        let classify = thread::spawn(move || classify_route(observed, Some(reader.resolve())));
-        activate.join().unwrap();
-        let relation = classify.join().unwrap();
-        assert!(matches!(
-            relation,
-            RouteRelation::Current | RouteRelation::Superseded
-        ));
-    });
-}
-
-#[test]
-fn re_resolution_racing_replacement_never_accepts_the_new_generation() {
-    loom::model(|| {
-        let directory = Directory::active(1);
-        let observed = directory.resolve();
-        let writer = Arc::clone(&directory);
-        let replace = thread::spawn(move || writer.replace_for_resolution());
-        let reader = Arc::clone(&directory);
-        let classify = thread::spawn(move || classify_route(observed, Some(reader.resolve())));
-        replace.join().unwrap();
-        let relation = classify.join().unwrap();
-        assert!(matches!(
-            relation,
-            RouteRelation::Current | RouteRelation::StaleGeneration
-        ));
-    });
-}
-
-#[test]
-fn competing_moves_publish_one_epoch_and_reject_the_old_resolution() {
-    loom::model(|| {
-        let directory = Directory::active(1);
-        let resolved = directory.resolve();
+        let directory = Arc::new(Directory::new(SourcePhase::Active, 1));
+        let pin = directory.resolve().unwrap();
 
         let first_owner = Arc::clone(&directory);
-        let first = thread::spawn(move || {
-            Directory::begin(&first_owner, resolved, 1)
-                .map(|movement| movement.activate())
-                .is_ok()
-        });
+        let first =
+            thread::spawn(move || first_owner.begin_close().is_some_and(CloseClaim::finish));
         let second_owner = Arc::clone(&directory);
-        let second = thread::spawn(move || {
-            Directory::begin(&second_owner, resolved, 2)
-                .map(|movement| movement.activate())
-                .is_ok()
-        });
+        let second =
+            thread::spawn(move || second_owner.begin_close().is_some_and(CloseClaim::finish));
 
         assert_ne!(first.join().unwrap(), second.join().unwrap());
-        let state = *directory.state.lock().unwrap();
-        assert_eq!(state.epoch, 2);
-        assert!(matches!(state.phase, Phase::Active { home: 1 | 2 }));
-        assert_eq!(directory.admitted.load(Ordering::Acquire), 1);
-        assert_eq!(directory.begins.load(Ordering::Acquire), 1);
-        assert_eq!(directory.destination_activations.load(Ordering::Acquire), 1);
-        assert_eq!(directory.source_restorations.load(Ordering::Acquire), 0);
-        assert_eq!(directory.terminalizations.load(Ordering::Acquire), 0);
+        assert_eq!(directory.core.admitted.load(Ordering::Acquire), 0);
+        assert_eq!(directory.core.admission_releases.load(Ordering::Acquire), 1);
+        assert_eq!(directory.entry_kind(), EntryKind::Dead(FIRST_GENERATION));
+        assert_eq!(directory.reserve(SourcePhase::Active, 1), None);
+
+        drop(pin);
+        assert_eq!(directory.entry_kind(), EntryKind::Vacant);
         assert_eq!(
-            Directory::begin(&directory, resolved, 3).err().unwrap(),
-            Decline::StaleEpoch
+            directory.reserve(SourcePhase::Active, 1),
+            Some(FIRST_GENERATION + 1)
         );
+        assert_eq!(directory.core.admitted.load(Ordering::Acquire), 1);
     });
 }
 
 #[test]
-fn source_restoration_retains_the_incremented_epoch() {
+fn pending_spawn_movement_destination_restoration_and_abandonment_preserve_phase() {
     loom::model(|| {
-        let directory = Directory::active(1);
-        Directory::begin(&directory, directory.resolve(), 9)
+        let destination = Directory::new(SourcePhase::PendingSpawn, 1);
+        destination
+            .begin_movement(destination.resolve().unwrap(), 7)
             .unwrap()
-            .restore();
+            .publish(MovementFinish::Destination);
+        let destination_state = *destination.resolve().unwrap().cell.state.lock().unwrap();
+        assert_eq!(destination_state.epoch, 2);
+        assert_eq!(destination_state.phase, Phase::PendingSpawn { home: 7 });
+        assert_eq!(destination.core.admitted.load(Ordering::Acquire), 1);
 
-        assert_eq!(
-            *directory.state.lock().unwrap(),
-            State {
-                generation: GENERATION,
-                epoch: 2,
-                producer: PRODUCER,
-                phase: Phase::Active { home: 0 },
-            }
-        );
-        assert_eq!(directory.admitted.load(Ordering::Acquire), 1);
-        assert_eq!(directory.begins.load(Ordering::Acquire), 1);
-        assert_eq!(directory.destination_activations.load(Ordering::Acquire), 0);
-        assert_eq!(directory.source_restorations.load(Ordering::Acquire), 1);
-        assert_eq!(directory.terminalizations.load(Ordering::Acquire), 0);
-    });
-}
-
-#[test]
-fn competing_activation_restoration_and_drop_have_one_terminal() {
-    loom::model(|| {
-        let directory = Directory::active(1);
-        let started = Directory::begin(&directory, directory.resolve(), 9)
+        let source = Directory::new(SourcePhase::PendingSpawn, 1);
+        source
+            .begin_movement(source.resolve().unwrap(), 7)
             .unwrap()
-            .into_started();
+            .publish(MovementFinish::Source);
+        let source_state = *source.resolve().unwrap().cell.state.lock().unwrap();
+        assert_eq!(source_state.epoch, 2);
+        assert_eq!(source_state.phase, Phase::PendingSpawn { home: 0 });
 
-        let activation_owner = Arc::clone(&directory);
-        let activation =
-            thread::spawn(move || activation_owner.try_finish(started, Finish::Destination));
-        let restoration_owner = Arc::clone(&directory);
-        let restoration =
-            thread::spawn(move || restoration_owner.try_finish(started, Finish::Source));
-        let drop_owner = Arc::clone(&directory);
-        let terminalization =
-            thread::spawn(move || drop_owner.try_finish(started, Finish::Terminal));
-
-        let winners = usize::from(activation.join().unwrap())
-            + usize::from(restoration.join().unwrap())
-            + usize::from(terminalization.join().unwrap());
-        assert_eq!(winners, 1);
-        let activations = directory.destination_activations.load(Ordering::Acquire);
-        let restorations = directory.source_restorations.load(Ordering::Acquire);
-        let terminalizations = directory.terminalizations.load(Ordering::Acquire);
-        assert_eq!(directory.begins.load(Ordering::Acquire), 1);
-        assert_eq!(activations + restorations + terminalizations, 1);
-        assert_eq!(
-            directory
-                .terminalization_cleanup_won
-                .load(Ordering::Acquire),
-            terminalizations
+        let abandoned = Directory::new(SourcePhase::PendingSpawn, 1);
+        drop(
+            abandoned
+                .begin_movement(abandoned.resolve().unwrap(), 7)
+                .unwrap(),
         );
-        assert_eq!(
-            directory.admitted.load(Ordering::Acquire),
-            usize::from(terminalizations == 0)
-        );
+        let abandoned_state = *abandoned.resolve().unwrap().cell.state.lock().unwrap();
+        assert_eq!(abandoned_state.epoch, 2);
+        assert_eq!(abandoned_state.phase, Phase::PendingSpawn { home: 0 });
+        assert_eq!(abandoned.core.admitted.load(Ordering::Acquire), 1);
+        assert_eq!(abandoned.core.admission_releases.load(Ordering::Acquire), 0);
     });
 }
 
 #[test]
-fn terminal_epoch_declines_before_mutation_without_aba() {
+fn pending_spawn_epoch_exhaustion_closes_fail_closed_and_pin_gates_reuse() {
     loom::model(|| {
-        let directory = Directory::active(u32::MAX);
-        let resolved = directory.resolve();
+        let directory = Directory::new(SourcePhase::PendingSpawn, u32::MAX);
+        let retained = directory.resolve().unwrap();
         assert_eq!(
-            Directory::begin(&directory, resolved, 1).err().unwrap(),
+            directory.begin_movement(retained.clone(), 1).err().unwrap(),
             Decline::Exhausted
         );
+        assert!(!retained.cell.producer.admits());
         assert_eq!(
-            *directory.state.lock().unwrap(),
-            State {
-                generation: GENERATION,
+            *retained.cell.state.lock().unwrap(),
+            CellState {
                 epoch: u32::MAX,
-                producer: PRODUCER,
-                phase: Phase::Active { home: 0 },
+                phase: Phase::Closing {
+                    source_phase: SourcePhase::PendingSpawn,
+                },
+                close_claimed: false,
             }
         );
-        assert_eq!(directory.admitted.load(Ordering::Acquire), 1);
+        assert_eq!(directory.core.admitted.load(Ordering::Acquire), 1);
+
+        assert!(directory.begin_close().unwrap().finish());
+        assert_eq!(directory.core.admitted.load(Ordering::Acquire), 0);
+        assert_eq!(directory.reserve(SourcePhase::Active, 1), None);
+        drop(retained);
+        assert_eq!(directory.entry_kind(), EntryKind::Vacant);
+        assert!(directory.reserve(SourcePhase::Active, 1).is_some());
     });
 }
 
 #[test]
-fn abandoned_exact_move_terminalizes_and_releases_admission_once() {
+fn close_keeps_reuse_behind_the_last_movement_flight_pin() {
     loom::model(|| {
-        let directory = Directory::active(1);
-        let resolved = directory.resolve();
-        drop(Directory::begin(&directory, resolved, 1).unwrap());
-        assert_eq!(directory.state.lock().unwrap().phase, Phase::Dead);
-        assert_eq!(directory.admitted.load(Ordering::Acquire), 0);
-        assert_eq!(directory.begins.load(Ordering::Acquire), 1);
-        assert_eq!(directory.destination_activations.load(Ordering::Acquire), 0);
-        assert_eq!(directory.source_restorations.load(Ordering::Acquire), 0);
-        assert_eq!(directory.terminalizations.load(Ordering::Acquire), 1);
-        assert_eq!(
-            directory
-                .terminalization_cleanup_won
-                .load(Ordering::Acquire),
-            1
+        let directory = Arc::new(Directory::new(SourcePhase::Active, 1));
+        let flight = directory
+            .begin_movement(directory.resolve().unwrap(), 1)
+            .unwrap();
+
+        let close_owner = Arc::clone(&directory);
+        assert!(
+            thread::spawn(move || close_owner.begin_close().unwrap().finish())
+                .join()
+                .unwrap()
         );
+        assert_eq!(directory.entry_kind(), EntryKind::Dead(FIRST_GENERATION));
+        assert_eq!(directory.core.admitted.load(Ordering::Acquire), 0);
+        assert_eq!(directory.core.admission_releases.load(Ordering::Acquire), 1);
         assert_eq!(
-            directory
-                .terminalization_already_terminal
-                .load(Ordering::Acquire),
-            0
+            directory.reserve(SourcePhase::Active, 1),
+            None,
+            "the movement flight pins its exact Dead generation"
         );
-        assert_eq!(directory.admitted.load(Ordering::Acquire), 0);
+
+        let drop_flight = thread::spawn(move || drop(flight));
+        let raced_reuse = directory.reserve(SourcePhase::Active, 1);
+        drop_flight.join().unwrap();
+        match raced_reuse {
+            Some(generation) => assert_eq!(generation, FIRST_GENERATION + 1),
+            None => assert_eq!(
+                directory.reserve(SourcePhase::Active, 1),
+                Some(FIRST_GENERATION + 1)
+            ),
+        }
+        assert_eq!(directory.core.reclamations.load(Ordering::Acquire), 1);
+        assert_eq!(directory.core.admitted.load(Ordering::Acquire), 1);
     });
 }
 
 #[test]
-fn old_move_drop_racing_reinsert_never_cleans_the_new_generation() {
+fn zero_preexisting_pin_close_reclaims_only_after_releasing_entry_lock() {
     loom::model(|| {
-        let directory = Directory::active(1);
-        let movement = Directory::begin(&directory, directory.resolve(), 1).unwrap();
+        let directory = Directory::new(SourcePhase::Active, 1);
+        assert!(directory.begin_close().unwrap().finish());
 
-        let replacement_owner = Arc::clone(&directory);
-        let replacement = thread::spawn(move || replacement_owner.terminalize_and_reinsert());
-        let abandonment = thread::spawn(move || drop(movement));
-        replacement.join().unwrap();
-        abandonment.join().unwrap();
+        assert_eq!(directory.entry_kind(), EntryKind::Vacant);
+        assert_eq!(directory.core.reclamations.load(Ordering::Acquire), 1);
+        assert_eq!(directory.core.admitted.load(Ordering::Acquire), 0);
+        assert_eq!(directory.core.admission_releases.load(Ordering::Acquire), 1);
+    });
+}
 
-        assert_eq!(
-            *directory.state.lock().unwrap(),
-            State {
-                generation: GENERATION + 1,
-                epoch: 1,
-                producer: PRODUCER + 1,
-                phase: Phase::Active { home: 7 },
-            }
-        );
-        assert_eq!(directory.admitted.load(Ordering::Acquire), 1);
-        assert_eq!(directory.begins.load(Ordering::Acquire), 1);
-        assert_eq!(directory.destination_activations.load(Ordering::Acquire), 0);
-        assert_eq!(directory.source_restorations.load(Ordering::Acquire), 0);
-        assert_eq!(directory.terminalizations.load(Ordering::Acquire), 1);
-        assert_eq!(
-            directory
-                .terminalization_cleanup_won
-                .load(Ordering::Acquire)
-                + directory
-                    .terminalization_already_terminal
-                    .load(Ordering::Acquire),
-            1
-        );
+#[test]
+fn concurrent_last_pin_and_vm_owner_drop_tolerate_failed_owner_upgrade() {
+    loom::model(|| {
+        let directory = Arc::new(Directory::new(SourcePhase::Active, 1));
+        let retained = directory.resolve().unwrap();
+        assert!(directory.begin_close().unwrap().finish());
+        let core = Arc::clone(&directory.core);
+
+        let drop_pin = thread::spawn(move || drop(retained));
+        let drop_owner = thread::spawn(move || drop(directory));
+        drop_pin.join().unwrap();
+        drop_owner.join().unwrap();
+
+        assert!(!core.owner_alive.load(Ordering::Acquire));
+        assert!(matches!(*core.entry.lock().unwrap(), Entry::Vacant));
+        assert_eq!(core.admission_releases.load(Ordering::Acquire), 1);
+        assert!(core.reclamations.load(Ordering::Acquire) <= 1);
     });
 }

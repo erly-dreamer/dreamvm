@@ -134,7 +134,7 @@ use crate::pending_work_limits::{
     PendingWorkLimits,
 };
 use crate::pid_directory::{
-    FreshPidReservation, MigrationPidReservation, PidDirectory, PidMigrationError,
+    ClosingPid, FreshPidReservation, MigrationPidReservation, PidDirectory, PidMigrationError,
     ResolvedPidRoute, ResolvedPidRouteState,
 };
 use crate::pid_gen::PidGenerator;
@@ -2708,6 +2708,20 @@ pub struct ProcessTable {
     message_observation: MessageCounters,
 }
 
+fn drop_resident_then_finish_close(
+    process: Process,
+    closing: ClosingPid,
+    invariant: &'static str,
+) -> std::thread::Result<()> {
+    // The directory is already Closing and its producer rejects new work, but
+    // cleanup is not complete while any process-owned destructor remains.
+    // Contain a destructor panic long enough to publish Dead and release +P,
+    // then let the caller resume it after the lifecycle obligation is settled.
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(process)));
+    assert!(closing.finish(), "{invariant}");
+    dropped
+}
+
 impl Drop for ProcessTable {
     fn drop(&mut self) {
         // Directory entries, rather than table cardinality, own +P. Teardown
@@ -2719,8 +2733,39 @@ impl Drop for ProcessTable {
             .iter()
             .map(|(_, process)| process.pid.clone())
             .collect();
+        let mut first_panic = None;
         for pid in resident {
-            self.pid_directory.remove_for_vm_halt(&pid);
+            if let Some(key) = self.packed_local_pid_key(&pid)
+                && let Some(process) = self.processes.get_mut_by_key(key)
+            {
+                process.transition_to_exiting(ExitStatusReason { is_normal: true });
+            }
+            let closing = self.pid_directory.begin_close_for_vm_halt(&pid);
+            if let Some(key) = self.packed_local_pid_key(&pid) {
+                self.pending_work_limited_processes.remove(&key);
+                if let Some(process) = self.processes.remove_by_key(key) {
+                    let closing =
+                        closing.expect("a teardown resident retains exact close authority");
+                    let dropped = drop_resident_then_finish_close(
+                        process,
+                        closing,
+                        "VM teardown completes its exact PID close",
+                    );
+                    if first_panic.is_none() {
+                        first_panic = dropped.err();
+                    }
+                    continue;
+                }
+            }
+            if let Some(closing) = closing {
+                assert!(
+                    closing.finish(),
+                    "VM teardown completes its exact PID close"
+                );
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -2728,13 +2773,16 @@ impl Drop for ProcessTable {
 /// A process record temporarily owned by a scheduler-to-scheduler handoff.
 ///
 /// The envelope retains the exact live directory generation while the process
-/// is resident in neither table. Dropping an abandoned handoff removes that
-/// generation and releases its `+P` slot; installation keeps both in place.
+/// is resident in neither table. Dropping an abandoned handoff first closes
+/// its producer admission, then destroys the process while the generation
+/// remains `Closing` and its `+P` slot remains charged, and only afterward
+/// publishes `Dead`. Successful installation prepares every fallible step
+/// before one allocation-free seat transfers the process and reservation.
 #[doc(hidden)]
 pub struct MigratingProcess {
-    process: Process,
+    process: Option<Process>,
     dist_spawn_migration: Option<DistSpawnMigrationReservation>,
-    pid_reservation: MigrationPidReservation,
+    pid_reservation: Option<MigrationPidReservation>,
 }
 
 impl MigratingProcess {
@@ -2744,24 +2792,76 @@ impl MigratingProcess {
         pid_reservation: MigrationPidReservation,
     ) -> Self {
         Self {
-            process,
+            process: Some(process),
             dist_spawn_migration,
-            pid_reservation,
+            pid_reservation: Some(pid_reservation),
         }
     }
 
-    fn into_parts(
-        self,
-    ) -> (
-        Process,
-        Option<DistSpawnMigrationReservation>,
-        MigrationPidReservation,
-    ) {
-        (
-            self.process,
-            self.dist_spawn_migration,
-            self.pid_reservation,
-        )
+    fn process(&self) -> &Process {
+        self.process
+            .as_ref()
+            .expect("an in-flight migration retains its process")
+    }
+
+    fn process_mut(&mut self) -> &mut Process {
+        self.process
+            .as_mut()
+            .expect("an in-flight migration retains its process")
+    }
+
+    fn pid_reservation(&self) -> &MigrationPidReservation {
+        self.pid_reservation
+            .as_ref()
+            .expect("an in-flight migration retains its PID reservation")
+    }
+
+    /// Seat the process and transfer its exact PID reservation as one
+    /// allocation-free tail.
+    ///
+    /// The destination reserves map capacity and completes every fallible
+    /// preparation before calling this method. Nothing here invokes external
+    /// code or allocates, so the envelope's cleanup transaction cannot observe
+    /// a process detached from both itself and the destination table.
+    fn seat(&mut self, processes: &mut LocalPidMap, key: PackedLocalPidKey) {
+        let process = self
+            .process
+            .take()
+            .expect("an in-flight migration retains its process until seating");
+        if let Some(displaced) = processes.insert(key, process) {
+            self.process = processes.remove_by_key(key);
+            let restored = processes.insert(key, displaced);
+            debug_assert!(restored.is_none());
+            panic!("a migrated process cannot replace a resident process");
+        }
+        self.pid_reservation
+            .take()
+            .expect("a seated migration transfers its exact PID reservation")
+            .commit();
+    }
+}
+
+impl Drop for MigratingProcess {
+    fn drop(&mut self) {
+        let Some(pid_reservation) = self.pid_reservation.take() else {
+            debug_assert!(self.process.is_none());
+            return;
+        };
+        let closing = pid_reservation.begin_close();
+        let process = self
+            .process
+            .take()
+            .expect("an armed compatibility flight retains its process owner");
+        let dropped = drop_resident_then_finish_close(
+            process,
+            closing,
+            "compatibility-flight cleanup completes its exact PID close",
+        );
+        if !std::thread::panicking()
+            && let Err(payload) = dropped
+        {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -2769,7 +2869,7 @@ impl std::ops::Deref for MigratingProcess {
     type Target = Process;
 
     fn deref(&self) -> &Self::Target {
-        &self.process
+        self.process()
     }
 }
 
@@ -5759,10 +5859,12 @@ impl ProcessTable {
     /// Current owning scheduler for a live local pid, according to the
     /// migration-stable inbox directory.
     pub fn inbox_owner(&self, pid: &Pid) -> Option<usize> {
-        self.inbox_directory
-            .as_ref()
-            .and_then(|directory| directory.get(pid))
-            .map(|(home, _)| home)
+        self.inbox_directory.as_ref()?;
+        match self.pid_directory.resolve_route(pid).ok()?.state() {
+            ResolvedPidRouteState::PendingSpawn { home }
+            | ResolvedPidRouteState::Active { home }
+            | ResolvedPidRouteState::Moving { source: home, .. } => Some(home),
+        }
     }
 
     /// This table's scheduler-home index when it belongs to a scheduler set.
@@ -6648,7 +6750,8 @@ impl ProcessTable {
             .pid_directory
             .retain_migration(pid)
             .expect("a resident migratable process retains a live directory generation");
-        let mut process = self.processes.remove_by_key(key)?;
+        let process = self.processes.remove_by_key(key)?;
+        let mut migrating = MigratingProcess::new(process, dist_spawn_migration, pid_reservation);
         self.pending_work_limited_processes.remove(&key);
         // Migrate the `receive ... after T` timer WITH the process. Its live entry
         // sits in THIS (origin) scheduler's per-table timer wheel, which the
@@ -6661,14 +6764,10 @@ impl ProcessTable {
         // destination wheel. (Message-delivering timers -- `start_timer`/`send_after`
         // -- are unaffected: they fire on the origin wheel and route their message to
         // the migrated pid through the normal cross-scheduler send path.)
-        if let Some(timer_ref) = process.receive_timer.take() {
+        if let Some(timer_ref) = migrating.process_mut().receive_timer.take() {
             self.timers.cancel(&timer_ref, 0);
         }
-        Some(MigratingProcess::new(
-            process,
-            dist_spawn_migration,
-            pid_reservation,
-        ))
+        Some(migrating)
     }
 
     /// Install a migrated process into this table (multi-scheduler M1).
@@ -6688,13 +6787,12 @@ impl ProcessTable {
     /// already occupies the pid's slot. With a multi-scheduler directory
     /// installed, it also panics when assembly omitted the scheduler home or
     /// the process no longer has its exact migration-stable route and producer.
-    pub fn install_migrated(&mut self, migrating: MigratingProcess) {
-        let (mut process, dist_spawn_migration, pid_reservation) = migrating.into_parts();
-        let pid = process.pid.clone();
+    pub fn install_migrated(&mut self, mut migrating: MigratingProcess) {
+        let pid = migrating.process().pid.clone();
         let key = self
             .packed_local_pid_key(&pid)
             .expect("a migrated process must retain this VM's PID authority");
-        if let Some(migration) = &dist_spawn_migration {
+        if let Some(migration) = &migrating.dist_spawn_migration {
             assert!(
                 Arc::ptr_eq(&migration.registry, &self.dist_spawn_cleanup),
                 "distributed-spawn reply ownership can only migrate within one VM"
@@ -6704,18 +6802,27 @@ impl ProcessTable {
             self.processes.get_by_key(key).is_none(),
             "a migrated process cannot replace a resident process"
         );
-        assert!(pid_reservation.belongs_to(&self.pid_directory));
-        assert_eq!(pid_reservation.pid(), &pid);
+        assert!(migrating.pid_reservation().belongs_to(&self.pid_directory));
+        assert_eq!(migrating.pid_reservation().pid(), &pid);
+        self.processes
+            .try_reserve(1)
+            .expect("a migration destination must reserve resident capacity");
+        let tracks_pending_limits = !migrating.process().pending_work_limits().is_empty();
+        if tracks_pending_limits {
+            self.pending_work_limited_processes
+                .try_reserve(1)
+                .expect("a migration destination must reserve pending-limit capacity");
+        }
         let pid_directory = Arc::clone(&self.pid_directory);
         let home = self.cross_sched_home();
         let route_update = self.inbox_directory.as_ref().map(|_| {
             let home = home.expect("an installed inbox directory requires a scheduler home");
-            let producer = process.inbox.producer();
+            let producer = migrating.process().inbox.producer();
             (
                 pid_directory
                     .prepare_route_home_update(
                         &pid,
-                        pid_reservation.generation(),
+                        migrating.pid_reservation().generation(),
                         &producer,
                     )
                     .unwrap_or_else(|error| {
@@ -6726,9 +6833,6 @@ impl ProcessTable {
                 home,
             )
         });
-        if !process.pending_work_limits().is_empty() {
-            self.pending_work_limited_processes.insert(key);
-        }
         // Re-arm a migrated `receive ... after T` timer on THIS scheduler's wheel.
         // `pack_for_migration` cancelled the origin entry and cleared the ref but
         // preserved the deadline + resume IP on the record; mint a fresh wheel entry
@@ -6736,17 +6840,20 @@ impl ProcessTable {
         // internal wheel bookkeeping (a `receive ... after` observes no `{timeout,
         // Ref, _}` message), so a new ref is transparent. Without this, a process
         // stolen while parked in a timed receive would never wake.
-        if let Some(deadline) = process.receive_timeout_deadline {
-            let pid_term = Term::pid(process.pid.clone());
+        if let Some(deadline) = migrating.process().receive_timeout_deadline {
+            let pid_term = Term::pid(migrating.process().pid.clone());
             let timer_ref = self.timers.start_abs(
                 deadline,
                 dreamvm_term::OffHeapTerm::detach(&pid_term),
                 dreamvm_term::OffHeapTerm::detach(&Term::nil()),
                 dreamvm_timer::DeliveryKind::ReceiveTimeout,
             );
-            process.receive_timer = Some(timer_ref);
+            migrating.process_mut().receive_timer = Some(timer_ref);
         }
-        self.processes.insert(key, process);
+        migrating.seat(&mut self.processes, key);
+        if tracks_pending_limits {
+            self.pending_work_limited_processes.insert(key);
+        }
         if let Some((route_update, home)) = route_update {
             // The exact publication shard remains locked from validation until
             // the destination resident is seated. Readers therefore resolve
@@ -6754,8 +6861,7 @@ impl ProcessTable {
             // route whose destination table is not ready.
             route_update.publish(home);
         }
-        pid_reservation.commit();
-        if dist_spawn_migration.is_some() {
+        if migrating.dist_spawn_migration.is_some() {
             // Node-down may have crossed the migration handoff through the
             // separate distribution inbox. The reservation keeps quarantine
             // armed until this newly resident state observes every fenced peer.
@@ -6763,7 +6869,6 @@ impl ProcessTable {
                 self.resolve_dist_spawn_nodedown(&peer);
             }
         }
-        drop(dist_spawn_migration);
     }
 
     /// Install a newly minted runtime-helper process at an existing pid.
@@ -10207,7 +10312,7 @@ impl ProcessTable {
         // ref itself is removed from the alias hash table at that point. The
         // alias table is node-global (K-A chunk 5e), so the sweep removes the
         // dying pid's aliases from the shared registry under its write lock.
-        let off_vm_callers = {
+        let (off_vm_callers, closing_pid) = {
             let mut aliases = self
                 .alias_table
                 .write()
@@ -10221,8 +10326,8 @@ impl ProcessTable {
             // the pid's publication shard. Once the pid leaves the set, a later
             // call reports `noproc` instead of installing a monitor that can
             // never fire.
-            self.pid_directory.remove(&exact_pid);
-            callers
+            let closing = self.pid_directory.begin_close(&exact_pid);
+            (callers, closing)
         };
 
         // Unregister any name held by the dying process.
@@ -10255,8 +10360,18 @@ impl ProcessTable {
         if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
             proc.transition_to_exited();
         }
-        self.processes.remove_by_key(pid_key);
         self.pending_work_limited_processes.remove(&pid_key);
+        let retired = self
+            .processes
+            .remove_by_key(pid_key)
+            .expect("an exiting resident remains seated until cleanup");
+        if let Err(payload) = drop_resident_then_finish_close(
+            retired,
+            closing_pid.expect("an exiting resident retains exact close authority"),
+            "resident cleanup completes its exact PID close",
+        ) {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// Remove a halt-caller process from the table WITHOUT delivering exit
@@ -10283,6 +10398,12 @@ impl ProcessTable {
     ///
     /// Called by the scheduler's `HaltCalled` arm (the halt-path equivalent of
     /// the `Ok(return_value)` arm that calls `exit_process` for normal exits).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the exact close capability accepted for this resident cannot
+    /// publish cleanup completion after the resident is removed. That indicates
+    /// internal PID-directory ownership corruption.
     pub fn remove_process_halted(&mut self, pid: &Pid) {
         let Some(pid_key) = self.packed_local_pid_key(pid) else {
             return;
@@ -10364,7 +10485,7 @@ impl ProcessTable {
 
         // Drain alias_table entries owned by the halting process (same reason
         // as in exit_process: prevents stale dead-pid entries accumulating).
-        let abandoned_callers = {
+        let (abandoned_callers, closing_pid) = {
             let mut aliases = self
                 .alias_table
                 .write()
@@ -10374,8 +10495,8 @@ impl ProcessTable {
             // See `exit_process`: this lock pairing closes the registration vs
             // exit race. Halt does not deliver DOWN, so dropping these senders
             // makes callers observe VM closure instead of a fabricated reason.
-            self.pid_directory.remove_for_vm_halt(&exact_pid);
-            callers
+            let closing = self.pid_directory.begin_close_for_vm_halt(&exact_pid);
+            (callers, closing)
         };
 
         // Unregister any name held by the halting process. After the live-set
@@ -10391,8 +10512,18 @@ impl ProcessTable {
         if let Some(proc) = self.processes.get_mut_by_key(pid_key) {
             proc.transition_to_exited();
         }
-        self.processes.remove_by_key(pid_key);
         self.pending_work_limited_processes.remove(&pid_key);
+        let retired = self
+            .processes
+            .remove_by_key(pid_key)
+            .expect("a halted resident remains seated until cleanup");
+        if let Err(payload) = drop_resident_then_finish_close(
+            retired,
+            closing_pid.expect("a halted resident retains exact close authority"),
+            "halt cleanup completes its exact PID close",
+        ) {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     fn queue_fiber_apply_cancel(&mut self, pid: &Pid) {
@@ -11668,6 +11799,82 @@ mod tests {
     use dreamvm_term::Term;
     use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
+    struct PanicOnDropFuture {
+        directory: Arc<PidDirectory>,
+        live_set: SharedLiveSet,
+        pid: Pid,
+        producer: Arc<InboxProducer>,
+        observed_closing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::future::Future for PanicOnDropFuture {
+        type Output = Result<Term, dreamvm_error::Exception>;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for PanicOnDropFuture {
+        fn drop(&mut self) {
+            assert_eq!(
+                self.live_set.closing_source_phase(&self.pid),
+                Some(PublicationPhase::Active),
+                "resident cleanup observes the exact Active-to-Closing phase"
+            );
+            assert!(
+                !self.live_set.contains(&self.pid),
+                "closing removes live visibility before resident cleanup"
+            );
+            assert!(
+                self.live_set.directory_entry_exists(&self.pid),
+                "the exact key cannot be reclaimed during resident cleanup"
+            );
+            assert!(
+                self.directory.admitted_count() > 0,
+                "+P remains charged while this resident destructor runs"
+            );
+            assert!(
+                self.producer.reserve_nif_send().is_none(),
+                "producer admission closes before resident cleanup"
+            );
+            self.observed_closing
+                .store(true, std::sync::atomic::Ordering::Release);
+            panic!("injected process-owned destructor panic");
+        }
+    }
+
+    fn panic_on_drop_trap(
+        table: &ProcessTable,
+        pid: &Pid,
+        observed_closing: Arc<std::sync::atomic::AtomicBool>,
+    ) -> TrapFuture {
+        Box::pin(PanicOnDropFuture {
+            directory: table.pid_directory_handle(),
+            live_set: table.live_set_handle(),
+            pid: pid.clone(),
+            producer: table.get(pid).unwrap().inbox.producer(),
+            observed_closing,
+        })
+    }
+
+    fn inject_migratable_drop_panic(
+        table: &mut ProcessTable,
+        pid: &Pid,
+        observed_closing: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let trap = panic_on_drop_trap(table, pid, observed_closing);
+        let process = table.get_mut(pid).expect("drop fault needs a resident");
+        assert!(process.pending_trap.replace(trap).is_none());
+        assert!(
+            process.is_migratable(),
+            "the fault stays process-owned without parking scheduler state"
+        );
+    }
+
     struct TestDeferredBuilder;
 
     impl dreamvm_error::DeferredMessageBuilder for TestDeferredBuilder {
@@ -12036,9 +12243,263 @@ mod tests {
         assert_eq!(t.get(&pid).expect("resident").inbox.message_len(), 1);
 
         // Exit scrubs the entry, in the same path that removes the Process.
+        let pinned_route = t
+            .pid_directory_handle()
+            .resolve_route(&pid)
+            .expect("the exact route pins its generation");
         t.exit_process(&pid, ExitReason::Normal);
         assert!(dir.is_empty(), "exit scrubs the producer");
         assert!(dir.get(&pid).is_none());
+        assert!(t.get(&pid).is_none(), "resident cleanup precedes Dead");
+        assert!(
+            t.live_set_handle().directory_entry_exists(&pid),
+            "the old route pin retains only a Dead tombstone"
+        );
+        assert!(Arc::ptr_eq(pinned_route.producer(), &live_producer));
+        drop(pinned_route);
+        assert!(!t.live_set_handle().directory_entry_exists(&pid));
+    }
+
+    #[test]
+    fn sibling_retained_route_rejects_late_delivery_after_table_teardown() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = sibling_table(&owner, atoms);
+        owner.set_max_processes(1);
+        let (owner_tx, _owner_rx) = Channel::<CrossSchedSignal>::new();
+        let (sibling_tx, _sibling_rx) = Channel::<CrossSchedSignal>::new();
+        owner.install_cross_sched_outbox(
+            0,
+            vec![owner_tx.clone(), sibling_tx.clone()],
+            Box::new(|_| 0),
+        );
+        sibling.install_cross_sched_outbox(1, vec![owner_tx, sibling_tx], Box::new(|_| 1));
+        let pid_directory = owner.pid_directory_handle();
+        let directory = pid_directory.enable_inbox_routes();
+        owner.install_inbox_directory(Arc::clone(&directory));
+        sibling.install_inbox_directory(Arc::clone(&directory));
+        let pid = owner.try_spawn(SpawnOpts::default()).unwrap();
+        let retained = sibling
+            .pid_directory_handle()
+            .resolve_route(&pid)
+            .expect("the sibling pins the exact arrival cell");
+
+        drop(owner);
+
+        assert!(!retained.producer().try_stage_message_token(
+            Term::int(17),
+            MsgToken::Undefined,
+            false,
+        ));
+        assert!(retained.producer().reserve_nif_send().is_none());
+        assert!(sibling.live_set_handle().directory_entry_exists(&pid));
+        assert_eq!(
+            pid_directory.resolve_route(&pid).unwrap_err(),
+            PidMigrationError::NotLive
+        );
+        drop(retained);
+        assert!(!sibling.live_set_handle().directory_entry_exists(&pid));
+    }
+
+    #[test]
+    fn route_exhaustion_drain_releases_pid_shard_for_prepared_nif_trace() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = sibling_table(&owner, atoms);
+        owner.set_max_processes(2);
+        let (owner_tx, _owner_rx) = Channel::<CrossSchedSignal>::new();
+        let (sibling_tx, _sibling_rx) = Channel::<CrossSchedSignal>::new();
+        owner.install_cross_sched_outbox(
+            0,
+            vec![owner_tx.clone(), sibling_tx.clone()],
+            Box::new(|_| 0),
+        );
+        sibling.install_cross_sched_outbox(1, vec![owner_tx, sibling_tx], Box::new(|_| 1));
+        let directory = owner.pid_directory_handle();
+        let inbox_directory = directory.enable_inbox_routes();
+        owner.install_inbox_directory(Arc::clone(&inbox_directory));
+        sibling.install_inbox_directory(inbox_directory);
+        let _routed_inboxes = install_test_routed_lanes(&mut sibling, 2);
+        let target = owner.try_spawn(SpawnOpts::default()).unwrap();
+        let caller = sibling.try_spawn(SpawnOpts::default()).unwrap();
+        let prepared = sibling
+            .prepare_nif_send(&caller, &target)
+            .expect("the sibling NIF send retains producer admission");
+        owner
+            .live_set_handle()
+            .set_route_epoch(&target, crate::live_set::RouteEpoch::MAX);
+        let route = directory
+            .resolve_route(&target)
+            .expect("the terminal route remains visible before movement");
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let probe_directory = Arc::clone(&directory);
+        let probe_target = target.clone();
+        owner
+            .live_set_handle()
+            .set_before_producer_seal_probe(move || {
+                let shard_was_reentrant = matches!(
+                    probe_directory.resolve_route(&probe_target),
+                    Err(PidMigrationError::NotLive)
+                );
+                let _ = probe_tx.send(shard_was_reentrant);
+            });
+        let close_directory = Arc::clone(&directory);
+        let close_thread = std::thread::spawn(move || close_directory.begin_migration(route, 1));
+
+        let shard_was_reentrant = probe_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("producer sealing must not retain the PID shard");
+        assert!(
+            shard_was_reentrant,
+            "the admitted trace re-resolution observes fail-closed Closing"
+        );
+        drop(prepared);
+        assert_eq!(
+            close_thread.join().unwrap().unwrap_err(),
+            PidMigrationError::RouteEpochExhausted
+        );
+    }
+
+    #[test]
+    fn flight_close_drain_releases_pid_shard_for_prepared_nif_trace() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = sibling_table(&owner, atoms);
+        owner.set_max_processes(2);
+        let (owner_tx, _owner_rx) = Channel::<CrossSchedSignal>::new();
+        let (sibling_tx, _sibling_rx) = Channel::<CrossSchedSignal>::new();
+        owner.install_cross_sched_outbox(
+            0,
+            vec![owner_tx.clone(), sibling_tx.clone()],
+            Box::new(|_| 0),
+        );
+        sibling.install_cross_sched_outbox(1, vec![owner_tx, sibling_tx], Box::new(|_| 1));
+        let directory = owner.pid_directory_handle();
+        let inbox_directory = directory.enable_inbox_routes();
+        owner.install_inbox_directory(Arc::clone(&inbox_directory));
+        sibling.install_inbox_directory(inbox_directory);
+        let _routed_inboxes = install_test_routed_lanes(&mut sibling, 2);
+        let target = owner.try_spawn(SpawnOpts::default()).unwrap();
+        let caller = sibling.try_spawn(SpawnOpts::default()).unwrap();
+        let prepared = sibling
+            .prepare_nif_send(&caller, &target)
+            .expect("the sibling NIF send retains producer admission");
+        let flight = owner
+            .pack_for_migration(&target)
+            .expect("the target enters a compatibility flight");
+        let (trace_start_tx, trace_start_rx) = std::sync::mpsc::channel();
+        let (trace_done_tx, trace_done_rx) = std::sync::mpsc::channel();
+        let trace_directory = Arc::clone(&directory);
+        let trace_target = target.clone();
+        let trace_thread = std::thread::spawn(move || {
+            trace_start_rx.recv().unwrap();
+            let shard_was_reentrant = matches!(
+                trace_directory.resolve_route(&trace_target),
+                Err(PidMigrationError::NotLive)
+            );
+            drop(prepared);
+            let _ = trace_done_tx.send(shard_was_reentrant);
+        });
+        owner
+            .live_set_handle()
+            .set_before_producer_seal_probe(move || {
+                trace_start_tx.send(()).unwrap();
+                let shard_was_reentrant = trace_done_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("prepared trace re-resolution must acquire the PID shard");
+                assert!(
+                    shard_was_reentrant,
+                    "the admitted trace re-resolution observes fail-closed Closing"
+                );
+            });
+        drop(flight);
+        trace_thread.join().unwrap();
+        assert!(!owner.live_set_handle().contains(&target));
+        assert_eq!(
+            directory.admitted_count(),
+            1,
+            "only the sibling caller retains process admission"
+        );
+    }
+
+    #[test]
+    fn abandoned_route_precursor_cannot_kill_a_live_resident_or_release_admission() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let mut owner = table();
+        owner.set_max_processes(1);
+        let (tx, _rx) = Channel::<CrossSchedSignal>::new();
+        owner.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
+        let pid_directory = owner.pid_directory_handle();
+        let directory = pid_directory.enable_inbox_routes();
+        owner.install_inbox_directory(Arc::clone(&directory));
+        let pid = owner.try_spawn(SpawnOpts::default()).unwrap();
+        let migration = pid_directory
+            .begin_migration(pid_directory.resolve_route(&pid).unwrap(), 1)
+            .expect("the process-private precursor begins");
+
+        std::thread::spawn(move || drop(migration)).join().unwrap();
+
+        assert!(owner.get(&pid).is_some());
+        assert_eq!(
+            pid_directory.resolve_route(&pid).unwrap().state(),
+            ResolvedPidRouteState::Active { home: 0 }
+        );
+        assert_eq!(
+            owner.try_spawn(SpawnOpts::default()),
+            Err(SpawnLimitError),
+            "the live resident retains its only +P slot"
+        );
+        owner.exit_process(&pid, ExitReason::Normal);
+    }
+
+    #[test]
+    fn abandoned_route_precursor_cannot_kill_a_compatibility_flight() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut origin = ProcessTable::new(Arc::clone(&atoms));
+        let mut destination = sibling_table(&origin, atoms);
+        origin.set_max_processes(1);
+        let (origin_tx, _origin_rx) = Channel::<CrossSchedSignal>::new();
+        let (destination_tx, _destination_rx) = Channel::<CrossSchedSignal>::new();
+        origin.install_cross_sched_outbox(
+            0,
+            vec![origin_tx.clone(), destination_tx.clone()],
+            Box::new(|_| 0),
+        );
+        destination.install_cross_sched_outbox(1, vec![origin_tx, destination_tx], Box::new(|_| 1));
+        let pid_directory = origin.pid_directory_handle();
+        let directory = pid_directory.enable_inbox_routes();
+        origin.install_inbox_directory(Arc::clone(&directory));
+        destination.install_inbox_directory(Arc::clone(&directory));
+        let pid = origin.try_spawn(SpawnOpts::default()).unwrap();
+        let flight = origin
+            .pack_for_migration(&pid)
+            .expect("compatibility handoff retains the process owner");
+        let migration = pid_directory
+            .begin_migration(pid_directory.resolve_route(&pid).unwrap(), 1)
+            .expect("the process-private precursor begins");
+
+        std::thread::spawn(move || drop(migration)).join().unwrap();
+
+        assert!(origin.get(&pid).is_none());
+        assert!(pid_directory.resolve_route(&pid).is_ok());
+        assert_eq!(
+            origin.try_spawn(SpawnOpts::default()),
+            Err(SpawnLimitError),
+            "the compatibility flight retains its only +P slot"
+        );
+        destination.install_migrated(flight);
+        assert!(destination.get(&pid).is_some());
+        assert_eq!(destination.inbox_owner(&pid), Some(1));
+        destination.exit_process(&pid, ExitReason::Normal);
     }
 
     #[test]
@@ -17169,6 +17630,175 @@ mod tests {
             owner.try_spawn(SpawnOpts::default()).is_ok(),
             "a genuine exit must return one VM-wide admission slot"
         );
+    }
+
+    #[test]
+    fn exit_contains_process_owned_destructor_panic_then_terminalizes() {
+        let mut table = table();
+        table.set_max_processes(1);
+        let directory = table.pid_directory_handle();
+        let pid = table.try_spawn(SpawnOpts::default()).unwrap();
+        let observed_closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trap = panic_on_drop_trap(&table, &pid, Arc::clone(&observed_closing));
+        assert!(table.install_pending_trap(&pid, trap));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table.exit_process(&pid, ExitReason::Normal);
+        }));
+
+        assert!(result.is_err());
+        assert!(observed_closing.load(std::sync::atomic::Ordering::Acquire));
+        assert!(table.get(&pid).is_none());
+        assert!(!table.live_set_handle().contains(&pid));
+        let replacement = directory
+            .reserve_fresh()
+            .expect("exit releases one +P slot");
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            crate::PidReserveError::ProcessLimit,
+            "the panicking exit releases the slot exactly once"
+        );
+        drop(replacement);
+    }
+
+    #[test]
+    fn halt_contains_process_owned_destructor_panic_then_terminalizes() {
+        let mut table = table();
+        table.set_max_processes(1);
+        let directory = table.pid_directory_handle();
+        let pid = table.try_spawn(SpawnOpts::default()).unwrap();
+        let observed_closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trap = panic_on_drop_trap(&table, &pid, Arc::clone(&observed_closing));
+        assert!(table.install_pending_trap(&pid, trap));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table.remove_process_halted(&pid);
+        }));
+
+        assert!(result.is_err());
+        assert!(observed_closing.load(std::sync::atomic::Ordering::Acquire));
+        assert!(table.get(&pid).is_none());
+        assert!(!table.live_set_handle().contains(&pid));
+        let replacement = directory
+            .reserve_fresh()
+            .expect("halt releases one +P slot");
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            crate::PidReserveError::ProcessLimit,
+            "the panicking halt releases the slot exactly once"
+        );
+        drop(replacement);
+    }
+
+    #[test]
+    fn table_teardown_contains_panic_and_terminalizes_every_resident() {
+        let mut table = table();
+        table.set_max_processes(2);
+        let directory = table.pid_directory_handle();
+        let live_set = table.live_set_handle();
+        let panicking = table.try_spawn(SpawnOpts::default()).unwrap();
+        let ordinary = table.try_spawn(SpawnOpts::default()).unwrap();
+        let observed_closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trap = panic_on_drop_trap(&table, &panicking, Arc::clone(&observed_closing));
+        assert!(table.install_pending_trap(&panicking, trap));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(table)));
+
+        assert!(result.is_err());
+        assert!(observed_closing.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!live_set.contains(&panicking));
+        assert!(!live_set.contains(&ordinary));
+        let first = directory.reserve_fresh().expect("first teardown slot");
+        let second = directory.reserve_fresh().expect("second teardown slot");
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            crate::PidReserveError::ProcessLimit,
+            "teardown releases every slot exactly once before unwinding"
+        );
+        drop((first, second));
+    }
+
+    #[test]
+    fn abandoned_compatibility_flight_closes_before_process_cleanup() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let mut table = table();
+        table.set_max_processes(1);
+        let (tx, _rx) = Channel::<CrossSchedSignal>::new();
+        table.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
+        let directory = table.pid_directory_handle();
+        let inbox_directory = directory.enable_inbox_routes();
+        table.install_inbox_directory(inbox_directory);
+        let pid = table.try_spawn(SpawnOpts::default()).unwrap();
+        let observed_closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        inject_migratable_drop_panic(&mut table, &pid, Arc::clone(&observed_closing));
+        let flight = table
+            .pack_for_migration(&pid)
+            .expect("the fault-injected process remains migration eligible");
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(flight)));
+
+        assert!(result.is_err());
+        assert!(observed_closing.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!table.live_set_handle().contains(&pid));
+        let replacement = directory
+            .reserve_fresh()
+            .expect("flight cleanup releases its +P slot after Process drop");
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            crate::PidReserveError::ProcessLimit,
+            "flight cleanup releases its slot exactly once"
+        );
+        drop(replacement);
+    }
+
+    #[test]
+    fn route_exhausted_install_closes_before_process_cleanup() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut origin = ProcessTable::new(Arc::clone(&atoms));
+        let mut destination = sibling_table(&origin, atoms);
+        origin.set_max_processes(1);
+        let (origin_tx, _origin_rx) = Channel::<CrossSchedSignal>::new();
+        let (destination_tx, _destination_rx) = Channel::<CrossSchedSignal>::new();
+        origin.install_cross_sched_outbox(
+            0,
+            vec![origin_tx.clone(), destination_tx.clone()],
+            Box::new(|_| 0),
+        );
+        destination.install_cross_sched_outbox(1, vec![origin_tx, destination_tx], Box::new(|_| 1));
+        let directory = origin.pid_directory_handle();
+        let inbox_directory = directory.enable_inbox_routes();
+        origin.install_inbox_directory(Arc::clone(&inbox_directory));
+        destination.install_inbox_directory(inbox_directory);
+        let pid = origin.try_spawn(SpawnOpts::default()).unwrap();
+        let observed_closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        inject_migratable_drop_panic(&mut origin, &pid, Arc::clone(&observed_closing));
+        let flight = origin
+            .pack_for_migration(&pid)
+            .expect("the fault-injected process remains migration eligible");
+        origin
+            .live_set_handle()
+            .set_route_epoch(&pid, crate::live_set::RouteEpoch::MAX);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            destination.install_migrated(flight);
+        }));
+
+        assert!(result.is_err());
+        assert!(observed_closing.load(std::sync::atomic::Ordering::Acquire));
+        assert!(destination.get(&pid).is_none());
+        assert!(!origin.live_set_handle().contains(&pid));
+        let replacement = directory
+            .reserve_fresh()
+            .expect("failed install releases +P only after Process drop");
+        assert_eq!(
+            directory.reserve_fresh().unwrap_err(),
+            crate::PidReserveError::ProcessLimit,
+            "failed install releases its slot exactly once"
+        );
+        drop(replacement);
     }
 
     #[test]

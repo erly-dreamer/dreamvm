@@ -1,23 +1,24 @@
-//! Cross-scheduler process addressing.
+//! Cross-scheduler process-addressing diagnostics.
 //!
-//! Each live process in a multi-scheduler VM publishes its owning scheduler
-//! and cloneable [`InboxProducer`] through this facade. [`InboxDirectory`] and
-//! [`crate::LiveSet`] share the same sixteen publication shards, so fresh
-//! publication and close change route and liveness under one exact-pid lock.
-//! Migration changes the home only after validating the stable producer under
-//! that same lock.
+//! Production delivery resolves and pins the exact generation through
+//! [`crate::PidDirectory`]. [`InboxDirectory`] is the read-only assembly and
+//! diagnostic facade over the same sixteen publication shards as
+//! [`crate::LiveSet`], so fresh publication and close change route and liveness
+//! under one exact-PID lock. Migration changes the home only after validating
+//! the stable producer under that same lock.
 //!
 //! A single-scheduler VM does not construct this facade. Its shared directory
 //! cells therefore retain no producer routes.
 
 use std::sync::Arc;
 
+#[cfg(test)]
 use dreamvm_term::Pid;
 
 use crate::inbox::InboxProducer;
 use crate::live_set::SharedLiveSet;
 
-/// The cross-scheduler routing facade for one VM publication domain.
+/// The read-only cross-scheduler route view for one VM publication domain.
 ///
 /// The joined [`crate::PidDirectory`] constructs this facade from its existing
 /// live-set handle. The facade is read-only: lifecycle and route transitions
@@ -58,15 +59,17 @@ impl InboxDirectory {
         self.live_set.route_len()
     }
 
-    /// Return the receiver's `(home, producer)`, if the exact pid is live and
-    /// cross-scheduler reachable.
-    ///
-    /// The producer is cloned while holding the pid's shared publication shard
-    /// and returned after releasing it. Fresh publication and close update
-    /// membership and this route under that same lock.
-    #[inline]
-    pub fn get(&self, pid: &Pid) -> Option<(usize, Arc<InboxProducer>)> {
-        self.live_set.route(pid)
+    /// Test-only projection for legacy facade assertions. Production delivery
+    /// resolves an exact pinned route through `PidDirectory`.
+    #[cfg(test)]
+    pub(crate) fn get(&self, pid: &Pid) -> Option<(usize, Arc<InboxProducer>)> {
+        let route = self.live_set.resolve_route(pid).ok()?;
+        let home = match route.phase {
+            crate::live_set::ResolvedRoutePhase::PendingSpawn { home }
+            | crate::live_set::ResolvedRoutePhase::Active { home }
+            | crate::live_set::ResolvedRoutePhase::Moving { source: home, .. } => home,
+        };
+        Some((usize::from(home), Arc::clone(route.producer())))
     }
 }
 

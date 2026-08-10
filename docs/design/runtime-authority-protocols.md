@@ -313,7 +313,7 @@ validates identity and yields delivery and route metadata, not mutable process
 state. The abstract lifecycle is:
 
 ```text
-Vacant(g) -> Reserved(g, admission)
+Vacant -> Reserved(g, admission)
 Reserved(g, admission) -> PendingSpawn(g, owner, epoch)
 PendingSpawn(g, owner, epoch) -> Active(g, owner, epoch)
 PendingSpawn(g, owner, epoch) | Active(g, owner, epoch)
@@ -324,7 +324,8 @@ PendingSpawn(g, owner, epoch) -> Closing(g, terminal owner, epoch)
 Active(g, owner, epoch) -> Closing(g, terminal owner, epoch)
 Moving(g, resident phase, source, destination, epoch + 1)
   -> Closing(g, terminal owner, epoch + 1)
-Closing(g, terminal owner, epoch) -> Dead(g) -> Vacant(g + 1)
+Closing(g, terminal owner, epoch) -> Dead(g) -> Vacant
+Vacant -> Reserved(g', admission), where g' > g
 ```
 
 `Reserved` is unpublished construction state and cannot admit arrivals.
@@ -354,21 +355,47 @@ cleanup enqueue transfers the obligation to VM teardown. No out-of-band
 started channel or second unrestricted scheduler callback may leave an active
 child outside that accounting.
 
-The concrete generation widths and reclamation mechanism remain open. PID
-serial, directory generation, route epoch, wake generation, demand generation,
-and grant generation terminalize before wrap. A stale PID, generation, or route
-epoch never authorizes delivery or resident lookup. PID reuse cannot expose the
-previous entry's staged work, wake state, process body, attachment, or external
-leases. When no non-aliasing PID identity remains, allocation reports typed
-exhaustion rather than wrapping or panicking.
+The production process layer uses a nonzero `u64` directory generation and a
+nonzero `u32` route epoch. Both terminalize before wrap. Directory generations
+are VM-global and burned even when a private reservation rolls back, so a
+reused local key receives a later generation rather than necessarily the next
+integer. PID serial, wake generation, demand generation, and grant generation
+also terminalize before wrap; their final concrete widths remain owned by their
+respective layers. A stale PID, generation, or route epoch never authorizes
+delivery or resident lookup. PID reuse cannot expose the previous entry's
+staged work, wake state, process body, attachment, or external leases. When no
+non-aliasing identity remains, allocation reports typed exhaustion rather than
+wrapping or panicking. Source-erased visible PID fields carry neither the
+directory generation nor the cell pin and therefore grant no lifecycle, route,
+resident, or reuse authority.
 
-A successful directory lookup returns a pinned arrival handle whose lifetime
-covers the complete admission attempt. Closing and PID reuse cannot reclaim or
-repurpose the old cell while that handle or a reservation derived from it
-exists. Admission revalidates generation, close state, and the accepted route
-epoch at its linearization point. `Arc`, epoch reclamation, and retention until
-VM teardown remain competing mechanisms, but every candidate must prove this
-no-ABA lifetime rule.
+A successful production route lookup clones the existing `Arc<ArrivalCell>` as
+its one pin and borrows the producer retained by that cell. It does not clone a
+second producer authority. Closing and PID reuse cannot reclaim or repurpose
+the old cell while that handle or a reservation derived from it exists. On
+resident cleanup, `Dead` replaces the map's strong cell with an exact-generation
+weak tombstone. The `+P` slot is released once after cleanup even when old pins
+remain, while same-key reuse waits for the last pin to erase the tombstone.
+Publishing and claiming `Closing` happens under the exact PID shard and cell
+locks, but producer sealing does not. The writer snapshots the stable producer,
+releases both directory locks, seals and drains admitted reservations, then
+reacquires the locks and revalidates the pinned generation, source phase, and
+claim. This prevents an admitted NIF send whose trace re-enters the same shard
+from forming a lock cycle with close. Route exhaustion follows the same
+two-phase law and accepts only that exact `Closing` state or the same generation
+already advanced to `Dead` by its cleanup owner.
+Admission revalidates generation, close state, and the accepted route epoch at
+its linearization point. The final arrival-reservation protocol must reuse this
+pinning substrate and prove the same no-ABA lifetime rule.
+
+The current process-private movement precursor can change either visible phase
+to `Moving` only after revalidating that exact pin. It carries the source phase
+through destination publication, explicit source restoration, and abandoned
+precursor drop. Abandonment restores the source and never releases admission;
+the precursor is not exported as resident movement authority. Route-epoch
+exhaustion instead closes producer admission and enters `Closing` with the
+honest source phase retained. A source-erased PID or copied route fields cannot
+mint this precursor.
 
 An `ArrivalCell` remains valid while a pending-spawn, active, or moving PID can
 accept work. It contains only stable admission and routing state. The scheduler
@@ -390,6 +417,25 @@ drains or discards admitted entries. `Dead` cannot publish until reservations
 accepted under earlier epochs are committed or classified and both sides have
 acknowledged the transfer result. The losing transition retries against that
 result or cancels before admission linearizes.
+
+Resident cleanup includes destruction of all process-owned state. Exit, halt,
+and VM teardown first close admission and remove the resident, then run those
+destructors while the generation remains `Closing` and `+P` remains charged.
+Only after cleanup completes, including contained unwind from a panicking
+destructor, may the exact close owner publish `Dead` and release `+P`. The panic
+may resume after that obligation is settled. This ordering prevents same-key
+reuse from racing old process or resource destruction.
+
+The current compatibility handoff is not the selected resident-transfer
+authority, but it obeys the same terminal ordering. Its `MigratingProcess`
+envelope owns the process and exact PID reservation as one armed transaction.
+Abandonment or any pre-seat failure claims and seals `Closing` before dropping
+the process, contains destructor unwind until `Dead` and `+P` settle, and then
+resumes the panic when no earlier unwind is active. A successful install
+completes validation, capacity reservation, route preparation, and timer
+preparation first, then seats the process and commits its PID reservation in an
+allocation-free tail that disarms envelope cleanup. No independently dropped
+reservation may publish `Dead` ahead of its process owner.
 
 ## Sender-target ordering and local arrival
 
@@ -991,7 +1037,7 @@ The protocol is selected, but these physical choices remain open:
 | Collector | Generational moving, nonmoving page or Immix-like, bounded migration hybrid | Allocation, locality, fragments, native roots, Rust borrowing, peak memory, tail latency, and density |
 | Public roots | Rewritable slots, borrow and freeze, call fragment, nonmoving borrow | Allocation and forced-GC safety, API coherence, root cost, re-entry, and no escape |
 | Fragment placement | Retain attached, integrate on collection, eager copy, size and age hybrid | Send, receive, selective receive, escaped subterm, GC, drop, retained bytes, and tail work |
-| PID directory | Sparse segments, slab or radix variants, sharded maps, reclamation strategies | No-ABA lifecycle, exhaustion, lookup and admission work, sparse memory, close, reuse, and density |
+| PID directory | Current sharded map, sparse segments, and slab or radix variants that preserve the exact `Arc` pin and weak-tombstone law | No-ABA lifecycle, exhaustion, lookup and admission work, sparse memory, close, reuse, and density |
 | Process residency | Scheduler-local boxed owner with local-map, sparse-index, pooled-allocation, and contract-preserving hot/cold variants | Short turns, migration, cross-NUMA first turn, remote frees, lookup count, and density |
 | Ingress | Sender-keyed stable staging, cell-backed scheduler batches, route-epoch retry variants | Sender-target FIFO, close, migration, wake proof, staged work, cache traffic, and memory slope |
 | Balancing | Owner-grant policy variants including no migration; direct lease claim as a counterfactual only | Fixed work, parallel gain, locality, fairness, residence, and transfer cost |

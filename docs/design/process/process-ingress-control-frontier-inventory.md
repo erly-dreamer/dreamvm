@@ -68,7 +68,7 @@ non-PID owner remains separate.
   `FreshPidReservation`, `PendingSpawnActivation`, `MigrationPidReservation`,
   `PidDirectory::{reserve_fresh, reserve_existing, retain_migration,
   directory_generation, prepare_pending_spawn_activation,
-  seed_initial_route, route_snapshot, begin_migration, remove}`, and the
+  seed_initial_route, resolve_route, begin_migration, remove}`, and the
   sibling-root
   constructor path;
   `crates/dreamvm-process/src/process_limit.rs`: `ProcessLimit`,
@@ -101,8 +101,9 @@ non-PID owner remains separate.
   retains exact resident-map and conditional pending-limit capacity in
   `ReservedProcess`, keeps the process private with no `SpawnIntent`, and moves
   the same directory capability into the infallible publication tail. The
-  current cell implements `Reserved`, `PendingSpawn`, `Active`, `Moving`, and
-  transient `Dead` projection. Pending-spawn activation validates and pins the
+  current cell implements `Reserved`, `PendingSpawn`, `Active`, `Moving`,
+  `Closing`, persistent `Dead`, exact reclamation, and same-key reuse under a
+  newer generation. Pending-spawn activation validates and pins the
   exact generation, retains pool capacity, seats task plus `Runnable` state
   privately, flips the cell to `Active`, then publishes queue membership and
   the stealable token last. Scheduler-wired file devices keep their reservation
@@ -110,16 +111,21 @@ non-PID owner remains separate.
   after exact resident publication, including replies routed to a sibling
   scheduler. Migration carries an exact-generation lease instead of a
   free-standing admission permit.
-  The first C3-D2 process-layer precursor adds a nonwrapping route epoch and an
-  exact `Active -> Moving -> Active` capability. Its observational snapshot
-  grants no authority, begin revalidates the complete route under the shard,
-  exact destination activation or source restoration publishes `Active` at the
-  incremented epoch, and dropping live movement authority terminalizes only the
-  matching moving generation. The scheduler has not adopted this capability.
-  It never publishes `Moving`, and `MigrationOverride`, resident flight, and
-  wake ownership remain unchanged. The cell does not yet implement `Closing`,
-  persistent dead state, reuse, lookup pins, arrival ownership, or reclamation
-  reservations.
+  The process-private movement precursor adds a nonwrapping route epoch and an
+  exact phase-preserving `PendingSpawn | Active -> Moving -> PendingSpawn |
+  Active` transition. Its observational snapshot grants no authority, begin
+  revalidates the complete route under the shard, and abandonment restores the
+  exact source phase without releasing `+P`. Route-epoch exhaustion closes
+  producer admission and enters fail-closed `Closing` without wrap. Every
+  terminal path first claims `Closing` and snapshots the producer under the
+  exact shard and cell locks, releases those locks while sealing and draining
+  producer admission, then reacquires and revalidates the same generation,
+  source phase, and claim. Exit, halt, and teardown destroy the removed
+  resident while the cell remains `Closing` and admitted, then publish `Dead`
+  and release `+P` once. Route pins keep only the exact dead cell alive; a weak
+  tombstone fences reuse until the last pin reclaims it. The scheduler has not
+  adopted movement and still retains
+  `MigrationOverride`, compatibility resident flight, and split wake ownership.
 - **C3 authority:** one VM-local transaction reserves the exact vacant
   directory generation and process-limit admission before publication. It
   privately constructs `Reserved`, then seats one boxed `PendingSpawn`
@@ -140,7 +146,8 @@ non-PID owner remains separate.
   adapters, and infallible `spawn` wrappers are identity-only or panic-on-
   exhaustion compatibility seams; no process-bound production path may use them
   to bypass `reserve_fresh`. Replace the scheduler-local table and current-key
-  cell map with the complete segmented lifecycle and pending-spawn resident.
+  hash-map placement with the selected segmented physical layout and joined
+  pending-spawn resident while preserving the current lifecycle law.
   Reuse waits for every old-generation pin, reservation, arrival, reply, flight,
   and attachment. The retired free-standing admission handles, sibling setter,
   table-drop bulk release, and split liveness writer must not return.
@@ -149,7 +156,7 @@ non-PID owner remains separate.
   entries. No host-global counter is permitted, and stable-handle representation
   must not add shared access to same-owner send or execution. Exact segment and
   handle layouts remain open to the density packet. On 64-bit Linux the current
-  production `ArrivalCell` value is 48 bytes at 8-byte alignment, excluding its
+  production `ArrivalCell` value is 72 bytes at 8-byte alignment, excluding its
   `Arc` allocation and hash-map storage. The selected shadow cell is 128 bytes
   at 64-byte alignment and models different complete target authority. Neither
   partial number replaces the 10K/100K allocator and RSS density packet.
@@ -244,12 +251,12 @@ non-PID owner remains separate.
   `PreparedPendingSpawnActivation`, and
   `PreparedRouteHomeUpdate`;
   `crates/dreamvm-process/src/pid_directory.rs`:
-  `RouteSnapshot`, `RouteSnapshotState`, `PidMigration`,
+  `ExactRouteKey`, `ResolvedPidRoute`, `ResolvedPidRouteState`, `PidMigration`,
   `PreparedPidMigrationActivation`, `PidMigrationError`,
   `PidMigrationObservation`,
   `PidDirectory::{enable_inbox_routes, directory_generation,
   prepare_pending_spawn_activation, seed_initial_route,
-  prepare_route_home_update, route_snapshot, resolve_route,
+  prepare_route_home_update, resolve_route,
   re_resolve_route, begin_migration, remove}`;
   `crates/dreamvm-process/src/inbox_directory.rs`: the read-only
   `InboxDirectory::{get, len, is_empty}` facade;
@@ -272,17 +279,24 @@ non-PID owner remains separate.
   per private or published process. `LiveSet` and `InboxDirectory` are read-only
   projections of its lifecycle and optional route. Fresh reservation installs
   the private cell first; publication changes its phase and exposes liveness
-  plus any producer route after local table installation. Exit clears and
-  removes the same cell. The process layer also owns a nonwrapping route epoch
-  and exact `Active -> Moving -> Active` capability. Begin revalidates PID,
-  directory generation, epoch, source, destination, and producer before
-  publishing `Moving`; exact destination activation or source restoration
-  consumes the movement capability and publishes `Active` at the incremented
-  epoch. Dropping a still-live capability instead terminalizes only its
-  matching moving generation. Current scheduler migration retains the exact
+  plus any producer route after local table installation. Exit closes producer
+  admission and enters `Closing`; resident cleanup publishes `Dead`, releases
+  admission, and leaves an exact weak tombstone until the last cell pin permits
+  reclamation and reuse. The process layer also owns a nonwrapping route epoch
+  and a crate-private phase-preserving `PendingSpawn | Active -> Moving`
+  precursor. Begin revalidates PID, directory generation, epoch, source phase,
+  source, destination, and producer. Exact destination activation, explicit
+  restoration, and abandonment all publish the original visible phase at the
+  selected home and retain the incremented epoch. Abandonment never releases
+  `+P`. Current scheduler migration retains the exact
   directory generation, validates the stable producer, and retains the shard
   until destination seating before changing home. That compatibility adapter
   advances the route epoch with the home update but never publishes `Moving`.
+  Its armed resident envelope explicitly owns cleanup: abandonment or a
+  pre-seat failure seals admission, drops the process while `Closing` and `+P`
+  remain, then finishes `Dead`; successful installation performs all fallible
+  preparation first and transfers process plus reservation in one
+  allocation-free seat.
   At one scheduler the cell's route field remains empty. Scheduler-set
   assembly enables routes through `PidDirectory` and uses one exact
   PID-and-generation transition for pre-wiring residents. That transition
@@ -294,9 +308,10 @@ non-PID owner remains separate.
   before acting and consults the movement override only after resident absence.
   Per-table installation methods separately inject raw control senders, exact
   wake senders, source activity, the read facade, and a type-erased notify
-  callback. There is no scheduler adoption of the `Moving` capability,
-  `Closing` phase, lookup pin, final generation-aware wake frontier, persistent
-  dead state, reuse fence, or reclamation protocol.
+  callback. There is no scheduler adoption of the `Moving` precursor or final
+  generation-aware wake frontier. Persistent dead state, lookup-pin reuse
+  fencing, and reclamation are current; resident, queue, movement, and final
+  arrival ownership remain split.
 - **C3 authority:** one generation-stamped directory slot and stable
   `ArrivalCell` own admission, lifecycle, exact owner, route epoch, wake
   frontier, and reclamation pinning. The scheduler-local resident index is only
@@ -308,9 +323,9 @@ non-PID owner remains separate.
   lookup pins and accepted reservations. All generations terminalize before
   wrap.
 - **Bridge or deletion:** retain the generation-stamped current-key backing and
-  route-epoch capability as bounded lifecycle precursors, then replace the
-  hash-map placement with the selected segmented slot and complete its phases,
-  pins, wake, and reclamation. Delete the one-shot pre-wiring seed by enabling
+  route-epoch precursor, phases, pins, and reclamation law, then replace the
+  hash-map placement with the selected segmented slot and complete wake and
+  resident ownership. Delete the one-shot pre-wiring seed by enabling
   topology before any resident birth. Delete `MigrationOverride`, directory
   home tuples, pure-home fallback as post-spawn authority, direct
   migration-by-home routing, and stale-home forwarding. Replace the remaining

@@ -104,7 +104,28 @@ enum ArrivalPhase {
     PendingSpawn = 1,
     Active = 2,
     Moving = 3,
-    Dead = 4,
+    Closing = 4,
+    Dead = 5,
+}
+
+impl PublicationPhase {
+    const fn arrival(self) -> ArrivalPhase {
+        match self {
+            Self::PendingSpawn => ArrivalPhase::PendingSpawn,
+            Self::Active => ArrivalPhase::Active,
+        }
+    }
+
+    const fn from_arrival(phase: ArrivalPhase) -> Option<Self> {
+        match phase {
+            ArrivalPhase::PendingSpawn => Some(Self::PendingSpawn),
+            ArrivalPhase::Active => Some(Self::Active),
+            ArrivalPhase::Reserved
+            | ArrivalPhase::Moving
+            | ArrivalPhase::Closing
+            | ArrivalPhase::Dead => None,
+        }
+    }
 }
 
 /// Private packed control word for the stable arrival cell.
@@ -140,7 +161,8 @@ impl ArrivalControl {
             1 => ArrivalPhase::PendingSpawn,
             2 => ArrivalPhase::Active,
             3 => ArrivalPhase::Moving,
-            4 => ArrivalPhase::Dead,
+            4 => ArrivalPhase::Closing,
+            5 => ArrivalPhase::Dead,
             _ => return Err(ArrivalStateError::InvalidPhase),
         };
         let raw_home = ((self.0 & Self::HOME_MASK) >> Self::HOME_SHIFT) as u16;
@@ -191,6 +213,8 @@ struct DecodedArrival {
     epoch: RouteEpoch,
     home: Option<u16>,
     destination: Option<u16>,
+    /// Original visible phase retained by `Moving`, `Closing`, and `Dead`.
+    source_phase: Option<PublicationPhase>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,29 +229,37 @@ enum ArrivalStateError {
     MissingMovementRoute,
     SameMovementHome,
     InitialMovementEpoch,
+    MissingSourcePhase,
+    UnexpectedSourcePhase,
+    UnexpectedCloseClaim,
+    UnexpectedCleanup,
 }
 
 struct ArrivalState {
     control: ArrivalControl,
-    producer: Option<Arc<InboxProducer>>,
     /// Valid only while the decoded phase is `Moving`.
     moving_destination: u16,
+    /// Exact visible phase from which movement or terminal close began.
+    source_phase: Option<PublicationPhase>,
+    /// Exactly one cleanup owner may advance `Closing` to `Dead`.
+    close_claimed: bool,
+    /// Published only with `Dead`, after resident cleanup is complete.
+    cleanup_complete: bool,
 }
 
 impl ArrivalState {
     fn reserved() -> Self {
         Self {
             control: ArrivalControl::reserved(),
-            producer: None,
             moving_destination: 0,
+            source_phase: None,
+            close_claimed: false,
+            cleanup_complete: false,
         }
     }
 
-    fn decode(&self) -> Result<DecodedArrival, ArrivalStateError> {
+    fn decode(&self, producer_present: bool) -> Result<DecodedArrival, ArrivalStateError> {
         let control = self.control.decode()?;
-        if control.home.is_some() != self.producer.is_some() {
-            return Err(ArrivalStateError::ProducerPresence);
-        }
         let destination = match control.phase {
             ArrivalPhase::Moving => {
                 let source = control
@@ -239,23 +271,35 @@ impl ArrivalState {
                 if control.epoch == RouteEpoch::INITIAL {
                     return Err(ArrivalStateError::InitialMovementEpoch);
                 }
+                if self.source_phase.is_none() {
+                    return Err(ArrivalStateError::MissingSourcePhase);
+                }
                 Some(self.moving_destination)
             }
             ArrivalPhase::Reserved => {
                 if control.epoch != RouteEpoch::INITIAL || control.home.is_some() {
                     return Err(ArrivalStateError::UnexpectedRoute);
                 }
+                if producer_present {
+                    return Err(ArrivalStateError::ProducerPresence);
+                }
                 if self.moving_destination != 0 {
                     return Err(ArrivalStateError::UnexpectedDestination);
                 }
+                if self.source_phase.is_some() {
+                    return Err(ArrivalStateError::UnexpectedSourcePhase);
+                }
                 None
             }
-            ArrivalPhase::Dead => {
+            ArrivalPhase::Closing | ArrivalPhase::Dead => {
                 if control.home.is_some() {
                     return Err(ArrivalStateError::UnexpectedRoute);
                 }
                 if self.moving_destination != 0 {
                     return Err(ArrivalStateError::UnexpectedDestination);
+                }
+                if self.source_phase.is_none() {
+                    return Err(ArrivalStateError::MissingSourcePhase);
                 }
                 None
             }
@@ -263,45 +307,130 @@ impl ArrivalState {
                 if self.moving_destination != 0 {
                     return Err(ArrivalStateError::UnexpectedDestination);
                 }
+                if self.source_phase.is_some() {
+                    return Err(ArrivalStateError::UnexpectedSourcePhase);
+                }
                 None
             }
         };
+        if matches!(
+            control.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
+        ) && control.home.is_some() != producer_present
+        {
+            return Err(ArrivalStateError::ProducerPresence);
+        }
+        if !matches!(control.phase, ArrivalPhase::Closing) && self.close_claimed {
+            return Err(ArrivalStateError::UnexpectedCloseClaim);
+        }
+        if matches!(control.phase, ArrivalPhase::Dead) != self.cleanup_complete {
+            return Err(ArrivalStateError::UnexpectedCleanup);
+        }
         Ok(DecodedArrival {
             phase: control.phase,
             epoch: control.epoch,
             home: control.home,
             destination,
+            source_phase: self.source_phase,
         })
     }
 
-    fn route(&self, decoded: DecodedArrival) -> Option<DirectoryEntry> {
-        Some((
-            usize::from(decoded.home?),
-            Arc::clone(self.producer.as_ref()?),
-        ))
-    }
-
-    fn install_route(&mut self, home: u16, producer: Arc<InboxProducer>) {
+    fn install_route(&mut self, home: u16) {
         self.control = self.control.with_route(home);
-        self.producer = Some(producer);
     }
 
     fn clear_route(&mut self) {
         self.control = self.control.without_route();
-        self.producer = None;
         self.moving_destination = 0;
+    }
+
+    fn finish_movement(&mut self, home: u16, phase: PublicationPhase) {
+        self.control = self.control.with_route(home).with_phase(phase.arrival());
+        self.moving_destination = 0;
+        self.source_phase = None;
     }
 }
 
 /// Stable cross-thread identity for one directory generation.
 ///
-/// The production arrival queues and wake protocol are later C3 packets. This
-/// cell deliberately owns only the lifecycle, coherent route projection, and
-/// inactive exact-movement precursor needed to retire the split live and route
-/// maps without claiming those later authorities.
+/// This cell owns the complete process-layer directory lifecycle and coherent
+/// route projection. Production arrival queues, the final wake frontier, boxed
+/// residents, and scheduler movement adoption remain later C3 packets; none is
+/// mirrored here.
 struct ArrivalCell {
     generation: DirectoryGeneration,
+    key: LocalLivePidKey,
+    owner: Weak<ProcessPublication>,
+    /// Installed once with the first route and retained through pinned `Dead`.
+    producer: OnceLock<Arc<InboxProducer>>,
     state: RwLock<ArrivalState>,
+}
+
+impl ArrivalCell {
+    fn decode(&self, state: &ArrivalState) -> Result<DecodedArrival, ArrivalStateError> {
+        state.decode(self.producer.get().is_some())
+    }
+
+    fn producer(&self) -> Option<&Arc<InboxProducer>> {
+        self.producer.get()
+    }
+
+    fn install_producer(&self, producer: Arc<InboxProducer>) -> Result<(), ArrivalStateError> {
+        self.producer
+            .set(producer)
+            .map_err(|_| ArrivalStateError::ProducerPresence)
+    }
+}
+
+impl Drop for ArrivalCell {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let mut guard = owner.shards[shard_of_key(self.key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_reclaim = guard.entries.get(&self.key).is_some_and(|entry| {
+            matches!(
+                entry,
+                PublicationEntry::Dead(dead)
+                    if dead.generation == self.generation
+                        && std::ptr::eq(dead.cell.as_ptr(), self as *const ArrivalCell)
+            )
+        });
+        if should_reclaim {
+            guard.entries.remove(&self.key);
+            #[cfg(feature = "test-observability")]
+            owner
+                .lifecycle_counters
+                .increment(&owner.lifecycle_counters.reclamations);
+        }
+    }
+}
+
+struct DeadPublication {
+    generation: DirectoryGeneration,
+    cell: Weak<ArrivalCell>,
+}
+
+enum PublicationEntry {
+    Live(Arc<ArrivalCell>),
+    Dead(DeadPublication),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClosingSealState {
+    Closing { claimed: bool },
+    Dead,
+}
+
+impl PublicationEntry {
+    fn live(&self) -> Option<&Arc<ArrivalCell>> {
+        match self {
+            Self::Live(cell) => Some(cell),
+            Self::Dead(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -310,16 +439,87 @@ struct PublicationShard {
     ///
     /// Liveness and routing are projections of the stable arrival cell. There
     /// is no parallel membership set or route table.
-    entries: HashMap<LocalLivePidKey, Arc<ArrivalCell>>,
+    entries: HashMap<LocalLivePidKey, PublicationEntry>,
 }
 
 impl PublicationShard {
     fn assert_detached_root_contract(&self) {
         let Self { entries } = self;
-        let _: &HashMap<LocalLivePidKey, Arc<ArrivalCell>> = entries;
+        let _: &HashMap<LocalLivePidKey, PublicationEntry> = entries;
         let _: fn(&LocalLivePidKey) = LocalLivePidKey::assert_gc_field_contract;
         let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
     }
+}
+
+#[cfg(feature = "test-observability")]
+#[derive(Default)]
+struct LifecycleCounters {
+    saturated: AtomicBool,
+    inconclusive: AtomicBool,
+    reservations: AtomicU64,
+    publications: AtomicU64,
+    rollbacks: AtomicU64,
+    close_begins: AtomicU64,
+    close_claims: AtomicU64,
+    dead_publications: AtomicU64,
+    reclamations: AtomicU64,
+    lookup_pin_acquisitions: AtomicU64,
+    lookup_pin_releases: AtomicU64,
+    generation_exhaustions: AtomicU64,
+    route_exhaustions: AtomicU64,
+}
+
+#[cfg(feature = "test-observability")]
+impl LifecycleCounters {
+    fn increment(&self, counter: &AtomicU64) {
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current == u64::MAX {
+                self.saturated.store(true, Ordering::Relaxed);
+                self.inconclusive.store(true, Ordering::Relaxed);
+                return;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn mark_inconclusive(&self) {
+        self.inconclusive.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "test-observability")]
+pub(crate) struct LifecycleObservation {
+    pub(crate) saturated: bool,
+    pub(crate) inconclusive: bool,
+    pub(crate) reservations: u64,
+    pub(crate) publications: u64,
+    pub(crate) rollbacks: u64,
+    pub(crate) close_begins: u64,
+    pub(crate) close_claims: u64,
+    pub(crate) dead_publications: u64,
+    pub(crate) reclamations: u64,
+    pub(crate) lookup_pin_acquisitions: u64,
+    pub(crate) lookup_pin_releases: u64,
+    pub(crate) generation_exhaustions: u64,
+    pub(crate) route_exhaustions: u64,
+    pub(crate) reserved_entries: u64,
+    pub(crate) pending_spawn_entries: u64,
+    pub(crate) active_entries: u64,
+    pub(crate) moving_entries: u64,
+    pub(crate) closing_entries: u64,
+    pub(crate) dead_entries: u64,
+    pub(crate) dead_cell_pins: u64,
+    pub(crate) arrival_cell_bytes: usize,
+    pub(crate) publication_entry_bytes: usize,
 }
 
 struct ProcessPublication {
@@ -328,8 +528,16 @@ struct ProcessPublication {
     next_generation: AtomicU64,
     routes_enabled: AtomicBool,
     native_resource_domain: OnceLock<Arc<dreamvm_resources::NativeResourceDomain>>,
+    #[cfg(feature = "test-observability")]
+    lifecycle_counters: LifecycleCounters,
     #[cfg(test)]
     fail_next_reservation: std::sync::atomic::AtomicBool,
+    /// One-shot lock-order probe run after `Closing` publication and before
+    /// producer sealing. Tests use this to re-enter the same PID shard while a
+    /// prepared NIF send is retained; production carries no hook or layout
+    /// cost.
+    #[cfg(test)]
+    before_producer_seal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ProcessPublication {
@@ -340,8 +548,12 @@ impl ProcessPublication {
             next_generation: AtomicU64::new(1),
             routes_enabled: AtomicBool::new(false),
             native_resource_domain: OnceLock::new(),
+            #[cfg(feature = "test-observability")]
+            lifecycle_counters: LifecycleCounters::default(),
             #[cfg(test)]
             fail_next_reservation: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            before_producer_seal: std::sync::Mutex::new(None),
         }
     }
 
@@ -352,17 +564,90 @@ impl ProcessPublication {
             next_generation,
             routes_enabled,
             native_resource_domain,
+            #[cfg(feature = "test-observability")]
+            lifecycle_counters,
             #[cfg(test)]
             fail_next_reservation,
+            #[cfg(test)]
+            before_producer_seal,
         } = self;
         let _: &VmIdentityDomain = domain;
         let _: &[RwLock<PublicationShard>; NUM_SHARDS] = shards;
         let _: &AtomicU64 = next_generation;
         let _: &AtomicBool = routes_enabled;
         let _: &OnceLock<Arc<dreamvm_resources::NativeResourceDomain>> = native_resource_domain;
+        #[cfg(feature = "test-observability")]
+        let _: &LifecycleCounters = lifecycle_counters;
         #[cfg(test)]
         let _: &std::sync::atomic::AtomicBool = fail_next_reservation;
+        #[cfg(test)]
+        let _: &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = before_producer_seal;
         let _: fn(&PublicationShard) = PublicationShard::assert_detached_root_contract;
+    }
+
+    /// Seal the producer without holding a PID shard or arrival-cell lock,
+    /// then revalidate the exact terminal generation.
+    ///
+    /// An admitted NIF send may route its trace through this same shard before
+    /// releasing its producer reservation. Holding either directory lock while
+    /// waiting for that reservation would form a lock cycle. `Closing` removes
+    /// new route visibility first; the stable cell pins the producer while the
+    /// drain runs outside the directory, and the second read proves which exact
+    /// terminal state won the race.
+    fn seal_closing_producer(
+        &self,
+        key: LocalLivePidKey,
+        cell: &Arc<ArrivalCell>,
+        source_phase: PublicationPhase,
+        producer: Option<Arc<InboxProducer>>,
+    ) -> Option<ClosingSealState> {
+        #[cfg(test)]
+        {
+            let probe = self
+                .before_producer_seal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(probe) = probe {
+                probe();
+            }
+        }
+
+        if let Some(producer) = producer {
+            producer.close_admission();
+        }
+
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.entries.get(&key)? {
+            PublicationEntry::Live(current) if Arc::ptr_eq(current, cell) => {
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let decoded = cell.decode(&state).ok()?;
+                (matches!(decoded.phase, ArrivalPhase::Closing)
+                    && decoded.source_phase == Some(source_phase))
+                .then_some(ClosingSealState::Closing {
+                    claimed: state.close_claimed,
+                })
+            }
+            PublicationEntry::Dead(dead)
+                if dead.generation == cell.generation
+                    && std::ptr::eq(dead.cell.as_ptr(), Arc::as_ptr(cell)) =>
+            {
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let decoded = cell.decode(&state).ok()?;
+                (matches!(decoded.phase, ArrivalPhase::Dead)
+                    && decoded.source_phase == Some(source_phase))
+                .then_some(ClosingSealState::Dead)
+            }
+            PublicationEntry::Live(_) | PublicationEntry::Dead(_) => None,
+        }
     }
 
     fn local_key(&self, pid: &Pid) -> Option<LocalLivePidKey> {
@@ -400,10 +685,18 @@ impl ProcessPublication {
         let generation = self.next_generation()?;
         let cell = Arc::new(ArrivalCell {
             generation,
+            key,
+            owner: Arc::downgrade(self),
+            producer: OnceLock::new(),
             state: RwLock::new(ArrivalState::reserved()),
         });
-        let replaced = guard.entries.insert(key, Arc::clone(&cell));
+        let replaced = guard
+            .entries
+            .insert(key, PublicationEntry::Live(Arc::clone(&cell)));
         debug_assert!(replaced.is_none());
+        #[cfg(feature = "test-observability")]
+        self.lifecycle_counters
+            .increment(&self.lifecycle_counters.reservations);
         Ok(PreparedProcessPublication {
             owner: Arc::clone(self),
             key,
@@ -414,47 +707,81 @@ impl ProcessPublication {
         })
     }
 
-    fn remove(
-        &self,
+    fn begin_close(
+        self: &Arc<Self>,
         pid: &Pid,
         generation: Option<DirectoryGeneration>,
         notify_resources: bool,
-    ) -> bool {
-        let Some(key) = self.local_key(pid) else {
-            return false;
-        };
-        let mut guard = self.shards[shard_of_key(key)]
+    ) -> Option<ClosingProcessPublication> {
+        let key = self.local_key(pid)?;
+        let guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let live_removed = guard.entries.get(&key).is_some_and(|cell| {
-            if generation.is_some_and(|generation| generation != cell.generation) {
-                return false;
-            }
-            let mut state = cell
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Ok(decoded) = state.decode() else {
-                return false;
-            };
-            if matches!(decoded.phase, ArrivalPhase::Reserved | ArrivalPhase::Dead) {
-                return false;
-            }
-            state.control = state.control.with_phase(ArrivalPhase::Dead);
-            state.clear_route();
-            true
-        });
-        if live_removed {
-            guard.entries.remove(&key);
+        let cell = guard
+            .entries
+            .get(&key)
+            .and_then(PublicationEntry::live)
+            .cloned()?;
+        if generation.is_some_and(|generation| generation != cell.generation) {
+            return None;
         }
+        let mut state = cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = cell.decode(&state).ok()?;
+        let (newly_closing, source_phase) = match decoded.phase {
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving => {
+                let source_phase = PublicationPhase::from_arrival(decoded.phase)
+                    .or(decoded.source_phase)
+                    .expect("every visible or moving route retains its source phase");
+                state.control = state.control.with_phase(ArrivalPhase::Closing);
+                state.source_phase = Some(source_phase);
+                state.clear_route();
+                state.close_claimed = true;
+                (true, source_phase)
+            }
+            ArrivalPhase::Closing if !state.close_claimed => {
+                state.close_claimed = true;
+                (
+                    false,
+                    decoded
+                        .source_phase
+                        .expect("Closing retains its exact visible source phase"),
+                )
+            }
+            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => return None,
+        };
+        let producer = cell.producer().cloned();
+        drop(state);
         drop(guard);
-        if live_removed
+        let closing = ClosingProcessPublication {
+            owner: Arc::clone(self),
+            key,
+            cell,
+            completed: false,
+        };
+        if self.seal_closing_producer(key, &closing.cell, source_phase, producer)
+            != Some(ClosingSealState::Closing { claimed: true })
+        {
+            return None;
+        }
+        #[cfg(feature = "test-observability")]
+        {
+            if newly_closing {
+                self.lifecycle_counters
+                    .increment(&self.lifecycle_counters.close_begins);
+            }
+            self.lifecycle_counters
+                .increment(&self.lifecycle_counters.close_claims);
+        }
+        if newly_closing
             && notify_resources
             && let Some(domain) = self.native_resource_domain.get()
         {
             domain.process_exited(pid);
         }
-        live_removed
+        Some(closing)
     }
 
     fn contains(&self, pid: &Pid) -> bool {
@@ -466,12 +793,13 @@ impl ProcessPublication {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .is_some_and(|cell| {
                 let state = cell
                     .state
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.decode().is_ok_and(|decoded| {
+                cell.decode(&state).is_ok_and(|decoded| {
                     matches!(
                         decoded.phase,
                         ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
@@ -485,12 +813,12 @@ impl ProcessPublication {
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cell = guard.entries.get(&key)?;
+        let cell = guard.entries.get(&key)?.live()?;
         let state = cell
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.decode().ok().and_then(|decoded| {
+        cell.decode(&state).ok().and_then(|decoded| {
             matches!(
                 decoded.phase,
                 ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
@@ -516,6 +844,7 @@ impl ProcessPublication {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(PendingSpawnActivationError::NotLive)?;
         if cell.generation != generation {
@@ -526,33 +855,14 @@ impl ProcessPublication {
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let decoded = state
-                .decode()
+            let decoded = cell
+                .decode(&state)
                 .map_err(|_| PendingSpawnActivationError::CorruptState)?;
             if !matches!(decoded.phase, ArrivalPhase::PendingSpawn) {
                 return Err(PendingSpawnActivationError::NotPendingSpawn);
             }
         }
         Ok(PreparedPendingSpawnActivation { guard, key, cell })
-    }
-
-    fn route(&self, pid: &Pid) -> Option<DirectoryEntry> {
-        let key = self.local_key(pid)?;
-        let guard = self.shards[shard_of_key(key)]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cell = guard.entries.get(&key)?;
-        let state = cell
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = state.decode().ok()?;
-        matches!(
-            decoded.phase,
-            ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving
-        )
-        .then(|| state.route(decoded))
-        .flatten()
     }
 
     fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
@@ -566,37 +876,46 @@ impl ProcessPublication {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
+            .cloned()
             .ok_or(RouteMigrationError::NotLive)?;
         let state = cell
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = state
-            .decode()
+        let decoded = cell
+            .decode(&state)
             .map_err(|_| RouteMigrationError::CorruptState)?;
-        let source = decoded.home.ok_or(RouteMigrationError::MissingRoute)?;
         let phase = match decoded.phase {
-            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn { home: source },
-            ArrivalPhase::Active => ResolvedRoutePhase::Active { home: source },
+            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn {
+                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
+            },
+            ArrivalPhase::Active => ResolvedRoutePhase::Active {
+                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
+            },
             ArrivalPhase::Moving => ResolvedRoutePhase::Moving {
-                source,
+                source: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
                 destination: decoded
                     .destination
                     .ok_or(RouteMigrationError::CorruptState)?,
+                source_phase: decoded
+                    .source_phase
+                    .ok_or(RouteMigrationError::CorruptState)?,
             },
-            ArrivalPhase::Reserved | ArrivalPhase::Dead => {
+            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
                 return Err(RouteMigrationError::NotLive);
             }
         };
-        let producer = state
-            .producer
-            .as_ref()
-            .ok_or(RouteMigrationError::MissingRoute)?;
+        cell.producer().ok_or(RouteMigrationError::MissingRoute)?;
+        drop(state);
+        #[cfg(feature = "test-observability")]
+        self.lifecycle_counters
+            .increment(&self.lifecycle_counters.lookup_pin_acquisitions);
         Ok(ResolvedRoute {
             generation: cell.generation,
             epoch: decoded.epoch,
             phase,
-            producer: Arc::clone(producer),
+            cell,
         })
     }
 
@@ -612,8 +931,10 @@ impl ProcessPublication {
         }
         let destination =
             u16::try_from(destination).map_err(|_| RouteMigrationError::HomeOutOfRange)?;
-        let ResolvedRoutePhase::Active { home: source } = expected.phase else {
-            return Err(RouteMigrationError::NotActive);
+        let (source_phase, source) = match expected.phase {
+            ResolvedRoutePhase::PendingSpawn { home } => (PublicationPhase::PendingSpawn, home),
+            ResolvedRoutePhase::Active { home } => (PublicationPhase::Active, home),
+            ResolvedRoutePhase::Moving { .. } => return Err(RouteMigrationError::NotActive),
         };
         if source == destination {
             return Err(RouteMigrationError::SameDestination);
@@ -625,19 +946,20 @@ impl ProcessPublication {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(RouteMigrationError::NotLive)?;
-        if cell.generation != expected.generation {
+        if cell.generation != expected.generation || !Arc::ptr_eq(&cell, &expected.cell) {
             return Err(RouteMigrationError::StaleGeneration);
         }
         let mut state = cell
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = state
-            .decode()
+        let decoded = cell
+            .decode(&state)
             .map_err(|_| RouteMigrationError::CorruptState)?;
-        if !matches!(decoded.phase, ArrivalPhase::Active) {
+        if PublicationPhase::from_arrival(decoded.phase) != Some(source_phase) {
             return Err(RouteMigrationError::NotActive);
         }
         if decoded.epoch != expected.epoch {
@@ -647,23 +969,37 @@ impl ProcessPublication {
         if actual_source != source {
             return Err(RouteMigrationError::StaleSource);
         }
-        let current_producer = state
-            .producer
-            .as_ref()
-            .ok_or(RouteMigrationError::MissingRoute)?;
-        if !Arc::ptr_eq(current_producer, &expected.producer) {
-            return Err(RouteMigrationError::StaleProducer);
-        }
-        let epoch = decoded
-            .epoch
-            .checked_next()
-            .ok_or(RouteMigrationError::RouteEpochExhausted)?;
+        let Some(epoch) = decoded.epoch.checked_next() else {
+            let producer = Arc::clone(cell.producer().ok_or(RouteMigrationError::MissingRoute)?);
+            state.control = state.control.with_phase(ArrivalPhase::Closing);
+            state.source_phase = Some(source_phase);
+            state.clear_route();
+            state.close_claimed = false;
+            drop(state);
+            drop(guard);
+            match self.seal_closing_producer(key, &cell, source_phase, Some(producer)) {
+                Some(ClosingSealState::Closing { claimed: _ }) | Some(ClosingSealState::Dead) => {}
+                None => return Err(RouteMigrationError::CorruptState),
+            }
+            #[cfg(feature = "test-observability")]
+            {
+                self.lifecycle_counters
+                    .increment(&self.lifecycle_counters.route_exhaustions);
+                self.lifecycle_counters
+                    .increment(&self.lifecycle_counters.close_begins);
+            }
+            if let Some(domain) = self.native_resource_domain.get() {
+                domain.process_exited(pid);
+            }
+            return Err(RouteMigrationError::RouteEpochExhausted);
+        };
 
         state.control = state
             .control
             .with_epoch(epoch)
             .with_phase(ArrivalPhase::Moving);
         state.moving_destination = destination;
+        state.source_phase = Some(source_phase);
         drop(state);
         drop(guard);
         Ok(StartedRouteMigration {
@@ -671,7 +1007,8 @@ impl ProcessPublication {
             epoch,
             source,
             destination,
-            producer: Arc::clone(&expected.producer),
+            source_phase,
+            cell: Arc::clone(&expected.cell),
         })
     }
 
@@ -687,6 +1024,7 @@ impl ProcessPublication {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(RouteMigrationError::NotLive)?;
         validate_moving_state(&cell, migration)?;
@@ -710,6 +1048,7 @@ impl ProcessPublication {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(RouteMigrationError::NotLive)?;
         validate_moving_state(&cell, migration)?;
@@ -725,37 +1064,39 @@ impl ProcessPublication {
         &self,
         pid: &Pid,
         migration: &StartedRouteMigration,
-    ) -> RouteMigrationCleanup {
+    ) -> RouteMigrationAbandonment {
         let Some(key) = self.local_key(pid) else {
-            return RouteMigrationCleanup::Inconclusive;
+            return RouteMigrationAbandonment::Inconclusive;
         };
-        let mut guard = self.shards[shard_of_key(key)]
+        let guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cell) = guard.entries.get(&key) else {
-            return RouteMigrationCleanup::AlreadyTerminal;
+        let Some(cell) = guard
+            .entries
+            .get(&key)
+            .and_then(PublicationEntry::live)
+            .cloned()
+        else {
+            return RouteMigrationAbandonment::AlreadySettled;
         };
         if cell.generation != migration.generation {
-            return RouteMigrationCleanup::AlreadyTerminal;
+            return RouteMigrationAbandonment::AlreadySettled;
         }
-        match validate_moving_state(cell, migration) {
+        match validate_moving_state(&cell, migration) {
             Ok(()) => {
                 let mut state = cell
                     .state
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.control = state.control.with_phase(ArrivalPhase::Dead);
-                state.clear_route();
-                drop(state);
-                guard.entries.remove(&key);
+                state.finish_movement(migration.source, migration.source_phase);
             }
-            Err(_) => return RouteMigrationCleanup::Inconclusive,
+            Err(RouteMigrationError::NotActive | RouteMigrationError::NotLive) => {
+                return RouteMigrationAbandonment::AlreadySettled;
+            }
+            Err(_) => return RouteMigrationAbandonment::Inconclusive,
         }
         drop(guard);
-        if let Some(domain) = self.native_resource_domain.get() {
-            domain.process_exited(pid);
-        }
-        RouteMigrationCleanup::Won
+        RouteMigrationAbandonment::RestoredSource
     }
 
     fn seed_initial_route(
@@ -773,7 +1114,11 @@ impl ProcessPublication {
         if !self.routes_enabled.load(Ordering::Acquire) {
             return Err(RouteUpdateError::RoutesDisabled);
         }
-        let cell = guard.entries.get(&key).ok_or(RouteUpdateError::NotLive)?;
+        let cell = guard
+            .entries
+            .get(&key)
+            .and_then(PublicationEntry::live)
+            .ok_or(RouteUpdateError::NotLive)?;
         if cell.generation != generation {
             return Err(RouteUpdateError::StaleGeneration);
         }
@@ -781,7 +1126,9 @@ impl ProcessPublication {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = state.decode().map_err(|_| RouteUpdateError::CorruptState)?;
+        let decoded = cell
+            .decode(&state)
+            .map_err(|_| RouteUpdateError::CorruptState)?;
         if !matches!(
             decoded.phase,
             ArrivalPhase::PendingSpawn | ArrivalPhase::Active
@@ -791,7 +1138,9 @@ impl ProcessPublication {
         if decoded.home.is_some() {
             return Err(RouteUpdateError::RouteAlreadyPresent);
         }
-        state.install_route(home, producer);
+        cell.install_producer(producer)
+            .map_err(|_| RouteUpdateError::RouteAlreadyPresent)?;
+        state.install_route(home);
         Ok(())
     }
 
@@ -811,30 +1160,60 @@ impl ProcessPublication {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(RouteUpdateError::NotLive)?;
         if cell.generation != generation {
             return Err(RouteUpdateError::StaleGeneration);
         }
         let next_epoch = {
-            let state = cell
+            let mut state = cell
                 .state
-                .read()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let decoded = state.decode().map_err(|_| RouteUpdateError::CorruptState)?;
+            let decoded = cell
+                .decode(&state)
+                .map_err(|_| RouteUpdateError::CorruptState)?;
             if !matches!(decoded.phase, ArrivalPhase::Active) {
                 return Err(RouteUpdateError::NotLive);
             }
-            let Some(current_producer) = state.producer.as_ref() else {
+            let Some(current_producer) = cell.producer() else {
                 return Err(RouteUpdateError::MissingRoute);
             };
             if !Arc::ptr_eq(current_producer, producer) {
                 return Err(RouteUpdateError::StaleProducer);
             }
-            decoded
-                .epoch
-                .checked_next()
-                .ok_or(RouteUpdateError::RouteEpochExhausted)?
+            let Some(next_epoch) = decoded.epoch.checked_next() else {
+                let producer = Arc::clone(current_producer);
+                state.control = state.control.with_phase(ArrivalPhase::Closing);
+                state.source_phase = Some(PublicationPhase::Active);
+                state.clear_route();
+                state.close_claimed = false;
+                drop(state);
+                drop(guard);
+                match self.seal_closing_producer(
+                    key,
+                    &cell,
+                    PublicationPhase::Active,
+                    Some(producer),
+                ) {
+                    Some(ClosingSealState::Closing { claimed: _ })
+                    | Some(ClosingSealState::Dead) => {}
+                    None => return Err(RouteUpdateError::CorruptState),
+                }
+                #[cfg(feature = "test-observability")]
+                {
+                    self.lifecycle_counters
+                        .increment(&self.lifecycle_counters.route_exhaustions);
+                    self.lifecycle_counters
+                        .increment(&self.lifecycle_counters.close_begins);
+                }
+                if let Some(domain) = self.native_resource_domain.get() {
+                    domain.process_exited(pid);
+                }
+                return Err(RouteUpdateError::RouteEpochExhausted);
+            };
+            next_epoch
         };
         Ok(PreparedRouteHomeUpdate {
             guard,
@@ -852,14 +1231,14 @@ impl ProcessPublication {
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cell) = guard.entries.get(&key) else {
+        let Some(cell) = guard.entries.get(&key).and_then(PublicationEntry::live) else {
             return (false, false);
         };
         let state = cell
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(decoded) = state.decode() else {
+        let Ok(decoded) = cell.decode(&state) else {
             return (false, false);
         };
         let live = matches!(
@@ -869,10 +1248,102 @@ impl ProcessPublication {
         (live, live && decoded.home.is_some())
     }
 
+    #[cfg(feature = "test-observability")]
+    fn lifecycle_observation(&self) -> LifecycleObservation {
+        let mut reserved_entries = 0_u64;
+        let mut pending_spawn_entries = 0_u64;
+        let mut active_entries = 0_u64;
+        let mut moving_entries = 0_u64;
+        let mut closing_entries = 0_u64;
+        let mut dead_entries = 0_u64;
+        let mut dead_cell_pins = 0_u64;
+        let mut scan_inconclusive = false;
+        fn increment(counter: &mut u64, by: u64, inconclusive: &mut bool) {
+            if let Some(next) = counter.checked_add(by) {
+                *counter = next;
+            } else {
+                *inconclusive = true;
+            }
+        }
+        for shard in &self.shards {
+            let guard = shard
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in guard.entries.values() {
+                match entry {
+                    PublicationEntry::Live(cell) => {
+                        let state = cell
+                            .state
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match cell.decode(&state).map(|decoded| decoded.phase) {
+                            Ok(ArrivalPhase::Reserved) => {
+                                increment(&mut reserved_entries, 1, &mut scan_inconclusive);
+                            }
+                            Ok(ArrivalPhase::PendingSpawn) => {
+                                increment(&mut pending_spawn_entries, 1, &mut scan_inconclusive);
+                            }
+                            Ok(ArrivalPhase::Active) => {
+                                increment(&mut active_entries, 1, &mut scan_inconclusive);
+                            }
+                            Ok(ArrivalPhase::Moving) => {
+                                increment(&mut moving_entries, 1, &mut scan_inconclusive);
+                            }
+                            Ok(ArrivalPhase::Closing) => {
+                                increment(&mut closing_entries, 1, &mut scan_inconclusive);
+                            }
+                            Ok(ArrivalPhase::Dead) | Err(_) => scan_inconclusive = true,
+                        }
+                    }
+                    PublicationEntry::Dead(dead) => {
+                        increment(&mut dead_entries, 1, &mut scan_inconclusive);
+                        match u64::try_from(dead.cell.strong_count()) {
+                            Ok(pins) => {
+                                increment(&mut dead_cell_pins, pins, &mut scan_inconclusive);
+                            }
+                            Err(_) => scan_inconclusive = true,
+                        }
+                    }
+                }
+            }
+        }
+        if scan_inconclusive {
+            self.lifecycle_counters.mark_inconclusive();
+        }
+        let counters = &self.lifecycle_counters;
+        LifecycleObservation {
+            saturated: counters.saturated.load(Ordering::Relaxed),
+            inconclusive: counters.inconclusive.load(Ordering::Relaxed) || scan_inconclusive,
+            reservations: counters.reservations.load(Ordering::Relaxed),
+            publications: counters.publications.load(Ordering::Relaxed),
+            rollbacks: counters.rollbacks.load(Ordering::Relaxed),
+            close_begins: counters.close_begins.load(Ordering::Relaxed),
+            close_claims: counters.close_claims.load(Ordering::Relaxed),
+            dead_publications: counters.dead_publications.load(Ordering::Relaxed),
+            reclamations: counters.reclamations.load(Ordering::Relaxed),
+            lookup_pin_acquisitions: counters.lookup_pin_acquisitions.load(Ordering::Relaxed),
+            lookup_pin_releases: counters.lookup_pin_releases.load(Ordering::Relaxed),
+            generation_exhaustions: counters.generation_exhaustions.load(Ordering::Relaxed),
+            route_exhaustions: counters.route_exhaustions.load(Ordering::Relaxed),
+            reserved_entries,
+            pending_spawn_entries,
+            active_entries,
+            moving_entries,
+            closing_entries,
+            dead_entries,
+            dead_cell_pins,
+            arrival_cell_bytes: std::mem::size_of::<ArrivalCell>(),
+            publication_entry_bytes: std::mem::size_of::<PublicationEntry>(),
+        }
+    }
+
     fn next_generation(&self) -> Result<DirectoryGeneration, PublicationReservationError> {
         let mut current = self.next_generation.load(Ordering::Acquire);
         loop {
             if current == 0 {
+                #[cfg(feature = "test-observability")]
+                self.lifecycle_counters
+                    .increment(&self.lifecycle_counters.generation_exhaustions);
                 return Err(PublicationReservationError::GenerationExhausted);
             }
             let next = if current == u64::MAX { 0 } else { current + 1 };
@@ -885,6 +1356,101 @@ impl ProcessPublication {
                 Ok(_) => return Ok(DirectoryGeneration(current)),
                 Err(observed) => current = observed,
             }
+        }
+    }
+}
+
+/// Exclusive cleanup ownership for one exact `Closing` generation.
+///
+/// The token retains a strong cell reference while it replaces the live map
+/// entry with a weak `Dead` tombstone. That ordering is load-bearing: the
+/// cell's terminal `Drop` may reacquire this shard, so the map's strong
+/// reference must never be the last one released under the shard lock.
+pub(crate) struct ClosingProcessPublication {
+    owner: Arc<ProcessPublication>,
+    key: LocalLivePidKey,
+    cell: Arc<ArrivalCell>,
+    completed: bool,
+}
+
+impl ClosingProcessPublication {
+    /// Publish cleanup completion and leave only a weak directory tombstone.
+    ///
+    /// The caller remains responsible for releasing `+P` exactly once before
+    /// dropping this token and thereby permitting final cell reclamation.
+    pub(crate) fn publish_dead(&mut self) -> bool {
+        let mut guard = self.owner.shards[shard_of_key(self.key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let exact_live = guard
+            .entries
+            .get(&self.key)
+            .and_then(PublicationEntry::live)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.cell));
+        if !exact_live {
+            return false;
+        }
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(decoded) = self.cell.decode(&state) else {
+            return false;
+        };
+        if !matches!(decoded.phase, ArrivalPhase::Closing) || !state.close_claimed {
+            return false;
+        }
+        state.close_claimed = false;
+        state.cleanup_complete = true;
+        state.control = state.control.with_phase(ArrivalPhase::Dead);
+        drop(state);
+        let replaced = guard.entries.insert(
+            self.key,
+            PublicationEntry::Dead(DeadPublication {
+                generation: self.cell.generation,
+                cell: Arc::downgrade(&self.cell),
+            }),
+        );
+        debug_assert!(matches!(replaced, Some(PublicationEntry::Live(_))));
+        self.completed = true;
+        #[cfg(feature = "test-observability")]
+        self.owner
+            .lifecycle_counters
+            .increment(&self.owner.lifecycle_counters.dead_publications);
+        true
+    }
+}
+
+impl Drop for ClosingProcessPublication {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let guard = self.owner.shards[shard_of_key(self.key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(current) = guard
+            .entries
+            .get(&self.key)
+            .and_then(PublicationEntry::live)
+        else {
+            return;
+        };
+        if !Arc::ptr_eq(current, &self.cell) {
+            return;
+        }
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self
+            .cell
+            .decode(&state)
+            .is_ok_and(|decoded| matches!(decoded.phase, ArrivalPhase::Closing))
+        {
+            state.close_claimed = false;
         }
     }
 }
@@ -915,17 +1481,64 @@ pub(crate) enum RouteUpdateError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResolvedRoutePhase {
-    PendingSpawn { home: u16 },
-    Active { home: u16 },
-    Moving { source: u16, destination: u16 },
+    PendingSpawn {
+        home: u16,
+    },
+    Active {
+        home: u16,
+    },
+    Moving {
+        source: u16,
+        destination: u16,
+        source_phase: PublicationPhase,
+    },
 }
 
-#[derive(Clone)]
 pub(crate) struct ResolvedRoute {
     pub(crate) generation: DirectoryGeneration,
     pub(crate) epoch: RouteEpoch,
     pub(crate) phase: ResolvedRoutePhase,
-    pub(crate) producer: Arc<InboxProducer>,
+    cell: Arc<ArrivalCell>,
+}
+
+impl Clone for ResolvedRoute {
+    fn clone(&self) -> Self {
+        #[cfg(feature = "test-observability")]
+        if let Some(owner) = self.cell.owner.upgrade() {
+            owner
+                .lifecycle_counters
+                .increment(&owner.lifecycle_counters.lookup_pin_acquisitions);
+        }
+        Self {
+            generation: self.generation,
+            epoch: self.epoch,
+            phase: self.phase,
+            cell: Arc::clone(&self.cell),
+        }
+    }
+}
+
+impl Drop for ResolvedRoute {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-observability")]
+        if let Some(owner) = self.cell.owner.upgrade() {
+            owner
+                .lifecycle_counters
+                .increment(&owner.lifecycle_counters.lookup_pin_releases);
+        }
+    }
+}
+
+impl ResolvedRoute {
+    pub(crate) fn producer(&self) -> &Arc<InboxProducer> {
+        self.cell
+            .producer()
+            .expect("a resolved route retains its installed producer")
+    }
+
+    pub(crate) fn same_cell(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cell, &other.cell)
+    }
 }
 
 #[derive(Clone)]
@@ -934,13 +1547,14 @@ pub(crate) struct StartedRouteMigration {
     pub(crate) epoch: RouteEpoch,
     pub(crate) source: u16,
     pub(crate) destination: u16,
-    pub(crate) producer: Arc<InboxProducer>,
+    pub(crate) source_phase: PublicationPhase,
+    cell: Arc<ArrivalCell>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteMigrationCleanup {
-    Won,
-    AlreadyTerminal,
+pub(crate) enum RouteMigrationAbandonment {
+    RestoredSource,
+    AlreadySettled,
     Inconclusive,
 }
 
@@ -954,7 +1568,6 @@ pub(crate) enum RouteMigrationError {
     StaleGeneration,
     StaleEpoch,
     StaleSource,
-    StaleProducer,
     StaleDestination,
     SameDestination,
     HomeOutOfRange,
@@ -963,7 +1576,7 @@ pub(crate) enum RouteMigrationError {
 }
 
 fn validate_moving_state(
-    cell: &ArrivalCell,
+    cell: &Arc<ArrivalCell>,
     migration: &StartedRouteMigration,
 ) -> Result<(), RouteMigrationError> {
     if cell.generation != migration.generation {
@@ -973,8 +1586,11 @@ fn validate_moving_state(
         .state
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let decoded = state
-        .decode()
+    if !Arc::ptr_eq(cell, &migration.cell) {
+        return Err(RouteMigrationError::StaleGeneration);
+    }
+    let decoded = cell
+        .decode(&state)
         .map_err(|_| RouteMigrationError::CorruptState)?;
     if !matches!(decoded.phase, ArrivalPhase::Moving) {
         return Err(RouteMigrationError::NotActive);
@@ -988,12 +1604,10 @@ fn validate_moving_state(
     if decoded.destination != Some(migration.destination) {
         return Err(RouteMigrationError::StaleDestination);
     }
-    let Some(producer) = state.producer.as_ref() else {
-        return Err(RouteMigrationError::MissingRoute);
-    };
-    if !Arc::ptr_eq(producer, &migration.producer) {
-        return Err(RouteMigrationError::StaleProducer);
+    if decoded.source_phase != Some(migration.source_phase) {
+        return Err(RouteMigrationError::CorruptState);
     }
+    cell.producer().ok_or(RouteMigrationError::MissingRoute)?;
     Ok(())
 }
 
@@ -1025,27 +1639,27 @@ pub(crate) struct PreparedProcessPublication {
 /// A validated migration-home update which retains the exact publication
 /// shard until the destination finishes seating the resident.
 pub(crate) struct PreparedRouteHomeUpdate<'a> {
+    cell: Arc<ArrivalCell>,
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
-    cell: Arc<ArrivalCell>,
     next_epoch: RouteEpoch,
 }
 
-/// An exact `Moving -> Active` transition pinned under the PID shard.
+/// An exact phase-preserving `Moving -> destination` transition.
 #[must_use = "a prepared migration remains Moving until published"]
 pub(crate) struct PreparedRouteMigrationActivation<'a> {
+    cell: Arc<ArrivalCell>,
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
-    cell: Arc<ArrivalCell>,
     expected: StartedRouteMigration,
 }
 
-/// An exact `Moving -> Active(source)` transition pinned under the PID shard.
+/// An exact phase-preserving `Moving -> source` transition.
 #[must_use = "a prepared migration remains Moving until restored"]
 pub(crate) struct PreparedRouteMigrationRestoration<'a> {
+    cell: Arc<ArrivalCell>,
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
-    cell: Arc<ArrivalCell>,
     expected: StartedRouteMigration,
 }
 
@@ -1057,9 +1671,9 @@ pub(crate) struct PreparedRouteMigrationRestoration<'a> {
 /// after this token has been consumed.
 #[must_use = "a prepared pending spawn remains PendingSpawn until published"]
 pub(crate) struct PreparedPendingSpawnActivation<'a> {
+    cell: Arc<ArrivalCell>,
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
-    cell: Arc<ArrivalCell>,
 }
 
 impl PreparedRouteHomeUpdate<'_> {
@@ -1070,6 +1684,7 @@ impl PreparedRouteHomeUpdate<'_> {
             .guard
             .entries
             .get(&self.key)
+            .and_then(PublicationEntry::live)
             .expect("a prepared migration route remains present while locked");
         assert!(Arc::ptr_eq(current, &self.cell));
         let mut state = self
@@ -1087,6 +1702,7 @@ impl PreparedRouteMigrationActivation<'_> {
             .guard
             .entries
             .get(&self.key)
+            .and_then(PublicationEntry::live)
             .expect("a prepared moving route remains present while locked");
         assert!(Arc::ptr_eq(current, &self.cell));
         let mut state = self
@@ -1094,11 +1710,7 @@ impl PreparedRouteMigrationActivation<'_> {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.control = state
-            .control
-            .with_route(self.expected.destination)
-            .with_phase(ArrivalPhase::Active);
-        state.moving_destination = 0;
+        state.finish_movement(self.expected.destination, self.expected.source_phase);
     }
 }
 
@@ -1108,6 +1720,7 @@ impl PreparedRouteMigrationRestoration<'_> {
             .guard
             .entries
             .get(&self.key)
+            .and_then(PublicationEntry::live)
             .expect("a prepared moving route remains present while locked");
         assert!(Arc::ptr_eq(current, &self.cell));
         let mut state = self
@@ -1115,11 +1728,7 @@ impl PreparedRouteMigrationRestoration<'_> {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.control = state
-            .control
-            .with_route(self.expected.source)
-            .with_phase(ArrivalPhase::Active);
-        state.moving_destination = 0;
+        state.finish_movement(self.expected.source, self.expected.source_phase);
     }
 }
 
@@ -1129,6 +1738,7 @@ impl PreparedPendingSpawnActivation<'_> {
             .guard
             .entries
             .get(&self.key)
+            .and_then(PublicationEntry::live)
             .expect("a prepared pending spawn remains present while locked");
         assert!(Arc::ptr_eq(current, &self.cell));
         let mut state = self
@@ -1166,8 +1776,9 @@ impl PreparedProcessPublication {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = state
-            .decode()
+        let decoded = self
+            .cell
+            .decode(&state)
             .map_err(|_| PublicationReservationError::CorruptState)?;
         if !matches!(decoded.phase, ArrivalPhase::Reserved) {
             return Err(PublicationReservationError::CorruptState);
@@ -1187,7 +1798,11 @@ impl PreparedProcessPublication {
         let guard = self.owner.shards[shard_of_key(self.key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(current) = guard.entries.get(&self.key) else {
+        let Some(current) = guard
+            .entries
+            .get(&self.key)
+            .and_then(PublicationEntry::live)
+        else {
             return false;
         };
         if !Arc::ptr_eq(current, &self.cell) {
@@ -1198,7 +1813,7 @@ impl PreparedProcessPublication {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(decoded) = state.decode() else {
+        let Ok(decoded) = self.cell.decode(&state) else {
             return false;
         };
         if !matches!(decoded.phase, ArrivalPhase::Reserved) {
@@ -1212,10 +1827,17 @@ impl PreparedProcessPublication {
             PublicationPhase::Active => ArrivalPhase::Active,
         };
         if let Some((home, producer)) = self.route.take() {
-            state.install_route(home, producer);
+            if self.cell.install_producer(producer).is_err() {
+                return false;
+            }
+            state.install_route(home);
         }
         state.control = state.control.with_phase(phase);
         self.published = true;
+        #[cfg(feature = "test-observability")]
+        self.owner
+            .lifecycle_counters
+            .increment(&self.owner.lifecycle_counters.publications);
         true
     }
 }
@@ -1228,11 +1850,19 @@ impl Drop for PreparedProcessPublication {
         let mut guard = self.owner.shards[shard_of_key(self.key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let should_remove = guard.entries.get(&self.key).is_some_and(|current| {
-            Arc::ptr_eq(current, &self.cell) && current.generation == self.cell.generation
-        });
+        let should_remove = guard
+            .entries
+            .get(&self.key)
+            .and_then(PublicationEntry::live)
+            .is_some_and(|current| {
+                Arc::ptr_eq(current, &self.cell) && current.generation == self.cell.generation
+            });
         if should_remove {
             guard.entries.remove(&self.key);
+            #[cfg(feature = "test-observability")]
+            self.owner
+                .lifecycle_counters
+                .increment(&self.owner.lifecycle_counters.rollbacks);
         }
     }
 }
@@ -1308,10 +1938,6 @@ impl LiveSet {
         self.publication.prepare_fresh(pid)
     }
 
-    pub(crate) fn route(&self, pid: &Pid) -> Option<DirectoryEntry> {
-        self.publication.route(pid)
-    }
-
     pub(crate) fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
         self.publication.resolve_route(pid)
     }
@@ -1348,7 +1974,7 @@ impl LiveSet {
         &self,
         pid: &Pid,
         migration: &StartedRouteMigration,
-    ) -> RouteMigrationCleanup {
+    ) -> RouteMigrationAbandonment {
         self.publication.abandon_route_migration(pid, migration)
     }
 
@@ -1384,12 +2010,13 @@ impl LiveSet {
                 guard
                     .entries
                     .values()
+                    .filter_map(PublicationEntry::live)
                     .filter(|cell| {
                         let state = cell
                             .state
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.decode().is_ok_and(|decoded| {
+                        cell.decode(&state).is_ok_and(|decoded| {
                             matches!(
                                 decoded.phase,
                                 ArrivalPhase::PendingSpawn
@@ -1403,27 +2030,34 @@ impl LiveSet {
             .sum()
     }
 
-    /// Record that `pid` has exited. Called from the process-reap paths.
-    /// Returns whether the pid was present (test/introspection helper). Locks
-    /// only `pid`'s shard.
+    pub(crate) fn begin_close(
+        &self,
+        pid: &Pid,
+        generation: Option<DirectoryGeneration>,
+        notify_resources: bool,
+    ) -> Option<ClosingProcessPublication> {
+        self.publication
+            .begin_close(pid, generation, notify_resources)
+    }
+
+    /// Complete an immediate close used by unit-level lifecycle callers.
+    /// Process-table exit uses [`Self::begin_close`] and publishes `Dead` only
+    /// after removing the resident record.
+    #[cfg(test)]
     pub(crate) fn remove(&self, pid: &Pid) -> bool {
-        self.publication.remove(pid, None, true)
-    }
-
-    /// Remove a pid during VM halt without dispatching resource callbacks.
-    ///
-    /// `erlang:halt` bypasses ordinary process-exit signaling. Resource-domain
-    /// shutdown subsequently cancels the still-active monitors.
-    pub(crate) fn remove_for_vm_halt(&self, pid: &Pid) -> bool {
-        self.publication.remove(pid, None, false)
-    }
-
-    pub(crate) fn remove_generation(&self, pid: &Pid, generation: DirectoryGeneration) -> bool {
-        self.publication.remove(pid, Some(generation), true)
+        let Some(mut closing) = self.begin_close(pid, None, true) else {
+            return false;
+        };
+        closing.publish_dead()
     }
 
     pub(crate) fn generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {
         self.publication.generation(pid)
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn lifecycle_observation(&self) -> LifecycleObservation {
+        self.publication.lifecycle_observation()
     }
 
     /// Whether `pid` names a live process on the node. Locks only `pid`'s shard
@@ -1473,13 +2107,13 @@ impl LiveSet {
             .collect();
         let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.entries.len()).sum());
         for shard in guards {
-            pids.extend(shard.entries.iter().filter_map(|(key, cell)| {
+            pids.extend(shard.entries.iter().filter_map(|(key, entry)| {
+                let cell = entry.live()?;
                 let state = cell
                     .state
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state
-                    .decode()
+                cell.decode(&state)
                     .is_ok_and(|decoded| {
                         matches!(
                             decoded.phase,
@@ -1511,19 +2145,20 @@ impl LiveSet {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .entries
                     .values()
+                    .filter_map(PublicationEntry::live)
                     .filter(|cell| {
-                        cell.state
+                        let state = cell
+                            .state
                             .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .decode()
-                            .is_ok_and(|decoded| {
-                                matches!(
-                                    decoded.phase,
-                                    ArrivalPhase::PendingSpawn
-                                        | ArrivalPhase::Active
-                                        | ArrivalPhase::Moving
-                                )
-                            })
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cell.decode(&state).is_ok_and(|decoded| {
+                            matches!(
+                                decoded.phase,
+                                ArrivalPhase::PendingSpawn
+                                    | ArrivalPhase::Active
+                                    | ArrivalPhase::Moving
+                            )
+                        })
                     })
                     .count()
             })
@@ -1537,20 +2172,20 @@ impl LiveSet {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entries
                 .values()
+                .filter_map(PublicationEntry::live)
                 .all(|cell| {
-                    !cell
+                    let state = cell
                         .state
                         .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .decode()
-                        .is_ok_and(|decoded| {
-                            matches!(
-                                decoded.phase,
-                                ArrivalPhase::PendingSpawn
-                                    | ArrivalPhase::Active
-                                    | ArrivalPhase::Moving
-                            )
-                        })
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    !cell.decode(&state).is_ok_and(|decoded| {
+                        matches!(
+                            decoded.phase,
+                            ArrivalPhase::PendingSpawn
+                                | ArrivalPhase::Active
+                                | ArrivalPhase::Moving
+                        )
+                    })
                 })
         })
     }
@@ -1568,6 +2203,16 @@ impl LiveSet {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_before_producer_seal_probe(&self, probe: impl FnOnce() + Send + 'static) {
+        let mut slot = self
+            .publication
+            .before_producer_seal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(slot.replace(Box::new(probe)).is_none());
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_route_epoch(&self, pid: &Pid, epoch: RouteEpoch) {
         let key = self
             .publication
@@ -1579,12 +2224,63 @@ impl LiveSet {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .expect("an epoch test requires a live pid");
         let mut state = cell
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.control = state.control.with_epoch(epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn closing_source_phase(&self, pid: &Pid) -> Option<PublicationPhase> {
+        let key = self.publication.local_key(pid)?;
+        let guard = self.publication.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard.entries.get(&key).and_then(PublicationEntry::live)?;
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = cell.decode(&state).ok()?;
+        if matches!(decoded.phase, ArrivalPhase::Closing) {
+            decoded.source_phase
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_directory_generation(&self, generation: u64) {
+        self.publication
+            .next_generation
+            .store(generation, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dead_tombstone(&self, pid: &Pid) -> Option<(DirectoryGeneration, usize)> {
+        let key = self.publication.local_key(pid)?;
+        let guard = self.publication.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.entries.get(&key)? {
+            PublicationEntry::Live(_) => None,
+            PublicationEntry::Dead(dead) => Some((dead.generation, dead.cell.strong_count())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn directory_entry_exists(&self, pid: &Pid) -> bool {
+        let Some(key) = self.publication.local_key(pid) else {
+            return false;
+        };
+        self.publication.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .contains_key(&key)
     }
 
     #[cfg(test)]
@@ -1596,6 +2292,7 @@ impl LiveSet {
         guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .map(|cell| Arc::as_ptr(cell) as usize)
     }
 
@@ -1611,6 +2308,7 @@ impl LiveSet {
         let cell = guard
             .entries
             .get(&key)
+            .and_then(PublicationEntry::live)
             .expect("a corruption test requires a live pid");
         cell.state
             .write()
@@ -1674,24 +2372,35 @@ mod tests {
 
     #[test]
     fn production_arrival_cell_layout_stays_in_the_open_density_packet() {
-        let bytes = std::mem::size_of::<ArrivalCell>();
-        let alignment = std::mem::align_of::<ArrivalCell>();
+        let cell_bytes = std::mem::size_of::<ArrivalCell>();
+        let cell_alignment = std::mem::align_of::<ArrivalCell>();
+        let entry_bytes = std::mem::size_of::<PublicationEntry>();
+        let entry_alignment = std::mem::align_of::<PublicationEntry>();
         if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
-            assert_eq!(bytes, 48, "update the documented production measurement");
-            assert_eq!(alignment, 8);
+            assert_eq!(
+                cell_bytes, 72,
+                "update the documented production measurement"
+            );
+            assert_eq!(cell_alignment, 8);
+            assert_eq!(
+                entry_bytes, 16,
+                "update the documented map-value measurement"
+            );
+            assert_eq!(entry_alignment, 8);
         } else {
             // The selected shadow layout is 128 bytes. This is only a broad
             // portability guard; the complete density packet measures Arc
             // control blocks, hash buckets, and RSS rather than this value
             // alone.
-            assert!(bytes <= 128);
+            assert!(cell_bytes <= 128);
+            assert!(entry_bytes <= 32);
         }
     }
 
     fn decoded_state(
         phase: ArrivalPhase,
         epoch: u32,
-        route: Option<(u16, Arc<InboxProducer>)>,
+        home: Option<u16>,
         destination: u16,
     ) -> ArrivalState {
         let mut state = ArrivalState::reserved();
@@ -1699,91 +2408,106 @@ mod tests {
             .control
             .with_phase(phase)
             .with_epoch(RouteEpoch(epoch));
-        if let Some((home, producer)) = route {
-            state.install_route(home, producer);
+        if let Some(home) = home {
+            state.install_route(home);
         }
         state.moving_destination = destination;
+        state.source_phase = match phase {
+            ArrivalPhase::Moving | ArrivalPhase::Closing | ArrivalPhase::Dead => {
+                Some(PublicationPhase::Active)
+            }
+            ArrivalPhase::Reserved | ArrivalPhase::PendingSpawn | ArrivalPhase::Active => None,
+        };
         state
     }
 
     #[test]
     fn packed_arrival_decode_is_total_and_rejects_every_reserved_encoding() {
-        let producer = crate::inbox::Inbox::new().producer();
-        let valid = decoded_state(
-            ArrivalPhase::Active,
-            1,
-            Some((u16::MAX, Arc::clone(&producer))),
-            0,
-        );
+        let valid = decoded_state(ArrivalPhase::Active, 1, Some(u16::MAX), 0);
         assert_eq!(
-            valid.decode().unwrap(),
+            valid.decode(true).unwrap(),
             DecodedArrival {
                 phase: ArrivalPhase::Active,
                 epoch: RouteEpoch::INITIAL,
                 home: Some(u16::MAX),
                 destination: None,
+                source_phase: None,
             }
         );
-        let moving = decoded_state(ArrivalPhase::Moving, 2, Some((u16::MAX, producer)), 0);
-        assert_eq!(moving.decode().unwrap().home, Some(u16::MAX));
-        assert_eq!(moving.decode().unwrap().destination, Some(0));
+        let moving = decoded_state(ArrivalPhase::Moving, 2, Some(u16::MAX), 0);
+        assert_eq!(moving.decode(true).unwrap().home, Some(u16::MAX));
+        assert_eq!(moving.decode(true).unwrap().destination, Some(0));
 
-        for phase in 5_u64..=u64::from(u8::MAX) {
+        for phase in 6_u64..=u64::from(u8::MAX) {
             let mut corrupt = valid.control.0 & !ArrivalControl::PHASE_MASK;
             corrupt |= phase << ArrivalControl::PHASE_SHIFT;
             let state = ArrivalState {
                 control: ArrivalControl(corrupt),
-                producer: valid.producer.clone(),
                 moving_destination: 0,
+                source_phase: None,
+                close_claimed: false,
+                cleanup_complete: false,
             };
-            assert_eq!(state.decode(), Err(ArrivalStateError::InvalidPhase));
+            assert_eq!(state.decode(true), Err(ArrivalStateError::InvalidPhase));
         }
         for bit in 57..=63 {
             let state = ArrivalState {
                 control: ArrivalControl(valid.control.0 | (1_u64 << bit)),
-                producer: valid.producer.clone(),
                 moving_destination: 0,
+                source_phase: None,
+                close_claimed: false,
+                cleanup_complete: false,
             };
-            assert_eq!(state.decode(), Err(ArrivalStateError::ReservedBits));
+            assert_eq!(state.decode(true), Err(ArrivalStateError::ReservedBits));
         }
         let zero_epoch = ArrivalState {
             control: ArrivalControl(valid.control.0 & !ArrivalControl::EPOCH_MASK),
-            producer: valid.producer.clone(),
             moving_destination: 0,
+            source_phase: None,
+            close_claimed: false,
+            cleanup_complete: false,
         };
-        assert_eq!(zero_epoch.decode(), Err(ArrivalStateError::InvalidEpoch));
+        assert_eq!(
+            zero_epoch.decode(true),
+            Err(ArrivalStateError::InvalidEpoch)
+        );
     }
 
     #[test]
     fn packed_arrival_decode_rejects_invalid_field_combinations() {
-        let producer = crate::inbox::Inbox::new().producer();
-        let valid = decoded_state(ArrivalPhase::Active, 1, Some((7, Arc::clone(&producer))), 0);
+        let valid = decoded_state(ArrivalPhase::Active, 1, Some(7), 0);
 
         let home_without_route = ArrivalState {
             control: ArrivalControl(valid.control.0 & !ArrivalControl::ROUTE_PRESENT),
-            producer: None,
             moving_destination: 0,
+            source_phase: None,
+            close_claimed: false,
+            cleanup_complete: false,
         };
         assert_eq!(
-            home_without_route.decode(),
+            home_without_route.decode(false),
             Err(ArrivalStateError::HomeWithoutRoute)
         );
         let missing_producer = ArrivalState {
             control: valid.control,
-            producer: None,
             moving_destination: 0,
+            source_phase: None,
+            close_claimed: false,
+            cleanup_complete: false,
         };
         assert_eq!(
-            missing_producer.decode(),
+            missing_producer.decode(false),
             Err(ArrivalStateError::ProducerPresence)
         );
         let producer_without_route = ArrivalState {
             control: valid.control.without_route(),
-            producer: Some(Arc::clone(&producer)),
             moving_destination: 0,
+            source_phase: None,
+            close_claimed: false,
+            cleanup_complete: false,
         };
         assert_eq!(
-            producer_without_route.decode(),
+            producer_without_route.decode(true),
             Err(ArrivalStateError::ProducerPresence)
         );
         let unexpected_destination = ArrivalState {
@@ -1791,34 +2515,52 @@ mod tests {
             ..valid
         };
         assert_eq!(
-            unexpected_destination.decode(),
+            unexpected_destination.decode(true),
             Err(ArrivalStateError::UnexpectedDestination)
         );
         let missing_movement_route = decoded_state(ArrivalPhase::Moving, 2, None, 9);
         assert_eq!(
-            missing_movement_route.decode(),
+            missing_movement_route.decode(false),
             Err(ArrivalStateError::MissingMovementRoute)
         );
-        let same_home = decoded_state(ArrivalPhase::Moving, 2, Some((9, Arc::clone(&producer))), 9);
-        assert_eq!(same_home.decode(), Err(ArrivalStateError::SameMovementHome));
-        let initial_moving =
-            decoded_state(ArrivalPhase::Moving, 1, Some((8, Arc::clone(&producer))), 9);
+        let same_home = decoded_state(ArrivalPhase::Moving, 2, Some(9), 9);
         assert_eq!(
-            initial_moving.decode(),
+            same_home.decode(true),
+            Err(ArrivalStateError::SameMovementHome)
+        );
+        let initial_moving = decoded_state(ArrivalPhase::Moving, 1, Some(8), 9);
+        assert_eq!(
+            initial_moving.decode(true),
             Err(ArrivalStateError::InitialMovementEpoch)
         );
-        let reserved_route = decoded_state(
-            ArrivalPhase::Reserved,
-            1,
-            Some((1, Arc::clone(&producer))),
-            0,
-        );
+        let mut missing_movement_source = decoded_state(ArrivalPhase::Moving, 2, Some(8), 9);
+        missing_movement_source.source_phase = None;
         assert_eq!(
-            reserved_route.decode(),
+            missing_movement_source.decode(true),
+            Err(ArrivalStateError::MissingSourcePhase)
+        );
+        let mut missing_closing_source = decoded_state(ArrivalPhase::Closing, 2, None, 0);
+        missing_closing_source.source_phase = None;
+        assert_eq!(
+            missing_closing_source.decode(true),
+            Err(ArrivalStateError::MissingSourcePhase)
+        );
+        let mut unexpected_active_source = valid;
+        unexpected_active_source.source_phase = Some(PublicationPhase::Active);
+        assert_eq!(
+            unexpected_active_source.decode(true),
+            Err(ArrivalStateError::UnexpectedSourcePhase)
+        );
+        let reserved_route = decoded_state(ArrivalPhase::Reserved, 1, Some(1), 0);
+        assert_eq!(
+            reserved_route.decode(true),
             Err(ArrivalStateError::UnexpectedRoute)
         );
-        let dead_route = decoded_state(ArrivalPhase::Dead, 2, Some((1, producer)), 0);
-        assert_eq!(dead_route.decode(), Err(ArrivalStateError::UnexpectedRoute));
+        let dead_route = decoded_state(ArrivalPhase::Dead, 2, Some(1), 0);
+        assert_eq!(
+            dead_route.decode(true),
+            Err(ArrivalStateError::UnexpectedRoute)
+        );
     }
 
     #[test]
@@ -1841,7 +2583,7 @@ mod tests {
 
         assert!(!set.contains(&target));
         assert_eq!(set.generation(&target), None);
-        assert!(set.route(&target).is_none());
+        assert!(set.resolve_route(&target).is_err());
         assert_eq!(set.len(), 0);
         assert_eq!(set.route_len(), 0);
         assert!(set.snapshot().is_empty());
@@ -2027,10 +2769,166 @@ mod tests {
         assert!(!set.publication.routes_enabled.load(Ordering::Acquire));
         let key = set.publication.local_key(&target).unwrap();
         let guard = set.publication.shards[shard_of_key(key)].read().unwrap();
-        let state = guard.entries.get(&key).unwrap().state.read().unwrap();
-        let decoded = state.decode().unwrap();
+        let cell = guard.entries.get(&key).unwrap().live().unwrap();
+        let state = cell.state.read().unwrap();
+        let decoded = cell.decode(&state).unwrap();
         assert_eq!(decoded.epoch, RouteEpoch::INITIAL);
         assert!(decoded.home.is_none());
-        assert!(state.producer.is_none());
+        assert!(cell.producer().is_none());
+    }
+
+    #[test]
+    fn zero_pin_close_reclaims_after_releasing_the_shard() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        set.enable_routes();
+        let target = pid(&domain, 301, 0);
+        let prepared = set
+            .prepare_publication(
+                &target,
+                Some((0, crate::inbox::Inbox::new().producer())),
+                PublicationPhase::Active,
+            )
+            .unwrap();
+        prepared.publish();
+
+        let mut closing = set
+            .begin_close(&target, None, false)
+            .expect("the live generation owns one close");
+        assert!(!set.contains(&target));
+        assert!(closing.publish_dead());
+        assert_eq!(set.dead_tombstone(&target).map(|(_, pins)| pins), Some(1));
+        drop(closing);
+
+        assert!(
+            !set.directory_entry_exists(&target),
+            "the close token remains strong until after the shard guard drops"
+        );
+    }
+
+    #[test]
+    fn lookup_pin_keeps_dead_storage_until_its_cross_thread_drop() {
+        let domain = VmIdentityDomain::new();
+        let set = Arc::new(LiveSet::new(domain.clone()));
+        set.enable_routes();
+        let target = pid(&domain, 302, 0);
+        set.prepare_publication(
+            &target,
+            Some((0, crate::inbox::Inbox::new().producer())),
+            PublicationPhase::Active,
+        )
+        .unwrap()
+        .publish();
+
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::sync_channel(0);
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let reader_set = Arc::clone(&set);
+        let reader_target = target.clone();
+        let reader_release = Arc::clone(&release);
+        let reader = std::thread::spawn(move || {
+            let route = reader_set
+                .resolve_route(&reader_target)
+                .expect("lookup wins before close");
+            pinned_tx.send(()).unwrap();
+            reader_release.wait();
+            drop(route);
+        });
+        pinned_rx.recv().unwrap();
+
+        let mut closing = set.begin_close(&target, None, false).unwrap();
+        assert!(closing.publish_dead());
+        drop(closing);
+        assert_eq!(set.dead_tombstone(&target).map(|(_, pins)| pins), Some(1));
+        assert!(matches!(
+            set.resolve_route(&target),
+            Err(RouteMigrationError::NotLive)
+        ));
+
+        release.wait();
+        reader.join().unwrap();
+        assert!(!set.directory_entry_exists(&target));
+    }
+
+    #[test]
+    fn closing_owner_drop_reopens_claim_without_publishing_dead() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        let target = pid(&domain, 303, 0);
+        publish(&set, target.clone());
+
+        let first = set.begin_close(&target, None, false).unwrap();
+        assert!(set.begin_close(&target, None, false).is_none());
+        drop(first);
+        let mut replacement = set
+            .begin_close(&target, None, false)
+            .expect("dropping cleanup ownership leaves Closing claimable");
+        assert!(replacement.publish_dead());
+        drop(replacement);
+        assert!(!set.directory_entry_exists(&target));
+    }
+
+    #[test]
+    fn directory_generation_terminalizes_instead_of_wrapping() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        set.set_next_directory_generation(u64::MAX);
+        let final_pid = pid(&domain, 304, 0);
+        let final_generation = set.reserve_publication(&final_pid).unwrap();
+        assert_eq!(final_generation.generation(), DirectoryGeneration(u64::MAX));
+        drop(final_generation);
+
+        assert!(matches!(
+            set.reserve_publication(&pid(&domain, 305, 0)),
+            Err(PublicationReservationError::GenerationExhausted)
+        ));
+        #[cfg(feature = "test-observability")]
+        assert_eq!(set.lifecycle_observation().generation_exhaustions, 1);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn saturated_lifecycle_counter_makes_evidence_sticky_inconclusive() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        set.publication
+            .lifecycle_counters
+            .reservations
+            .store(u64::MAX, Ordering::Relaxed);
+        let reservation = set
+            .reserve_publication(&pid(&domain, 307, 0))
+            .expect("physical reservation still succeeds");
+
+        let saturated = set.lifecycle_observation();
+        assert!(saturated.saturated);
+        assert!(saturated.inconclusive);
+        assert_eq!(saturated.reservations, u64::MAX);
+        drop(reservation);
+        let later = set.lifecycle_observation();
+        assert!(later.saturated);
+        assert!(later.inconclusive);
+    }
+
+    #[test]
+    fn pinned_dead_cell_can_outlive_its_vm_owner() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        set.enable_routes();
+        let target = pid(&domain, 306, 0);
+        set.prepare_publication(
+            &target,
+            Some((0, crate::inbox::Inbox::new().producer())),
+            PublicationPhase::Active,
+        )
+        .unwrap()
+        .publish();
+        let route = set.resolve_route(&target).unwrap();
+        let producer = Arc::clone(route.producer());
+        let mut closing = set.begin_close(&target, None, false).unwrap();
+        assert!(closing.publish_dead());
+        drop(closing);
+
+        drop(set);
+        assert!(Arc::ptr_eq(route.producer(), &producer));
+        drop(route);
     }
 }

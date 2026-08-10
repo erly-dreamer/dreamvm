@@ -13,11 +13,11 @@ use crate::pid_directory::{PidMigrationError, ResolvedPidRoute, ResolvedPidRoute
 
 /// Relationship between an observed PID route and one fresh coherent read.
 ///
-/// Every variant remains observational. In particular, [`Self::Current`] does
-/// not pin the directory cell or grant resident access, and the `current`
-/// resolution carried by [`Self::Superseded`] may itself become stale
-/// immediately. A consumer must reject an old observation before it retries
-/// with that newer resolution.
+/// Every route observation pins its exact generation cell, but every variant
+/// remains observational. In particular, [`Self::Current`] grants no admission
+/// or resident access, and the `current` resolution carried by
+/// [`Self::Superseded`] may itself become stale immediately. A consumer must
+/// reject an old observation before it retries with that newer resolution.
 #[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PidRouteRelation {
@@ -32,7 +32,7 @@ pub enum PidRouteRelation {
     NotLive,
     /// The PID now names another directory generation.
     StaleGeneration,
-    /// The stable producer changed within what claimed to be one generation.
+    /// A forged or corrupt observation presents another producer for one generation.
     StaleProducer,
     /// The observation carries an epoch newer than the directory's current one.
     FutureEpoch,
@@ -127,7 +127,6 @@ pub(crate) fn classify_re_resolution(
             | PidMigrationError::StaleGeneration
             | PidMigrationError::StaleEpoch
             | PidMigrationError::StaleSource
-            | PidMigrationError::StaleProducer
             | PidMigrationError::StaleDestination
             | PidMigrationError::SameDestination
             | PidMigrationError::HomeOutOfRange

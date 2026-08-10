@@ -63,17 +63,17 @@ resident authority. Minting it consumes or withdraws the resident's one
 queue-membership token; release parks, closes, transfers, or republishes one
 token. A thread-affine attachment never enters movable flight and is
 terminalized and destroyed by its final-thread owner before that thread exits.
-The complete boxed-resident contract is not current production state. Its first
-production directory slice is integrated. One VM-shared `PidDirectory` owns
-nonwrapping fresh-PID allocation, `+P` admission, and a private
-generation-stamped `ArrivalCell` before returning a move-only reservation. Local
-BEAM spawn, direct scheduler admission, runtime helpers, and scheduler-wired
-Rust-host children all carry that same reservation into `ProcessTable`
-installation. Dropping it removes the exact private generation, restores its
-`+P` slot, and burns the PID identity. Publication changes the cell from
-`Reserved` to `PendingSpawn` or `Active` only after local process state is ready.
-The live-set and read-only inbox-directory facades project liveness and the
-optional producer route from that one physical cell.
+The complete boxed-resident contract is not current production state. The
+process-layer PID-directory lifecycle is integrated. One VM-shared
+`PidDirectory` owns nonwrapping fresh-PID allocation, `+P` admission, and a
+private generation-stamped `ArrivalCell` before returning a move-only
+reservation. Local BEAM spawn, direct scheduler admission, runtime helpers,
+and scheduler-wired Rust-host children all carry that same reservation into
+`ProcessTable` installation. Dropping it removes the exact private generation,
+restores its `+P` slot, and burns the PID identity. Publication changes the cell
+from `Reserved` to `PendingSpawn` or `Active` only after local process state is
+ready. The live-set and read-only inbox-directory facades project liveness and
+the optional producer route from that one physical cell.
 
 Typed BEAM spawn still constructs a detached `SpawnIntent` before publishing
 the child. The child is observable as `Created` until the scheduler consumes
@@ -88,16 +88,39 @@ conditional pending-limit capacity plus a private `Created` process while the
 scheduler prepares execution ownership. `reserve_existing` remains a bounded
 bridge for already-minted local runtime-helper identities, and the substrate's
 `local_pid` plus unbound test adapters remain identity-only seams. The current
-process-layer cells now own nonwrapping route epochs, one coherent exact route
+process-layer cells own nonwrapping route epochs, one coherent exact route
 resolution including the stable producer, and exact destination activation or
-source restoration from `Moving`. Production cross-owner delivery consumes
-that resolution: a resident miss resolves once, stages through the selected
+source restoration from `Moving`. A route resolution retains the cell as its
+single lookup pin and exposes the producer by reference, so it adds no second
+hot-path reference count. Production cross-owner delivery consumes that
+resolution: a resident miss resolves once, stages through the selected
 producer, and posts an exact-route wake carrying the same observation.
 Receiver schedulers re-resolve before acting. The scheduler handoff has not
 adopted `Moving` and still uses the compatibility adapter described below.
-The cells do not yet own `Closing`, persistent dead state, PID reuse, lookup
-pins, the final arrival queue, a wake frontier, reclamation, a boxed resident,
-or `RunLease`, so this is not the complete C3 lifecycle.
+
+Exit enters `Closing` before resident removal, closes producer admission,
+clears routing and visibility, and grants one exact cleanup owner. The removed
+resident is destroyed while the generation remains `Closing` and `+P` remains
+charged. Cleanup publishes `Dead` only after every process-owned destructor
+finishes, replaces the directory's strong cell with a weak tombstone, releases
+the `+P` slot exactly once, and then permits final reclamation. Exit, halt, and
+table teardown contain a destructor panic long enough to settle that lifecycle
+obligation, then resume the panic. Table teardown retains the first panic while
+settling every remaining resident.
+The directory publishes and claims `Closing` under the PID shard and cell
+locks, snapshots the stable producer, releases both locks, seals and drains
+producer reservations, then reacquires the locks to revalidate the exact
+generation, source phase, and claim. An admitted NIF send can therefore route
+its trace through the same PID shard before releasing its reservation without
+forming a close-time lock cycle. Route-exhaustion writers use the same
+two-phase seal and exact revalidation.
+Existing pins keep that generation and its once-installed producer stable
+without consuming process admission. The last pin removes only its exact weak
+tombstone; same-key reuse waits for that removal and receives a newer
+nonwrapping directory generation. Route-epoch exhaustion enters the same
+fail-closed close path rather than wrapping. The final arrival queue and wake
+frontier, boxed resident, queue-membership authority, scheduler movement
+cutover, and `RunLease` remain later C3 work.
 
 Scheduler-wired file-device births carry the same fresh reservation in their
 move-only lifecycle event. The host-side synchronous spawn result waits on a
@@ -221,10 +244,16 @@ the old scheduler would make a legal receive timeout disappear.
 Process admission is VM-wide and inseparable from the PID-directory root shared
 by sibling tables. A fresh reservation acquires one atomic `+P` slot, mints one
 nonwrapping PID, and installs one private directory generation before it returns.
-A genuine exit removes the published generation and returns its slot. Migration
-carries a lease for that exact generation; abandoning the handoff removes it and
-releases `+P`, while installation commits the same live entry. `ProcessLimit` is
-the checked nonzero value used by the embedding facade, while low-level `+P` and
+A genuine exit closes the published generation, removes the resident, publishes
+`Dead`, and returns its slot. An older route pin may retain a weak tombstone but
+cannot retain `+P`. Migration carries a lease for that exact generation;
+the compatibility-flight envelope owns its cleanup transaction rather than
+leaving it to an independently dropped PID token. Abandonment or a failed
+pre-seat install enters and seals `Closing`, destroys the retained `Process`
+while `+P` remains charged, then publishes `Dead` and releases `+P`. Successful
+installation performs every fallible preparation before an allocation-free
+process-and-reservation transfer that disarms cleanup. `ProcessLimit` is the
+checked nonzero value used by the embedding facade, while low-level `+P` and
 daemon configuration update the same directory-owned ceiling through
 `ProcessTable`. Independently constructed standalone tables receive separate
 directory roots.
@@ -490,10 +519,11 @@ adoption, chunking, and placement; it converts no remaining holder.
 Every inbox can expose a stable `InboxProducer` for staged delivery. The shared
 PID-directory backing stores one generation-stamped `ArrivalCell` for a local
 pid in one of sixteen exact-key shards. The cell owns its lifecycle phase and,
-in a multi-scheduler VM, the current scheduler home plus producer. `LiveSet` and
-the read-only `InboxDirectory` are projections of that one record. Node and
-creation are excluded because the root is already VM-local, which lets a
-wire-round-tripped pid address the same cell after provenance classification.
+in a multi-scheduler VM, the current scheduler home plus a producer installed
+once and retained until final cell reclamation. `LiveSet` and the read-only
+`InboxDirectory` are projections of that one record. Node and creation are
+excluded because the root is already VM-local, which lets a wire-round-tripped
+pid address the same cell after provenance classification.
 
 Fresh reservation locks the pid's shard, rejects an occupied key, reserves map
 capacity, assigns a nonwrapping directory generation, and inserts a private
@@ -506,25 +536,48 @@ private generation. A lookup therefore observes either no live record or the
 complete published cell. Separate lookups remain observations rather than
 lifecycle leases and must tolerate a racing exit.
 
-Exit marks the cell dead, clears its route, and removes the record under its
-exact shard. The C3-D2 route foundation adds a nonwrapping `RouteEpoch` and
-exhaustive routed `PendingSpawn`, `Active`, and `Moving` states inside the
-same cell. One coherent cell read returns an immutable
-`ResolvedPidRoute`: its `ExactRouteKey` contains PID, directory generation, and
-route epoch, while the resolution also carries the complete state and stable
-`InboxProducer` selected by that read. The producer remains the existing
-delivery handle; the resolution carries no pin, admission, resident, or
-movement authority and may become stale immediately.
+The production directory lifecycle moves from `Reserved` through
+`PendingSpawn`, `Active`, optional `Moving`, `Closing`, and `Dead`, followed by
+exact reclamation and possible same-key reuse under a later generation.
+`Closing` immediately removes live visibility and routing, retains the stable
+producer, and permits one cleanup claim. A dropped claim leaves the cell
+fail-closed and makes cleanup claimable again.
+Producer sealing never waits under the shard or cell lock. The writer records
+`Closing`, its exact source phase, and the claim under those locks, snapshots
+the producer, releases the directory locks, drains admitted reservations, then
+revalidates the exact pinned generation and claim before returning cleanup
+authority. Exhaustion performs the same two-phase operation and accepts only
+the exact `Closing` claim state or a concurrently completed exact `Dead` state.
+Only resident cleanup publishes `Dead`. That transition replaces the map's
+strong cell with a generation-matched weak tombstone while retaining a local
+strong cleanup pin until after the shard lock is released.
+
+Publishing `Dead` releases the VM's `+P` slot exactly once after resident
+cleanup, independently of storage reclamation. Earlier route observations may
+keep the dead generation and producer allocated, but do not consume process
+admission. The old local key remains unavailable while its weak tombstone is in
+the map. Dropping the last strong cell reference erases only the matching dead
+generation; a later reservation can then reuse the key with a new nonwrapping
+directory generation. Dropping the VM owner first is also safe because the
+cell's directory back-reference is weak.
+
+The same cell owns a nonwrapping `RouteEpoch` and exhaustive routed
+`PendingSpawn`, `Active`, and `Moving` states. One coherent cell read returns an
+immutable `ResolvedPidRoute`: its `ExactRouteKey` contains PID, directory
+generation, and route epoch, while the resolution also carries the complete
+state and pins the stable cell. That cell is the one hot-path `Arc` clone and
+exposes its installed `InboxProducer` by reference. The visible fields remain
+optimistic and grant no admission, resident, or movement authority.
 
 The routing foundation re-resolves an observation and classifies its relation
 to a fresh coherent read. An exact match is `Current`. A valid same-generation
-and same-producer advance is `Superseded` and carries only the new optimistic
+and same-cell advance is `Superseded` and carries only the new optimistic
 resolution needed for a bounded retry. This includes
 `PendingSpawn -> Active` at the same epoch and a later `Active` route epoch.
-Dead, replacement-generation, changed-producer, future-epoch, invalid-phase,
-and unexpected-`Moving` observations remain distinct fail-closed outcomes. An
-older epoch is rejected before retry; a stale generation or producer is
-terminal and cannot be re-targeted.
+Dead, replacement-generation, forged changed-producer, future-epoch,
+invalid-phase, and unexpected-`Moving` observations remain distinct fail-closed
+outcomes. An older epoch is rejected before retry; stale or corrupted identity
+cannot be re-targeted.
 
 `RoutedPidSignal` binds a PID-targeted scheduler record to that observation.
 Its constructor rejects scheduler controls and target mismatches, but grants
@@ -546,16 +599,20 @@ lane still carries scheduler and PID controls, migration, timer access,
 inspection, and external-completion wakes. Splitting or deleting those controls
 is later C3 work.
 
-`begin_migration` consumes that complete resolution rather than accepting a
-separately supplied PID or producer. It revalidates the exact VM, PID,
-directory generation, epoch, source, state, destination, and producer before
-changing `Active(e)` to `Moving(e + 1)`. Exact destination activation publishes
-`Active(destination, e + 1)`. Exact source restoration publishes
-`Active(source, e + 1)`, retaining the incremented epoch so the abandoned
-attempt can never create an ABA match. Dropping live movement authority
-terminalizes only the matching moving generation and releases its one `+P`
-reservation. Exhaustion declines before mutation, so an old epoch cannot
-become current again.
+The crate-private `begin_migration` precursor consumes that complete resolution
+rather than accepting a separately supplied PID or producer. It is not exported
+through `PidDirectory` and carries no resident owner or transfer grant. It
+revalidates the exact VM, PID, directory generation, epoch, source phase,
+source, destination, and producer before changing either `PendingSpawn(e)` or
+`Active(e)` to `Moving(e + 1)`. Destination activation and explicit source
+restoration preserve the exact source phase at the selected home. Dropping the
+precursor also restores that source phase and retains `+P`; it cannot declare a
+resident or compatibility flight dead. Reaching the terminal route epoch
+instead closes producer admission, changes the matching cell to an unclaimed
+`Closing` that retains its honest source phase, clears its route, and returns
+typed exhaustion. Resident cleanup must claim and finish that close before
+`+P` is released. Neither route epochs nor directory generations wrap, so an
+earlier observation can never become current again.
 
 Every packed-state read uses one total decoder. It rejects zero epochs,
 unassigned phase tags, reserved high bits, and inconsistent route presence,
@@ -564,16 +621,25 @@ an invalid cell, while authority-bearing route and activation methods return a
 typed corrupt-state decline. No packed input reaches a partial phase decode or
 panic path.
 
-With `test-observability`, VM-shared movement counters distinguish terminal
-capability outcomes from cleanup ownership. After movement workers stop, exact
-accounting requires `begins = destination activations + source restorations +
-terminalizations`. Every terminalization also contributes exactly one
-cleanup-won, already-terminal, or cleanup-inconclusive observation, including
-when exit already removed the moving cell or installed a newer generation. An
-old capability cannot release the newer generation's `+P` reservation. Counter
-overflow never wraps or silently clamps. Saturation or corrupt-state cleanup
-sets sticky inconclusive evidence, and conservation queries then return no
-result.
+With `test-observability`, VM-shared lifecycle counters cover reservation,
+publication, rollback, close begin and claim, dead publication, reclamation,
+lookup-pin acquire and release, and generation and route exhaustion. A
+stopped-worker snapshot scans the physical lifecycle buckets, admitted process
+count, dead cell pins, and current cell and map-value layout. Conservation joins
+the counters to those buckets: every reservation is published, rolled back, or
+still reserved; every publication is live or closing; every close is dead or
+still closing; every dead publication is reclaimed or still tombstoned; and
+`+P` equals the admitted non-dead buckets. Lookup acquisitions cannot trail
+releases.
+
+The existing movement counters distinguish explicit destination activation,
+explicit source restoration, and dropped-precursor abandonment. After movement
+workers stop, exact accounting requires `begins = destination activations +
+source restorations + abandonments`. Every abandonment contributes exactly one
+source-restored, already-settled, or inconclusive observation. An old precursor
+cannot release any generation's `+P` reservation. Counter overflow never wraps
+or silently clamps. Saturation or corrupt-state abandonment sets sticky
+inconclusive evidence, and conservation queries then return no result.
 
 The bounded process-layer route-epoch race model is reproduced with:
 
@@ -582,24 +648,43 @@ RUSTFLAGS="--cfg loom" cargo test -p dreamvm-process \
   --test loom_pid_route_epoch
 ```
 
-This model proves coherent complete resolution, route re-resolution racing an
-active epoch advance, same-epoch pending activation, and replacement generation,
-one winning begin, exact destination activation or source restoration,
-competing activation, restoration, and terminalization, terminal epoch decline,
-exact outcome accounting, and an old movement capability racing a newer PID
-generation. It does not claim that the scheduler handoff consumes the
-capability.
+This model uses an `Arc` live entry, identity-only weak tombstone, lookup and
+movement-flight pins, and an exact close claim. It covers competing close
+claims, one-shot admission release, pin-gated reuse, phase-preserving pending
+movement at destination, restoration and abandonment, terminal route
+exhaustion, a movement flight retained across close with reuse racing its final
+pin drop, zero-pin reclamation after shard unlock, and concurrent last-pin and
+VM-owner drop. It does not claim that the scheduler handoff consumes the
+precursor.
+
+Deterministic tests exercise the production lifecycle directly. They cover a
+zero-preexisting-pin close, cross-thread last-pin reclamation, dropped cleanup
+ownership, same-key reuse, process-limit release while a dead cell remains
+pinned, directory and route exhaustion for both visible source phases,
+terminal home-update exhaustion, and a pin that outlives its VM owner.
+Process-table coverage proves that a live resident or compatibility flight
+survives precursor abandonment, sibling pins reject late delivery during table
+teardown, compatibility-flight abandonment and route-exhausted installation
+keep `Closing` plus `+P` until panicking process-owned cleanup finishes, and a
+prepared NIF send can re-enter the same PID shard for tracing while ordinary
+close or route exhaustion drains its reservation. Exit, halt, and teardown
+retain the same destructor-order guarantee.
 
 The scheduler has no `begin_migration` call site and has not adopted that
-capability. Its current split-record handoff still uses the named
+process-private precursor. Its current split-record handoff still uses the named
 `prepare_route_home_update` compatibility adapter, which validates the
 retained generation and stable producer, pins the shard while the destination
 seats, and advances the route epoch with the home update. Exact delivery wakes
 remain safe across that split because they retain their observation and are
-reclassified at each receiver. This precursor does not move pending spawns,
-replace `MigrationOverride`, join resident or run-lease ownership, assign the
-final wake frontier, or add `Closing`, persistent `Dead`, reuse, and
-reclamation.
+reclassified at each receiver. `MigratingProcess` itself now keeps the process
+and PID reservation in one armed transaction: every validation, capacity
+reservation, route preparation, and timer preparation precedes seating; the
+allocation-free seating tail transfers both and disarms cleanup. Pre-seat
+unwind instead runs the ordinary close-before-drop transaction. The precursor
+models pending-spawn route phase preservation, but no production resident
+movement consumes it. It does not replace `MigrationOverride`, join resident
+or run-lease ownership, assign the final wake frontier, or consume
+owner-granted movement authority.
 
 The inbox creates its producer lazily when a route is required, and the handle
 then remains stable while the process moves between tables. The `PidDirectory`
@@ -611,22 +696,25 @@ The separate sixteen-shard `MigrationOverride` remains a temporary placement
 bridge. Delivery consults it only after a physical resident miss; raw control
 routing still uses its combined home resolver.
 
-The current 64-bit Linux `ArrivalCell` value remains 48 bytes with 8-byte
-alignment. A private safe packed word holds the `u32` route epoch, checked
-`u16` home, lifecycle tag, and route-presence bit; a separate checked `u16`
-holds the destination during `Moving`. Scheduler indices through 65,535 are
-accepted. Fresh publication, route seeding, and `begin_migration` decline
-larger topology inputs before route mutation; the temporary scheduler adapter
-asserts that its already-assembled topology satisfies the same bound. The cell
-measurement excludes its `Arc` control block, allocation, hash-map bucket, and
-control bytes, so it is not a process-density result. The existing
-layout tournament measures the complete selected shadow cell at 128 bytes with
-64-byte alignment and records 10K and 100K population shapes. The production
-hash-map precursor versus segmented target, allocator overhead, and RSS slopes
-remain an explicit open density packet. This C3-D2 route-foundation packet
-preserves rather than generalizes from the 48-byte partial measurement. The
-exact route projection, source restoration, and counters add no field to
-`ArrivalCell`.
+The current 64-bit Linux `ArrivalCell` value is 72 bytes with 8-byte alignment,
+and the live-or-dead `PublicationEntry` map value is 16 bytes with 8-byte
+alignment. The cell includes its directory generation, exact local key, weak
+directory back-reference, once-installed producer slot, and locked lifecycle
+state. A private safe packed word holds the `u32` route epoch, checked `u16`
+home, lifecycle tag, and route-presence bit; separate compact fields hold the
+destination during `Moving` and the exact visible source phase retained by
+`Moving`, `Closing`, and `Dead`. Scheduler indices through 65,535 are accepted.
+Fresh publication, route seeding, and `begin_migration` decline larger topology
+inputs before route mutation; the temporary scheduler adapter asserts that its
+already-assembled topology satisfies the same bound.
+
+Those measurements exclude the cell's `Arc` control block and allocation and
+the hash-map key, bucket, and control bytes, so they are not a process-density
+result. The existing layout tournament measures the complete selected shadow
+cell at 128 bytes with 64-byte alignment and records 10K and 100K population
+shapes. The production hash-map precursor versus segmented target, allocator
+overhead, and RSS slopes remain an explicit open density packet. The added
+generation-safe reclamation fields are therefore recorded, not treated as free.
 
 Directory lookup synchronizes through the same pid shard as liveness. Its
 aggregate route count is a diagnostic sum across shard snapshots rather than a
@@ -940,14 +1028,16 @@ features:
 - `InboxProducer` is created on first route publication; an empty producer
   avoids its staging lock. A single-scheduler runtime uses the same stable
   liveness cells with empty route fields and does not construct the read-only
-  inbox facade. The separate sixteen-shard `MigrationOverride` remains a
-  migration-only compatibility bridge and is not touched by same-owner
-  delivery.
+  inbox facade. Exact route lookup clones the cell once and borrows its producer,
+  avoiding a second reference-count operation. The separate sixteen-shard
+  `MigrationOverride` remains a migration-only compatibility bridge and is not
+  touched by same-owner delivery.
 - Resident lookup packs a local pid's id and serial into `LocalPidKey` and uses
   an identity hasher; the node component has already been checked before that
   hot lookup.
-- `LiveSet` and `InboxDirectory` project one stable cell per published
-  generation, removing duplicate liveness and route maps and their half-state
+- `LiveSet` and `InboxDirectory` project one stable cell per reserved or
+  published generation. `Dead` retains only a weak map value while exact pins
+  exist. This removes duplicate liveness and route maps and their half-state
   window from fresh spawn and exit.
 - `SpawnDefaultsStore` publishes immutable snapshots and caches them per thread
   by store identity and generation.
@@ -958,8 +1048,11 @@ depend on exact byte sizes. Changes should be measured with the
 benchmarks. Unsafe alternatives remain subject to ADR 0009.
 
 The nondefault `test-observability` feature adds plain counters to each
-`ProcessTable`. A runtime owner snapshots or takes them on the table's caller
-thread only after its drive loop stops, then merges stopped sibling snapshots.
+`ProcessTable` and VM-shared lifecycle and movement counters to `PidDirectory`.
+A runtime owner snapshots or takes table counters on the caller thread only
+after its drive loop stops, then merges stopped sibling snapshots. Directory
+snapshots likewise scan physical buckets only after lifecycle workers stop;
+their counters remain load-tolerant while workers run.
 `ProcessAuthoritySnapshot` complements the message counters at two physical
 boundaries. `LocalPidMap` counts every immutable and mutable resident-map
 probe, including both keys in a disjoint mutable lookup, and classifies map
