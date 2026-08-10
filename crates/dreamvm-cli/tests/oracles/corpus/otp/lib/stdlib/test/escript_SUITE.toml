@@ -83,61 +83,176 @@ name = "escript_SUITE.erl"
 case = "archive_script_file_access"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
 
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
 """
 
 [[suite.divergence]]
 case = "beam_script"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
 
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
 """
 
 [[suite.divergence]]
 case = "create_and_extract"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
 
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
 """
 
 [[suite.divergence]]
 case = "emulator_flags"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
 
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
 """
 
 [[suite.divergence]]
 case = "emulator_flags_no_shebang"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
 
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
 """
 
 [[suite.divergence]]
 case = "module_script"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
 
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
 """
 
 [[suite.divergence]]
 case = "unicode"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An escript whose source is UTF-8 is read as latin-1. The case builds a script
+containing a non-ASCII literal and runs it; OTP prints the character, DREAM
+prints the mojibake pair and then dies on it:
 
+    escript: exception error: an error occurred when evaluating an arithmetic
+    expression
+      in operator  '/'/2
+         called as <<"Âª">> / <<"Âª">>
+
+The two bytes of the UTF-8 encoding have become two separate characters, which
+is what turns a legal expression into a `/` between two binaries.
+
+ADDRESS, and separate from the other six rows in this suite: those fail in the
+launcher before the script runs, this one runs the script and decodes it wrong.
 """

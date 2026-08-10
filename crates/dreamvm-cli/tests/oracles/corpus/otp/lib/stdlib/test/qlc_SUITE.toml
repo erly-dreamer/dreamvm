@@ -183,268 +183,748 @@ name = "qlc_SUITE.erl"
 case = "append"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "cache"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "cache_list"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "cursor"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "dets"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "eep37"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "ets"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "eval"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "eval_cache"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "eval_unique"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "filesort"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "filter"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "fold"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "join_filter"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "join_lookup"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "join_merge"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "join_sort"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "keysort"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "lookup1"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "lookup2"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "manpage"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "nested_info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "otp_5195"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "otp_6674"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "otp_7232"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "process_dies"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "skip_filters"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """
 
 [[suite.divergence]]
 case = "sort"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "table"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
 
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
+                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 """

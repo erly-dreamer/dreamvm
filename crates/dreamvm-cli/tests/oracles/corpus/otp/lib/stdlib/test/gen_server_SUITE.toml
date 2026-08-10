@@ -201,124 +201,331 @@ name = "gen_server_SUITE.erl"
 case = "call_remote1"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "call_remote2"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "call_remote3"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "call_remote_n1"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "call_remote_n2"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "call_remote_n3"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "call_with_huge_message_queue"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A `gen_server:call/2` against a server holding a very large message queue does
+not finish inside the case's timetrap. The case measures that a selective
+receive on a reference does not scan the whole queue, so a timeout here is the
+symptom the case was written to catch: a linear scan rather than a constant
+time match.
 
+ADDRESS, and it belongs with the interpreter and mailbox throughput rows the
+parity register already carries. `io_SUITE:io_with_huge_message_queue` is the
+same measurement through a different API and times out here too, which is the
+useful corroboration.
 """
 
 [[suite.divergence]]
 case = "cast_fast"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
 
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
 """
 
 [[suite.divergence]]
 case = "multicall_recv_opt_noconnection"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
 
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
 """
 
 [[suite.divergence]]
 case = "multicall_recv_opt_success"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
 
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
 """
 
 [[suite.divergence]]
 case = "multicall_recv_opt_timeout"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
 
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
 """
 
 [[suite.divergence]]
 case = "multicall_remote"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
 
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
 """
 
 [[suite.divergence]]
 case = "send_request"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "stop10"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
 
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
 """

@@ -139,97 +139,363 @@ name = "epp_SUITE.erl"
 case = "extends"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "fun_type_arg"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "function_macro"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "gh_8268"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "moduledoc_include"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`-moduledoc` content pulled in by an include is not where the case expects it:
+`epp_SUITE:moduledoc_include/1` matches `true` and gets `false`
+(`epp_SUITE.erl:165`). This case runs entirely in the local node, so unlike the
+other ten rows in this suite it is a real `epp` disagreement rather than a peer
+that never answered.
 
+ADDRESS.
 """
 
 [[suite.divergence]]
 case = "not_circular"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "otp_16978"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "otp_8130"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "overload_mac"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "stringify"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """
 
 [[suite.divergence]]
 case = "test_if"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 """

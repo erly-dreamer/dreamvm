@@ -89,115 +89,343 @@ name = "seq_trace_SUITE.erl"
 case = "call"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace content rather than trace delivery. These three get an answer and it is
+the wrong one: `call` matches on a `{trace, Pid, call, ...}` list whose shape
+does not hold here, `distributed_recv` gets a `'receive'` entry it does not
+expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
 
+ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
+this suite: those never reach an assertion, these disagree about a value.
 """
 
 [[suite.divergence]]
 case = "dist_spawn_error"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "distributed_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "distributed_recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace content rather than trace delivery. These three get an answer and it is
+the wrong one: `call` matches on a `{trace, Pid, call, ...}` list whose shape
+does not hold here, `distributed_recv` gets a `'receive'` entry it does not
+expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
 
+ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
+this suite: those never reach an assertion, these disagree about a value.
 """
 
 [[suite.divergence]]
 case = "distributed_send"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "inherit_on_dist_spawn"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "inherit_on_spawn"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "match_set_seq_token"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace content rather than trace delivery. These three get an answer and it is
+the wrong one: `call` matches on a `{trace, Pid, call, ...}` list whose shape
+does not hold here, `distributed_recv` gets a `'receive'` entry it does not
+expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
 
+ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
+this suite: those never reach an assertion, these disagree about a value.
 """
 
 [[suite.divergence]]
 case = "print"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "send"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "send_literal"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """
 
 [[suite.divergence]]
 case = "trace_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
 
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
 """

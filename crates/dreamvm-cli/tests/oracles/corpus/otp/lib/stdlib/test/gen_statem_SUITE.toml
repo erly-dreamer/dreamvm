@@ -177,97 +177,174 @@ name = "gen_statem_SUITE.erl"
 case = "call_format_status"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
 
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
 """
 
 [[suite.divergence]]
 case = "error_format_status"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
 
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
 """
 
 [[suite.divergence]]
 case = "format_all_status"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
 
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
 """
 
 [[suite.divergence]]
 case = "hibernate"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A hibernated `gen_statem` is not observed in the function the case expects:
+`{test_case_failed, not_in_expected_current_function}`. The case drives the
+server into `hibernate` and then reads `process_info(Pid, current_function)`,
+so what disagrees is where a hibernated process reports itself as being.
 
+ADDRESS. Neighbouring hibernate coverage passes in `gen_server_SUITE`
+(`auto_hibernate`, `hibernate`), so this is narrow rather than "hibernation
+does not work".
 """
 
 [[suite.divergence]]
 case = "send_request_check_reqid_collection"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
+the case expects a reply. All three cases build a collection of outstanding
+`send_request` identifiers and then wait on it; `req2` is the one that fails,
+and it fails the same way in the `check`, `receive` and `wait` variants, so this
+is about the request rather than about the three waiting styles.
 
+ADDRESS. `killed` means the server process was taken down rather than that the
+request timed out or was lost, which is the useful part of the diagnosis.
 """
 
 [[suite.divergence]]
 case = "send_request_receive_reqid_collection"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
+the case expects a reply. All three cases build a collection of outstanding
+`send_request` identifiers and then wait on it; `req2` is the one that fails,
+and it fails the same way in the `check`, `receive` and `wait` variants, so this
+is about the request rather than about the three waiting styles.
 
+ADDRESS. `killed` means the server process was taken down rather than that the
+request timed out or was lost, which is the useful part of the diagnosis.
 """
 
 [[suite.divergence]]
 case = "send_request_wait_reqid_collection"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
+the case expects a reply. All three cases build a collection of outstanding
+`send_request` identifiers and then wait on it; `req2` is the one that fails,
+and it fails the same way in the `check`, `receive` and `wait` variants, so this
+is about the request rather than about the three waiting styles.
 
+ADDRESS. `killed` means the server process was taken down rather than that the
+request timed out or was lost, which is the useful part of the diagnosis.
 """
 
 [[suite.divergence]]
 case = "stop10"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "stop8"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "stop9"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "terminate_crash_format"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
 
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
 """
