@@ -14969,16 +14969,15 @@ mod tests {
     fn register_name_accepts_a_sibling_owned_live_pid() {
         let at = Arc::new(AtomTable::default());
         let mut t = ProcessTable::new(Arc::clone(&at));
-        // Minted, live, and deliberately NOT inserted into this table: the
-        // shape of a process another scheduler owns.
-        let sibling = t
-            .identity_domain()
-            .mint_pid(9001, 0)
-            .expect("valid sibling pid");
-        t.live_set.insert(sibling.clone());
+        let mut sibling_owner = sibling_table(&t, Arc::clone(&at));
+        let sibling = sibling_owner.spawn(SpawnOpts::default());
         assert!(
             !t.contains(&sibling),
             "the pid must be non-resident for this test to mean anything"
+        );
+        assert!(
+            t.is_alive_observed(&sibling),
+            "the joined PID directory must publish the sibling-owned pid"
         );
         let name = at.intern("standard_error").unwrap();
 
