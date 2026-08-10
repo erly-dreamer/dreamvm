@@ -1382,11 +1382,16 @@ impl Scheduler {
                 // pid is genuinely gone (a remote-node or dead pid, not a migration
                 // miss) and the signal is dropped -- OTP's "signal to a dead
                 // process" no-op.
+                //
+                // The forward carries its own wake: `try_route_cross_sched`
+                // pokes the destination's `sched_inbox_notify` on both the
+                // staged-delivery and the raw-control branch, so a parked new
+                // home drains this signal as an event rather than at its next
+                // idle backstop. No second poke belongs here.
                 if self.kernel.table.try_route_cross_sched(signal) {
                     #[cfg(feature = "test-observability")]
                     self.authority_observation
                         .record_stale_home_forward(is_wake);
-                    self.notify_cross_sched_home(&target);
                 }
                 return;
             }
@@ -1457,18 +1462,6 @@ impl Scheduler {
         // Absent + the override homes it here -> an inbound `Migrate` is pending.
         self.env.migration_override.get(target) == self.kernel.table.cross_sched_home()
             && self.kernel.table.cross_sched_home().is_some()
-    }
-
-    /// Wake the scheduler that now owns `target` after a forward-on-miss re-route,
-    /// so a parked new-home sibling drains the forwarded signal. The notify is the
-    /// scheduler-layer concern; the transport outbox does not own notification
-    /// handles. A single-scheduler VM never reaches this path.
-    fn notify_cross_sched_home(&self, _target: &DreamPid) {
-        // The per-sibling `Notify`s live in `SchedulerSet`/the daemon routing
-        // closure, not on the table; a forwarded signal is on the new home's inbox
-        // and will be drained at that sibling's next slot boundary regardless. An
-        // explicit wake is a latency optimization, wired with the steal trigger where the
-        // daemon's routing context is in scope.
     }
 
     /// Validate an in-VM pid before using it as a scheduler-local table

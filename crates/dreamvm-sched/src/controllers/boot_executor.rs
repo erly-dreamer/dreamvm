@@ -796,6 +796,35 @@ fn park_idle(wait_ms: u64) -> u64 {
     (start.elapsed().as_millis() as u64).clamp(1, wait_ms.max(1))
 }
 
+/// Park the boot-eval driver on the scheduler's own wake set for up to
+/// `wait_ms`, returning elapsed milliseconds clamped the same way
+/// [`park_idle`] clamps them.
+///
+/// Use this wherever the thing being waited for is produced by another
+/// THREAD rather than by this scheduler. `park_idle` is
+/// `thread::park_timeout`, and the only producer that can shorten it is the
+/// socket-delivery registry's `unpark` callback -- so a sibling scheduler
+/// routing a signal into this scheduler's inbox pokes `sched_inbox_notify`,
+/// which `park_idle` does not listen to, and the signal waits out the whole
+/// interval. `park_for_io` selects on that notify (plus port data, socket
+/// delivery, and host ingress), so a cross-scheduler wake arrives as an
+/// event, with `wait_ms` left as the backstop.
+///
+/// OTP wakes a sleeping scheduler the same way: enqueueing onto a sibling's
+/// run queue calls `smp_notify_inc_runq` -> `wake_scheduler` -> `ssi_wake`
+/// -> `erts_sched_finish_poke` (`erl_process.c`), which interrupts the
+/// sleeper's pollset or sets its thread event. There is no polling interval
+/// in that path.
+///
+/// `park_for_io` checks the Tokio runtime flavor itself and falls back to a
+/// plain sleep when there is no multi-thread runtime to block on, so this is
+/// safe inside `runtime.block_on(run_node(..))`.
+fn park_scheduler_idle(scheduler: &mut Scheduler, wait_ms: u64) -> u64 {
+    let start = std::time::Instant::now();
+    scheduler.park_for_io_public(wait_ms);
+    (start.elapsed().as_millis() as u64).clamp(1, wait_ms.max(1))
+}
+
 /// Drive the scheduler until `target` reaches a terminal state. Other
 /// runnable processes interleave; `target` may park on a `receive` and only
 /// progress when another process sends it a message. The slot budget keeps a
@@ -999,10 +1028,18 @@ fn drive_until_exit(
                     if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
-                    // `park_idle` avoids nesting an async runtime. Socket
-                    // delivery can wake it early; the poll interval covers a
-                    // sibling routing a result into this scheduler's inbox.
-                    mscheduler_wait_ms_total += park_idle(MSCHEDULER_POLL_INTERVAL_MS);
+                    // The thing this branch waits for is produced by ANOTHER
+                    // THREAD: a sibling scheduler routes a delivery signal
+                    // into this scheduler's inbox and pokes
+                    // `sched_inbox_notify`. `park_idle` cannot hear that poke,
+                    // so every cross-scheduler signal aimed at a process this
+                    // driver is waiting on cost the full poll interval --
+                    // killing 5 000 parked processes one at a time spent
+                    // ~10 ms per kill that crossed a scheduler, against OTP's
+                    // few microseconds. `park_scheduler_idle` parks on the
+                    // notify instead, keeping the interval as the backstop.
+                    mscheduler_wait_ms_total +=
+                        park_scheduler_idle(scheduler, MSCHEDULER_POLL_INTERVAL_MS);
                     continue;
                 }
                 // When the run queue drains while a
