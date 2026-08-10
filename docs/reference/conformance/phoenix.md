@@ -20,9 +20,9 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-61 suites, 958 cases. **958 actually compared**, of which 949 agree with C BEAM. 59 suites are fully compared and fully agreeing.
+62 suites, 958 cases. **958 actually compared**, of which 949 agree with C BEAM. 59 suites are fully compared and fully agreeing.
 
-**Coverage: 61 of 62 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**1 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -30,6 +30,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `phx.digest.clean_test.exs` | `test/mix/tasks/phx.digest.clean_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `phx.digest_test.exs` | `test/mix/tasks/phx.digest_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `injector_test.exs` | `test/mix/tasks/phx.gen.auth/injector_test.exs` | 31 | 31 | 31 | 0 | 0 |
+| `phx.gen.auth_test.exs` (did not finish) | `test/mix/tasks/phx.gen.auth_test.exs` | 0 | 0 | 0 | 0 | 0 |
 | `phx.gen.cert_test.exs` | `test/mix/tasks/phx.gen.cert_test.exs` | 3 | 3 | 2 | 1 | 0 |
 | `phx.gen.channel_test.exs` | `test/mix/tasks/phx.gen.channel_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `phx.gen.context_test.exs` | `test/mix/tasks/phx.gen.context_test.exs` | 18 | 18 | 18 | 0 | 0 |
@@ -87,6 +88,23 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `conn_test.exs` | `test/phoenix/test/conn_test.exs` | 47 | 47 | 47 | 0 | 0 |
 | `token_test.exs` | `test/phoenix/token_test.exs` | 21 | 21 | 21 | 0 | 0 |
 | `verified_routes_test.exs` | `test/phoenix/verified_routes_test.exs` | 44 | 44 | 44 | 0 | 0 |
+
+## Suites that did not finish
+
+An engine stopped part way through each of these, so the suite has a partial
+record instead of a baseline. The cases it reached are kept in the file because
+they are real measurements, but the run measured nothing end to end: none of it
+is counted as agreement anywhere on this page. The abort itself carries a
+register classification, exactly as a divergence does.
+
+### `phx.gen.auth_test.exs`
+
+`test/mix/tasks/phx.gen.auth_test.exs`
+
+- `cbeam` stopped: **harness-error**, after 0 case(s).
+- `dream` stopped: **harness-error**, after 0 case(s).
+
+**UNCLASSIFIED.** 
 
 ## Divergences
 

@@ -20,13 +20,13 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-142 suites, 3815 cases. **3609 actually compared**, of which 2870 agree with C BEAM. 54 suites are fully compared and fully agreeing.
+213 suites, 5039 cases. **4636 actually compared**, of which 3425 agree with C BEAM. 65 suites are fully compared and fully agreeing.
 
-**206 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**403 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**Coverage: 142 of 268 suites in the fetched corpus have a baseline; 126 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 213 of 268 suites in the fetched corpus have a baseline; 55 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
-**1 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**12 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -36,22 +36,89 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
 | `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 7 | 6 | 6 | 0 | 1 |
 | `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
+| `monitor_SUITE.erl` (did not finish) | `erts/emulator/test/monitor_SUITE.erl` | 22 | 0 | 0 | 0 | 22 |
 | `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 1 | 0 | 23 |
+| `multi_load_SUITE.erl` | `erts/emulator/test/multi_load_SUITE.erl` | 5 | 5 | 3 | 2 | 0 |
+| `native_record_SUITE.erl` | `erts/emulator/test/native_record_SUITE.erl` | 11 | 11 | 7 | 4 | 0 |
+| `nested_SUITE.erl` | `erts/emulator/test/nested_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
+| `nif_SUITE.erl` | `erts/emulator/test/nif_SUITE.erl` | 84 | 84 | 84 | 0 | 0 |
 | `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
 | `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 14 | 0 | 0 |
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
+| `os_signal_SUITE.erl` | `erts/emulator/test/os_signal_SUITE.erl` | 12 | 1 | 1 | 0 | 11 |
+| `persistent_term_SUITE.erl` | `erts/emulator/test/persistent_term_SUITE.erl` | 24 | 24 | 7 | 17 | 0 |
+| `port_bif_SUITE.erl` | `erts/emulator/test/port_bif_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
+| `port_trace_SUITE.erl` | `erts/emulator/test/port_trace_SUITE.erl` | 25 | 4 | 1 | 3 | 21 |
+| `prim_eval_SUITE.erl` | `erts/emulator/test/prim_eval_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `process_SUITE.erl` (did not finish) | `erts/emulator/test/process_SUITE.erl` | 16 | 0 | 0 | 0 | 16 |
+| `process_max_heap_size_SUITE.erl` | `erts/emulator/test/process_max_heap_size_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `pseudoknot_SUITE.erl` | `erts/emulator/test/pseudoknot_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `ref_SUITE.erl` | `erts/emulator/test/ref_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
+| `register_SUITE.erl` | `erts/emulator/test/register_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `save_calls_SUITE.erl` | `erts/emulator/test/save_calls_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
+| `scheduler_SUITE.erl` (did not finish) | `erts/emulator/test/scheduler_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `send_term_SUITE.erl` | `erts/emulator/test/send_term_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `sensitive_SUITE.erl` | `erts/emulator/test/sensitive_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
+| `signal_SUITE.erl` | `erts/emulator/test/signal_SUITE.erl` | 42 | 42 | 15 | 27 | 0 |
 | `small_SUITE.erl` | `erts/emulator/test/small_SUITE.erl` | 17 | 17 | 16 | 1 | 0 |
 | `smoke_test_SUITE.erl` | `erts/emulator/test/smoke_test_SUITE.erl` | 5 | 5 | 4 | 1 | 0 |
+| `statistics_SUITE.erl` | `erts/emulator/test/statistics_SUITE.erl` | 22 | 22 | 16 | 6 | 0 |
+| `system_info_SUITE.erl` | `erts/emulator/test/system_info_SUITE.erl` | 14 | 14 | 11 | 3 | 0 |
+| `system_profile_SUITE.erl` | `erts/emulator/test/system_profile_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
+| `time_SUITE.erl` | `erts/emulator/test/time_SUITE.erl` | 22 | 22 | 19 | 3 | 0 |
+| `timer_bif_SUITE.erl` | `erts/emulator/test/timer_bif_SUITE.erl` | 25 | 25 | 13 | 12 | 0 |
+| `trace_SUITE.erl` | `erts/emulator/test/trace_SUITE.erl` | 43 | 42 | 1 | 41 | 1 |
+| `trace_bif_SUITE.erl` | `erts/emulator/test/trace_bif_SUITE.erl` | 11 | 11 | 1 | 10 | 0 |
+| `trace_call_count_SUITE.erl` | `erts/emulator/test/trace_call_count_SUITE.erl` | 9 | 9 | 1 | 8 | 0 |
+| `trace_call_memory_SUITE.erl` | `erts/emulator/test/trace_call_memory_SUITE.erl` | 16 | 16 | 1 | 15 | 0 |
+| `trace_call_time_SUITE.erl` | `erts/emulator/test/trace_call_time_SUITE.erl` | 21 | 21 | 1 | 20 | 0 |
+| `trace_local_SUITE.erl` | `erts/emulator/test/trace_local_SUITE.erl` | 29 | 29 | 1 | 28 | 0 |
+| `trace_meta_SUITE.erl` | `erts/emulator/test/trace_meta_SUITE.erl` | 12 | 12 | 1 | 11 | 0 |
+| `trace_nif_SUITE.erl` | `erts/emulator/test/trace_nif_SUITE.erl` | 10 | 10 | 1 | 9 | 0 |
+| `trace_port_SUITE.erl` | `erts/emulator/test/trace_port_SUITE.erl` | 14 | 14 | 1 | 13 | 0 |
+| `trace_session_SUITE.erl` | `erts/emulator/test/trace_session_SUITE.erl` | 22 | 22 | 4 | 18 | 0 |
+| `tracer_SUITE.erl` | `erts/emulator/test/tracer_SUITE.erl` | 25 | 25 | 1 | 24 | 0 |
+| `tuple_SUITE.erl` (did not finish) | `erts/emulator/test/tuple_SUITE.erl` | 19 | 0 | 0 | 0 | 19 |
 | `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
+| `z_SUITE.erl` | `erts/emulator/test/z_SUITE.erl` | 11 | 11 | 8 | 3 | 0 |
+| `erl_print_SUITE.erl` | `erts/test/erl_print_SUITE.erl` | 9 | 9 | 8 | 1 | 0 |
+| `erlc_SUITE.erl` | `erts/test/erlc_SUITE.erl` | 24 | 24 | 7 | 17 | 0 |
+| `erlexec_SUITE.erl` | `erts/test/erlexec_SUITE.erl` | 14 | 14 | 5 | 9 | 0 |
+| `ethread_SUITE.erl` | `erts/test/ethread_SUITE.erl` | 17 | 17 | 17 | 0 | 0 |
+| `install_SUITE.erl` | `erts/test/install_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
+| `nt_SUITE.erl` | `erts/test/nt_SUITE.erl` | 3 | 2 | 2 | 0 | 1 |
+| `otp_SUITE.erl` | `erts/test/otp_SUITE.erl` | 14 | 14 | 8 | 6 | 0 |
+| `parallel_messages_SUITE.erl` (did not finish) | `erts/test/parallel_messages_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `run_erl_SUITE.erl` (did not finish) | `erts/test/run_erl_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
+| `upgrade_SUITE.erl` | `erts/test/upgrade_SUITE.erl` | 5 | 3 | 0 | 3 | 2 |
+| `z_SUITE.erl` | `erts/test/z_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `application_SUITE.erl` | `lib/kernel/test/application_SUITE.erl` | 1 | 1 | 0 | 1 | 0 |
 | `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 18 | 10 | 8 | 0 |
+| `code_coverage_SUITE.erl` | `lib/kernel/test/code_coverage_SUITE.erl` | 5 | 5 | 0 | 5 | 0 |
+| `disk_log_SUITE.erl` | `lib/kernel/test/disk_log_SUITE.erl` | 70 | 70 | 70 | 0 | 0 |
+| `erl_boot_server_SUITE.erl` | `lib/kernel/test/erl_boot_server_SUITE.erl` | 8 | 4 | 3 | 1 | 4 |
+| `erl_distribution_SUITE.erl` | `lib/kernel/test/erl_distribution_SUITE.erl` | 1 | 1 | 0 | 1 | 0 |
+| `erl_distribution_wb_SUITE.erl` | `lib/kernel/test/erl_distribution_wb_SUITE.erl` | 6 | 6 | 3 | 3 | 0 |
+| `erl_prim_loader_SUITE.erl` | `lib/kernel/test/erl_prim_loader_SUITE.erl` | 16 | 16 | 6 | 10 | 0 |
+| `erpc_SUITE.erl` | `lib/kernel/test/erpc_SUITE.erl` | 26 | 24 | 11 | 13 | 2 |
 | `error_handler_SUITE.erl` | `lib/kernel/test/error_handler_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `error_logger_SUITE.erl` | `lib/kernel/test/error_logger_SUITE.erl` | 15 | 15 | 14 | 1 | 0 |
+| `error_logger_warn_SUITE.erl` | `lib/kernel/test/error_logger_warn_SUITE.erl` | 1 | 1 | 0 | 1 | 0 |
+| `file_SUITE.erl` (did not finish) | `lib/kernel/test/file_SUITE.erl` | 8 | 0 | 0 | 0 | 8 |
+| `file_name_SUITE.erl` | `lib/kernel/test/file_name_SUITE.erl` | 5 | 5 | 2 | 3 | 0 |
+| `gen_sctp_SUITE.erl` | `lib/kernel/test/gen_sctp_SUITE.erl` | 39 | 38 | 13 | 25 | 1 |
+| `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 31 | 15 | 16 | 3 |
+| `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 13 | 13 | 6 | 7 | 0 |
+| `gen_tcp_socket_SUITE.erl` | `lib/kernel/test/gen_tcp_socket_SUITE.erl` | 15 | 15 | 4 | 11 | 0 |
+| `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 23 | 26 | 2 |
+| `global_SUITE.erl` | `lib/kernel/test/global_SUITE.erl` | 1 | 0 | 0 | 0 | 3 |
 | `global_group_SUITE.erl` | `lib/kernel/test/global_group_SUITE.erl` | 12 | 12 | 2 | 10 | 0 |
 | `group_SUITE.erl` | `lib/kernel/test/group_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `heart_SUITE.erl` | `lib/kernel/test/heart_SUITE.erl` | 14 | 14 | 6 | 8 | 0 |
 | `inet_SUITE.erl` | `lib/kernel/test/inet_SUITE.erl` | 40 | 27 | 18 | 9 | 13 |
 | `inet_res_SUITE.erl` | `lib/kernel/test/inet_res_SUITE.erl` | 28 | 17 | 17 | 0 | 11 |
 | `inet_sockopt_SUITE.erl` | `lib/kernel/test/inet_sockopt_SUITE.erl` | 22 | 21 | 17 | 4 | 1 |
+| `init_SUITE.erl` (did not finish) | `lib/kernel/test/init_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
 | `interactive_shell_SUITE.erl` | `lib/kernel/test/interactive_shell_SUITE.erl` | 64 | 39 | 5 | 34 | 25 |
 | `kernel_SUITE.erl` | `lib/kernel/test/kernel_SUITE.erl` | 5 | 4 | 3 | 1 | 1 |
 | `kernel_config_SUITE.erl` | `lib/kernel/test/kernel_config_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
@@ -68,6 +135,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 1 | 1 | 0 | 14 |
 | `multi_load_SUITE.erl` | `lib/kernel/test/multi_load_SUITE.erl` | 7 | 7 | 4 | 3 | 0 |
 | `net_SUITE.erl` | `lib/kernel/test/net_SUITE.erl` | 13 | 9 | 0 | 9 | 4 |
+| `os_SUITE.erl` (did not finish) | `lib/kernel/test/os_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
 | `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 10 | 7 | 3 | 0 |
 | `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 32 | 23 | 18 | 5 | 9 |
 | `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 45 | 41 | 4 | 0 |
@@ -76,6 +144,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 21 | 17 | 8 | 9 | 4 |
 | `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 16 | 10 | 6 | 0 |
 | `seq_trace_SUITE.erl` | `lib/kernel/test/seq_trace_SUITE.erl` | 22 | 22 | 9 | 13 | 0 |
+| `socket_SUITE.erl` | `lib/kernel/test/socket_SUITE.erl` | 101 | 97 | 71 | 26 | 4 |
 | `socket_api_SUITE.erl` | `lib/kernel/test/socket_api_SUITE.erl` | 154 | 128 | 74 | 54 | 26 |
 | `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 32 | 32 | 0 | 32 | 0 |
 | `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 3 | 3 | 0 | 3 |
@@ -95,6 +164,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 19 | 0 | 0 |
 | `calendar_prop_SUITE.erl` | `lib/stdlib/test/calendar_prop_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
+| `dets_SUITE.erl` (did not finish) | `lib/stdlib/test/dets_SUITE.erl` | 33 | 0 | 0 | 0 | 33 |
 | `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
 | `digraph_SUITE.erl` | `lib/stdlib/test/digraph_SUITE.erl` | 15 | 15 | 15 | 0 | 0 |
 | `digraph_utils_SUITE.erl` | `lib/stdlib/test/digraph_utils_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
@@ -170,6 +240,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `win32reg_SUITE.erl` | `lib/stdlib/test/win32reg_SUITE.erl` | 8 | 0 | 0 | 0 | 8 |
 | `y2k_SUITE.erl` | `lib/stdlib/test/y2k_SUITE.erl` | 10 | 10 | 10 | 0 | 0 |
+| `zip_SUITE.erl` (did not finish) | `lib/stdlib/test/zip_SUITE.erl` | 17 | 0 | 0 | 0 | 17 |
 | `zstd_SUITE.erl` | `lib/stdlib/test/zstd_SUITE.erl` | 14 | 14 | 11 | 3 | 0 |
 | `zzz_SUITE.erl` | `lib/stdlib/test/zzz_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 
@@ -181,6 +252,76 @@ they are real measurements, but the run measured nothing end to end: none of it
 is counted as agreement anywhere on this page. The abort itself carries a
 register classification, exactly as a divergence does.
 
+### `monitor_SUITE.erl`
+
+`erts/emulator/test/monitor_SUITE.erl`
+
+- `dream` stopped: **exit**, after 22 case(s).
+
+**UNCLASSIFIED.** 
+### `process_SUITE.erl`
+
+`erts/emulator/test/process_SUITE.erl`
+
+- `dream` stopped: **out-of-memory**, after 16 case(s).
+
+**UNCLASSIFIED.** 
+### `scheduler_SUITE.erl`
+
+`erts/emulator/test/scheduler_SUITE.erl`
+
+- `dream` stopped: **exit**, after 1 case(s).
+
+**UNCLASSIFIED.** 
+### `tuple_SUITE.erl`
+
+`erts/emulator/test/tuple_SUITE.erl`
+
+- `dream` stopped: **exit**, after 19 case(s).
+
+**UNCLASSIFIED.** 
+### `parallel_messages_SUITE.erl`
+
+`erts/test/parallel_messages_SUITE.erl`
+
+- `dream` stopped: **exit**, after 1 case(s).
+
+**UNCLASSIFIED.** 
+### `run_erl_SUITE.erl`
+
+`erts/test/run_erl_SUITE.erl`
+
+- `dream` stopped: **timeout**, after 5 case(s).
+
+**UNCLASSIFIED.** 
+### `file_SUITE.erl`
+
+`lib/kernel/test/file_SUITE.erl`
+
+- `dream` stopped: **exit**, after 8 case(s).
+
+**UNCLASSIFIED.** 
+### `init_SUITE.erl`
+
+`lib/kernel/test/init_SUITE.erl`
+
+- `dream` stopped: **timeout**, after 5 case(s).
+
+**UNCLASSIFIED.** 
+### `os_SUITE.erl`
+
+`lib/kernel/test/os_SUITE.erl`
+
+- `dream` stopped: **out-of-memory**, after 15 case(s).
+
+**UNCLASSIFIED.** 
+### `dets_SUITE.erl`
+
+`lib/stdlib/test/dets_SUITE.erl`
+
+- `dream` stopped: **exit**, after 33 case(s).
+
+**UNCLASSIFIED.** 
 ### `proc_lib_SUITE.erl`
 
 `lib/stdlib/test/proc_lib_SUITE.erl`
@@ -198,6 +339,13 @@ so the call never gets its reply and the suite cannot advance past it.
 Same family as the `hibernate/3` gap that keeps `ets_SUITE` unrecorded. The
 13 cases recovered above are real and are kept, but they are not agreement:
 the run measured nothing end to end.
+### `zip_SUITE.erl`
+
+`lib/stdlib/test/zip_SUITE.erl`
+
+- `dream` stopped: **exit**, after 17 case(s).
+
+**UNCLASSIFIED.** 
 
 ## Divergences
 
@@ -291,6 +439,22 @@ too-general claim.
 
 - **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
 
+### `multi_load_SUITE.erl`
+
+`erts/emulator/test/multi_load_SUITE.erl`
+
+- **`errors`** — UNCLASSIFIED. 
+- **`on_load`** — UNCLASSIFIED. 
+
+### `native_record_SUITE.erl`
+
+`erts/emulator/test/native_record_SUITE.erl`
+
+- **`create`** — UNCLASSIFIED. 
+- **`dist`** — UNCLASSIFIED. 
+- **`external_term_format`** — UNCLASSIFIED. 
+- **`records_module`** — UNCLASSIFIED. 
+
 ### `nofrag_SUITE.erl`
 
 `erts/emulator/test/nofrag_SUITE.erl`
@@ -306,6 +470,42 @@ too-general claim.
 
 - **`complex_relop`** — DEFERRED. Timed out inside compile:do_compile, not on an operator result: the case compiles and runs a generated module per operator pair, and DREAM executing the OTP compiler is slow enough to exceed the timetrap. A throughput matter owned by the performance and runtime-architecture programs, not an operator-semantics divergence.
 
+### `persistent_term_SUITE.erl`
+
+`erts/emulator/test/persistent_term_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`collisions`** — UNCLASSIFIED. 
+- **`get_all_race`** — UNCLASSIFIED. 
+- **`get_put_colliding_bucket`** — UNCLASSIFIED. 
+- **`get_trapping`** — UNCLASSIFIED. 
+- **`info`** — UNCLASSIFIED. 
+- **`info_trapping`** — UNCLASSIFIED. 
+- **`init_restart`** — UNCLASSIFIED. 
+- **`keys`** — UNCLASSIFIED. 
+- **`killed_while_trapping`** — UNCLASSIFIED. 
+- **`killed_while_trapping_erase`** — UNCLASSIFIED. 
+- **`killed_while_trapping_put`** — UNCLASSIFIED. 
+- **`non_message_signal`** — UNCLASSIFIED. 
+- **`off_heap_values`** — UNCLASSIFIED. 
+- **`purging`** — UNCLASSIFIED. 
+- **`put_erase_trapping`** — UNCLASSIFIED. 
+- **`sharing`** — UNCLASSIFIED. 
+
+### `port_bif_SUITE.erl`
+
+`erts/emulator/test/port_bif_SUITE.erl`
+
+- **`port_info_race`** — UNCLASSIFIED. 
+
+### `port_trace_SUITE.erl`
+
+`erts/emulator/test/port_trace_SUITE.erl`
+
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+
 ### `ref_SUITE.erl`
 
 `erts/emulator/test/ref_SUITE.erl`
@@ -319,6 +519,57 @@ being read as DREAM outperforming the reference. What settles it is running
 the case against OTP outside this harness: if it passes there, the harness is
 what differs and the entry closes; if it fails there too, it belongs upstream.
 
+### `save_calls_SUITE.erl`
+
+`erts/emulator/test/save_calls_SUITE.erl`
+
+- **`save_calls_1`** — UNCLASSIFIED. 
+
+### `sensitive_SUITE.erl`
+
+`erts/emulator/test/sensitive_SUITE.erl`
+
+- **`meta_trace`** — UNCLASSIFIED. 
+- **`proc_trace`** — UNCLASSIFIED. 
+- **`running_trace`** — UNCLASSIFIED. 
+- **`save_calls`** — UNCLASSIFIED. 
+- **`send_trace`** — UNCLASSIFIED. 
+- **`seq_trace`** — UNCLASSIFIED. 
+- **`t_process_display`** — UNCLASSIFIED. 
+- **`t_process_info`** — UNCLASSIFIED. 
+
+### `signal_SUITE.erl`
+
+`erts/emulator/test/signal_SUITE.erl`
+
+- **`copy_literal_area_signal_basic`** — UNCLASSIFIED. 
+- **`copy_literal_area_signal_exit`** — UNCLASSIFIED. 
+- **`copy_literal_area_signal_recv`** — UNCLASSIFIED. 
+- **`copy_literal_area_signal_recv_exit`** — UNCLASSIFIED. 
+- **`copy_literal_area_signal_registers`** — UNCLASSIFIED. 
+- **`dirty_schedule`** — UNCLASSIFIED. 
+- **`dirty_signal_handling`** — UNCLASSIFIED. 
+- **`monitor_named_order_local`** — UNCLASSIFIED. 
+- **`monitor_named_order_remote`** — UNCLASSIFIED. 
+- **`monitor_nodes_order`** — UNCLASSIFIED. 
+- **`move_msgs_off_heap_signal_basic`** — UNCLASSIFIED. 
+- **`move_msgs_off_heap_signal_exit`** — UNCLASSIFIED. 
+- **`move_msgs_off_heap_signal_recv`** — UNCLASSIFIED. 
+- **`move_msgs_off_heap_signal_recv_exit`** — UNCLASSIFIED. 
+- **`parallel_signal_enqueue_race_1`** — UNCLASSIFIED. 
+- **`parallel_signal_enqueue_race_2`** — UNCLASSIFIED. 
+- **`priority_messages_alias_enable_disable`** — UNCLASSIFIED. 
+- **`priority_messages_hopefull_encoding`** — UNCLASSIFIED. 
+- **`priority_messages_link_enable_disable`** — UNCLASSIFIED. 
+- **`priority_messages_monitor_enable_disable`** — UNCLASSIFIED. 
+- **`priority_messages_old_nodes`** — UNCLASSIFIED. 
+- **`priority_messages_order`** — UNCLASSIFIED. 
+- **`simultaneous_signals_basic`** — UNCLASSIFIED. 
+- **`simultaneous_signals_exit`** — UNCLASSIFIED. 
+- **`simultaneous_signals_recv`** — UNCLASSIFIED. 
+- **`simultaneous_signals_recv_exit`** — UNCLASSIFIED. 
+- **`xm_sig_order`** — UNCLASSIFIED. 
+
 ### `small_SUITE.erl`
 
 `erts/emulator/test/small_SUITE.erl`
@@ -331,11 +582,436 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 - **`native_atomics`** — ADDRESS. Runs on both engines and disagrees. Not the absent-case cluster; needs its own isolation.
 
+### `statistics_SUITE.erl`
+
+`erts/emulator/test/statistics_SUITE.erl`
+
+- **`msb_scheduler_wall_time`** — UNCLASSIFIED. 
+- **`run_queues_lengths_active_tasks`** — UNCLASSIFIED. 
+- **`runtime_update`** — UNCLASSIFIED. 
+- **`scheduler_wall_time`** — UNCLASSIFIED. 
+- **`scheduler_wall_time_all`** — UNCLASSIFIED. 
+- **`wall_clock_sanity`** — UNCLASSIFIED. 
+
+### `system_info_SUITE.erl`
+
+`erts/emulator/test/system_info_SUITE.erl`
+
+- **`ets_limit`** — UNCLASSIFIED. 
+- **`memory`** — UNCLASSIFIED. 
+- **`process_count`** — UNCLASSIFIED. 
+
+### `system_profile_SUITE.erl`
+
+`erts/emulator/test/system_profile_SUITE.erl`
+
+- **`runnable_procs`** — UNCLASSIFIED. 
+
+### `time_SUITE.erl`
+
+`erts/emulator/test/time_SUITE.erl`
+
+- **`local_to_univ_utc`** — UNCLASSIFIED. 
+- **`time_unit_conversion`** — UNCLASSIFIED. 
+- **`time_warp_modes`** — UNCLASSIFIED. 
+
+### `timer_bif_SUITE.erl`
+
+`erts/emulator/test/timer_bif_SUITE.erl`
+
+- **`auto_cancel_yielding`** — UNCLASSIFIED. 
+- **`cancel_timer_sync`** — UNCLASSIFIED. 
+- **`cleanup`** — UNCLASSIFIED. 
+- **`huge_timeout`** — UNCLASSIFIED. 
+- **`multizero_timeout_in_timeout`** — UNCLASSIFIED. 
+- **`read_timer`** — UNCLASSIFIED. 
+- **`read_timer_async`** — UNCLASSIFIED. 
+- **`registered_process`** — UNCLASSIFIED. 
+- **`same_time_yielding`** — UNCLASSIFIED. 
+- **`same_time_yielding_with_cancel`** — UNCLASSIFIED. 
+- **`same_time_yielding_with_cancel_other`** — UNCLASSIFIED. 
+- **`suspended_scheduler_timeout`** — UNCLASSIFIED. 
+
+### `trace_SUITE.erl`
+
+`erts/emulator/test/trace_SUITE.erl`
+
+- **`bad_flag`** — UNCLASSIFIED. 
+- **`cpu_timestamp`** — UNCLASSIFIED. 
+- **`dist_procs_trace`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`erl_704`** — UNCLASSIFIED. 
+- **`existing_clear`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`link_receive_call_correlation`** — UNCLASSIFIED. 
+- **`more_system_monitor_args`** — UNCLASSIFIED. 
+- **`ms_excessive_nesting`** — UNCLASSIFIED. 
+- **`new_clear`** — UNCLASSIFIED. 
+- **`procs_trace`** — UNCLASSIFIED. 
+- **`receive_trace`** — UNCLASSIFIED. 
+- **`receive_trace_non_fetching_receiver`** — UNCLASSIFIED. 
+- **`receive_trace_priority_messages`** — UNCLASSIFIED. 
+- **`self_send`** — UNCLASSIFIED. 
+- **`send_trace`** — UNCLASSIFIED. 
+- **`set_on_first_link`** — UNCLASSIFIED. 
+- **`set_on_first_spawn`** — UNCLASSIFIED. 
+- **`set_on_link`** — UNCLASSIFIED. 
+- **`set_on_spawn`** — UNCLASSIFIED. 
+- **`suspend`** — UNCLASSIFIED. 
+- **`suspend_exit`** — UNCLASSIFIED. 
+- **`suspend_opts`** — UNCLASSIFIED. 
+- **`suspend_waiting`** — UNCLASSIFIED. 
+- **`suspender_exit`** — UNCLASSIFIED. 
+- **`system_monitor_args`** — UNCLASSIFIED. 
+- **`system_monitor_badargs`** — UNCLASSIFIED. 
+- **`system_monitor_large_heap_1`** — UNCLASSIFIED. 
+- **`system_monitor_large_heap_2`** — UNCLASSIFIED. 
+- **`system_monitor_long_gc_1`** — UNCLASSIFIED. 
+- **`system_monitor_long_gc_2`** — UNCLASSIFIED. 
+- **`system_monitor_long_message_queue`** — UNCLASSIFIED. 
+- **`system_monitor_long_message_queue_ignore`** — UNCLASSIFIED. 
+- **`system_monitor_long_schedule`** — UNCLASSIFIED. 
+- **`timeout_trace`** — UNCLASSIFIED. 
+- **`trace_delivered`** — UNCLASSIFIED. 
+- **`trace_info_badarg`** — UNCLASSIFIED. 
+- **`tracer_die`** — UNCLASSIFIED. 
+- **`trap_exit_self_receive`** — UNCLASSIFIED. 
+
+### `trace_bif_SUITE.erl`
+
+`erts/emulator/test/trace_bif_SUITE.erl`
+
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`trace_bif`** — UNCLASSIFIED. 
+- **`trace_bif_local`** — UNCLASSIFIED. 
+- **`trace_bif_return`** — UNCLASSIFIED. 
+- **`trace_bif_timestamp`** — UNCLASSIFIED. 
+- **`trace_bif_timestamp_local`** — UNCLASSIFIED. 
+- **`trace_info_old_code`** — UNCLASSIFIED. 
+- **`trace_on_and_off`** — UNCLASSIFIED. 
+
+### `trace_call_count_SUITE.erl`
+
+`erts/emulator/test/trace_call_count_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`combo`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`info`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`on_and_off`** — UNCLASSIFIED. 
+- **`pause_and_restart`** — UNCLASSIFIED. 
+
+### `trace_call_memory_SUITE.erl`
+
+`erts/emulator/test/trace_call_memory_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`big_words`** — UNCLASSIFIED. 
+- **`conflict_traces`** — UNCLASSIFIED. 
+- **`delayed_gc`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`late_trace`** — UNCLASSIFIED. 
+- **`message`** — UNCLASSIFIED. 
+- **`on_load`** — UNCLASSIFIED. 
+- **`parallel_map`** — UNCLASSIFIED. 
+- **`skip`** — UNCLASSIFIED. 
+- **`spawn_memory`** — UNCLASSIFIED. 
+- **`spawn_memory_lambda`** — UNCLASSIFIED. 
+- **`trace_all`** — UNCLASSIFIED. 
+
+### `trace_call_time_SUITE.erl`
+
+`erts/emulator/test/trace_call_time_SUITE.erl`
+
+- **`apply_bif_bug`** — UNCLASSIFIED. 
+- **`basic`** — UNCLASSIFIED. 
+- **`bif`** — UNCLASSIFIED. 
+- **`called_function`** — UNCLASSIFIED. 
+- **`catch_crash`** — UNCLASSIFIED. 
+- **`combo`** — UNCLASSIFIED. 
+- **`dead_tracer`** — UNCLASSIFIED. 
+- **`disable_ongoing`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`info`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`nif`** — UNCLASSIFIED. 
+- **`on_and_off`** — UNCLASSIFIED. 
+- **`pause_and_restart`** — UNCLASSIFIED. 
+- **`reset`** — UNCLASSIFIED. 
+- **`return_stop`** — UNCLASSIFIED. 
+- **`scheduling`** — UNCLASSIFIED. 
+- **`trace_info_killed`** — UNCLASSIFIED. 
+- **`trace_info_noblock`** — UNCLASSIFIED. 
+
+### `trace_local_SUITE.erl`
+
+`erts/emulator/test/trace_local_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`bit_syntax`** — UNCLASSIFIED. 
+- **`concurrency`** — UNCLASSIFIED. 
+- **`delete`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`exception`** — UNCLASSIFIED. 
+- **`exception_apply`** — UNCLASSIFIED. 
+- **`exception_apply_function`** — UNCLASSIFIED. 
+- **`exception_function`** — UNCLASSIFIED. 
+- **`exception_meta`** — UNCLASSIFIED. 
+- **`exception_meta_apply`** — UNCLASSIFIED. 
+- **`exception_meta_apply_function`** — UNCLASSIFIED. 
+- **`exception_meta_function`** — UNCLASSIFIED. 
+- **`exception_meta_nocatch`** — UNCLASSIFIED. 
+- **`exception_meta_nocatch_apply`** — UNCLASSIFIED. 
+- **`exception_meta_nocatch_apply_function`** — UNCLASSIFIED. 
+- **`exception_meta_nocatch_function`** — UNCLASSIFIED. 
+- **`exception_nocatch`** — UNCLASSIFIED. 
+- **`exception_nocatch_apply`** — UNCLASSIFIED. 
+- **`exception_nocatch_apply_function`** — UNCLASSIFIED. 
+- **`exception_nocatch_function`** — UNCLASSIFIED. 
+- **`info`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`on_and_off`** — UNCLASSIFIED. 
+- **`return`** — UNCLASSIFIED. 
+- **`stack_grow`** — UNCLASSIFIED. 
+- **`systematic_on_off`** — UNCLASSIFIED. 
+
+### `trace_meta_SUITE.erl`
+
+`erts/emulator/test/trace_meta_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`combo`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`info`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`nosilent`** — UNCLASSIFIED. 
+- **`on_and_off`** — UNCLASSIFIED. 
+- **`return`** — UNCLASSIFIED. 
+- **`stack_grow`** — UNCLASSIFIED. 
+- **`tracer`** — UNCLASSIFIED. 
+
+### `trace_nif_SUITE.erl`
+
+`erts/emulator/test/trace_nif_SUITE.erl`
+
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`trace_nif`** — UNCLASSIFIED. 
+- **`trace_nif_local`** — UNCLASSIFIED. 
+- **`trace_nif_meta`** — UNCLASSIFIED. 
+- **`trace_nif_return`** — UNCLASSIFIED. 
+- **`trace_nif_timestamp`** — UNCLASSIFIED. 
+- **`trace_nif_timestamp_local`** — UNCLASSIFIED. 
+
+### `trace_port_SUITE.erl`
+
+`erts/emulator/test/trace_port_SUITE.erl`
+
+- **`call_trace`** — UNCLASSIFIED. 
+- **`default_tracer`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`gc`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`process_events`** — UNCLASSIFIED. 
+- **`receive_trace`** — UNCLASSIFIED. 
+- **`receive_trace_non_scheduler`** — UNCLASSIFIED. 
+- **`return_trace`** — UNCLASSIFIED. 
+- **`schedule`** — UNCLASSIFIED. 
+- **`send`** — UNCLASSIFIED. 
+- **`tracer_port_crash`** — UNCLASSIFIED. 
+
+### `trace_session_SUITE.erl`
+
+`erts/emulator/test/trace_session_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`call`** — UNCLASSIFIED. 
+- **`destroy`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+- **`meta`** — UNCLASSIFIED. 
+- **`ms_enable_flags`** — UNCLASSIFIED. 
+- **`negative`** — UNCLASSIFIED. 
+- **`on_load`** — UNCLASSIFIED. 
+- **`procs`** — UNCLASSIFIED. 
+- **`return_to`** — UNCLASSIFIED. 
+- **`system_monitor_info`** — UNCLASSIFIED. 
+- **`system_monitor_long_msgq`** — UNCLASSIFIED. 
+- **`test_set_on_first_link`** — UNCLASSIFIED. 
+- **`test_set_on_first_spawn`** — UNCLASSIFIED. 
+- **`test_set_on_link`** — UNCLASSIFIED. 
+- **`test_set_on_spawn`** — UNCLASSIFIED. 
+- **`timem_basic`** — UNCLASSIFIED. 
+- **`trace_info_on_load`** — UNCLASSIFIED. 
+
+### `tracer_SUITE.erl`
+
+`erts/emulator/test/tracer_SUITE.erl`
+
+- **`call`** — UNCLASSIFIED. 
+- **`call_return`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`exit`** — UNCLASSIFIED. 
+- **`gc_end`** — UNCLASSIFIED. 
+- **`gc_start`** — UNCLASSIFIED. 
+- **`getting_linked`** — UNCLASSIFIED. 
+- **`getting_unlinked`** — UNCLASSIFIED. 
+- **`in`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`invalid_tracers`** — UNCLASSIFIED. 
+- **`link`** — UNCLASSIFIED. 
+- **`load`** — UNCLASSIFIED. 
+- **`out`** — UNCLASSIFIED. 
+- **`recv`** — UNCLASSIFIED. 
+- **`register`** — UNCLASSIFIED. 
+- **`reload`** — UNCLASSIFIED. 
+- **`send`** — UNCLASSIFIED. 
+- **`seq_trace`** — UNCLASSIFIED. 
+- **`spawn`** — UNCLASSIFIED. 
+- **`unlink`** — UNCLASSIFIED. 
+- **`unload`** — UNCLASSIFIED. 
+- **`unregister`** — UNCLASSIFIED. 
+
 ### `unique_SUITE.erl`
 
 `erts/emulator/test/unique_SUITE.erl`
 
 - **`unique_integer_white_box`** — OUT-OF-DOMAIN. Asserts the INTERNAL structure of erlang:unique_integer/1 values — how the counter is composed from scheduler id and a per-scheduler sequence. OTP documents the value as opaque and only guarantees uniqueness and, with the monotonic modifier, ordering. DREAM satisfies the documented contract; reproducing C BEAM's internal composition is C-BEAM internal observability under ADR 0016.
+
+### `z_SUITE.erl`
+
+`erts/emulator/test/z_SUITE.erl`
+
+- **`lc_graph`** — UNCLASSIFIED. 
+- **`literal_area_collector`** — UNCLASSIFIED. 
+- **`schedulers_alive`** — UNCLASSIFIED. 
+
+### `erl_print_SUITE.erl`
+
+`erts/test/erl_print_SUITE.erl`
+
+- **`erlang_display`** — UNCLASSIFIED. 
+
+### `erlc_SUITE.erl`
+
+`erts/test/erlc_SUITE.erl`
+
+- **`arg_overflow`** — UNCLASSIFIED. 
+- **`compile_erl`** — UNCLASSIFIED. 
+- **`compile_mib`** — UNCLASSIFIED. 
+- **`compile_script`** — UNCLASSIFIED. 
+- **`compile_yecc`** — UNCLASSIFIED. 
+- **`features`** — UNCLASSIFIED. 
+- **`features_all`** — UNCLASSIFIED. 
+- **`features_atom_warnings`** — UNCLASSIFIED. 
+- **`features_directives`** — UNCLASSIFIED. 
+- **`features_disable`** — UNCLASSIFIED. 
+- **`features_erlc_describe`** — UNCLASSIFIED. 
+- **`features_erlc_unknown`** — UNCLASSIFIED. 
+- **`features_include`** — UNCLASSIFIED. 
+- **`features_load`** — UNCLASSIFIED. 
+- **`features_macros`** — UNCLASSIFIED. 
+- **`features_runtime`** — UNCLASSIFIED. 
+- **`make_dep_options`** — UNCLASSIFIED. 
+
+### `erlexec_SUITE.erl`
+
+`erts/test/erlexec_SUITE.erl`
+
+- **`args_file`** — UNCLASSIFIED. 
+- **`args_file_env`** — UNCLASSIFIED. 
+- **`argument_too_large`** — UNCLASSIFIED. 
+- **`argument_with_option`** — UNCLASSIFIED. 
+- **`env`** — UNCLASSIFIED. 
+- **`evil_args_file`** — UNCLASSIFIED. 
+- **`long_path_env`** — UNCLASSIFIED. 
+- **`missing_args_file`** — UNCLASSIFIED. 
+- **`unicode_args_file`** — UNCLASSIFIED. 
+
+### `otp_SUITE.erl`
+
+`erts/test/otp_SUITE.erl`
+
+- **`call_to_deprecated`** — UNCLASSIFIED. 
+- **`deprecated_not_in_obsolete`** — UNCLASSIFIED. 
+- **`obsolete_but_not_deprecated`** — UNCLASSIFIED. 
+- **`runtime_dependencies_functions`** — UNCLASSIFIED. 
+- **`strong_components`** — UNCLASSIFIED. 
+- **`undefined_functions`** — UNCLASSIFIED. 
+
+### `upgrade_SUITE.erl`
+
+`erts/test/upgrade_SUITE.erl`
+
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`minor`** — UNCLASSIFIED. 
+
+### `application_SUITE.erl`
+
+`lib/kernel/test/application_SUITE.erl`
+
+- **`config_change`** — UNCLASSIFIED. 
+- **`config_relative_paths`** — UNCLASSIFIED. 
+- **`configfd_bash`** — UNCLASSIFIED. 
+- **`configfd_port_program`** — UNCLASSIFIED. 
+- **`distr_changed_tc1`** — UNCLASSIFIED. 
+- **`distr_changed_tc2`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`ensure_all_started`** — UNCLASSIFIED. 
+- **`ensure_started`** — UNCLASSIFIED. 
+- **`failover`** — UNCLASSIFIED. 
+- **`failover_comp`** — UNCLASSIFIED. 
+- **`format_log_1`** — UNCLASSIFIED. 
+- **`format_log_2`** — UNCLASSIFIED. 
+- **`get_env`** — UNCLASSIFIED. 
+- **`get_key`** — UNCLASSIFIED. 
+- **`get_supervisor`** — UNCLASSIFIED. 
+- **`handle_many_config_files`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`invalid_app_file`** — UNCLASSIFIED. 
+- **`load`** — UNCLASSIFIED. 
+- **`load_use_cache`** — UNCLASSIFIED. 
+- **`nodedown_start`** — UNCLASSIFIED. 
+- **`optional_applications`** — UNCLASSIFIED. 
+- **`otp_1586`** — UNCLASSIFIED. 
+- **`otp_16504`** — UNCLASSIFIED. 
+- **`otp_2012`** — UNCLASSIFIED. 
+- **`otp_2078`** — UNCLASSIFIED. 
+- **`otp_2718`** — UNCLASSIFIED. 
+- **`otp_2973`** — UNCLASSIFIED. 
+- **`otp_3002`** — UNCLASSIFIED. 
+- **`otp_3184`** — UNCLASSIFIED. 
+- **`otp_4066`** — UNCLASSIFIED. 
+- **`otp_4227`** — UNCLASSIFIED. 
+- **`otp_5363`** — UNCLASSIFIED. 
+- **`otp_5606`** — UNCLASSIFIED. 
+- **`permissions`** — UNCLASSIFIED. 
+- **`permit_false_start_dist`** — UNCLASSIFIED. 
+- **`permit_false_start_local`** — UNCLASSIFIED. 
+- **`persistent_env`** — UNCLASSIFIED. 
+- **`script_start`** — UNCLASSIFIED. 
+- **`set_env`** — UNCLASSIFIED. 
+- **`set_env_errors`** — UNCLASSIFIED. 
+- **`set_env_persistent`** — UNCLASSIFIED. 
+- **`shutdown_application_call`** — UNCLASSIFIED. 
+- **`shutdown_deadlock`** — UNCLASSIFIED. 
+- **`shutdown_func`** — UNCLASSIFIED. 
+- **`shutdown_timeout`** — UNCLASSIFIED. 
+- **`start_phases`** — UNCLASSIFIED. 
 
 ### `bif_SUITE.erl`
 
@@ -350,142 +1026,1557 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 - **`spawn_opt5`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`wilderness`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 
+### `code_coverage_SUITE.erl`
+
+`lib/kernel/test/code_coverage_SUITE.erl`
+
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+- **`get_coverage`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`toggle_modes`** — UNCLASSIFIED. 
+
+### `erl_boot_server_SUITE.erl`
+
+`lib/kernel/test/erl_boot_server_SUITE.erl`
+
+- **`responses`** — UNCLASSIFIED. 
+
+### `erl_distribution_SUITE.erl`
+
+`lib/kernel/test/erl_distribution_SUITE.erl`
+
+- **`allowed`** — UNCLASSIFIED. 
+- **`blocking_dist_select`** — UNCLASSIFIED. 
+- **`cmdline_setcookie_2`** — UNCLASSIFIED. 
+- **`connect_node`** — UNCLASSIFIED. 
+- **`connection_cookie`** — UNCLASSIFIED. 
+- **`differing_cookies`** — UNCLASSIFIED. 
+- **`dist_ctrl_proc_reject`** — UNCLASSIFIED. 
+- **`dist_ctrl_proc_smoke`** — UNCLASSIFIED. 
+- **`dyn_differing_cookies`** — UNCLASSIFIED. 
+- **`dyn_node_name`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`epmd_reconnect`** — UNCLASSIFIED. 
+- **`erl_1424`** — UNCLASSIFIED. 
+- **`erl_uds_dist_smoke_test`** — UNCLASSIFIED. 
+- **`hidden_node`** — UNCLASSIFIED. 
+- **`hostnames`** — UNCLASSIFIED. 
+- **`illegal_nodenames`** — UNCLASSIFIED. 
+- **`inet_dist_options_options`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`monitor_nodes_cleanup`** — UNCLASSIFIED. 
+- **`monitor_nodes_combinations`** — UNCLASSIFIED. 
+- **`monitor_nodes_complex_nodedown_reason`** — UNCLASSIFIED. 
+- **`monitor_nodes_down_up`** — UNCLASSIFIED. 
+- **`monitor_nodes_errors`** — UNCLASSIFIED. 
+- **`monitor_nodes_many`** — UNCLASSIFIED. 
+- **`monitor_nodes_misc`** — UNCLASSIFIED. 
+- **`monitor_nodes_node_type`** — UNCLASSIFIED. 
+- **`monitor_nodes_nodedown_reason`** — UNCLASSIFIED. 
+- **`monitor_nodes_otp_6481`** — UNCLASSIFIED. 
+- **`net_kernel_start`** — UNCLASSIFIED. 
+- **`net_setuptime`** — UNCLASSIFIED. 
+- **`net_ticker_spawn_options`** — UNCLASSIFIED. 
+- **`nodenames`** — UNCLASSIFIED. 
+- **`setopts`** — UNCLASSIFIED. 
+- **`table_waste`** — UNCLASSIFIED. 
+- **`tick`** — UNCLASSIFIED. 
+- **`tick_change`** — UNCLASSIFIED. 
+- **`tick_intensity`** — UNCLASSIFIED. 
+- **`xdg_cookie`** — UNCLASSIFIED. 
+
+### `erl_distribution_wb_SUITE.erl`
+
+`lib/kernel/test/erl_distribution_wb_SUITE.erl`
+
+- **`dflag_mandatory_25`** — UNCLASSIFIED. 
+- **`missing_compulsory_dflags`** — UNCLASSIFIED. 
+- **`whitebox`** — UNCLASSIFIED. 
+
+### `erl_prim_loader_SUITE.erl`
+
+`lib/kernel/test/erl_prim_loader_SUITE.erl`
+
+- **`file_requests`** — UNCLASSIFIED. 
+- **`get_file`** — UNCLASSIFIED. 
+- **`get_modules`** — UNCLASSIFIED. 
+- **`inet_coming_up`** — UNCLASSIFIED. 
+- **`inet_disconnects`** — UNCLASSIFIED. 
+- **`local_archive`** — UNCLASSIFIED. 
+- **`primary_archive`** — UNCLASSIFIED. 
+- **`remote_archive`** — UNCLASSIFIED. 
+- **`set_path`** — UNCLASSIFIED. 
+- **`virtual_dir_in_archive`** — UNCLASSIFIED. 
+
+### `erpc_SUITE.erl`
+
+`lib/kernel/test/erpc_SUITE.erl`
+
+- **`call`** — UNCLASSIFIED. 
+- **`call_reqtmo`** — UNCLASSIFIED. 
+- **`multicall_recv_opt`** — UNCLASSIFIED. 
+- **`multicall_recv_opt2`** — UNCLASSIFIED. 
+- **`multicall_recv_opt3`** — UNCLASSIFIED. 
+- **`multicall_reqtmo`** — UNCLASSIFIED. 
+- **`send_request_check_reqid_collection`** — UNCLASSIFIED. 
+- **`send_request_check_reqtmo`** — UNCLASSIFIED. 
+- **`send_request_receive_reqid_collection`** — UNCLASSIFIED. 
+- **`send_request_receive_reqtmo`** — UNCLASSIFIED. 
+- **`send_request_wait_reqid_collection`** — UNCLASSIFIED. 
+- **`send_request_wait_reqtmo`** — UNCLASSIFIED. 
+- **`timeout_limit`** — UNCLASSIFIED. 
+
+### `error_logger_SUITE.erl`
+
+`lib/kernel/test/error_logger_SUITE.erl`
+
+- **`via_logger_process`** — UNCLASSIFIED. 
+
+### `error_logger_warn_SUITE.erl`
+
+`lib/kernel/test/error_logger_warn_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`file_utc`** — UNCLASSIFIED. 
+- **`rb_basic`** — UNCLASSIFIED. 
+- **`rb_trunc`** — UNCLASSIFIED. 
+- **`rb_utc`** — UNCLASSIFIED. 
+- **`rb_warnings_errors`** — UNCLASSIFIED. 
+- **`rb_warnings_info`** — UNCLASSIFIED. 
+- **`warnings_errors`** — UNCLASSIFIED. 
+- **`warnings_info`** — UNCLASSIFIED. 
+
+### `file_name_SUITE.erl`
+
+`lib/kernel/test/file_name_SUITE.erl`
+
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`home_dir`** — UNCLASSIFIED. 
+- **`normalize`** — UNCLASSIFIED. 
+
+### `gen_sctp_SUITE.erl`
+
+`lib/kernel/test/gen_sctp_SUITE.erl`
+
+- **`active_n`** — UNCLASSIFIED. 
+- **`api_connect_init`** — UNCLASSIFIED. 
+- **`api_connectx_init`** — UNCLASSIFIED. 
+- **`api_listen`** — UNCLASSIFIED. 
+- **`def_sndrcvinfo`** — UNCLASSIFIED. 
+- **`implicit_inet6`** — UNCLASSIFIED. 
+- **`names_multihoming_ipv4`** — UNCLASSIFIED. 
+- **`names_multihoming_ipv6`** — UNCLASSIFIED. 
+- **`names_unihoming_ipv4`** — UNCLASSIFIED. 
+- **`names_unihoming_ipv6`** — UNCLASSIFIED. 
+- **`non_block_send`** — UNCLASSIFIED. 
+- **`open_multihoming_ipv4_and_ipv6_socket`** — UNCLASSIFIED. 
+- **`open_multihoming_ipv4_socket`** — UNCLASSIFIED. 
+- **`open_multihoming_ipv6_socket`** — UNCLASSIFIED. 
+- **`peeloff_active_n`** — UNCLASSIFIED. 
+- **`peeloff_active_once_ipv4`** — UNCLASSIFIED. 
+- **`peeloff_active_once_ipv6`** — UNCLASSIFIED. 
+- **`peeloff_active_true`** — UNCLASSIFIED. 
+- **`recv_close`** — UNCLASSIFIED. 
+- **`t_simple_link_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
+- **`t_simple_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
+- **`t_simple_local_sockaddr_in_connectx_init`** — UNCLASSIFIED. 
+- **`t_simple_local_sockaddr_in_send_recv`** — UNCLASSIFIED. 
+- **`xfer_min`** — UNCLASSIFIED. 
+- **`xfer_stream_min`** — UNCLASSIFIED. 
+
+### `gen_tcp_api_SUITE.erl`
+
+`lib/kernel/test/gen_tcp_api_SUITE.erl`
+
+- **`t_connect_src_port`** — UNCLASSIFIED. 
+- **`t_fdopen`** — UNCLASSIFIED. 
+- **`t_implicit_inet6`** — UNCLASSIFIED. 
+- **`t_local_abstract`** — UNCLASSIFIED. 
+- **`t_local_basic`** — UNCLASSIFIED. 
+- **`t_local_fdopen`** — UNCLASSIFIED. 
+- **`t_local_fdopen_connect`** — UNCLASSIFIED. 
+- **`t_local_fdopen_connect_unbound`** — UNCLASSIFIED. 
+- **`t_local_fdopen_listen`** — UNCLASSIFIED. 
+- **`t_local_fdopen_listen_unbound`** — UNCLASSIFIED. 
+- **`t_module_connect`** — UNCLASSIFIED. 
+- **`t_module_listen`** — UNCLASSIFIED. 
+- **`t_shutdown_async`** — UNCLASSIFIED. 
+- **`t_simple_link_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
+- **`t_simple_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
+- **`t_simple_local_sockaddr_in_send_recv`** — UNCLASSIFIED. 
+
+### `gen_tcp_echo_SUITE.erl`
+
+`lib/kernel/test/gen_tcp_echo_SUITE.erl`
+
+- **`active_echo`** — UNCLASSIFIED. 
+- **`active_once_echo`** — UNCLASSIFIED. 
+- **`large_limit_active_echo`** — UNCLASSIFIED. 
+- **`limit_active_echo`** — UNCLASSIFIED. 
+- **`passive_echo`** — UNCLASSIFIED. 
+- **`slow_active_echo`** — UNCLASSIFIED. 
+- **`slow_passive_echo`** — UNCLASSIFIED. 
+
+### `gen_tcp_socket_SUITE.erl`
+
+`lib/kernel/test/gen_tcp_socket_SUITE.erl`
+
+- **`active_1`** — UNCLASSIFIED. 
+- **`active_20`** — UNCLASSIFIED. 
+- **`active_5`** — UNCLASSIFIED. 
+- **`active_false`** — UNCLASSIFIED. 
+- **`active_once`** — UNCLASSIFIED. 
+- **`active_raw`** — UNCLASSIFIED. 
+- **`active_true`** — UNCLASSIFIED. 
+- **`socket_packet`** — UNCLASSIFIED. 
+- **`socket_packet_buf`** — UNCLASSIFIED. 
+- **`socket_packet_cheat`** — UNCLASSIFIED. 
+- **`socket_raw`** — UNCLASSIFIED. 
+
+### `gen_udp_SUITE.erl`
+
+`lib/kernel/test/gen_udp_SUITE.erl`
+
+- **`buffer_size`** — UNCLASSIFIED. 
+- **`implicit_inet6`** — UNCLASSIFIED. 
+- **`local_abstract`** — UNCLASSIFIED. 
+- **`local_basic`** — UNCLASSIFIED. 
+- **`local_basic_binary`** — UNCLASSIFIED. 
+- **`local_fdopen`** — UNCLASSIFIED. 
+- **`local_fdopen_unbound`** — UNCLASSIFIED. 
+- **`local_unbound`** — UNCLASSIFIED. 
+- **`max_buffer_size`** — UNCLASSIFIED. 
+- **`open_fd`** — UNCLASSIFIED. 
+- **`otp_17492`** — UNCLASSIFIED. 
+- **`read_packets`** — UNCLASSIFIED. 
+- **`reconnect`** — UNCLASSIFIED. 
+- **`recvtclass`** — UNCLASSIFIED. 
+- **`recvtos`** — UNCLASSIFIED. 
+- **`recvtosttl`** — UNCLASSIFIED. 
+- **`recvttl`** — UNCLASSIFIED. 
+- **`sendtclass`** — UNCLASSIFIED. 
+- **`sendtos`** — UNCLASSIFIED. 
+- **`sendtosttl`** — UNCLASSIFIED. 
+- **`sendttl`** — UNCLASSIFIED. 
+- **`t_kernel_options`** — UNCLASSIFIED. 
+- **`t_module_open`** — UNCLASSIFIED. 
+- **`t_simple_link_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
+- **`t_simple_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
+- **`t_simple_local_sockaddr_in_send_recv`** — UNCLASSIFIED. 
+
+### `global_SUITE.erl`
+
+`lib/kernel/test/global_SUITE.erl`
+
+- **`advanced_partition`** — UNCLASSIFIED. 
+- **`bad_input`** — UNCLASSIFIED. 
+- **`basic_name_partition`** — UNCLASSIFIED. 
+- **`basic_partition`** — UNCLASSIFIED. 
+- **`both_known_1`** — UNCLASSIFIED. 
+- **`connect_all_false`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`external_nodes`** — UNCLASSIFIED. 
+- **`flaw1`** — UNCLASSIFIED. 
+- **`garbage_messages`** — UNCLASSIFIED. 
+- **`global_disconnect`** — UNCLASSIFIED. 
+- **`global_groups_change`** — UNCLASSIFIED. 
+- **`global_lost_nodes`** — UNCLASSIFIED. 
+- **`leftover_name`** — UNCLASSIFIED. 
+- **`line`** — UNCLASSIFIED. 
+- **`lock_die`** — UNCLASSIFIED. 
+- **`locks`** — UNCLASSIFIED. 
+- **`locks_hidden`** — UNCLASSIFIED. 
+- **`lost_connection`** — UNCLASSIFIED. 
+- **`lost_connection2`** — UNCLASSIFIED. 
+- **`lost_unregister`** — UNCLASSIFIED. 
+- **`many_nodes`** — UNCLASSIFIED. 
+- **`mass_death`** — UNCLASSIFIED. 
+- **`name_die`** — UNCLASSIFIED. 
+- **`name_exit`** — UNCLASSIFIED. 
+- **`names`** — UNCLASSIFIED. 
+- **`names_and_locks`** — UNCLASSIFIED. 
+- **`names_hidden`** — UNCLASSIFIED. 
+- **`otp_1849`** — UNCLASSIFIED. 
+- **`otp_3162`** — UNCLASSIFIED. 
+- **`otp_5640`** — UNCLASSIFIED. 
+- **`otp_5737`** — UNCLASSIFIED. 
+- **`re_register_name`** — UNCLASSIFIED. 
+- **`register_1`** — UNCLASSIFIED. 
+- **`ring`** — UNCLASSIFIED. 
+- **`simple_disconnect`** — UNCLASSIFIED. 
+- **`simple_line`** — UNCLASSIFIED. 
+- **`simple_resolve`** — UNCLASSIFIED. 
+- **`simple_resolve2`** — UNCLASSIFIED. 
+- **`simple_resolve3`** — UNCLASSIFIED. 
+- **`simple_ring`** — UNCLASSIFIED. 
+- **`stress_partition`** — UNCLASSIFIED. 
+- **`sync_0`** — UNCLASSIFIED. 
+
 ### `global_group_SUITE.erl`
 
 `lib/kernel/test/global_group_SUITE.erl`
 
-- **`compatible`** — UNCLASSIFIED. 
-- **`global_disconnect`** — UNCLASSIFIED. 
-- **`hidden_groups`** — UNCLASSIFIED. 
-- **`no_gg_proc`** — UNCLASSIFIED. 
-- **`no_gg_proc_sync`** — UNCLASSIFIED. 
-- **`one_grp`** — UNCLASSIFIED. 
-- **`one_grp_x`** — UNCLASSIFIED. 
-- **`start_gg_proc`** — UNCLASSIFIED. 
-- **`test_exit`** — UNCLASSIFIED. 
-- **`two_grp`** — UNCLASSIFIED. 
+- **`compatible`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`global_disconnect`** — ADDRESS. Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
+
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
+- **`hidden_groups`** — ADDRESS. Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
+
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
+- **`no_gg_proc`** — ADDRESS. Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
+
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
+- **`no_gg_proc_sync`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`one_grp`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`one_grp_x`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`start_gg_proc`** — ADDRESS. Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
+
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
+- **`test_exit`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`two_grp`** — ADDRESS. Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
+
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
 
 ### `heart_SUITE.erl`
 
 `lib/kernel/test/heart_SUITE.erl`
 
-- **`callback_api`** — UNCLASSIFIED. 
-- **`get_cmd`** — UNCLASSIFIED. 
-- **`heart_no_kill`** — UNCLASSIFIED. 
-- **`kill_pid`** — UNCLASSIFIED. 
-- **`options_api`** — UNCLASSIFIED. 
-- **`restart`** — UNCLASSIFIED. 
-- **`set_cmd`** — UNCLASSIFIED. 
-- **`start`** — UNCLASSIFIED. 
+- **`callback_api`** — ADDRESS. `heart` does not restart or kill the node it is watching. `restart` and
+`callback_api` fail with `{test_case_failed, heart_not_started}` and
+`{test_case_failed, node_not_killed}`, and `start` fails on
+`{badmatch,{badrpc,nodedown}}` reaching the node it just started
+(`heart_SUITE.erl:101`).
+
+The three are the supervision loop's two ends: the node is expected to come up
+with a `heart` port running and to be killed when the heartbeat stops, and
+neither is observed. Five of this suite's eight recorded divergences now PASS
+on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
+`heart_no_kill`, so the command surface works and the lifecycle does not.
+
+ADDRESS. `heart` exists to restart a node that has stopped responding, so a
+`heart` that never kills is a silent loss of the property, not a missing API.
+- **`get_cmd`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`heart_no_kill`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`kill_pid`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`options_api`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`restart`** — ADDRESS. `heart` does not restart or kill the node it is watching. `restart` and
+`callback_api` fail with `{test_case_failed, heart_not_started}` and
+`{test_case_failed, node_not_killed}`, and `start` fails on
+`{badmatch,{badrpc,nodedown}}` reaching the node it just started
+(`heart_SUITE.erl:101`).
+
+The three are the supervision loop's two ends: the node is expected to come up
+with a `heart` port running and to be killed when the heartbeat stops, and
+neither is observed. Five of this suite's eight recorded divergences now PASS
+on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
+`heart_no_kill`, so the command surface works and the lifecycle does not.
+
+ADDRESS. `heart` exists to restart a node that has stopped responding, so a
+`heart` that never kills is a silent loss of the property, not a missing API.
+- **`set_cmd`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`start`** — ADDRESS. `heart` does not restart or kill the node it is watching. `restart` and
+`callback_api` fail with `{test_case_failed, heart_not_started}` and
+`{test_case_failed, node_not_killed}`, and `start` fails on
+`{badmatch,{badrpc,nodedown}}` reaching the node it just started
+(`heart_SUITE.erl:101`).
+
+The three are the supervision loop's two ends: the node is expected to come up
+with a `heart` port running and to be killed when the heartbeat stops, and
+neither is observed. Five of this suite's eight recorded divergences now PASS
+on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
+`heart_no_kill`, so the command surface works and the lifecycle does not.
+
+ADDRESS. `heart` exists to restart a node that has stopped responding, so a
+`heart` that never kills is a silent loss of the property, not a missing API.
 
 ### `inet_SUITE.erl`
 
 `lib/kernel/test/inet_SUITE.erl`
 
-- **`gethostnative_parallell`** — UNCLASSIFIED. 
-- **`getif`** — UNCLASSIFIED. 
-- **`getif_ifr_name_overflow`** — UNCLASSIFIED. 
-- **`getifaddrs`** — UNCLASSIFIED. 
-- **`hosts_file_quirks`** — UNCLASSIFIED. 
-- **`missing_hosts_reload`** — UNCLASSIFIED. 
-- **`parse_address`** — UNCLASSIFIED. 
-- **`simple_netns`** — UNCLASSIFIED. 
-- **`t_gethostnative`** — UNCLASSIFIED. 
+- **`gethostnative_parallell`** — VERIFY. The native host resolver is not there. `t_gethostnative` fails with
+`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
+skips with `"Not running native gethostbyname"`, which is the suite's own gate
+when that server is absent.
+
+`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
+DREAM resolves names in Rust rather than by spawning it. That makes the two
+rows a question about which of these the project owns: the RESOLUTION
+behaviour, which is parity surface, or the port program's existence, which is
+an implementation detail no `.beam` file should depend on.
+
+VERIFY. What is known: DREAM resolves hosts through its own path, and the
+neighbouring resolver cases in this suite pass. What is not known, and what
+settles this, is whether anything observable through `inet`'s documented API
+differs when the native server is absent; if nothing does, these become an
+intentional deviation rather than a gap.
+- **`getif`** — ADDRESS. `prim_inet` has no implementation for the interface enumeration these cases
+need. `getifaddrs` dies on `no function clause matching
+prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
+`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
+that handles a socket-like handle: DREAM is passing something the upstream
+module has no clause for, so the failure is at the boundary between DREAM's
+`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
+
+ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
+is reachable from ordinary code rather than only from the suite.
+- **`getif_ifr_name_overflow`** — ADDRESS. Three separate `inet` option and address gaps that share only the module.
+
+`parse_address` gets `{error, einval}` where OTP parses the address
+(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
+`getif_ifr_name_overflow` gets the same `{error, einval}` for the
+oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
+where the case wants the `netns` option echoed back
+(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
+
+ADDRESS, and the first of the three is the one that matters outside the suite:
+`inet:parse_address/1` is ordinary user-facing API.
+- **`getifaddrs`** — ADDRESS. `prim_inet` has no implementation for the interface enumeration these cases
+need. `getifaddrs` dies on `no function clause matching
+prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
+`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
+that handles a socket-like handle: DREAM is passing something the upstream
+module has no clause for, so the failure is at the boundary between DREAM's
+`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
+
+ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
+is reachable from ordinary code rather than only from the suite.
+- **`hosts_file_quirks`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`missing_hosts_reload`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`parse_address`** — ADDRESS. Three separate `inet` option and address gaps that share only the module.
+
+`parse_address` gets `{error, einval}` where OTP parses the address
+(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
+`getif_ifr_name_overflow` gets the same `{error, einval}` for the
+oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
+where the case wants the `netns` option echoed back
+(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
+
+ADDRESS, and the first of the three is the one that matters outside the suite:
+`inet:parse_address/1` is ordinary user-facing API.
+- **`simple_netns`** — ADDRESS. Three separate `inet` option and address gaps that share only the module.
+
+`parse_address` gets `{error, einval}` where OTP parses the address
+(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
+`getif_ifr_name_overflow` gets the same `{error, einval}` for the
+oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
+where the case wants the `netns` option echoed back
+(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
+
+ADDRESS, and the first of the three is the one that matters outside the suite:
+`inet:parse_address/1` is ordinary user-facing API.
+- **`t_gethostnative`** — VERIFY. The native host resolver is not there. `t_gethostnative` fails with
+`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
+skips with `"Not running native gethostbyname"`, which is the suite's own gate
+when that server is absent.
+
+`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
+DREAM resolves names in Rust rather than by spawning it. That makes the two
+rows a question about which of these the project owns: the RESOLUTION
+behaviour, which is parity surface, or the port program's existence, which is
+an implementation detail no `.beam` file should depend on.
+
+VERIFY. What is known: DREAM resolves hosts through its own path, and the
+neighbouring resolver cases in this suite pass. What is not known, and what
+settles this, is whether anything observable through `inet`'s documented API
+differs when the native server is absent; if nothing does, these become an
+intentional deviation rather than a gap.
 
 ### `inet_sockopt_SUITE.erl`
 
 `lib/kernel/test/inet_sockopt_SUITE.erl`
 
-- **`ipv6_v6only_udp`** — UNCLASSIFIED. 
-- **`loop_all`** — UNCLASSIFIED. 
-- **`simple`** — UNCLASSIFIED. 
-- **`type_errors`** — UNCLASSIFIED. 
+- **`ipv6_v6only_udp`** — ADDRESS. Socket option round-tripping disagrees, in three different ways.
+
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
+- **`loop_all`** — ADDRESS. Socket option round-tripping disagrees, in three different ways.
+
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
+- **`simple`** — ADDRESS. Socket option round-tripping disagrees, in three different ways.
+
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
+- **`type_errors`** — ADDRESS. Socket option round-tripping disagrees, in three different ways.
+
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
 
 ### `interactive_shell_SUITE.erl`
 
 `lib/kernel/test/interactive_shell_SUITE.erl`
 
-- **`ctrl_keys`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`exit_initial`** — UNCLASSIFIED. 
-- **`external_editor`** — UNCLASSIFIED. 
-- **`external_editor_unicode`** — UNCLASSIFIED. 
-- **`external_editor_visual`** — UNCLASSIFIED. 
-- **`get_columns_and_rows`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`job_control_local`** — UNCLASSIFIED. 
-- **`job_control_remote`** — UNCLASSIFIED. 
-- **`job_control_remote_noshell`** — UNCLASSIFIED. 
-- **`remsh_basic`** — UNCLASSIFIED. 
-- **`remsh_dont_terminate_remote`** — UNCLASSIFIED. 
-- **`remsh_error`** — UNCLASSIFIED. 
-- **`remsh_longnames`** — UNCLASSIFIED. 
-- **`remsh_no_epmd`** — UNCLASSIFIED. 
-- **`shell_escape_sequence_end_of_prompt_followed_by_unicode`** — UNCLASSIFIED. 
-- **`shell_get_password`** — UNCLASSIFIED. 
-- **`shell_help`** — UNCLASSIFIED. 
-- **`shell_history`** — UNCLASSIFIED. 
-- **`shell_history_corrupt`** — UNCLASSIFIED. 
-- **`shell_history_custom`** — UNCLASSIFIED. 
-- **`shell_history_custom_errors`** — UNCLASSIFIED. 
-- **`shell_history_eaccess`** — UNCLASSIFIED. 
-- **`shell_history_repair`** — UNCLASSIFIED. 
-- **`shell_history_repair_corrupt`** — UNCLASSIFIED. 
-- **`shell_history_resize`** — UNCLASSIFIED. 
-- **`shell_history_toggle`** — UNCLASSIFIED. 
-- **`shell_ignore_pager_commands`** — UNCLASSIFIED. 
-- **`shell_invalid_ansi`** — UNCLASSIFIED. 
-- **`shell_invalid_unicode`** — UNCLASSIFIED. 
-- **`shell_output_automatic_newline_ansi_escape_sequence`** — UNCLASSIFIED. 
-- **`shell_suspend`** — UNCLASSIFIED. 
-- **`test_invalid_keymap`** — UNCLASSIFIED. 
-- **`test_valid_keymap`** — UNCLASSIFIED. 
+- **`ctrl_keys`** — ADDRESS. A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
+
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
+- **`end_per_group`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`exit_initial`** — ADDRESS. A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
+
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
+- **`external_editor`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`external_editor_unicode`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`external_editor_visual`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`get_columns_and_rows`** — ADDRESS. A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
+
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
+- **`init_per_group`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`job_control_local`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`job_control_remote`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`job_control_remote_noshell`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`remsh_basic`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`remsh_dont_terminate_remote`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`remsh_error`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`remsh_longnames`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`remsh_no_epmd`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_escape_sequence_end_of_prompt_followed_by_unicode`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`shell_get_password`** — ADDRESS. A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
+
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
+- **`shell_help`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`shell_history`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_corrupt`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_custom`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_custom_errors`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_eaccess`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_repair`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_repair_corrupt`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_resize`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_history_toggle`** — ADDRESS. The suite decides DREAM has the OLD shell and skips the group. The gate is
+`rtnode:get_default_shell/0`: it starts a node under `run_erl`, types
+`is_pid(whereis(user_drv)).` through `to_erl`, and answers `new` only if
+`true` comes back. On DREAM the expect times out, the `catch` answers `old`,
+and `init_per_group` for `remsh` and `shell_history` returns
+`{skip, "Not supported in old shell"}`. The `job_control_*` rows are the same
+gate under its other message, `"No new shell found"`.
+
+So these rows say nothing about remote shells, shell history or job control.
+They are the same pty timeout the five `failed` rows in this suite record,
+seen from the group gate instead of from a case body.
+
+ADDRESS, and it should be re-measured rather than re-classified once the pty
+shell answers: whether DREAM passes remsh and shell history is currently
+unknown in both directions, because no case in these groups has ever run.
+- **`shell_ignore_pager_commands`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`shell_invalid_ansi`** — ADDRESS. A DREAM node driven through `run_erl` and `to_erl` never produces the output
+the case waits for. All five end the same way, in `rtnode:run/4` matching
+`{error, timeout}` (`rtnode.erl:64`), so none of them reports a WRONG answer
+about ctrl keys, column and row reporting, password echo or ANSI handling. The
+finding is that the interactive shell does not come up over a pty within
+`rtnode`'s timeout.
+
+Same root as most of this suite's `skipped` rows. `rtnode:get_default_shell/0`
+starts a node exactly this way, types `is_pid(whereis(user_drv)).`, expects
+`true`, and answers `old` when that times out. The suite then skips every group
+gated on the new shell, which is where the remsh and shell_history rows below
+come from. One mechanism, two visible shapes.
+
+ADDRESS, not isolated to a layer yet. What is known: CT starts and stops the
+node without error, so this is not a boot failure, and the three non-pty cases
+in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
+- **`shell_invalid_unicode`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`shell_output_automatic_newline_ansi_escape_sequence`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`shell_suspend`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`test_invalid_keymap`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
+- **`test_valid_keymap`** — VERIFY. FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
+`shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
+(`shell_test_lib.erl:217`) and DREAM answered:
+
+    bad argument
+      in function  os:cmd/1
+         called as os:cmd(["tmux ","-V"])
+         *** argument 1: not a list of characters
+
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi
+"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
+
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 
 ### `kernel_SUITE.erl`
 
 `lib/kernel/test/kernel_SUITE.erl`
 
-- **`refc`** — UNCLASSIFIED. 
+- **`refc`** — ADDRESS. `erlang:system_flag(scheduler_wall_time, Bool)` does not report the previous
+state. The case turns the flag on and expects the second `Enable(true)` to
+answer `true` (already on); DREAM answers `false` (`kernel_SUITE.erl:190`).
+
+The case is named for the REFERENCE COUNT: OTP counts enablers so that two
+processes can each enable the flag and the last to disable it wins, and the
+return value is how a caller observes that count. Answering `false` while the
+flag is on means the count is not being kept, so a second enabler cannot tell
+that measurement is already running and a single disable turns it off under
+everyone.
+
+ADDRESS.
 
 ### `kernel_config_SUITE.erl`
 
 `lib/kernel/test/kernel_config_SUITE.erl`
 
-- **`start_distribution_false`** — UNCLASSIFIED. 
+- **`start_distribution_false`** — ADDRESS. `-kernel start_distribution false` does not keep the node non-distributed. The
+case starts a node with that setting and requires `node()` to be `nonode@nohost`;
+DREAM answers `"no_distribution@cidergum\n"` (`kernel_config_SUITE.erl:122`),
+which is the `-sname` it was given, so distribution started anyway.
+
+ADDRESS. Not cosmetic: the setting exists so an embedded or single-node
+deployment can be sure no distribution port is listening, and here it is
+ignored without an error.
 
 ### `logger_SUITE.erl`
 
 `lib/kernel/test/logger_SUITE.erl`
 
-- **`app_config`** — UNCLASSIFIED. 
-- **`handler_failed`** — UNCLASSIFIED. 
-- **`kernel_config`** — UNCLASSIFIED. 
-- **`other_node`** — UNCLASSIFIED. 
-- **`via_logger_process`** — UNCLASSIFIED. 
+- **`app_config`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`handler_failed`** — ADDRESS. Adding a deliberately broken handler gives the wrong error. The case expects
+`logger:add_handler/3` to reject the handler with a specific reason and DREAM
+answers `{error,{handler_not_added,{callback_crashed,{error,...}}}}`, so the
+handler's `adding_handler/1` callback CRASHED where OTP returns a clean
+rejection.
+
+ADDRESS. The case is precisely about `logger`'s error taxonomy for a bad
+handler, so a differently-shaped error is the divergence rather than a symptom
+of one.
+- **`kernel_config`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`other_node`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`via_logger_process`** — ADDRESS. A log event routed through the `logger` process itself never reaches the
+handler: `{test_case_failed,{timeout,no_log,{messages,[]}}}`, with an empty
+mailbox rather than a wrong message. The synchronous path in the same suite
+passes, so this is specific to the indirect route through the `logger` process.
+
+ADDRESS.
 
 ### `logger_disk_log_h_SUITE.erl`
 
 `lib/kernel/test/logger_disk_log_h_SUITE.erl`
 
-- **`disk_log_events`** — UNCLASSIFIED. 
-- **`disk_log_full`** — UNCLASSIFIED. 
-- **`disk_log_wrap`** — UNCLASSIFIED. 
-- **`op_switch_to_flush`** — UNCLASSIFIED. 
-- **`sync`** — UNCLASSIFIED. 
+- **`disk_log_events`** — ADDRESS. The handler's traced `handle_info/3` calls do not reach the tracer. Each case
+installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
+`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
+`disk_log_events` sends the handler seven `disk_log` events and receives
+`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
+`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
+`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
+
+ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
+cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
+correctly, `global` and `local` patterns both fire (including through
+`apply/3` and a variable module), and installing a pattern on an
+already-hot function still traces it. So this is narrower than "dbg does not
+work", and the next step is whether the handler process runs
+`logger_disk_log_h:handle_info/3` at all under DREAM.
+- **`disk_log_full`** — ADDRESS. The handler's traced `handle_info/3` calls do not reach the tracer. Each case
+installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
+`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
+`disk_log_events` sends the handler seven `disk_log` events and receives
+`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
+`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
+`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
+
+ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
+cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
+correctly, `global` and `local` patterns both fire (including through
+`apply/3` and a variable module), and installing a pattern on an
+already-hot function still traces it. So this is narrower than "dbg does not
+work", and the next step is whether the handler process runs
+`logger_disk_log_h:handle_info/3` at all under DREAM.
+- **`disk_log_wrap`** — ADDRESS. The handler's traced `handle_info/3` calls do not reach the tracer. Each case
+installs a plain `dbg:tracer/2` plus `dbg:p(whereis(h_proc_name()), [c])` and
+`dbg:tp(logger_disk_log_h, handle_info, 3, [])`, then counts what arrives:
+`disk_log_events` sends the handler seven `disk_log` events and receives
+`0` traces, `disk_log_full` receives `[]`, and `disk_log_wrap` receives
+`[{trace,{wrap,0}},{trace,{wrap,0}}]` where the case wants one per wrap file.
+`dbg:tp/4` itself succeeds, so the pattern is installed and matched.
+
+ADDRESS. Three cheap hypotheses were tested on both engines and are NOT the
+cause: tracing a foreign pid by `erlang:trace/3` with `{tracer, Pid}` delivers
+correctly, `global` and `local` patterns both fire (including through
+`apply/3` and a variable module), and installing a pattern on an
+already-hot function still traces it. So this is narrower than "dbg does not
+work", and the next step is whether the handler process runs
+`logger_disk_log_h:handle_info/3` at all under DREAM.
+- **`op_switch_to_flush`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports `op_switch_to_flush: recorded failed,
+observed ok`, so the recorded `failed` predates the cross-scheduler wake fix
+and the row is waiting for a re-record rather than for a fix.
+
+VERIFY rather than a deletion, because one green run under a loaded host is
+not the same evidence as a clean re-record: what settles it is
+`cargo xtask corpus regen otp/lib/kernel/test/logger_disk_log_h_SUITE.erl`,
+which drops this entry if the pass holds.
+- **`sync`** — ADDRESS. DREAM's match-spec compiler rejects `{caller_line}`, which is what `dbg`'s `c`
+shorthand expands to in OTP 29, so the suite cannot install its tracer.
+`start_tracer/2` calls `dbg:tpl(M, F, A, c)` (`_SUITE.erl:1604`) and gets back:
+
+    {error,[{error,"clause 0 body: Tuple([Atom(Atom { inner: \"caller_line\" })])
+      is neither a supported function call nor a tuple in expr position ..."}]}
+
+Isolated on both engines with `erlang:match_spec_test/3`. Body terms
+`{caller}`, `{return_trace}` and `{process_dump}` compile on both;
+`{caller_line}` and `{current_stacktrace}` compile on OTP 29.0.5 and are
+rejected here. `dbg` builds `[{'_',[],[{message,{caller_line}}]}]` for `c` and
+adds `{return_trace}` for `cx` (`dbg.erl:2801` and `:2808` in OTP 29.0.5), so
+every `dbg:tp`/`dbg:tpl` call using those two shorthands is unusable on DREAM.
+
+ADDRESS. Two missing body pseudo-functions, and the case under test (handler
+filesync) never gets to run.
 
 ### `logger_env_var_SUITE.erl`
 
 `lib/kernel/test/logger_env_var_SUITE.erl`
 
-- **`default`** — UNCLASSIFIED. 
-- **`error_logger_tty`** — UNCLASSIFIED. 
+- **`default`** — VERIFY. Stale, and in the direction that is easy to misread. These two rows record OTP
+`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
+A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
+now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
+from `logger_test_lib`'s peer node.
+
+So neither engine can run this suite's node-based cases under the corpus
+harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
+either direction. VERIFY, and what settles it is a re-record: if DREAM fails
+them too, the rows disappear.
+- **`error_logger_tty`** — VERIFY. Stale, and in the direction that is easy to misread. These two rows record OTP
+`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
+A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
+now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
+from `logger_test_lib`'s peer node.
+
+So neither engine can run this suite's node-based cases under the corpus
+harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
+either direction. VERIFY, and what settles it is a re-record: if DREAM fails
+them too, the rows disappear.
 
 ### `logger_filters_SUITE.erl`
 
 `lib/kernel/test/logger_filters_SUITE.erl`
 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`remote_gl`** — UNCLASSIFIED. 
+- **`end_per_suite`** — ADDRESS. DREAM stops mid-suite: `dream = "absent"` means the case never ran. The suite
+log shows `remote_gl` STARTED and never ended, so `end_per_suite` never ran
+either, which is why an `ok` case and a `failed` case are both recorded absent.
+The three cases before it (`domain`, `level`, `progress`) all pass.
+
+`remote_gl` sets a log event's group leader to a process on another node, so it
+is the first case in this suite that needs a peer. That places it with the peer
+rows elsewhere in this batch rather than with `logger`'s filters, none of which
+disagree.
+
+ADDRESS, and the wedge is the part to fix first: a case that hangs takes the
+rest of the suite with it, so nothing after `remote_gl` has ever been measured.
+- **`remote_gl`** — ADDRESS. DREAM stops mid-suite: `dream = "absent"` means the case never ran. The suite
+log shows `remote_gl` STARTED and never ended, so `end_per_suite` never ran
+either, which is why an `ok` case and a `failed` case are both recorded absent.
+The three cases before it (`domain`, `level`, `progress`) all pass.
+
+`remote_gl` sets a log event's group leader to a process on another node, so it
+is the first case in this suite that needs a peer. That places it with the peer
+rows elsewhere in this batch rather than with `logger`'s filters, none of which
+disagree.
+
+ADDRESS, and the wedge is the part to fix first: a case that hangs takes the
+rest of the suite with it, so nothing after `remote_gl` has ever been measured.
 
 ### `logger_proxy_SUITE.erl`
 
@@ -505,8 +2596,28 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/kernel/test/logger_std_h_SUITE.erl`
 
-- **`op_switch_to_flush_tty`** — UNCLASSIFIED. 
-- **`sync`** — UNCLASSIFIED. 
+- **`op_switch_to_flush_tty`** — ADDRESS. A 100000-message burst does not drain inside the case's own five minute
+timetrap: `logger_std_h_SUITE:'-send_n_burst/4-fun-1-'` exceeds
+`{timetrap_timeout,300000}` (`logger_std_h_SUITE.erl:1958`). Nothing about the
+flush-mode switch under test is contradicted, the burst simply does not finish.
+
+ADDRESS, and it belongs with the interpreter-throughput row the parity register
+already carries rather than with the logger: the sibling `op_switch_to_sync`
+and `op_switch_to_drop` cases in this suite pass, and they burst fewer
+messages.
+- **`sync`** — ADDRESS. The repeated filesync timer does not drive the handler at the configured rate.
+The case sets `filesync_repeat_interval => 1000`, waits 4500 ms, and expects
+four traced `logger_h_common:handle_info(_, {timeout,_,repeated_filesync})`
+calls; DREAM's tracer gives up with `{test_case_failed,{timeout,tracer}}`. The
+match spec here is `[{[{timeout,'_',repeated_filesync},'_'],[],[]}]`, with an
+empty body, so this is NOT the `{caller_line}` rejection that stops the same
+case name in `logger_disk_log_h_SUITE`.
+
+ADDRESS. The suite reads `filesync_repeat_interval` back out of the handler's
+`cb_state` and gets 1000, so the option is stored; what is unproven is whether
+the periodic timer fires at all or whether it fires and is not traced. The
+neighbouring `filesync` case, which syncs on demand rather than on a timer,
+passes.
 
 ### `multi_load_SUITE.erl`
 
@@ -1404,78 +3515,1043 @@ on DREAM. Worth carrying as its own register row rather than only as the
 
 `lib/kernel/test/seq_trace_SUITE.erl`
 
-- **`call`** — UNCLASSIFIED. 
-- **`dist_spawn_error`** — UNCLASSIFIED. 
-- **`distributed_exit`** — UNCLASSIFIED. 
-- **`distributed_recv`** — UNCLASSIFIED. 
-- **`distributed_send`** — UNCLASSIFIED. 
-- **`inherit_on_dist_spawn`** — UNCLASSIFIED. 
-- **`inherit_on_spawn`** — UNCLASSIFIED. 
-- **`match_set_seq_token`** — UNCLASSIFIED. 
-- **`print`** — UNCLASSIFIED. 
-- **`recv`** — UNCLASSIFIED. 
-- **`send`** — UNCLASSIFIED. 
-- **`send_literal`** — UNCLASSIFIED. 
-- **`trace_exit`** — UNCLASSIFIED. 
+- **`call`** — ADDRESS. Trace content rather than trace delivery. These three get an answer and it is
+the wrong one: `call` matches on a `{trace, Pid, call, ...}` list whose shape
+does not hold here, `distributed_recv` gets a `'receive'` entry it does not
+expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
+
+ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
+this suite: those never reach an assertion, these disagree about a value.
+- **`dist_spawn_error`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`distributed_exit`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`distributed_recv`** — ADDRESS. Trace content rather than trace delivery. These three get an answer and it is
+the wrong one: `call` matches on a `{trace, Pid, call, ...}` list whose shape
+does not hold here, `distributed_recv` gets a `'receive'` entry it does not
+expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
+
+ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
+this suite: those never reach an assertion, these disagree about a value.
+- **`distributed_send`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`inherit_on_dist_spawn`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`inherit_on_spawn`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`match_set_seq_token`** — ADDRESS. Trace content rather than trace delivery. These three get an answer and it is
+the wrong one: `call` matches on a `{trace, Pid, call, ...}` list whose shape
+does not hold here, `distributed_recv` gets a `'receive'` entry it does not
+expect, and `match_set_seq_token` gets `{error, []}` from the match-spec path.
+
+ADDRESS, and deliberately kept separate from the eleven tracer-timeout rows in
+this suite: those never reach an assertion, these disagree about a value.
+- **`print`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`recv`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`send`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`send_literal`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+- **`trace_exit`** — ADDRESS. The suite's own tracer stops answering, and every later case dies registering a
+replacement. `print` is the first to fail, in `stop_tracer/2` returning
+`{error, timeout}` after 5000 ms: `simple_tracer` only replies `{tracerlog,_}`
+once it has collected N `{seq_trace,...}` messages, so a tracer that is not fed
+never replies. The tracer process then stays alive holding the name
+`seq_trace_SUITE_tracer`, and `send`, `recv`, `send_literal`, `trace_exit` and
+`distributed_send` all die on
+`{badarg, {erlang, register, [seq_trace_SUITE_tracer, Pid], ...}}` before
+testing anything. `inherit_on_spawn`, `inherit_on_dist_spawn` and
+`dist_spawn_error` show the same `{error, timeout}` reaching
+`lists:keysort/2`, and `distributed_exit` matches it directly.
+
+So this is ONE failure with eleven faces, and the register errors are its
+wreckage rather than a name-registration gap: a direct two-engine probe that
+re-registers a name immediately after the previous holder exits succeeds 20
+times out of 20 on both engines.
+
+ADDRESS. The plain path works: with the system tracer set to the calling
+process, both engines deliver the same two `{seq_trace,...}` messages for a
+`print` plus a token-carrying send. With the tracer in a SEPARATE process,
+DREAM's tracer stays alive but stops answering ordinary messages, which is the
+shape the suite hits and the next thing to isolate.
+
+### `socket_SUITE.erl`
+
+`lib/kernel/test/socket_SUITE.erl`
+
+- **`otp18240_accept_mon_leak_tcp4`** — UNCLASSIFIED. 
+- **`otp18240_accept_mon_leak_tcp6`** — UNCLASSIFIED. 
+- **`otp18635`** — UNCLASSIFIED. 
+- **`otp19482_async_simple_single_mixed`** — UNCLASSIFIED. 
+- **`otp19482_simple_multi_medium`** — UNCLASSIFIED. 
+- **`otp19482_simple_multi_small`** — UNCLASSIFIED. 
+- **`otp19482_simple_single_mixed`** — UNCLASSIFIED. 
+- **`otp19482_simple_single_mixed_long`** — UNCLASSIFIED. 
+- **`sc_cpe_socket_cleanup_tcp4`** — UNCLASSIFIED. 
+- **`sc_cpe_socket_cleanup_tcp6`** — UNCLASSIFIED. 
+- **`sc_cpe_socket_cleanup_tcpL`** — UNCLASSIFIED. 
+- **`sc_cpe_socket_cleanup_udp4`** — UNCLASSIFIED. 
+- **`sc_cpe_socket_cleanup_udp6`** — UNCLASSIFIED. 
+- **`sc_cpe_socket_cleanup_udpL`** — UNCLASSIFIED. 
+- **`sc_rc_recv_response_tcp6`** — UNCLASSIFIED. 
+- **`sc_rc_recv_response_tcpL`** — UNCLASSIFIED. 
+- **`sc_rc_recvmsg_response_tcp4`** — UNCLASSIFIED. 
+- **`sc_rc_recvmsg_response_tcp6`** — UNCLASSIFIED. 
+- **`sc_rc_recvmsg_response_tcpL`** — UNCLASSIFIED. 
+- **`sc_rs_recv_send_shutdown_receive_tcp4`** — UNCLASSIFIED. 
+- **`sc_rs_recv_send_shutdown_receive_tcp6`** — UNCLASSIFIED. 
+- **`sc_rs_recv_send_shutdown_receive_tcpL`** — UNCLASSIFIED. 
+- **`sc_rs_recvmsg_send_shutdown_receive_tcp4`** — UNCLASSIFIED. 
+- **`sc_rs_recvmsg_send_shutdown_receive_tcp6`** — UNCLASSIFIED. 
+- **`sc_rs_recvmsg_send_shutdown_receive_tcpL`** — UNCLASSIFIED. 
+- **`sendmmsg_invalid_msg_format`** — UNCLASSIFIED. 
 
 ### `socket_api_SUITE.erl`
 
 `lib/kernel/test/socket_api_SUITE.erl`
 
-- **`api_b_open_and_close_seqpL`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_seqp_sctp4`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_seqp_sctp6`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_stream_sctp4`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_stream_sctp6`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_tcp4`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_tcp6`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_tcpL`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_udp4`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_udp6`** — UNCLASSIFIED. 
-- **`api_b_open_and_close_udpL`** — UNCLASSIFIED. 
-- **`api_b_send_and_recv_seqpL`** — UNCLASSIFIED. 
-- **`api_b_sendmsg_and_recvmsg_seqpL`** — UNCLASSIFIED. 
-- **`api_b_sendmsg_and_recvmsg_stream_sctp4`** — UNCLASSIFIED. 
-- **`api_b_sendmsg_iov_dgram_inet`** — UNCLASSIFIED. 
-- **`api_b_sendmsg_iov_dgram_inet6`** — UNCLASSIFIED. 
-- **`api_b_sendmsg_iov_dgram_local`** — UNCLASSIFIED. 
-- **`api_ffd_open_wd_and_info_tcp4`** — UNCLASSIFIED. 
-- **`api_ffd_open_wd_and_info_tcp6`** — UNCLASSIFIED. 
-- **`api_ffd_open_wd_and_info_udp4`** — UNCLASSIFIED. 
-- **`api_ffd_open_wd_and_info_udp6`** — UNCLASSIFIED. 
-- **`api_ffd_open_wod_and_info_tcp4`** — UNCLASSIFIED. 
-- **`api_ffd_open_wod_and_info_tcp6`** — UNCLASSIFIED. 
-- **`api_ffd_open_wod_and_info_udp4`** — UNCLASSIFIED. 
-- **`api_ffd_open_wod_and_info_udp6`** — UNCLASSIFIED. 
-- **`api_m_debug`** — UNCLASSIFIED. 
-- **`api_m_error_bind`** — UNCLASSIFIED. 
-- **`api_opt_ip_add_drop_membership`** — UNCLASSIFIED. 
-- **`api_opt_ip_recverr_udp4`** — UNCLASSIFIED. 
-- **`api_opt_ipv6_mopts_udp6`** — UNCLASSIFIED. 
-- **`api_opt_ipv6_recverr_udp6`** — UNCLASSIFIED. 
-- **`api_opt_ipv6_tclass_udp6`** — UNCLASSIFIED. 
-- **`api_opt_simple_otp_controlling_process`** — UNCLASSIFIED. 
-- **`api_opt_simple_otp_meta_option`** — UNCLASSIFIED. 
-- **`api_opt_simple_otp_options`** — UNCLASSIFIED. 
-- **`api_opt_simple_otp_rcvbuf_option`** — UNCLASSIFIED. 
-- **`api_opt_sock_bindtodevice`** — UNCLASSIFIED. 
-- **`api_opt_sock_dontroute`** — UNCLASSIFIED. 
-- **`api_opt_sock_oobinline`** — UNCLASSIFIED. 
-- **`api_opt_sock_priority_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_sock_priority_udp4`** — UNCLASSIFIED. 
-- **`api_opt_sock_rcvlowat_udp4`** — UNCLASSIFIED. 
-- **`api_opt_sock_timestamp_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_sock_timestamp_udp4`** — UNCLASSIFIED. 
-- **`api_opt_sock_timestampns_udp4`** — UNCLASSIFIED. 
-- **`api_opt_tcp_congestion_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_tcp_cork_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_tcp_keepcnt_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_tcp_keepidle_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_tcp_keepintvl_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_tcp_maxseg_tcp4`** — UNCLASSIFIED. 
-- **`api_opt_udp_cork_udp4`** — UNCLASSIFIED. 
-- **`api_to_connect_tcp4`** — UNCLASSIFIED. 
-- **`api_to_connect_tcp6`** — UNCLASSIFIED. 
+- **`api_b_open_and_close_seqpL`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_seqp_sctp4`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_seqp_sctp6`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_stream_sctp4`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_stream_sctp6`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_tcp4`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_tcp6`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_tcpL`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_udp4`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_udp6`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_open_and_close_udpL`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_send_and_recv_seqpL`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_sendmsg_and_recvmsg_seqpL`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_sendmsg_and_recvmsg_stream_sctp4`** — ADDRESS. The suite's basic open-and-close sequence does not complete. Eleven cases fail
+at `{command_failed, 10, {invalid, {socket_op...}}}`, which is the evaluator
+reporting that step 10 of its scripted sequence got an invalid answer, and they
+span every domain the suite covers: tcp4, tcp6, tcpL, udp4, udp6, udpL, plus the
+seqpacket and stream SCTP variants. Three more (`api_b_send_and_recv_seqpL`,
+`api_b_sendmsg_and_recvmsg_seqpL`, `api_b_sendmsg_and_recvmsg_stream_sctp4`) get
+one step further and die on `unexpected_exit` or a `badmatch` inside the same
+scripted exchange.
+
+That it fails identically for tcp and udp and local sockets says the divergence
+is in the shared step, not in a transport. 74 of this suite's 154 cases pass, so
+`socket` broadly works.
+
+ADDRESS, not yet isolated: which command index 10 is, and what "invalid" answer
+DREAM gave, is one evaluator log away and is the next thing to read.
+- **`api_b_sendmsg_iov_dgram_inet`** — ADDRESS. DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
+
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
+- **`api_b_sendmsg_iov_dgram_inet6`** — ADDRESS. DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
+
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
+- **`api_b_sendmsg_iov_dgram_local`** — ADDRESS. DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
+
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
+- **`api_ffd_open_wd_and_info_tcp4`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_ffd_open_wd_and_info_tcp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_ffd_open_wd_and_info_udp4`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_ffd_open_wd_and_info_udp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_ffd_open_wod_and_info_tcp4`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_ffd_open_wod_and_info_tcp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_ffd_open_wod_and_info_udp4`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_ffd_open_wod_and_info_udp6`** — ADDRESS. `socket:info/1` crashes on a socket opened from an existing file descriptor.
+All eight cases open with `socket:open/1` on a raw fd (`api_ffd_*`, with and
+without domain) and then ask for the socket's info; the evaluator reports
+`{command_crashed, 9, {error, function_cla...}}`, so a `function_clause` is
+raised inside the info path rather than an error being returned.
+
+ADDRESS. A crash rather than an error value is the part that matters: opening
+from an fd is how a socket handed over by another program enters the VM, and
+`info/1` is the first thing a caller does with it.
+- **`api_m_debug`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_m_error_bind`** — ADDRESS. DREAM succeeds where OTP fails, which the suite records as `{badmatch, ok}`:
+these cases assert that a malformed call is REJECTED. `api_b_sendmsg_iov_dgram`
+(inet, inet6 and local) sends a datagram with an iov the case expects to be
+refused, and `api_m_error_bind` binds an address the case expects to fail.
+
+ADDRESS, and it is the silent direction: a program that relies on the error to
+detect a bad message or a taken address gets an `ok` here and finds out later.
+- **`api_opt_ip_add_drop_membership`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_ip_recverr_udp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_ipv6_mopts_udp6`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_opt_ipv6_recverr_udp6`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_opt_ipv6_tclass_udp6`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_opt_simple_otp_controlling_process`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_opt_simple_otp_meta_option`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_opt_simple_otp_options`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_opt_simple_otp_rcvbuf_option`** — ADDRESS. Three IPv6 option cases and three OTP-level option cases that do not share one
+mechanism beyond the option surface.
+
+`api_opt_ipv6_tclass_udp6` and `api_opt_ipv6_mopts_udp6` fail on
+`{invalid, {msg, ...}}`, so the option is set and the control message that comes
+back does not match; `api_opt_ipv6_recverr_udp6` dies on a `case_clause` inside
+the error-queue path. `api_opt_simple_otp_options` and
+`api_opt_simple_otp_rcvbuf_option` fail on `{invalid, {socket_opt...}}` and an
+`unexpected_exit`, while `api_opt_simple_otp_controlling_process` and
+`api_opt_simple_otp_meta_option` exceed their timetraps.
+
+`api_m_debug` is separate again: it reaches `erlang:nif_error(notsup)`, so the
+debug entry point is a stub.
+
+ADDRESS. Grouped because they are all option-surface rows, listed separately
+because they are at least four fixes.
+- **`api_opt_sock_bindtodevice`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_dontroute`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_oobinline`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_priority_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_priority_udp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_rcvlowat_udp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_timestamp_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_timestamp_udp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_sock_timestampns_udp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_tcp_congestion_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_tcp_cork_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_tcp_keepcnt_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_tcp_keepidle_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_tcp_keepintvl_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_tcp_maxseg_tcp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_opt_udp_cork_udp4`** — ADDRESS. DREAM's `socket` declines the option outright, and the suite skips rather than
+fails: each of these records its own refusal, for example
+`Not Supported: tcp option congestion`, `Not Supported: socket option
+bindtodevice`, `Not Supported: ip option add_membership`. Eighteen options are
+refused this way across the `ip`, `socket`, `tcp` and `udp` levels: add_drop
+membership, recverr, bindtodevice, dontroute, oobinline, priority (tcp and udp),
+rcvlowat, timestamp (tcp and udp), timestampns, congestion, cork (tcp and udp),
+keepcnt, keepidle, keepintvl and maxseg.
+
+They are real Linux socket options that OTP 29.0.5 sets and reads on this host,
+so a `skipped` row here is a missing capability rather than a platform
+boundary. Recorded per option rather than as one lump because they are not one
+fix: some are `setsockopt` passthrough, `add_membership` carries a struct, and
+the `timestamp` family changes what arrives in control messages.
+
+ADDRESS. The refusal is at least LOUD, which is the right failure mode; what is
+missing is the capability.
+- **`api_to_connect_tcp4`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`api_to_connect_tcp6`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 
 ### `socket_sctp_SUITE.erl`
 
@@ -3048,8 +6124,20 @@ previous recording this is a comparison rather than an unfinished run.
 
 `lib/kernel/test/standard_error_SUITE.erl`
 
-- **`logging`** — UNCLASSIFIED. 
-- **`output`** — UNCLASSIFIED. 
+- **`logging`** — ADDRESS. Output written to `standard_error` never arrives: the case times out waiting
+(`standard_error_SUITE.erl:113`). Its sibling `output` in the same suite fails
+with `standard_error_noproc`, so the likely single cause is that the
+`standard_error` device process is not there to write through.
+
+ADDRESS, and worth taking together with `output` rather than separately.
+- **`output`** — ADDRESS. `standard_error` has no process: the case fails with `standard_error_noproc`
+(`standard_error_SUITE.erl:68`), which the suite raises when
+`whereis(standard_error)` is `undefined` after it restarts the device. So the
+group leader that `io:format(standard_error, ...)` needs is not registered under
+DREAM at the point the case looks for it.
+
+ADDRESS. `logging` in the same suite fails with a plain timeout waiting for
+output that never arrives, which is consistent with the same missing device.
 
 ### `zlib_SUITE.erl`
 
@@ -3311,17 +6399,283 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/stdlib/test/epp_SUITE.erl`
 
-- **`extends`** — UNCLASSIFIED. 
-- **`fun_type_arg`** — UNCLASSIFIED. 
-- **`function_macro`** — UNCLASSIFIED. 
-- **`gh_8268`** — UNCLASSIFIED. 
-- **`moduledoc_include`** — UNCLASSIFIED. 
-- **`not_circular`** — UNCLASSIFIED. 
-- **`otp_16978`** — UNCLASSIFIED. 
-- **`otp_8130`** — UNCLASSIFIED. 
-- **`overload_mac`** — UNCLASSIFIED. 
-- **`stringify`** — UNCLASSIFIED. 
-- **`test_if`** — UNCLASSIFIED. 
+- **`extends`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`fun_type_arg`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`function_macro`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`gh_8268`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`moduledoc_include`** — ADDRESS. `-moduledoc` content pulled in by an include is not where the case expects it:
+`epp_SUITE:moduledoc_include/1` matches `true` and gets `false`
+(`epp_SUITE.erl:165`). This case runs entirely in the local node, so unlike the
+other ten rows in this suite it is a real `epp` disagreement rather than a peer
+that never answered.
+
+ADDRESS.
+- **`not_circular`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`otp_16978`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`otp_8130`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`overload_mac`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`stringify`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
+- **`test_if`** — ADDRESS. The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+
+In this suite the peer is started as
+`?CT_PEER(#{args => ["-enable-feature","maybe_expr"], connection => 0})`, and
+`-enable-feature maybe_expr` is NOT the problem: measured directly, DREAM
+accepts that flag and boots. All ten of these cases are the `maybe_expr`
+variants of tests whose non-feature siblings pass locally, so no `epp`
+behaviour is in question here.
 
 ### `erl_eval_SUITE.erl`
 
@@ -3447,182 +6801,4617 @@ event, now that both engines agree on the event itself.
 
 `lib/stdlib/test/escript_SUITE.erl`
 
-- **`archive_script_file_access`** — UNCLASSIFIED. 
-- **`beam_script`** — UNCLASSIFIED. 
-- **`create_and_extract`** — UNCLASSIFIED. 
-- **`emulator_flags`** — UNCLASSIFIED. 
-- **`emulator_flags_no_shebang`** — UNCLASSIFIED. 
-- **`module_script`** — UNCLASSIFIED. 
-- **`unicode`** — UNCLASSIFIED. 
+- **`archive_script_file_access`** — ADDRESS. DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
+
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
+- **`beam_script`** — ADDRESS. DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
+
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
+- **`create_and_extract`** — ADDRESS. DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
+
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
+- **`emulator_flags`** — ADDRESS. DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
+
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
+- **`emulator_flags_no_shebang`** — ADDRESS. DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
+
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
+- **`module_script`** — ADDRESS. DREAM parses an `-Application Key Value` emulator flag as an Erlang TERM and
+refuses the ones that are not. The suite's fixture scripts carry
+`%%! -mnesia dir "a/directory"`, and DREAM exits 2 with:
+
+    error: inline Erlang flags: invalid -mnesia application environment
+    value "a/directory": parse error at 1:2: unexpected token:
+    expected '.', found Slash
+
+where OTP runs the script and reports
+`mnesia:[{mnesia,["dir","a/directory"]},{mnesia,["debug","verbose"]}]`.
+Measured directly: `erl -mnesia dir "a/directory"` gives
+`init:get_argument(mnesia) = {ok,[["dir","a/directory"]]}` on OTP 29.0.5 and
+the error above here.
+
+ADDRESS. OTP keeps these values as PLAIN STRINGS in `init:get_arguments/0` and
+only converts when an application actually reads its environment, so a value
+that is not a valid Erlang term is legal and common. Refusing it at boot turns
+a working configuration into a node that will not start.
+- **`unicode`** — ADDRESS. An escript whose source is UTF-8 is read as latin-1. The case builds a script
+containing a non-ASCII literal and runs it; OTP prints the character, DREAM
+prints the mojibake pair and then dies on it:
+
+    escript: exception error: an error occurred when evaluating an arithmetic
+    expression
+      in operator  '/'/2
+         called as <<"Âª">> / <<"Âª">>
+
+The two bytes of the UTF-8 encoding have become two separate characters, which
+is what turns a legal expression into a `/` between two binaries.
+
+ADDRESS, and separate from the other six rows in this suite: those fail in the
+launcher before the script runs, this one runs the script and decodes it wrong.
 
 ### `ets_SUITE.erl`
 
 `lib/stdlib/test/ets_SUITE.erl`
 
-- **`bad_table`** — UNCLASSIFIED. 
-- **`baddelete`** — UNCLASSIFIED. 
-- **`badfile`** — UNCLASSIFIED. 
-- **`badinsert`** — UNCLASSIFIED. 
-- **`badlookup`** — UNCLASSIFIED. 
-- **`badnew`** — UNCLASSIFIED. 
-- **`bound_maps`** — UNCLASSIFIED. 
-- **`compress_magic_ref`** — UNCLASSIFIED. 
-- **`default`** — UNCLASSIFIED. 
-- **`delete_elem`** — UNCLASSIFIED. 
-- **`delete_large_named_table`** — UNCLASSIFIED. 
-- **`delete_large_tab`** — UNCLASSIFIED. 
-- **`delete_tab`** — UNCLASSIFIED. 
-- **`delete_unfix_race`** — UNCLASSIFIED. 
-- **`doctests`** — UNCLASSIFIED. 
-- **`dups`** — UNCLASSIFIED. 
-- **`empty`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`error_info`** — UNCLASSIFIED. 
-- **`ets_all`** — UNCLASSIFIED. 
-- **`evil_delete`** — UNCLASSIFIED. 
-- **`evil_rename`** — UNCLASSIFIED. 
-- **`evil_update_counter`** — UNCLASSIFIED. 
-- **`exit_large_table_owner`** — UNCLASSIFIED. 
-- **`exit_many_large_table_owner`** — UNCLASSIFIED. 
-- **`exit_many_many_tables_owner`** — UNCLASSIFIED. 
-- **`exit_many_tables_owner`** — UNCLASSIFIED. 
-- **`firstnext`** — UNCLASSIFIED. 
-- **`firstnext_concurrent`** — UNCLASSIFIED. 
-- **`firstnext_lookup`** — UNCLASSIFIED. 
-- **`firstnext_lookup_concurrent`** — UNCLASSIFIED. 
-- **`fixtable_insert`** — UNCLASSIFIED. 
-- **`fixtable_iter_bag`** — UNCLASSIFIED. 
-- **`fixtable_next`** — UNCLASSIFIED. 
-- **`fold_badarg`** — UNCLASSIFIED. 
-- **`fold_empty`** — UNCLASSIFIED. 
-- **`foldl`** — UNCLASSIFIED. 
-- **`foldl_ordered`** — UNCLASSIFIED. 
-- **`foldr`** — UNCLASSIFIED. 
-- **`foldr_ordered`** — UNCLASSIFIED. 
-- **`give_away`** — UNCLASSIFIED. 
-- **`grow_pseudo_deleted`** — UNCLASSIFIED. 
-- **`grow_shrink`** — UNCLASSIFIED. 
-- **`hash_clash`** — UNCLASSIFIED. 
-- **`heavy_concurrent`** — UNCLASSIFIED. 
-- **`heavy_lookup`** — UNCLASSIFIED. 
-- **`heavy_lookup_element`** — UNCLASSIFIED. 
-- **`heir`** — UNCLASSIFIED. 
-- **`heir_2`** — UNCLASSIFIED. 
-- **`info`** — UNCLASSIFIED. 
-- **`info_binary_stress`** — UNCLASSIFIED. 
-- **`info_whereis_busy`** — UNCLASSIFIED. 
-- **`insert_trap_delete`** — UNCLASSIFIED. 
-- **`insert_trap_rename`** — UNCLASSIFIED. 
-- **`interface_equality`** — UNCLASSIFIED. 
-- **`keypos2`** — UNCLASSIFIED. 
-- **`lookup_element_default`** — UNCLASSIFIED. 
-- **`lookup_element_mult`** — UNCLASSIFIED. 
-- **`lookup_order`** — UNCLASSIFIED. 
-- **`massive_ets_all`** — UNCLASSIFIED. 
-- **`match1`** — UNCLASSIFIED. 
-- **`match2`** — UNCLASSIFIED. 
-- **`match_delete`** — UNCLASSIFIED. 
-- **`match_delete3`** — UNCLASSIFIED. 
-- **`match_heavy`** — UNCLASSIFIED. 
-- **`match_object`** — UNCLASSIFIED. 
-- **`match_object2`** — UNCLASSIFIED. 
-- **`member`** — UNCLASSIFIED. 
-- **`memory`** — UNCLASSIFIED. 
-- **`meta_lookup_named_read`** — UNCLASSIFIED. 
-- **`meta_lookup_named_write`** — UNCLASSIFIED. 
-- **`meta_lookup_unnamed_read`** — UNCLASSIFIED. 
-- **`meta_lookup_unnamed_write`** — UNCLASSIFIED. 
-- **`meta_newdel_named`** — UNCLASSIFIED. 
-- **`meta_newdel_unnamed`** — UNCLASSIFIED. 
-- **`meta_wb`** — UNCLASSIFIED. 
-- **`misc1`** — UNCLASSIFIED. 
-- **`ms_excessive_nesting`** — UNCLASSIFIED. 
-- **`named`** — UNCLASSIFIED. 
-- **`ordered`** — UNCLASSIFIED. 
-- **`ordered_match`** — UNCLASSIFIED. 
-- **`otp_10182`** — UNCLASSIFIED. 
-- **`otp_5340`** — UNCLASSIFIED. 
-- **`otp_6338`** — UNCLASSIFIED. 
-- **`otp_6842_select_1000`** — UNCLASSIFIED. 
-- **`otp_7665`** — UNCLASSIFIED. 
-- **`otp_8166`** — UNCLASSIFIED. 
-- **`otp_8732`** — UNCLASSIFIED. 
-- **`otp_9423`** — UNCLASSIFIED. 
-- **`otp_9932`** — UNCLASSIFIED. 
-- **`partly_bound`** — UNCLASSIFIED. 
-- **`privacy`** — UNCLASSIFIED. 
-- **`racy_rename`** — UNCLASSIFIED. 
-- **`rename`** — UNCLASSIFIED. 
-- **`rename_unnamed`** — UNCLASSIFIED. 
-- **`safe_fixtable`** — UNCLASSIFIED. 
-- **`select_bound_chunk`** — UNCLASSIFIED. 
-- **`select_fail`** — UNCLASSIFIED. 
-- **`select_fixtab_owner_change`** — UNCLASSIFIED. 
-- **`select_mbuf_trapping`** — UNCLASSIFIED. 
-- **`setbag`** — UNCLASSIFIED. 
-- **`setopts`** — UNCLASSIFIED. 
-- **`shrink_pseudo_deleted`** — UNCLASSIFIED. 
-- **`slot`** — UNCLASSIFIED. 
-- **`smp_fixed_delete`** — UNCLASSIFIED. 
-- **`smp_insert`** — UNCLASSIFIED. 
-- **`smp_ordered_iteration`** — UNCLASSIFIED. 
-- **`smp_select_delete`** — UNCLASSIFIED. 
-- **`smp_select_replace`** — UNCLASSIFIED. 
-- **`smp_unfix_fix`** — UNCLASSIFIED. 
-- **`t_bucket_disappears`** — UNCLASSIFIED. 
-- **`t_delete_all_objects`** — UNCLASSIFIED. 
-- **`t_delete_all_objects_trap`** — UNCLASSIFIED. 
-- **`t_delete_object`** — UNCLASSIFIED. 
-- **`t_ets_dets`** — UNCLASSIFIED. 
-- **`t_init_table`** — UNCLASSIFIED. 
-- **`t_insert_list`** — UNCLASSIFIED. 
-- **`t_insert_list_bag`** — UNCLASSIFIED. 
-- **`t_insert_list_delete_parallel`** — UNCLASSIFIED. 
-- **`t_insert_list_delete_set`** — UNCLASSIFIED. 
-- **`t_insert_list_duplicate_bag`** — UNCLASSIFIED. 
-- **`t_insert_list_insert_order_preserved`** — UNCLASSIFIED. 
-- **`t_insert_list_kill_process`** — UNCLASSIFIED. 
-- **`t_insert_list_parallel`** — UNCLASSIFIED. 
-- **`t_insert_list_set`** — UNCLASSIFIED. 
-- **`t_insert_new`** — UNCLASSIFIED. 
-- **`t_match_spec_run`** — UNCLASSIFIED. 
-- **`t_named_select`** — UNCLASSIFIED. 
-- **`t_repair_continuation`** — UNCLASSIFIED. 
-- **`t_select_delete`** — UNCLASSIFIED. 
-- **`t_select_flatmap_term_copy_bug`** — UNCLASSIFIED. 
-- **`t_select_hashmap_term_copy_bug`** — UNCLASSIFIED. 
-- **`t_select_pam_stack_overflow_bug`** — UNCLASSIFIED. 
-- **`t_select_replace`** — UNCLASSIFIED. 
-- **`t_select_replace_next_bug`** — UNCLASSIFIED. 
-- **`t_select_reverse`** — UNCLASSIFIED. 
-- **`t_test_ms`** — UNCLASSIFIED. 
-- **`t_whitebox`** — UNCLASSIFIED. 
-- **`tab2file`** — UNCLASSIFIED. 
-- **`tab2file2`** — UNCLASSIFIED. 
-- **`tab2list`** — UNCLASSIFIED. 
-- **`tabfile_ext1`** — UNCLASSIFIED. 
-- **`tabfile_ext2`** — UNCLASSIFIED. 
-- **`tabfile_ext3`** — UNCLASSIFIED. 
-- **`tabfile_ext4`** — UNCLASSIFIED. 
-- **`table_leak`** — UNCLASSIFIED. 
-- **`take`** — UNCLASSIFIED. 
-- **`test_decentralized_counters_setting`** — UNCLASSIFIED. 
-- **`test_delete_table_while_size_snapshot`** — UNCLASSIFIED. 
-- **`test_table_memory_concurrency`** — UNCLASSIFIED. 
-- **`test_table_size_concurrency`** — UNCLASSIFIED. 
-- **`test_throughput_benchmark`** — UNCLASSIFIED. 
-- **`types`** — UNCLASSIFIED. 
-- **`update_counter`** — UNCLASSIFIED. 
-- **`update_counter_table_growth`** — UNCLASSIFIED. 
-- **`update_counter_with_default`** — UNCLASSIFIED. 
-- **`update_counter_with_default_bad_default`** — UNCLASSIFIED. 
-- **`update_counter_with_default_bad_pos`** — UNCLASSIFIED. 
-- **`update_element`** — UNCLASSIFIED. 
-- **`update_element_default`** — UNCLASSIFIED. 
-- **`verybadnew`** — UNCLASSIFIED. 
-- **`whereis_table`** — UNCLASSIFIED. 
-- **`write_concurrency`** — UNCLASSIFIED. 
+- **`bad_table`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`baddelete`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`badfile`** — ADDRESS. `ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
+both engines:
+
+    file2tab on a garbage file   OTP {error,{read_error,...}}   DREAM raises error:{error,badfile}
+    file2tab on a missing file   OTP {error,{read_error,...}}   DREAM raises error:{error,enoent}
+    file2tab on a good file      ok on both
+
+`badfile/1` is the clearest of the three because it ASSERTS the error value:
+`{error, badfile} = ets:file2tab(File)` cannot match a raise. `tabfile_ext3`
+and `tabfile_ext4` hit the same call on files they wrote themselves.
+
+ADDRESS, and it is a resilience-discipline row as much as a parity one: this is
+a format boundary reading user-supplied bytes, where errors are values.
+`ets:tabfile_info/1` next to it already returns `{error,{read_error,_}}`
+correctly on both engines, so the two entry points disagree with each other
+inside DREAM.
+- **`badinsert`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`badlookup`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`badnew`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`bound_maps`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`compress_magic_ref`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`default`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`delete_elem`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`delete_large_named_table`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`delete_large_tab`** — ADDRESS. `ets_SUITE:delete_large_tab_2/4` fails its own check with a bare
+`{test_case_failed, failed}` (`ets_SUITE.erl:4598`), which is all the suite
+reports: it compares behaviour around deleting a large table and says only that
+the comparison did not hold.
+
+ADDRESS, not yet isolated. Recorded with the little that is known rather than
+guessed at, and the next step is running `delete_large_tab_2/4`'s branches by
+hand since the case gives the reader nothing to go on.
+- **`delete_tab`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`delete_unfix_race`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`doctests`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`dups`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`empty`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`end_per_group`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`end_per_suite`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`error_info`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`ets_all`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`evil_delete`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`evil_rename`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`evil_update_counter`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`exit_large_table_owner`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`exit_many_large_table_owner`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`exit_many_many_tables_owner`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`exit_many_tables_owner`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`firstnext`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`firstnext_concurrent`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`firstnext_lookup`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`firstnext_lookup_concurrent`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`fixtable_insert`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`fixtable_iter_bag`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`fixtable_next`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`fold_badarg`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`fold_empty`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`foldl`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`foldl_ordered`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`foldr`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`foldr_ordered`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`give_away`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`grow_pseudo_deleted`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`grow_shrink`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`hash_clash`** — ADDRESS. `ets:info(Tab, stats)` reports zero buckets, and the case turns that into a
+`badarg` one call later. `hash_clash` reads
+`Buckets = element(1, ets:info(Tab, stats))` and then calls
+`erlang:phash2(<<"123">>, Buckets)`; DREAM answers `0` for the bucket count and
+`phash2/2` correctly rejects a range of `0` with `*** argument 2: out of range`.
+
+Measured on both engines for a plain `set` table: `ets:info(T, stats)` is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP 29.0.5 and `{0,0.0,0.0,0.0,0,0,0,1}` here.
+
+ADDRESS. Same underlying gap as the 42 `stimulate_contention` rows in this
+suite, seen through a different caller: `stats` is not being reported. The
+`phash2` error is correct behaviour on a wrong input, not a `phash2` gap.
+- **`heavy_concurrent`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`heavy_lookup`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`heavy_lookup_element`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`heir`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`heir_2`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`info`** — ADDRESS. `ets:info(Tab, binary)` does not report the off-heap binaries a table holds:
+the case matches `[{BinPtr,BinSz,2}]` and gets `[]` (`ets_SUITE.erl:5540`). It
+reads the value from a second process while the table is `safe_fixtable`d, so
+what is missing is the per-table binary reference list rather than the fixation.
+
+ADDRESS. `ets:info(_, binary)` is how a program accounts for refc binaries
+pinned by a table, so an empty list is a silently wrong answer rather than an
+error.
+- **`info_binary_stress`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`info_whereis_busy`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`insert_trap_delete`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`insert_trap_rename`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`interface_equality`** — ADDRESS. The same `ets` call answers differently depending on whether the table is named
+by its tid or by its name. `equal_results/5` applies one function twice with
+only the first argument changed and requires the results to be equal
+(`ets_SUITE.erl:3989`); DREAM's second call answers `a` where the first
+answered something else.
+
+ADDRESS, and it is the silent kind: every `ets` entry point takes either form
+and callers assume they are interchangeable, which is exactly what this case
+exists to pin.
+- **`keypos2`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`lookup_element_default`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`lookup_element_mult`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`lookup_order`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`massive_ets_all`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`match1`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`match2`** — ADDRESS. `ets:match/2` returns the right answers in a different ORDER.
+`ets:match(Tab, {value2_1, '$2'})` is `[[key2_wannabe],[key2]]` on OTP and
+`[[key2],[key2_wannabe]]` here (`ets_SUITE.erl:5185`), so both matches are
+found and the sequence differs.
+
+ADDRESS, with a caveat worth carrying: `ets` does not document an order for
+`set` tables, so this is upstream's own suite pinning its hash layout rather
+than a documented contract. It is recorded because a program written against
+C BEAM can depend on it in practice, and because the order is a visible
+consequence of a different bucket structure, which is the same area as this
+suite's `stats` rows.
+- **`match_delete`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`match_delete3`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`match_heavy`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`match_object`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`match_object2`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`member`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`memory`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`meta_lookup_named_read`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`meta_lookup_named_write`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`meta_lookup_unnamed_read`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`meta_lookup_unnamed_write`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`meta_newdel_named`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`meta_newdel_unnamed`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`meta_wb`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`misc1`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`ms_excessive_nesting`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`named`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`ordered`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`ordered_match`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`otp_10182`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_5340`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_6338`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_6842_select_1000`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_7665`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_8166`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_8732`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_9423`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`otp_9932`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`partly_bound`** — ADDRESS. A partially-bound key does not make the lookup cheaper.
+`ets_SUITE:make_better/0` requires the partly-bound form to beat the full scan
+in at least half of its samples and DREAM fails that threshold
+(`fifty_percent_success/4`, `ets_SUITE.erl:6659`).
+
+ADDRESS. This is a performance-shaped assertion but not a throughput one: it
+says a `select` whose key is partly bound must NARROW the traversal, and a
+result that is right but unnarrowed means the optimisation is absent rather
+than slow.
+- **`privacy`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`racy_rename`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`rename`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`rename_unnamed`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`safe_fixtable`** — ADDRESS. A fixed table does not report its fixation. `ets:info(Tab, safe_fixed)` and
+`ets:info(Tab, safe_fixed_monotonic_time)` must answer
+`{Time, [{Pid, Count}]}` while the table is fixed, and DREAM answers `false`
+(`ets_SUITE.erl:5364`).
+
+ADDRESS. `ets:safe_fixtable/2` itself is being honoured elsewhere in the suite,
+so what is missing is the reporting: a program cannot ask who is holding a
+table fixed or since when.
+- **`select_bound_chunk`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`select_fail`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`select_fixtab_owner_change`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`select_mbuf_trapping`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`setbag`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`setopts`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`shrink_pseudo_deleted`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`slot`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`smp_fixed_delete`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`smp_insert`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`smp_ordered_iteration`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`smp_select_delete`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`smp_select_replace`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`smp_unfix_fix`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_bucket_disappears`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_delete_all_objects`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`t_delete_all_objects_trap`** — ADDRESS. `ets:delete_all_objects/1` does not yield. The case fills a large table, calls
+it, and watches for the BIF to trap back to the scheduler; DREAM fails with
+`{test_case_failed, "No trap detected"}`.
+
+ADDRESS. A non-yielding BIF over an unbounded table holds its scheduler for as
+long as the table is big, which is a latency property of the whole VM rather
+than of `ets`: everything else on that scheduler waits. The sibling
+`t_delete_all_objects` fails earlier, on this suite's `stimulate_contention`
+helper, so the pair is not yet a clean comparison.
+- **`t_delete_object`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_ets_dets`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_init_table`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_insert_list`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_insert_list_bag`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_insert_list_delete_parallel`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`t_insert_list_delete_set`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`t_insert_list_duplicate_bag`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_insert_list_insert_order_preserved`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_insert_list_kill_process`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`t_insert_list_parallel`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`t_insert_list_set`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`t_insert_new`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_match_spec_run`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches `erlang:ports()`
+through `ets_SUITE:make_port/0` (`ets_SUITE.erl:10003`) expecting at least one
+entry, and gets `hd([])`; OTP's entry is the `forker`, the `erl_child_setup`
+helper it spawns at boot to fork external processes. DREAM spawns them directly
+from Rust and so has no forker, which is an architectural choice with an
+observable trace rather than a missing feature. Synthesising a phantom port to
+satisfy `hd/1` would be a false-parity mock.
+
+Same deviation already recorded against `fun_SUITE` and `guard_SUITE` in this
+corpus, reached here through a `match_spec` case that only wants any port to
+put in a term.
+- **`t_named_select`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_repair_continuation`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_select_delete`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_select_flatmap_term_copy_bug`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_select_hashmap_term_copy_bug`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_select_pam_stack_overflow_bug`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_select_replace`** — ADDRESS. `ets:select_replace/2` rejects a match specification OTP accepts. The pattern
+has an improper-list head:
+
+    ets:select_replace(Tid, [{{[a,a|'$1'],'$2','$3'}, [], [{{[a,a|'$1'],'$3','$2'}}]}])
+    *** argument 2: not a valid match specification
+
+so DREAM's match-spec validator does not allow a variable in the TAIL position
+of a list pattern.
+
+ADDRESS, and the same validator family as the `{caller_line}` and
+`{current_stacktrace}` body rows already recorded against the logger suites:
+DREAM's match-spec compiler is narrower than OTP's in more than one place.
+- **`t_select_replace_next_bug`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_select_reverse`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`t_test_ms`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`t_whitebox`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`tab2file`** — ADDRESS. The `compressed` option does not survive a round trip through a file:
+`true = ets:info(Tab2, compressed)` fails after `ets:file2tab/1` reads back a
+table written with it (`ets_SUITE.erl:6119`).
+
+ADDRESS. The data is readable, so this is table metadata rather than contents,
+which makes it the quiet kind of wrong: the table comes back working and no
+longer compressed.
+- **`tab2file2`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`tab2list`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`tabfile_ext1`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`tabfile_ext2`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`tabfile_ext3`** — ADDRESS. `ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
+both engines:
+
+    file2tab on a garbage file   OTP {error,{read_error,...}}   DREAM raises error:{error,badfile}
+    file2tab on a missing file   OTP {error,{read_error,...}}   DREAM raises error:{error,enoent}
+    file2tab on a good file      ok on both
+
+`badfile/1` is the clearest of the three because it ASSERTS the error value:
+`{error, badfile} = ets:file2tab(File)` cannot match a raise. `tabfile_ext3`
+and `tabfile_ext4` hit the same call on files they wrote themselves.
+
+ADDRESS, and it is a resilience-discipline row as much as a parity one: this is
+a format boundary reading user-supplied bytes, where errors are values.
+`ets:tabfile_info/1` next to it already returns `{error,{read_error,_}}`
+correctly on both engines, so the two entry points disagree with each other
+inside DREAM.
+- **`tabfile_ext4`** — ADDRESS. `ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
+both engines:
+
+    file2tab on a garbage file   OTP {error,{read_error,...}}   DREAM raises error:{error,badfile}
+    file2tab on a missing file   OTP {error,{read_error,...}}   DREAM raises error:{error,enoent}
+    file2tab on a good file      ok on both
+
+`badfile/1` is the clearest of the three because it ASSERTS the error value:
+`{error, badfile} = ets:file2tab(File)` cannot match a raise. `tabfile_ext3`
+and `tabfile_ext4` hit the same call on files they wrote themselves.
+
+ADDRESS, and it is a resilience-discipline row as much as a parity one: this is
+a format boundary reading user-supplied bytes, where errors are values.
+`ets:tabfile_info/1` next to it already returns `{error,{read_error,_}}`
+correctly on both engines, so the two entry points disagree with each other
+inside DREAM.
+- **`table_leak`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`take`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`test_decentralized_counters_setting`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`test_delete_table_while_size_snapshot`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`test_table_memory_concurrency`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`test_table_size_concurrency`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`test_throughput_benchmark`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`types`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`update_counter`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`update_counter_table_growth`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`update_counter_with_default`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`update_counter_with_default_bad_default`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`update_counter_with_default_bad_pos`** — ADDRESS. The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
+
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
+- **`update_element`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`update_element_default`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`verybadnew`** — VERIFY. Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
+
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
+- **`whereis_table`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
+- **`write_concurrency`** — ADDRESS. Still `absent`, and the reason is now isolated: it is not an `ets` defect at
+all. The recording caught DREAM stopping after TWO cases; today it runs 122 of
+the suite's 166 and then wedges in `t_select_hashmap_term_copy_bug`, and 64
+cases including this one sit behind that.
+
+The wedge is in the case's own helper, before any `ets` call.
+`ets_SUITE:make_lm_with_dollar/3` grows a map until `maps:keys/1` reports more
+than 32 keys BEFORE the `'$1'` key and more than 32 after it, doubling the map
+on every miss. The suite says what it depends on: "We rely on that fact that
+maps:keys return the keys in iteration order." DREAM's map iteration is a TOTAL
+TERM ORDER, so the atom `'$1'` sorts after every integer key, always and at
+every size. `KeysAfter` is therefore permanently `['$1']`, the exit condition
+can never hold, and the loop doubles forever.
+
+Traced side by side from an instrumented copy of the helper:
+
+    OTP 29.0.5   iteration 0: map_size 251, 92 keys before, 159 after, DONE
+    DREAM        iteration 0: map_size 251, 250 before, 1 after
+                 iteration 8: map_size 64001, 64000 before, 1 after
+                 iteration 14: map_size 4096001, 4096000 before, 1 after
+                 (capped by the probe, not by the loop)
+
+Run uncapped, DREAM holds one thread in state `R` at 100% CPU with RSS climbing
+past 2 GB in 16 seconds, and the victim process reports `alive=true`,
+`status=runnable`, `total_heap_size=38323372`.
+
+That last measurement CORRECTS what this note previously said. It claimed the
+case process had vanished without Common Test being told, read from the absence
+of a case process and a timetrap in the recovered stall dump. The isolated
+reproduction shows a process very much alive and burning a core, so the
+absence in that dump is not evidence of a lost exit signal. Two candidate
+mechanisms were tested directly and are NOT the cause: there is no lost wakeup
+(a thread in `R` at 100% cannot be waiting for one), and exit propagation is
+intact, since a process killed by `max_heap_size` delivers `{'DOWN', _, _, _,
+killed}` to its monitor on both engines. What removed the process in that
+particular suite run is still open, and it is downstream of this loop.
+
+ADDRESS, and it is a handoff rather than a row this suite can close.
+`maps:keys/1` ordering is not accidental: `dream_map_semantics_diff` already
+records that OTP yields hash order and DREAM ascending order and that BOTH
+conform, since BEAM leaves map order unspecified and requires only that it be
+consistent. What that pinning did not capture is the consequence recorded here,
+that a TOTAL order places an atom key last deterministically and forever, which
+turns any order-probing loop into a non-terminating one. Whether to adopt a
+non-total iteration order belongs to the `dreamvm-bif-maps` and `dreamvm-term`
+owners, whose persistent map is being rebuilt on the B5 store, not to this
+suite. Until they decide, these 64 cases have no verdict in either direction.
 
 ### `ets_tough_SUITE.erl`
 
@@ -3764,46 +11553,367 @@ suspended BIF reporting the caller's MFA rather than its own.
 
 `lib/stdlib/test/gen_server_SUITE.erl`
 
-- **`call_remote1`** — UNCLASSIFIED. 
-- **`call_remote2`** — UNCLASSIFIED. 
-- **`call_remote3`** — UNCLASSIFIED. 
-- **`call_remote_n1`** — UNCLASSIFIED. 
-- **`call_remote_n2`** — UNCLASSIFIED. 
-- **`call_remote_n3`** — UNCLASSIFIED. 
-- **`call_with_huge_message_queue`** — UNCLASSIFIED. 
-- **`cast_fast`** — UNCLASSIFIED. 
-- **`multicall_recv_opt_noconnection`** — UNCLASSIFIED. 
-- **`multicall_recv_opt_success`** — UNCLASSIFIED. 
-- **`multicall_recv_opt_timeout`** — UNCLASSIFIED. 
-- **`multicall_remote`** — UNCLASSIFIED. 
-- **`send_request`** — UNCLASSIFIED. 
-- **`stop10`** — UNCLASSIFIED. 
+- **`call_remote1`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`call_remote2`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`call_remote3`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`call_remote_n1`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`call_remote_n2`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`call_remote_n3`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`call_with_huge_message_queue`** — ADDRESS. A `gen_server:call/2` against a server holding a very large message queue does
+not finish inside the case's timetrap. The case measures that a selective
+receive on a reference does not scan the whole queue, so a timeout here is the
+symptom the case was written to catch: a linear scan rather than a constant
+time match.
+
+ADDRESS, and it belongs with the interpreter and mailbox throughput rows the
+parity register already carries. `io_SUITE:io_with_huge_message_queue` is the
+same measurement through a different API and times out here too, which is the
+useful corroboration.
+- **`cast_fast`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
+
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
+- **`multicall_recv_opt_noconnection`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
+
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
+- **`multicall_recv_opt_success`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
+
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
+- **`multicall_recv_opt_timeout`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
+
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
+- **`multicall_remote`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
+
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
+- **`send_request`** — ADDRESS. `init_per_testcase/2` times out starting the peer node these cases need, so CT
+skips them. Nothing about `gen_server:call/3` to a remote node is measured in
+either direction; the suite never gets that far.
+
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
+- **`stop10`** — ADDRESS. Distribution-dependent `gen_server` operations do not complete inside their
+timetrap. `cast_fast` and `stop10` exceed 60 s in `gen:do_call/4`, and the three
+`multicall_recv_opt_*` cases exceed it in `gen_server:mc_recv/6`
+(`gen_server.erl:2052`) and `mc_recv_tmo/7`, all of them waiting on a peer.
+
+`multicall_remote` is the one that answers instead of hanging, and it is worth
+reading on its own: `gen_server:multi_call/4` returns three nodes as `delayed`
+where the case expects them among the good replies, with two other peers in the
+bad list.
+
+ADDRESS. Same neighbourhood as the seven `skipped` rows in this suite: the
+local `gen_server` surface passes 62 of 78 cases, and every divergence here
+involves a second node.
 
 ### `gen_statem_SUITE.erl`
 
 `lib/stdlib/test/gen_statem_SUITE.erl`
 
-- **`call_format_status`** — UNCLASSIFIED. 
-- **`error_format_status`** — UNCLASSIFIED. 
-- **`format_all_status`** — UNCLASSIFIED. 
-- **`hibernate`** — UNCLASSIFIED. 
-- **`send_request_check_reqid_collection`** — UNCLASSIFIED. 
-- **`send_request_receive_reqid_collection`** — UNCLASSIFIED. 
-- **`send_request_wait_reqid_collection`** — UNCLASSIFIED. 
-- **`stop10`** — UNCLASSIFIED. 
-- **`stop8`** — UNCLASSIFIED. 
-- **`stop9`** — UNCLASSIFIED. 
-- **`terminate_crash_format`** — UNCLASSIFIED. 
+- **`call_format_status`** — ADDRESS. `sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
+
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
+- **`error_format_status`** — ADDRESS. `sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
+
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
+- **`format_all_status`** — ADDRESS. `sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
+
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
+- **`hibernate`** — ADDRESS. A hibernated `gen_statem` is not observed in the function the case expects:
+`{test_case_failed, not_in_expected_current_function}`. The case drives the
+server into `hibernate` and then reads `process_info(Pid, current_function)`,
+so what disagrees is where a hibernated process reports itself as being.
+
+ADDRESS. Neighbouring hibernate coverage passes in `gen_server_SUITE`
+(`auto_hibernate`, `hibernate`), so this is narrow rather than "hibernation
+does not work".
+- **`send_request_check_reqid_collection`** — ADDRESS. A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
+the case expects a reply. All three cases build a collection of outstanding
+`send_request` identifiers and then wait on it; `req2` is the one that fails,
+and it fails the same way in the `check`, `receive` and `wait` variants, so this
+is about the request rather than about the three waiting styles.
+
+ADDRESS. `killed` means the server process was taken down rather than that the
+request timed out or was lost, which is the useful part of the diagnosis.
+- **`send_request_receive_reqid_collection`** — ADDRESS. A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
+the case expects a reply. All three cases build a collection of outstanding
+`send_request` identifiers and then wait on it; `req2` is the one that fails,
+and it fails the same way in the `check`, `receive` and `wait` variants, so this
+is about the request rather than about the three waiting styles.
+
+ADDRESS. `killed` means the server process was taken down rather than that the
+request timed out or was lost, which is the useful part of the diagnosis.
+- **`send_request_wait_reqid_collection`** — ADDRESS. A request in a `reqid_collection` comes back as `{error, {killed, Pid}}` where
+the case expects a reply. All three cases build a collection of outstanding
+`send_request` identifiers and then wait on it; `req2` is the one that fails,
+and it fails the same way in the `check`, `receive` and `wait` variants, so this
+is about the request rather than about the three waiting styles.
+
+ADDRESS. `killed` means the server process was taken down rather than that the
+request timed out or was lost, which is the useful part of the diagnosis.
+- **`stop10`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`stop8`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`stop9`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`terminate_crash_format`** — ADDRESS. `sys:get_status/1` on a `gen_statem` cannot reach the callback's
+`format_status/1`: all four cases match `{ok, _}` and get `{error, undef}`.
+That is `undef` for the status call itself, not a formatting difference, so
+each case dies before comparing any rendered text.
+
+ADDRESS. `gen_server`'s equivalents (`call_format_status`,
+`error_format_status`, `format_all_status`) pass in `gen_server_SUITE`, so this
+is specific to the `gen_statem` status path rather than to `format_status/1`.
 
 ### `io_SUITE.erl`
 
 `lib/stdlib/test/io_SUITE.erl`
 
-- **`bad_printable_range`** — UNCLASSIFIED. 
-- **`error_info`** — UNCLASSIFIED. 
-- **`io_with_huge_message_queue`** — UNCLASSIFIED. 
-- **`otp_7084`** — UNCLASSIFIED. 
-- **`write_record_latin1_encoding`** — UNCLASSIFIED. 
+- **`bad_printable_range`** — ADDRESS. An invalid `+pc` value is accepted instead of refused. The case runs
+`erl +pcunnnnnicode -run erlang halt` and requires the node to print
+`bad range of printable characters`; DREAM prints its startup banner
+(`DREAM 0.8.0-dev, BEAM-compatible VM (OTP-29.0.5 compatible)`) and carries on,
+so a typo in `+pc` silently leaves the printable range at its default.
+
+ADDRESS. Same family as the launcher rows behind `escript_SUITE` and
+`peer_SUITE`: DREAM's flag handling is stricter than OTP's in one place
+(`-App Key Value`), and looser in another (this one).
+- **`error_info`** — ADDRESS. `error_info_lib:eval_bif_error/5` exceeds its 60 s timetrap
+(`error_info_lib.erl:96`), so this case produces no comparison at all. It is
+the shared `error_info` probe that eighteen upstream suites run, and the parity
+register already carries a measured `error_info` row from the suites where it
+completes.
+
+ADDRESS, but for the timeout rather than for the `error_info` maps: what has to
+change first is that this case finishes, and only then does it say anything
+about which BIFs disagree.
+- **`io_with_huge_message_queue`** — ADDRESS. An `io` request against a process holding a very large message queue does not
+finish inside a 60 s timetrap. The case exists to prove that a selective
+receive on a reference does not scan the whole queue, so the timeout is the
+exact symptom it was written to catch.
+
+ADDRESS, with the interpreter and mailbox throughput rows the parity register
+already carries. `gen_server_SUITE:call_with_huge_message_queue` is the same
+measurement through a different API and times out here too.
+- **`otp_7084`** — ADDRESS. A float does not round-trip through `io_lib:format("~g")` at the smallest
+normal magnitudes: the case throws
+`{wrong_float, 5.960464477539062e-8, "5.960464477539062e-8"}`, meaning the
+printed text does not read back as the same float. This is a shortest
+round-trip formatting disagreement on one exponent range, not a wrong value in
+arithmetic.
+
+ADDRESS, and it is the kind of divergence that is silent: every consumer of
+`~g` or `float_to_list/2` sees a slightly different string.
+- **`write_record_latin1_encoding`** — ADDRESS. The suite's `records` helper cannot run: `records:create/4` reaches
+`erlang:nif_error(undefined)` (`records.erl:227`), the placeholder body a
+module leaves behind when its `on_load` NIF was never installed. The record
+writing under test is never exercised.
+
+ADDRESS. What matters here is which loading step did not happen, not record
+formatting: the case has no verdict about `io_lib:write` at all.
 
 ### `io_ansi_SUITE.erl`
 
@@ -3888,57 +11998,833 @@ and it is blocked on the same two open defects.
 
 `lib/stdlib/test/peer_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
-- **`cast`** — UNCLASSIFIED. 
-- **`detached`** — UNCLASSIFIED. 
-- **`duplicate_name`** — UNCLASSIFIED. 
-- **`dyn_peer`** — UNCLASSIFIED. 
-- **`init_debug`** — UNCLASSIFIED. 
-- **`io_redirect`** — UNCLASSIFIED. 
-- **`multi_node`** — UNCLASSIFIED. 
-- **`peer_down_boot`** — UNCLASSIFIED. 
-- **`peer_states`** — UNCLASSIFIED. 
-- **`shutdown_close`** — UNCLASSIFIED. 
-- **`shutdown_halt`** — UNCLASSIFIED. 
-- **`shutdown_halt_timeout`** — UNCLASSIFIED. 
-- **`shutdown_stop`** — UNCLASSIFIED. 
-- **`shutdown_stop_timeout`** — UNCLASSIFIED. 
-- **`stop_peer`** — UNCLASSIFIED. 
+- **`basic`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`cast`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`detached`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`duplicate_name`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`dyn_peer`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`init_debug`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`io_redirect`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`multi_node`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`peer_down_boot`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`peer_states`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_close`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_halt`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_halt_timeout`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_stop`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`shutdown_stop_timeout`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
+- **`stop_peer`** — ADDRESS. Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
+
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 
 ### `qlc_SUITE.erl`
 
 `lib/stdlib/test/qlc_SUITE.erl`
 
-- **`append`** — UNCLASSIFIED. 
-- **`cache`** — UNCLASSIFIED. 
-- **`cache_list`** — UNCLASSIFIED. 
-- **`cursor`** — UNCLASSIFIED. 
-- **`dets`** — UNCLASSIFIED. 
-- **`eep37`** — UNCLASSIFIED. 
-- **`ets`** — UNCLASSIFIED. 
-- **`eval`** — UNCLASSIFIED. 
-- **`eval_cache`** — UNCLASSIFIED. 
-- **`eval_unique`** — UNCLASSIFIED. 
-- **`filesort`** — UNCLASSIFIED. 
-- **`filter`** — UNCLASSIFIED. 
-- **`fold`** — UNCLASSIFIED. 
-- **`info`** — UNCLASSIFIED. 
-- **`join_filter`** — UNCLASSIFIED. 
-- **`join_lookup`** — UNCLASSIFIED. 
-- **`join_merge`** — UNCLASSIFIED. 
-- **`join_sort`** — UNCLASSIFIED. 
-- **`keysort`** — UNCLASSIFIED. 
-- **`lookup1`** — UNCLASSIFIED. 
-- **`lookup2`** — UNCLASSIFIED. 
-- **`manpage`** — UNCLASSIFIED. 
-- **`nested_info`** — UNCLASSIFIED. 
-- **`otp_5195`** — UNCLASSIFIED. 
-- **`otp_6674`** — UNCLASSIFIED. 
-- **`otp_7232`** — UNCLASSIFIED. 
-- **`process_dies`** — UNCLASSIFIED. 
-- **`skip_filters`** — UNCLASSIFIED. 
-- **`sort`** — UNCLASSIFIED. 
-- **`table`** — UNCLASSIFIED. 
+- **`append`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`cache`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`cache_list`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`cursor`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`dets`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`eep37`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`ets`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`eval`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`eval_cache`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`eval_unique`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`filesort`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`filter`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`fold`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`info`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`join_filter`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`join_lookup`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`join_merge`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`join_sort`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`keysort`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`lookup1`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`lookup2`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`manpage`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`nested_info`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`otp_5195`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`otp_6674`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`otp_7232`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`process_dies`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`skip_filters`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
+- **`sort`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
+
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
+- **`table`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
+the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
+generated test and fails the case when the two differ, and DREAM's "before"
+snapshot is missing processes that existed the whole time: the failure report
+lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
+5 entries against the after list's 9.
+
+Isolated on both engines. Thirty known pids are spawned, then eight processes
+each report what they can see:
+
+    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
+
+`is_process_alive/1` answers `true` for all 30 from every reporter, so the
+processes are there and reachable; only the enumeration is partitioned. A
+single-scheduler caller sees a stable, self-consistent list, which is why a
+simple probe and most suites do not notice.
+
+ADDRESS, and worth ranking high: `processes/0` is documented to return every
+process on the local node, nothing raises, and a caller that migrates between
+two calls silently gets two different worlds. Anything that audits, monitors or
+leak-checks by enumeration is affected, not just `qlc`.
 
 ### `rand_SUITE.erl`
 
@@ -4712,14 +13598,98 @@ log, so the next step is reading them rather than instrumenting anything.
 
 `lib/stdlib/test/shell_SUITE.erl`
 
-- **`bs_match_bin_SUITE`** — UNCLASSIFIED. 
-- **`forget`** — UNCLASSIFIED. 
-- **`otp_10302`** — UNCLASSIFIED. 
-- **`otp_14285`** — UNCLASSIFIED. 
-- **`otp_6554`** — UNCLASSIFIED. 
-- **`records`** — UNCLASSIFIED. 
-- **`start_restricted_from_shell`** — UNCLASSIFIED. 
-- **`start_restricted_on_command_line`** — UNCLASSIFIED. 
+- **`bs_match_bin_SUITE`** — ADDRESS. The shell's scanner rejects a line OTP parses:
+`{error,{1,erl_parse,["syntax error before: ","Command"]}}` from
+`shell_SUITE:scan/1` (`shell_SUITE.erl:3460`). The case feeds the shell the
+text of a whole test suite's binary-matching expressions, so the input is
+large and varied; what disagrees is which of it `erl_parse` accepts.
+
+ADDRESS. Distinct from the two `function_clause` rows in this suite: those
+parse and then fail evaluating, this one never parses.
+- **`forget`** — ADDRESS. The shell reports an exception where OTP evaluates the expression. Both cases
+read the shell's printed output and match on it, and DREAM prints
+`"exception error: {function_clause,[{shell,f,1}]}"` (`forget`) and
+`"exception error: {function_clause,"` (`otp_6554`) instead of a result. The
+first names the culprit exactly: `shell:f/1`, the shell's own "forget a
+binding" command, has no matching clause for the call the suite makes.
+
+ADDRESS. Failing inside `shell` itself rather than in the evaluated expression
+is the useful distinction here: this is the shell's command surface, not
+`erl_eval`.
+- **`otp_10302`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
+
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
+- **`otp_14285`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
+
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
+- **`otp_6554`** — ADDRESS. The shell reports an exception where OTP evaluates the expression. Both cases
+read the shell's printed output and match on it, and DREAM prints
+`"exception error: {function_clause,[{shell,f,1}]}"` (`forget`) and
+`"exception error: {function_clause,"` (`otp_6554`) instead of a result. The
+first names the culprit exactly: `shell:f/1`, the shell's own "forget a
+binding" command, has no matching clause for the call the suite makes.
+
+ADDRESS. Failing inside `shell` itself rather than in the evaluated expression
+is the useful distinction here: this is the shell's command surface, not
+`erl_eval`.
+- **`records`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
+
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
+- **`start_restricted_from_shell`** — ADDRESS. Starting a restricted shell from inside a shell reports
+`"exception exit: {{restricted_shell_bad_return,non_conforming_reply},"`.
+The restricted-shell callback is being called and its return value is being
+rejected, so the mechanism is in what DREAM passes to, or accepts back from,
+the `shell:start_restricted/1` callback module rather than in whether the
+feature exists.
+
+ADDRESS.
+- **`start_restricted_on_command_line`** — ADDRESS. The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
+
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
 
 ### `shell_docs_SUITE.erl`
 
