@@ -3843,8 +3843,7 @@ impl DreamModule {
     /// raise time, and by the JIT's local-call hook on every `call` /
     /// `call_only` whose target is not in the per-module JIT skip cache. The
     /// second consumer is per-call hot, so the entry search is a binary search
-    /// over the lazily-built [`entry_ip_index`](Self::entry_ip_index) rather
-    /// than a scan over `functions`.
+    /// over a lazily-built entry-ip index rather than a scan over `functions`.
     ///
     /// OTP equivalent: `erts_lookup_function_info`, which walks the code index
     /// to map a program counter back to `{Module, Function, Arity}`.
