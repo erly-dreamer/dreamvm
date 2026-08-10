@@ -20,9 +20,9 @@ term-address-tournament = []
 # storage-coordinate, and object-header-v1 proofs plus private authority, the
 # term-only RegionSet owner, guarded append and projection core, and
 # family-transition scaffolding. It also compiles the selected private B5
-# storage precursor and its lifecycle proofs without granting a production
-# constructor. The owner does not enter ProcessHeap until the atomic slice 5b
-# replacement.
+# storage, Fragment, and closed persistent-map precursors and their lifecycle
+# proofs without granting a production constructor. The owner does not enter
+# ProcessHeap until the atomic slice 5b replacement.
 # Constructors remain on the legacy representation until the atomic V1a
 # vertical crosses them.
 term-heap-kernel-migration = []

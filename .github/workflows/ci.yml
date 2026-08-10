@@ -250,6 +250,7 @@ jobs:
             execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch
             execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once
             execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal
+            execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix
           )
           for test_name in "${b5_tests[@]}"; do
             cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \

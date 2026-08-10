@@ -14,6 +14,11 @@
 mod fragment_lifecycle;
 mod fragment_storage;
 mod persistent_map;
+#[allow(
+    dead_code,
+    reason = "the closed persistent store remains private until its B5 descriptor cutover"
+)]
+mod persistent_map_store;
 mod region_set;
 mod structural_fragment;
 pub(crate) mod term_domain;

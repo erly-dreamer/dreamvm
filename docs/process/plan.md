@@ -174,13 +174,19 @@ precursor for checked fresh-owner layout and construction, initialized-prefix
 rollback, provenance-derived direct and qualified cold-record projection,
 stopped relocation, typed family and binary leases, retained deallocation
 layout, and exactly-once terminal teardown. Canonical shared Fragment roots and
-the first persistent-map root cohort prerequisite are also implemented. These
-remain unreachable from `ProcessHeap` and grant no production constructor.
+the closed admitted-universe `PersistentMapStore` are also implemented. The
+store has exact VM-bound Fragment admission, one private typed semantic-source
+walker, immutable path-copy nodes, and an O(depth) owning cursor. Its
+production adapter admits only small integers, atoms, nil, tuples, and cons
+cells; full-family adapters and the B5 HAMT descriptor remain open. These
+precursors remain unreachable from `ProcessHeap` and grant no production
+constructor.
 
 The next C1 train closes unrestricted valid graphs, the remaining deferred
-families, persistent HAMT behavior, cross-owner binary transfer, collection,
-five binary-vheap policy words, and current-main density before the direct 5b
-switch. Slice 5b is heap-only and carries no dormant attachment arm. Slice
+families, the B5 HAMT descriptor and full map semantics, cross-owner binary
+transfer, collection, five binary-vheap policy words, and current-main density
+before the direct 5b switch. Slice 5b is heap-only and carries no dormant
+attachment arm. Slice
 5c may separately open a heap-or-attached schema only after tracing,
 quiescence, cleanup, retirement, reuse, current-main layout, and density pass.
 The historical two-arm mailbox packet is 5c evidence, not a selected schema.

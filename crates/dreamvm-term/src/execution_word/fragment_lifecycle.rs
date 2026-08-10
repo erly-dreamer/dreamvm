@@ -1267,13 +1267,52 @@ impl SharedFragmentRoot {
         self.fragment.backing.resolve_root(&self.root)
     }
 
+    #[allow(
+        dead_code,
+        reason = "projection is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn projection(
+        &self,
+    ) -> Result<(&CompactTupleConsBackingV1, ResolvedCompactTupleConsRoot), RootResolutionRejection>
+    {
+        let resolved = self.resolve()?;
+        Ok((&self.fragment.backing.compact_backing, resolved))
+    }
+
+    #[allow(
+        dead_code,
+        reason = "VM admission is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.fragment.backing.vm().same_vm(vm)
+    }
+
     pub(super) fn shares_backing_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.fragment.backing, &other.fragment.backing)
     }
 
-    #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "cohort admission is consumed only by the private persistent store precursor"
+    )]
     pub(super) fn backing_strong_count(&self) -> usize {
         Arc::strong_count(&self.fragment.backing)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "store accounting is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn retained_requested_bytes(&self) -> u64 {
+        self.fragment.backing.retained_requested_bytes()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "store accounting is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn retained_requested_allocations(&self) -> u64 {
+        self.fragment.backing.retained_requested_allocations()
     }
 }
 

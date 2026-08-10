@@ -437,34 +437,49 @@ only within one semantic lifetime unit whose roots retire together. A group
 cannot span backings or split retirement. Sharing across replaceable entries
 requires a later selected partitioned-backing authority.
 
-The implemented persistent-root precursor is narrower than that store. Its
-closed `PortableImmediate` admits only canonical i61 integers, canonical
+The private store now implements that boundary for the closed admitted root
+universe. `PortableImmediate` admits only canonical i61 integers, canonical
 `erly-symbols` atoms without a packed VM index, and nil. A compound
 `PersistentRoot` can be minted only by consuming one complete
-`SharedFragmentRootGroup` and selecting one semantic root. Publication
-validates every capability against one exact backing, then retains only one
-canonical shared owner plus the selected `RootId`; the backing already owns
-the complete root group. The 64-bit layouts are 24 bytes for
-`PortableImmediate`, 32 bytes for the Fragment capability, and 32 bytes for
-the complete `PersistentRoot`. Clones share that unpartitioned retirement
-cohort across future persistent-store versions. Fault, property, Miri, and UI
-evidence pins atomic validation, compact collapse, and one final retirement.
-No equality, routing hash, node, cursor, descriptor, process, mailbox, or
-production holder consumes the type yet. Later store admission, not root
-construction, must reject one backing reused across independently replaceable
-semantic units until partitioned backing and manifest authority exists.
+`SharedFragmentRootGroup` and selecting one semantic root. Store admission
+binds roots to one exact `VmIdentityDomain`, requires sole Fragment-backing
+ownership, and rejects one backing shared by independently replaceable key and
+value units before publication. Immutable 32-way bitmap nodes path-copy across
+versions. Entries share the retained key allocation across replacement while
+old and new values retire independently; removal and final handle drop release
+each cohort once. The owning cursor retains at most fourteen 16-byte frames
+and no O(n) entry snapshot.
 
-The shared iterative semantic kernel names `exact map-key equality` as `=:=`.
-Numeric types and signed float zero remain distinct, compound keys recurse
-exactly, nonfinite floats fail admission, and nested maps ignore representation
-and insertion order. Routing hashes are store-local, equality-consistent,
-collision-checked, and distinct from public `phash` and `phash2`. Observable
-ordering uses lexical atoms and the full key sequence in exact term order,
-never atom indexes, root identity, or HAMT layout. Default iteration uses a
-bounded path cursor and has unspecified order; ordered materialization retains
-roots or positions only. Ordered caches are limited to owner-lifetime-stable
-keys; lifecycle-sensitive identity keys evaluate current order through the
-scope.
+The 64-bit layouts are 24 bytes for `PortableImmediate`, 32 bytes for the
+Fragment capability, 32 bytes for `PersistentRoot`, 40 bytes for a key, 40
+bytes for an entry, 32 bytes for a node, 40 bytes for the store, and 40 bytes
+for a cursor. Store observations separate HAMT `Arc` edges, the VM-domain
+edge, Fragment-backing edges, portable-atom edges, child and collision slices,
+and Fragment requested storage. Semantic observations record visits, mixer
+work, stack and hash-table peak lengths and capacities, and the known payload
+lower bound. Hash-table bucket and control layout and allocator headers remain
+typed unavailable; this packet makes no RSS claim. Fault, property, optimized,
+strict-provenance Miri, UI, pinned-OTP vector, and lifecycle evidence cover the
+private precursor. No B5 descriptor, process heap, mailbox, 5c attachment, or
+public constructor consumes it.
+
+Strict-provenance Miri covers the new Fragment, store, path-copy, observation,
+rollback, and teardown paths. The test-only current-`Term` adapter runs in the
+ordinary and optimized matrices instead: projecting an ADR 0013 legacy cons
+still crosses that representation's pre-existing exposed-address recovery,
+which strict Miri rejects before reaching this adapter. This exception grants
+no production adapter and weakens none of the new store's provenance coverage.
+
+The implemented iterative semantic seam supplies `=:=` equality and one
+private equality-consistent routing hash for small integers, canonical atoms,
+nil, tuples, and cons cells. It uses typed root, object-arity, and indexed-field
+projection rather than assuming contiguous Fragment fields. `PersistentRoot`
+is the sole production adapter; a test-only current-`Term` adapter and an
+independent arena adapter prove the walker is representation-neutral over the
+admitted families. The production current-`Term` and scoped-execution adapters,
+boxed numerics and identities, nested maps, observable ordering, public hashes,
+and cross-VM rebuilding remain open. Routing hash seeds and node layout are
+store-private and rebuildable. Every hash collision exact-compares keys.
 
 Point operations probe a borrowed scoped key without Fragment allocation. An
 existing-key put retains its stored key root and converts only the new value;
@@ -1325,7 +1340,8 @@ for test_name in \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch \
   execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once \
-  execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal
+  execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal \
+  execution_word::persistent_map_store::tests::persistent_map_miri_path_copy_fault_and_terminal_matrix
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
     cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
@@ -1333,8 +1349,8 @@ do
       --features term-heap-kernel-migration \
       "${test_name}" -- --exact
 done
-# CI repeats the pinned command for the selected B5, Fragment, and
-# PersistentRoot production-precursor groups.
+# CI repeats the pinned command for the selected B5, Fragment,
+# PersistentRoot, and PersistentMapStore production-precursor groups.
 cargo test -p dreamvm-term --doc
 ```
 

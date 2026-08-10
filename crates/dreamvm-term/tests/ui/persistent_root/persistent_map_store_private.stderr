@@ -1,0 +1,5 @@
+error[E0432]: unresolved import `dreamvm_term::PersistentMapStore`
+ --> tests/ui/persistent_root/persistent_map_store_private.rs:1:5
+  |
+1 | use dreamvm_term::PersistentMapStore;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `PersistentMapStore` in the root

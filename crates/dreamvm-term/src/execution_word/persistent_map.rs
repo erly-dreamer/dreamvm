@@ -10,11 +10,11 @@
 //!
 //! One backing is one unpartitioned retirement cohort. Internal DAG aliases
 //! and multiple exported roots may share it as one declared semantic lifetime
-//! unit. A later `PersistentMapStore` admission packet must reject reuse of
-//! that backing across independently replaceable keys, values, or entries
-//! until a partitioned backing and manifest authority exists. This packet has
-//! no HAMT nodes, semantic equality, routing hash, cursor, process word,
-//! mailbox, or production descriptor.
+//! unit. The private `PersistentMapStore` rejects reuse of that backing across
+//! independently replaceable keys, values, or entries until a partitioned
+//! backing and manifest authority exists. This root module has no HAMT nodes,
+//! semantic equality, routing hash, cursor, process word, mailbox, or
+//! production descriptor.
 
 use std::fmt;
 
@@ -24,8 +24,9 @@ use std::cell::Cell;
 use erly_symbols::Atom;
 
 use super::fragment_lifecycle::RootResolutionRejection;
-use super::structural_fragment::ResolvedCompactTupleConsRoot;
+use super::structural_fragment::{CompactTupleConsBackingV1, ResolvedCompactTupleConsRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
+use crate::VmIdentityDomain;
 
 /// Rejection from constructing a portable immediate root.
 #[doc(hidden)]
@@ -235,17 +236,29 @@ enum PersistentRootRepr {
     Fragment(SharedFragmentRoot),
 }
 
-/// One closed independently retainable root for a future persistent map.
+#[allow(
+    dead_code,
+    reason = "the projection is consumed only by the private persistent store precursor"
+)]
+pub(super) enum PersistentRootProjection<'root> {
+    Inline(&'root PortableImmediate),
+    Fragment {
+        backing: &'root CompactTupleConsBackingV1,
+        resolved: ResolvedCompactTupleConsRoot,
+    },
+}
+
+/// One closed independently retainable root for the private persistent map.
 ///
 /// A Fragment arm can be created only by consuming one complete shared root
 /// group. Construction validates every capability against one exact backing,
 /// selects one semantic root, and releases the redundant per-root `Arc`
 /// capabilities before returning. The backing retains its complete root group
-/// and immutable graph. Clones share that same retirement cohort across future
-/// persistent HAMT versions.
+/// and immutable graph. Clones share that same retirement cohort across
+/// private persistent HAMT versions.
 ///
 /// This type intentionally implements neither `Eq` nor `Hash`. Root or backing
-/// identity cannot decide BEAM map-key semantics; the later representation-
+/// identity cannot decide BEAM map-key semantics; the private representation-
 /// neutral semantic kernel supplies exact equality and routing hashes.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -340,7 +353,7 @@ impl PersistentRoot {
 
     #[allow(
         dead_code,
-        reason = "the later store admission compares exact retirement cohorts"
+        reason = "the private store admission compares exact retirement cohorts"
     )]
     pub(super) fn shares_fragment_backing_with(&self, other: &Self) -> bool {
         match (&self.repr, &other.repr) {
@@ -361,6 +374,77 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::Inline(_) => None,
             PersistentRootRepr::Fragment(root) => Some(root.resolve()),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the projection is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn project(&self) -> Result<PersistentRootProjection<'_>, RootResolutionRejection> {
+        match &self.repr {
+            PersistentRootRepr::Inline(immediate) => {
+                Ok(PersistentRootProjection::Inline(immediate))
+            }
+            PersistentRootRepr::Fragment(root) => {
+                let (backing, resolved) = root.projection()?;
+                Ok(PersistentRootProjection::Fragment { backing, resolved })
+            }
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "VM admission is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => true,
+            PersistentRootRepr::Fragment(root) => root.belongs_to_vm(vm),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "cohort admission is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn has_exclusive_fragment_backing(&self) -> bool {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => true,
+            PersistentRootRepr::Fragment(root) => root.backing_strong_count() == 1,
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "cohort evidence is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn fragment_backing_strong_count(&self) -> Option<usize> {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => None,
+            PersistentRootRepr::Fragment(root) => Some(root.backing_strong_count()),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "store accounting is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn retained_fragment_requested_bytes(&self) -> u64 {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => 0,
+            PersistentRootRepr::Fragment(root) => root.retained_requested_bytes(),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "store accounting is consumed only by the private persistent store precursor"
+    )]
+    pub(super) fn retained_fragment_requested_allocations(&self) -> u64 {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => 0,
+            PersistentRootRepr::Fragment(root) => root.retained_requested_allocations(),
         }
     }
 }

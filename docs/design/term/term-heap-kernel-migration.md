@@ -643,8 +643,9 @@ and one 64-byte retained wrapper on the pinned toolchain, without changing
 `ProcessHeap` or production binary-vheap authority.
 
 Fun remains deferred until the final callable-generation and code lease exists;
-magic refs and resources need concrete manifest carriers, and HAMTs need
-`PersistentMapStore`. This is current private implementation evidence, not a
+magic refs and resources need concrete manifest carriers, and HAMTs need the
+B5 descriptor plus full semantic adapters around `PersistentMapStore`. This is
+current private implementation evidence, not a
 production constructor, holder cutover, resource or magic-ref family carrier,
 or claim of unrestricted family closure. Production usage accounting,
 cross-owner destination-lease minting, Fragment and message transfer,
@@ -658,7 +659,7 @@ scanner. An immutable interior may contain only owner-relative values.
 
 #### Persistent map store
 
-The first implemented prerequisite closes root ownership only. A
+The first prerequisite closes root ownership. A
 `PortableImmediate` stores one canonical i61 integer, canonical
 `erly-symbols` atom, or nil and has no boxed or non-value constructor. A
 compound `PersistentRoot` consumes one complete `SharedFragmentRootGroup`,
@@ -667,26 +668,50 @@ and collapses the batch to that ID plus one canonical shared owner. The backing
 continues to own the complete `RootGroup`, so internal DAG and multi-root
 sharing stays inside one unpartitioned retirement cohort without retaining a
 vector of redundant per-root `Arc` capabilities. Cloning the root shares that
-cohort across future persistent versions. Checked validation, deterministic
+cohort across private persistent versions. Checked validation, deterministic
 faults, property schedules, strict-provenance Miri, UI boundaries, and exact
-64-bit layout guards cover the precursor. It introduces no HAMT nodes,
-placement policy, equality, routing hash, cursor, descriptor, process holder,
-mailbox path, or 5c authority.
+64-bit layout guards cover that precursor.
 
-The remaining dependency is structural, not a rename of current storage.
+The closed admitted-universe store is now implemented beside it. One exact VM
+owns a private `RandomState` and an immutable 32-way bitmap HAMT. Nodes
+path-copy, collisions exact-compare, replacement shares the stored key
+allocation, values retire independently, and the owning cursor retains at most
+fourteen frames instead of an O(n) snapshot. Absent-key publication requires
+sole Fragment-backing ownership and distinct backing identity across key and
+value. Since no backing `Weak` or clone seam escapes, observing a strong count
+of one while consuming the root cannot race upward. Old versions, lookups, and
+cursors retain entries through ordinary `Arc` edges and release them exactly
+when their final handle drops.
+
+One private semantic-source seam exposes a root, object shape and arity, and an
+indexed field projection. Its iterative walker supplies exact equality and a
+private equality-consistent routing hash without assuming Fragment-contiguous
+fields. `PersistentRoot` is its only production adapter. Test-only current
+`Term` and independent arena adapters cover the admitted small, atom, nil,
+tuple, cons, proper-list, improper-list, and DAG shapes. The current-`Term` and
+scoped-execution production adapters and every deferred family remain open, so
+this does not close the complete representation-neutral semantic-kernel row.
+The routing seed and node layout are private and rebuildable.
+
+The 64-bit store evidence pins 40-byte keys and entries, 32-byte nodes, a
+40-byte store, 16-byte cursor frames, and a 40-byte cursor. Observations split
+HAMT, VM-domain, Fragment-backing, and portable-atom `Arc` edges. Semantic work
+reports visit counts, peak task, digest, memo, equality-stack and equality-set
+lengths and capacities, plus only the known scratch payload lower bound.
+Hash-table bucket and control bytes and allocator headers are explicitly
+unavailable; no RSS claim is made. The pinned OTP 29.0.5 map vector confirms
+last-wins construction, lookup, stored-key retention, replacement, removal,
+and length for the admitted universe.
+
 Production `HamtMapStorage` still owns `imbl::HashMap<Term, Term>`, a local
 `RandomState`, `OnceLock` ordering state, and an O(n) retained default-iteration
-snapshot. Its public `imbl` iterator borrows the map, so it cannot become an
-owning bounded path cursor without a self-reference or a separate node/cursor
-design. The selected store therefore needs the representation-neutral exact
-semantic kernel first, then one private persistent node and bounded cursor
-implementation whose routing hash is equality-consistent but not public
-`phash` or `phash2`. Only after those contracts close can the B5 family table
-replace its typed HAMT dependency rejection. The eventual `0x8b`
+snapshot. The eventual `0x8b`
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and no mutable execution
 children; stopped relocation clones that exact store edge once, while store
 roots and Fragment manifests remain detached ownership rather than collector
-word slots. Record locus, owner, scope, slot generation, initialized-prefix
+word slots. The B5 family table therefore continues to reject HAMT until that
+descriptor and the remaining semantic adapters land. Record locus, owner,
+scope, slot generation, initialized-prefix
 rollback, and source/candidate terminal laws remain the same B5 laws as every
 other cold descriptor.
 

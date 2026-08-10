@@ -104,7 +104,7 @@ impl fmt::Debug for FragmentRootLocation {
 
 /// Admitted object shape in an unpublished structural ledger.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FragmentObjectShape {
     /// Canonical tuple header followed by term-bearing fields.
     Tuple,
@@ -656,7 +656,43 @@ impl CompactTupleConsBackingV1 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(super) fn cyclic_compact_tuple_test_projection(
+    drop_probe: Arc<()>,
+) -> (CompactTupleConsBackingV1, ResolvedCompactTupleConsRoot) {
+    let proof = super::execution_word_proof();
+    let segment_id = SegmentId::new(1).expect("one is a valid test segment");
+    let offset = WordOffset::new(0).expect("zero is a valid test offset");
+    let words = vec![
+        proof
+            .fragment_header(ObjectKind::Tuple, 1)
+            .expect("one-field tuple header is canonical"),
+        proof.fragment_local(FragmentReferenceKind::Boxed, segment_id, offset),
+    ];
+    let mut start_index = PackedFragmentStartIndex::new(words.len())
+        .expect("two-word test start index is representable");
+    start_index
+        .record(words.len(), 0, FragmentObjectShape::Tuple)
+        .expect("zero is the sole test object start");
+    let segment = SealedFragmentSegment {
+        _id: segment_id,
+        _extent: WordCount::new(2).expect("two is a valid test extent"),
+        words,
+        start_index,
+    };
+    (
+        CompactTupleConsBackingV1 {
+            segments: vec![segment].into_boxed_slice(),
+            _drop_probe: Some(drop_probe),
+        },
+        ResolvedCompactTupleConsRoot {
+            packed_coordinate: 0,
+            shape: FragmentObjectShape::Tuple,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ResolvedCompactTupleConsRoot {
     packed_coordinate: u64,
     shape: FragmentObjectShape,

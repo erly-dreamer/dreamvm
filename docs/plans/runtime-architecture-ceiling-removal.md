@@ -315,11 +315,24 @@ RegionSet convergence uses these review boundaries:
   value records while recording the two cold requested allocations. This is
   still a private dependency packet, not `ProcessHeap` wiring, cross-owner
   transfer, or resource and magic-ref term-family admission.
+- [x] Implement the closed admitted-universe `PersistentMapStore` prerequisite.
+  One exact VM owns immutable 32-way path-copy nodes, independently retireable
+  key and value cohorts, exact collision checks, atomic last-wins and
+  duplicate-rejecting construction, replacement, removal, and a bounded owning
+  cursor.
+  One indexed-field semantic-source seam serves the production
+  `PersistentRoot` adapter and test-only current-`Term` and independent
+  adapters for small, atom, nil, tuple, and cons roots. Pinned OTP behavior,
+  properties, faults, strict-provenance Miri, layout, ownership, and truthful
+  scratch observations cover the private precursor. Full-family production
+  adapters, observable ordering, public hashes, cross-VM rebuilding, the B5
+  HAMT descriptor, `ProcessHeap`, mailbox, and 5c consumers remain open.
 - [ ] Complete unrestricted valid-graph and DAG admission, collection, the
   callable-generation and code lease for funs, concrete magic and resource
-  manifest carriers, and the `PersistentMapStore` HAMT join. Close the binary
-  family with cross-owner destination-lease minting, Fragment and message
-  transfer, alias-sensitive introspection, and authoritative B5-to-
+  manifest carriers, the full map semantic adapters, and the B5 HAMT
+  descriptor join. Close the binary family with cross-owner destination-lease
+  minting, Fragment and message transfer, alias-sensitive introspection, and
+  authoritative B5-to-
   `ProcessHeap` usage accounting for all five policy words. The maintained
   112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte heap-policy model are
   current layout baselines, not a claim that production implements those laws.
