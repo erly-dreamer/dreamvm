@@ -31,6 +31,44 @@ corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
 budget_secs = 5556
 
+# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one
+# structural reason, so its divergences are not reviewed case by case.
+suite_classification = "ADDRESS"
+suite_classification_note = """
+This whole suite is one measurement with 232 sets of knobs, and one mechanism
+accounts for it: a client and a server hand a message back and forth under
+`socket_test_evaluator`, and on DREAM the exchange does not finish inside the
+case's timetrap. Every case is `ttest_<server-mode>_<client-mode>_<size>_<transport>`
+over tcp4, tcp6 or a local socket, so there is no case here that tests
+something else, and per-case review would be 228 copies of one sentence.
+
+The recorded DREAM column is also stale in its VERDICT SHAPE, which is the
+reason this is worth reading before acting on the numbers. The baseline records
+225 `skipped`, 3 `failed` and 4 `ok` against 232 `ok` on OTP 29.0.5. A re-run on
+today's main does not skip them: of the first 30 cases the recording marked
+`skipped`, 29 now run and FAIL and one passes, every failure reporting
+
+    socket_test_evaluator:await_finish at socket_test_evaluator.erl:193 failed
+    Reason: timetrap_timeout
+
+So the divergence is real and the classification stands, but the `skipped`
+verdicts are a recording artifact rather than a capability gate: nothing in the
+suite is declining to run DREAM. Its own speed gate is not the cause either,
+`kernel_test_lib` computes `kernel_factor = 1` for DREAM on this host, well
+inside the suite's own minimum of 3.
+
+Same mechanism as `socket_traffic_SUITE`'s ping-pong families, which are
+already classified ADDRESS for `{timeout, [{socket_test_evaluator,
+await_finish, _}]}`. The two suites should be fixed and re-recorded together;
+this one is the throughput half and that one is the correctness half, and
+neither will move without the evaluator round trip completing.
+
+ADDRESS. Suite-level rather than per-case because it is one decision about one
+mechanism, and because a re-record is owed here in any case: the verdict column
+will change from `skipped` to `failed` across most of the suite the next time it
+is recorded, which would otherwise read as 225 regressions.
+"""
+
 [[suite]]
 name = "socket_ttest_SUITE.erl"
 
