@@ -796,7 +796,29 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
     let mut builder = BinaryBuilder::new();
     let mut copied_bits: u64 = 0;
 
-    for seg in segments {
+    // The accumulator is always OTP's FIRST segment. Lifting it out of the loop
+    // keeps the remaining segments in a fresh builder, so the finished
+    // construction can be appended to the accumulator's own allocation instead
+    // of the accumulator being copied into a new buffer. That is what makes
+    // `<<Acc/binary, Chunk>>` in a loop linear rather than quadratic.
+    let (accumulator, rest) = match segments.first() {
+        Some(
+            first @ BsConstructSegment::Append {
+                value,
+                unit,
+                private,
+                ..
+            },
+        ) => match take_append_accumulator(process, dst, value, *private, *unit)? {
+            Ok(term) => (Some(term), &segments[1..]),
+            Err(build_err) => {
+                return finish_build_error(process, module, fail, first.seg() as usize, build_err);
+            }
+        },
+        _ => (None, segments),
+    };
+
+    for seg in rest {
         // `Ok(Ok(bits))` => segment appended, having copied `bits` bits out of
         // a bitstring source; `Ok(Err(e))` => a BEAM-level build failure
         // (badarg/system_limit/unaligned); `Err` => a true interpreter
@@ -816,7 +838,22 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
 
     // `finish` is infallible now: a sub-byte result becomes a Repr::BitBinary,
     // a byte-aligned result demotes to Repr::Binary (chunk 3).
-    let term = builder.finish();
+    let term = match accumulator {
+        None => builder.finish(),
+        Some(accumulator) => {
+            let (tail, tail_bits) = builder.finish_bits();
+            let appended = accumulator
+                .append_writable_bitstring(&tail, tail_bits)
+                .expect("the append segment already accepted this source as a bitstring");
+            // OTP charges only for the accumulated payload it had to move to a
+            // larger allocation (`BUMP_REDS(p, position / ERL_BITS_PER_REDUCTION)`
+            // guarded by the realloc in `erts_bs_private_append_checked`), not
+            // for every append. Charging the accumulator's length each time
+            // would make a linear build report quadratic reduction cost.
+            copied_bits = copied_bits.saturating_add(appended.copied_bits);
+            appended.term
+        }
+    };
     store_register(dst, term, process)?;
     charge_copy_reductions(process, copied_bits);
     process.ip += 1;
@@ -832,6 +869,11 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
 /// `erts_bs_append_checked` / `erts_bs_private_append_checked` all end in
 /// `BUMP_REDS(p, bits / ERL_BITS_PER_REDUCTION)`.
 const BITS_PER_REDUCTION: u64 = 8 * 1024;
+
+/// The accumulator allocation `bs_init_writable` takes when its size operand is
+/// not a usable hint. OTP's `erts_bs_init_writable` starts from `Uint bin_size
+/// = 1024` and only overrides it for a non-negative small.
+const DEFAULT_WRITABLE_BYTES: usize = 1024;
 
 /// Charge a `bs_create_bin` for the bitstring payload it copied.
 ///
@@ -1429,45 +1471,32 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
     }
 }
 
-/// `bs_init_writable` -- replace X(0) with a fresh, capacity-hinted binary.
+/// `bs_init_writable` -- replace X(0) with an empty binary accumulator.
 ///
-/// In C BEAM this allocates a refc binary marked `BIN_FLAG_WRITABLE` whose
-/// `orig_size` is rounded up from the size hint in X(0); the buffer is then
-/// destructively appended into by later `bs_create_bin` segments tagged
-/// `private_append` (`erl_bits.c`, `bs_instrs.tab`). DREAM's
-/// `Repr::Binary` is immutable, so the in-place mutation cannot be replicated
-/// at the `Repr` level.
+/// The value is `<<>>`, but the allocation behind it is already the size the
+/// compiler hinted at in X(0), so the `private_append` segments that follow
+/// fill it in rather than building a right-sized binary each time. That is
+/// what makes a `<<Acc/binary, Chunk>>` loop linear.
 ///
-/// However, DREAM preserves the performance benefit differently: the size
-/// hint is used to pre-allocate the `Vec<u8>` capacity up front, and the
-/// companion `private_append` path in [`apply_segment`] TAKES the Vec from
-/// the source register (zero-copy, [`BinaryBuilder::from_vec`]) rather than
-/// cloning it. Together these give O(total_size) for a hot `<<Acc/binary,
-/// X>>` loop instead of the O(N * total_size) clones the naive path incurs.
-///
-/// Observable BEAM semantics are unchanged: X(0) becomes an empty binary on
-/// return (apparent size 0, same as C BEAM's `erts_bs_init_writable`).
+/// The allocation is observable: `binary:referenced_byte_size/1` reports it,
+/// so an accumulator seeded by this opcode reports the hint rather than zero,
+/// exactly as C BEAM's `erts_bs_init_writable` does.
 ///
 /// OTP source: `ops.tab` (`bs_init_writable`),
 /// `bs_instrs.tab` (emulator body, `erts_bs_init_writable`).
 pub(crate) fn init_writable<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
 ) -> Result<(), InterpError> {
-    // Read the capacity hint from X(0) before overwriting it. The hint is a
-    // non-negative integer; treat any non-integer or negative value as 0 (no
-    // pre-allocation), matching OTP's `erts_bs_init_writable` which saturates
-    // to 0 on a bad size (`bs_instrs.tab:294-296`).
+    // Read the capacity hint from X(0) before overwriting it. OTP takes a
+    // non-negative small as the allocation size and falls back to 1024 for
+    // anything else (`erts_bs_init_writable`).
     let hint: usize = process
         .x_regs
         .first()
         .and_then(|t| i64::try_from(t.clone()).ok())
-        .map(|n| n.max(0) as usize)
-        .unwrap_or(0);
-    store_register(
-        Register::X(0),
-        Term::binary(Vec::with_capacity(hint)),
-        process,
-    )?;
+        .filter(|n| *n >= 0)
+        .map_or(DEFAULT_WRITABLE_BYTES, |n| n as usize);
+    store_register(Register::X(0), Term::writable_binary(hint), process)?;
     process.ip += 1;
     Ok(())
 }
@@ -1509,6 +1538,64 @@ fn take_register<P: SchedulingPolicy>(
             ))
         }
     }
+}
+
+/// Resolve the accumulator an `append` / `private_append` segment builds on.
+///
+/// The value is MOVED out of its register whenever moving it cannot be
+/// observed, because an accumulator that is still reachable from somewhere else
+/// cannot have bits written into the room after its end -- that room may be
+/// inside an allocation another value is reading. Two cases qualify:
+///
+/// * `private_append`, where OTP's alias and liveness analysis has already
+///   proven the source dies at this instruction (`beam_ssa_alias.erl`,
+///   `first_fragment_dies`); and
+/// * an `append` whose source register IS the destination register, the shape
+///   every accumulator loop compiles to. The instruction overwrites that
+///   register on the way out, so nothing can read the moved-from value.
+///
+/// Any other operand is read by value, which leaves the accumulator reachable
+/// and sends the append down OTP's copying branch. Moving from a register never
+/// disturbs other holders of the same value: each holds its own reference, and
+/// a still-shared accumulator is exactly what makes the append copy.
+///
+/// A rejected source is restored unless it was `private_append`'s
+/// proven-dead register, where OTP leaves nothing to restore either.
+fn take_append_accumulator<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    dst: Register,
+    value: &Operand,
+    private: bool,
+    unit: u32,
+) -> Result<Result<Term, SegmentFail>, InterpError> {
+    let moved_from = match value {
+        Operand::Register(reg) if private || *reg == dst => Some(*reg),
+        _ => None,
+    };
+    let source = match moved_from {
+        Some(reg) => take_register(reg, process)?,
+        None => eval_operand(value, process)?,
+    };
+
+    // Classify before consuming, so the EEP-54 cause carries the accumulator
+    // OTP would have named. A `unit`-violating bitstring source is OTP's
+    // `unit`; any other non-bitstring source is `type`.
+    let fail = match source.view() {
+        ReprView::Binary(bytes) if bitstring_fits_unit((bytes.len() as u64) * 8, unit) => {
+            return Ok(Ok(source));
+        }
+        ReprView::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), unit) => {
+            return Ok(Ok(source));
+        }
+        ReprView::Binary(_) | ReprView::BitBinary(_) => ValueFail::Unit,
+        _ => ValueFail::Type,
+    };
+    if let Some(reg) = moved_from
+        && !private
+    {
+        store_register(reg, source.clone(), process)?;
+    }
+    Ok(Err(SegmentFail::from_value_fail(fail, "binary", source)))
 }
 
 /// Whether a sub-byte source of `bit_len` bits may seed an `append` segment of
@@ -1661,103 +1748,32 @@ fn apply_segment<P: SchedulingPolicy>(
             seg: _,
             value,
             unit,
-            private,
+            private: _,
         } => {
-            // `append` is always the first segment in OTP output, so the
-            // builder is empty here; reseed it from the source binary.
+            // `create_bin` peels a LEADING append segment off and routes it
+            // through the accumulator's own allocation, which is where OTP puts
+            // it and the only position OTP's compiler ever emits. An append
+            // reaching here is therefore a later segment: seed the builder from
+            // a copy, which is correct but discards whatever the earlier
+            // segments contributed, exactly as before.
             //
             // A sub-byte source (`Repr::BitBinary`) is valid only when its bit
-            // length is a multiple of the segment unit. OTP's `erts_bs_append`
-            // applies the same `size % unit != 0 -> badarg` check the
-            // fixed/`all` binary segments use (erl_bits.c:1297). `<<Acc/binary,
-            // ...>>` lowers to unit 8, so a sub-byte (non-byte-aligned)
-            // accumulator raises `badarg`; `<<Acc/bitstring, ...>>` lowers to
-            // unit 1, accepting any length; `<<Acc/binary-unit:4, ...>>` (the
-            // decode_hex nibble builder) lowers to unit 4, accepting a 4-bit
-            // accumulator.
-            //
-            // BOTH arms check, including the whole-byte one. Byte alignment
-            // implies divisibility only for a unit that divides 8, and a unit
-            // may be anything up to 256: `<<Bin/binary-unit:16, 0:1>>` with a
-            // one-byte `Bin` is 8 bits against unit 16 and must raise `badarg`.
-            // Assuming only units 1/4/8 let that through while correctly
-            // rejecting 15 and 17 bits, because those are not byte-aligned
-            // either -- so the bug hid behind the cases the alignment check
-            // happened to catch.
-            //
-            // Fast path (`private_append` + register operand): the compiler
-            // proved no other binding aliases this register, so TAKE the Vec
-            // out of the register (O(1) move) and give it to
-            // BinaryBuilder::from_vec -- zero copy. The dead source register
-            // holds an immediate nil sentinel until success writes the result
-            // or failure transfers control without restoring the dead value.
-            //
-            // Slow path (`append`, or `private_append` on a literal): clone
-            // the bytes with from_prefix. Literals are always non-bitstring, so
-            // the clone path returns Badarg in that edge case.
-            if *private && let Operand::Register(reg) = value {
-                let taken = take_register(*reg, process)?;
-                // Classify the failure before consuming `taken` so the EEP-54
-                // cause can carry the original accumulator value. A sub-byte
-                // (`unit`-violating) bitstring source is OTP `unit`; any other
-                // non-binary source is `type`.
-                let fail = match taken.view() {
-                    ReprView::BitBinary(bb) if !bitstring_fits_unit(bb.bit_len(), *unit) => {
-                        ValueFail::Unit
-                    }
-                    // A whole-byte source still has to divide the unit. Byte
-                    // alignment only implies that for a unit that divides 8.
-                    ReprView::Binary(bytes)
-                        if !bitstring_fits_unit((bytes.len() as u64) * 8, *unit) =>
-                    {
-                        ValueFail::Unit
-                    }
-                    ReprView::Binary(_) | ReprView::BitBinary(_) => {
-                        // Fits -- proceed with the move/copy below.
-                        //
-                        // Both arms MOVE the payload rather than copying it, so
-                        // neither charges reductions. OTP agrees: the writable
-                        // branch of `erts_bs_private_append_checked` bumps only
-                        // when it has to `erts_bin_realloc`, and charging the
-                        // accumulator's length on every append would make a
-                        // linear `<<Acc/binary, Chunk/binary>>` build report
-                        // quadratic reduction cost.
-                        match taken.into_repr_owned() {
-                            ReprOwned::Binary(bytes) => {
-                                *builder = BinaryBuilder::from_vec(bytes);
-                                return Ok(Ok(0));
-                            }
-                            ReprOwned::BitBinary(bb) => {
-                                *builder = BinaryBuilder::from_bitstring(&bb);
-                                return Ok(Ok(0));
-                            }
-                            _ => unreachable!("view matched Binary/BitBinary"),
-                        }
-                    }
-                    _ => ValueFail::Type,
-                };
-                return Ok(Err(SegmentFail::from_value_fail(fail, type_atom, taken)));
-            }
+            // length is a multiple of the segment unit, and so is a whole-byte
+            // one: byte alignment implies divisibility only for a unit that
+            // divides 8, and a unit may be anything up to 256, so
+            // `<<Bin/binary-unit:16, 0:1>>` with a one-byte `Bin` is 8 bits
+            // against unit 16 and must raise `badarg`.
             let value = eval_operand(value, process)?;
-            // The non-private paths below really do copy the accumulator into a
-            // fresh buffer, which is the situation OTP's
-            // `erts_bs_append_checked` charges `src_size /
-            // ERL_BITS_PER_REDUCTION` for.
             match value.view() {
                 ReprView::Binary(bytes) if bitstring_fits_unit((bytes.len() as u64) * 8, *unit) => {
                     *builder = BinaryBuilder::from_prefix(bytes);
                     Ok(builder.bit_len() as u64)
                 }
-                ReprView::Binary(_) => Err(SegmentFail::from_value_fail(
-                    ValueFail::Unit,
-                    type_atom,
-                    value,
-                )),
                 ReprView::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), *unit) => {
                     *builder = BinaryBuilder::from_bitstring(bb);
                     Ok(builder.bit_len() as u64)
                 }
-                ReprView::BitBinary(_) => Err(SegmentFail::from_value_fail(
+                ReprView::Binary(_) | ReprView::BitBinary(_) => Err(SegmentFail::from_value_fail(
                     ValueFail::Unit,
                     type_atom,
                     value,

@@ -51,6 +51,23 @@ impl BinaryData {
         }
     }
 
+    /// Build the whole-byte value a binary accumulator currently holds.
+    ///
+    /// The window deliberately skips the small-value copy the extraction
+    /// constructors apply: OTP's writable binary is a refc binary at every
+    /// size, so even a five-byte accumulator reports its whole allocation
+    /// through `binary:referenced_byte_size/1`.
+    #[inline]
+    pub(crate) fn from_writable(backing: BinaryStorage, byte_len: usize) -> Self {
+        debug_assert!(backing.is_writable());
+        debug_assert!(byte_len <= backing.len());
+        Self {
+            backing,
+            byte_offset: 0,
+            byte_len,
+        }
+    }
+
     /// Build canonical aligned bytes while retaining an unaligned source root.
     ///
     /// The caller applies this only above [`ON_HEAP_BINARY_LIMIT`]. Smaller

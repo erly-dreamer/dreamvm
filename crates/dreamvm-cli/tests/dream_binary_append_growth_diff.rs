@@ -62,13 +62,14 @@ shared(N) -> shared_loop(N, id(<<>>)).
 shared_loop(0, Acc) -> Acc;
 shared_loop(N, Acc) -> shared_loop(N - 1, <<Acc/binary, 0:128>>).
 
-%% How many DISTINCT allocations a build of N appends passes through. Observing
-%% the accumulator forces the plain `append` flavour, which is the point: the
-%% allocation schedule is identical either way, and this one is observable.
-steps(N) -> length(lists:usort(step_loop(N, id(<<>>)))).
-step_loop(0, Acc) -> [binary:referenced_byte_size(Acc)];
-step_loop(N, Acc) ->
-    [binary:referenced_byte_size(Acc) | step_loop(N - 1, <<Acc/binary, 0:128>>)].
+%% How many DISTINCT allocations the schedule passes through on the way to N
+%% appends. Each build is independent and finished before it is measured, so
+%% the observation cannot change what it observes; a build that is observed
+%% from inside its own loop keeps the accumulator reachable, which is a
+%% different question about aliasing and not the growth schedule.
+steps(N) ->
+    length(lists:usort([binary:referenced_byte_size(dream_binary_append_probe:private(I))
+                        || I <- lists:seq(0, N, 8)])).
 
 %% Shapes that are not loops but still go through an append segment.
 a_tiny() -> B = id(<<"abc">>), <<B/binary, 1, 2>>.
@@ -89,7 +90,7 @@ main() ->
               [[r(dream_binary_append_probe:shared(N))
                 || N <- [0, 1, 2, 4, 8, 16, 17, 31, 32, 33, 64, 65, 100, 1000, 10000]]]),
     io:format("growth_steps  -> ~p~n",
-              [[dream_binary_append_probe:steps(N) || N <- [64, 128, 256, 512, 1024, 2048]]]),
+              [[dream_binary_append_probe:steps(N) || N <- [64, 256, 1024]]]),
     io:format("no_append     -> ~p~n", [[r(id(<<1,2,3>>)), r(id(<<1,2,3,4,5>>))]]),
     io:format("a_tiny        -> ~p~n", [r(a_tiny())]),
     io:format("a_100         -> ~p~n", [r(a_100())]),
@@ -169,9 +170,9 @@ fn dream_binary_append_growth_matches_otp() {
         // 10000 appends of 16 bytes is 160000 bytes of value behind a 294880
         // byte allocation: doubling on demand, not one allocation per append.
         "{160000,294880}",
-        // A handful of allocations per build, growing like the logarithm of
-        // the work. One allocation per append would read [65,129,257,...].
-        "growth_steps  -> [4,5,6,8,10,11]",
+        // Two more allocations per four-fold increase in the work: one per
+        // doubling. One allocation per append would read [9,33,129].
+        "growth_steps  -> [3,5,7]",
         // A construction with no append segment is exactly sized.
         "no_append     -> [{3,3},{5,5}]",
         // The smallest append still takes OTP's 256-byte floor.

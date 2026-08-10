@@ -648,6 +648,18 @@ impl BinaryBuilder {
     pub fn finish(self) -> Term {
         Term::bitstring(self.bytes.into(), 0, self.bit_len as u64)
     }
+
+    /// Finish construction as raw offset-zero bits rather than a term.
+    ///
+    /// The `append` / `private_append` construction segments use this: the
+    /// accumulated bits are appended to a binary accumulator's own allocation
+    /// (see [`Term::append_writable_bitstring`]) instead of becoming a
+    /// standalone value. The returned buffer holds `bit_len` significant bits
+    /// MSB-first from bit zero, with any trailing bits of the final byte zero.
+    pub fn finish_bits(self) -> (Vec<u8>, u64) {
+        let bit_len = self.bit_len as u64;
+        (self.bytes, bit_len)
+    }
 }
 
 /// Extract an integer term's value as a `BigInt`, or `None` for a non-integer.

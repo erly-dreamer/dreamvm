@@ -278,7 +278,9 @@ pub use term::{
     biguint_to_f64,
 };
 #[doc(hidden)]
-pub use term::{HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData};
+pub use term::{
+    HamtIterationSnapshot, HamtIterationSnapshotBuilder, HamtIterationSnapshotData, WritableAppend,
+};
 #[doc(hidden)]
 pub use transfer::{TermTransferError, transfer_off_heap_term_to_vm};
 #[cfg(feature = "term-heap-kernel-migration")]

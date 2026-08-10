@@ -145,9 +145,14 @@ impl BitBinary {
     ///
     /// OTP copies an extracted value through 512 bits into `ErlHeapBits`; the
     /// BIF reports `BYTE_SIZE`, which floors a partial final byte. Larger
-    /// values retain their `BinRef` and report its allocation.
+    /// values retain their `BinRef` and report its allocation. A binary
+    /// accumulator is a refc binary at every size, so it reports its
+    /// allocation even when the accumulated value is a few bits.
     #[inline]
     pub(crate) fn referenced_byte_size(&self) -> usize {
+        if self.data.is_writable() {
+            return self.data.retained_byte_size();
+        }
         if self.bit_len <= ON_HEAP_BITS_LIMIT {
             (self.bit_len / 8) as usize
         } else {

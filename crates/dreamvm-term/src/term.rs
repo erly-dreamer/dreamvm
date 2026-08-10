@@ -873,6 +873,17 @@ const _: () = assert!(
     "Term must be a single 8-byte tagged word (narrow-Term N3). See ADR 0013."
 );
 
+/// The result of one [`Term::append_writable_bitstring`] step.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WritableAppend {
+    /// The accumulator's new value.
+    pub term: Term,
+    /// Accumulated bits that had to be copied to a larger allocation. Zero
+    /// when the bits went straight into the room the accumulator already had.
+    pub copied_bits: u64,
+}
+
 impl Term {
     /// Wrap a raw tagged word. The word MUST be a valid `Term` encoding
     /// (a `tagged::*_alloc` output or an immediate); the resulting `Term`
@@ -1670,6 +1681,87 @@ impl Term {
     #[inline]
     pub fn native_resource_binary(lease: NativeResourceBinaryLease) -> Term {
         Term::from_boxed(Boxed::Binary(BinaryData::from_native_resource(lease)))
+    }
+
+    /// Construct an empty binary accumulator holding `capacity` bytes of room.
+    ///
+    /// This is `bs_init_writable`: the value is `<<>>`, but the allocation
+    /// behind it is already `capacity` bytes, so the appends that follow fill
+    /// it in rather than building a right-sized binary each time.
+    /// `binary:referenced_byte_size/1` reports the allocation, matching OTP.
+    ///
+    /// This is an internal seam for the binary-construction opcodes. Ordinary
+    /// DREAM code should use [`Term::binary`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn writable_binary(capacity: usize) -> Term {
+        Term::from_boxed(Boxed::Binary(BinaryData::from_writable(
+            BinaryStorage::writable(capacity),
+            0,
+        )))
+    }
+
+    /// Append `bit_len` bits of `tail` to this bitstring accumulator.
+    ///
+    /// `tail` holds its bits offset-zero and MSB-first, the layout
+    /// [`crate::BinaryBuilder`] produces. This is the `append` and
+    /// `private_append` construction segments: when this value is the only
+    /// owner of an accumulator allocation with room to spare, the bits go
+    /// straight into that allocation and no existing byte moves; otherwise a
+    /// larger allocation is taken and the accumulated value copied across, the
+    /// way OTP's `erts_bs_append_checked` seeds a writable binary from an
+    /// ordinary one.
+    ///
+    /// Growth is geometric, so a loop that appends a fixed-size chunk N times
+    /// copies O(total) bytes across O(log N) allocations rather than O(N)
+    /// copies of a growing accumulator.
+    ///
+    /// Returns `None` when this term is not a bitstring, leaving it to the
+    /// caller to raise the BEAM-level error. Otherwise returns the new
+    /// accumulator together with the accumulated bits that had to be copied,
+    /// which is what OTP charges reductions for.
+    ///
+    /// This is an internal seam for the binary-construction opcodes.
+    #[doc(hidden)]
+    pub fn append_writable_bitstring(self, tail: &[u8], bit_len: u64) -> Option<WritableAppend> {
+        // Project the accumulator's window, then drop the term so an unshared
+        // allocation really is unshared when the append asks for it.
+        let (storage, bit_offset, used_bits) = match self.view() {
+            ReprView::Binary(_) => {
+                let (storage, byte_offset, byte_len) = tagged::binary_data(&self)?.match_parts();
+                (storage, (byte_offset as u64) * 8, (byte_len as u64) * 8)
+            }
+            ReprView::BitBinary(bitstring) => (
+                bitstring.storage(),
+                bitstring.bit_offset(),
+                bitstring.bit_len(),
+            ),
+            _ => return None,
+        };
+        drop(self);
+
+        let total_bits = used_bits + bit_len;
+        let (storage, copied_bits) = if bit_offset == 0 {
+            match storage.continue_writable(used_bits, tail, bit_len) {
+                Ok(grown) => (grown, 0),
+                Err(source) => (source.seed_writable(0, used_bits, tail, bit_len), used_bits),
+            }
+        } else {
+            (
+                storage.seed_writable(bit_offset, used_bits, tail, bit_len),
+                used_bits,
+            )
+        };
+
+        let term = if total_bits.is_multiple_of(8) {
+            Term::from_boxed(Boxed::Binary(BinaryData::from_writable(
+                storage,
+                (total_bits / 8) as usize,
+            )))
+        } else {
+            Term::from_boxed(Boxed::BitBinary(BitBinary::new(storage, 0, total_bits)))
+        };
+        Some(WritableAppend { term, copied_bits })
     }
 
     /// Construct a bitstring `Term` from a bit-granular view.
