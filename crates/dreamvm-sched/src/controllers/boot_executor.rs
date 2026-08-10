@@ -250,6 +250,19 @@ pub const DEFAULT_APPLY_SLOT_BUDGET: usize = usize::MAX;
 /// restart loop consumes unbounded host memory.
 pub const DEFAULT_SPAWN_LOOP_CAP: usize = 1000;
 
+/// How long the drive loop may sit on a DRAINED run queue, without the node
+/// moving, before it calls the boot driver wedged.
+///
+/// A streak, not a lifetime total: any scheduler slot that runs a process
+/// restarts it. Accumulated across a program's whole life the counter measures
+/// how much that program has slept, which says nothing about liveness -- OTP
+/// bounds neither.
+///
+/// Parameterised into [`drive_until_exit`] rather than read there directly so a
+/// test can prove the restart with a small budget instead of idling for the
+/// production one.
+const RETRY_SLEEP_BUDGET_MS: u64 = 30_000;
+
 const BOOT_DRIVER_MODULE: &str = "dreamvm_boot_driver";
 const BOOT_DRIVER_FUNCTION: &str = "run";
 
@@ -419,6 +432,7 @@ impl<'a> BootExecutor<'a> {
             scheduler,
             &driver_pid,
             apply_slot_budget,
+            RETRY_SLEEP_BUDGET_MS,
             idle_hook,
             progress_hook,
         ) {
@@ -818,12 +832,10 @@ fn drive_until_exit(
     scheduler: &mut Scheduler,
     target: &dreamvm_term::Pid,
     budget: usize,
+    retry_sleep_budget_ms: u64,
     mut idle_hook: Option<&mut BootIdleHook<'_>>,
     mut progress_hook: Option<&mut BootProgressHook<'_>>,
 ) -> DriveOutcome {
-    // Bound wall-clock time spent retrying a drained queue. The slot budget
-    // alone does not bound sleeping traps and receive-after timers.
-    const RETRY_SLEEP_BUDGET_MS: u64 = 30_000;
     // Poll interval the deadline-sleep is capped to while a socket delivery is
     // registered, so an in-flight `{tcp,..}`/`{ssl,..}` payload is re-checked
     // promptly rather than stranded behind a far-off `receive...after` timer.
@@ -907,7 +919,7 @@ fn drive_until_exit(
                 // the next `run_one`; an empty run queue during that interval
                 // is pending work, not a wedged boot driver.
                 if scheduler.has_active_autoload() {
-                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
                     retry_sleep_ms_total += park_idle(1);
@@ -920,7 +932,7 @@ fn drive_until_exit(
                 if let Some(hook) = idle_hook.as_deref_mut()
                     && hook(scheduler)
                 {
-                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
                     retry_sleep_ms_total += park_idle(1);
@@ -934,7 +946,7 @@ fn drive_until_exit(
                 // again so the queued reply is applied before timers or wedge
                 // detection take over.
                 if scheduler.hosted_ingress_may_complete() {
-                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
                     scheduler.park_for_io_public(1);
@@ -995,7 +1007,7 @@ fn drive_until_exit(
                         }
                         mscheduler_wait_ms_total += 1;
                     } else {
-                        if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        if retry_sleep_ms_total >= retry_sleep_budget_ms {
                             return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                         }
                         retry_sleep_ms_total += 1;
@@ -1047,7 +1059,7 @@ fn drive_until_exit(
                 // covers the blocking port receives used by `os:cmd/1`,
                 // `rebar_utils:sh/2`, and Common Test's `test_server`.
                 if !scheduler.port_table_mut().is_empty() {
-                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
                     retry_sleep_ms_total += park_idle(1);
@@ -1064,10 +1076,10 @@ fn drive_until_exit(
                 if let Some(deadline) = scheduler.process_table_mut().next_timer_deadline() {
                     let now = dreamvm_timer::now_ms();
                     if deadline > now {
-                        if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        if retry_sleep_ms_total >= retry_sleep_budget_ms {
                             return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                         }
-                        let remaining = RETRY_SLEEP_BUDGET_MS - retry_sleep_ms_total;
+                        let remaining = retry_sleep_budget_ms - retry_sleep_ms_total;
                         let mut wait_ms = (deadline - now).min(60_000).min(remaining);
                         // Socket-delivery liveness: a `{tcp,..}`/`{ssl,..}` payload
                         // can land in `socket_delivery_registry` between this drain
@@ -1108,7 +1120,7 @@ fn drive_until_exit(
                     })
                     .collect();
                 if !stuck_waiters.is_empty() {
-                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                    if retry_sleep_ms_total >= retry_sleep_budget_ms {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
                     for pid in stuck_waiters {
@@ -1126,7 +1138,16 @@ fn drive_until_exit(
             }
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.
-            _ => continue,
+            //
+            // A slot that ran a process ends the idle streak the two budgets
+            // above measure, so both restart here. They bound how long this
+            // loop may sit on a DRAINED queue without the node moving; a node
+            // that just moved has not been sitting on anything.
+            _ => {
+                retry_sleep_ms_total = 0;
+                mscheduler_wait_ms_total = 0;
+                continue;
+            }
         }
     }
     DriveOutcome::BudgetExceeded
@@ -1589,7 +1610,7 @@ mod tests {
             SpawnOpts::default(),
         );
         assert!(matches!(
-            drive_until_exit(&mut sched, &ordinary_target, 1, None, None),
+            drive_until_exit(&mut sched, &ordinary_target, 1, RETRY_SLEEP_BUDGET_MS, None, None),
             DriveOutcome::BudgetExceeded
         ));
 
@@ -1609,6 +1630,7 @@ mod tests {
                 &mut sched,
                 &hooked_target,
                 SLOT_BUDGET,
+                RETRY_SLEEP_BUDGET_MS,
                 None,
                 Some(&mut hook),
             ),
@@ -1683,7 +1705,14 @@ mod tests {
         });
 
         let start = Instant::now();
-        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None, None);
+        let outcome = drive_until_exit(
+            &mut sched,
+            &target,
+            DEFAULT_APPLY_SLOT_BUDGET,
+            RETRY_SLEEP_BUDGET_MS,
+            None,
+            None,
+        );
         let elapsed = start.elapsed();
         feeder.join().expect("feeder thread");
 
@@ -1721,6 +1750,85 @@ mod tests {
         );
 
         reg.deregister(id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The idle budget measures one drained-queue STREAK, so a program that
+    /// idles repeatedly never accumulates its way into a false wedge. OTP
+    /// places no bound at all on how much a program may sleep.
+    ///
+    /// The hook always claims progress, which keeps the drive on the idle-hook
+    /// branch so the budget is charged per park rather than per timer deadline.
+    /// Twelve 80 ms naps then charge roughly 80 each; a 400 ms budget sits
+    /// comfortably above one nap and far below their sum, so the assertion
+    /// turns on the restart and not on park timing.
+    #[test]
+    fn repeated_naps_do_not_accumulate_into_a_false_wedge() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("idle-streak");
+
+        compile(
+            &erlc,
+            &dir,
+            "boot_idle_streak",
+            "-module(boot_idle_streak).\n\
+             -export([go/0]).\n\
+             go() -> nap(12).\n\
+             nap(0) -> done;\n\
+             nap(N) ->\n\
+                 receive\n\
+                 after 80 -> ok\n\
+                 end,\n\
+                 nap(N - 1).\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = load_beam(&mut sched, &dir, "boot_idle_streak");
+        sched.register_module(Arc::new(module.clone()));
+
+        let go_idx = sched.atom_table().intern("go").expect("intern go");
+        let target = sched.spawn(
+            module,
+            EntryPoint {
+                function: go_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        let mut always_progressed = |_scheduler: &mut Scheduler| true;
+        let outcome = drive_until_exit(
+            &mut sched,
+            &target,
+            DEFAULT_APPLY_SLOT_BUDGET,
+            400,
+            Some(&mut always_progressed),
+            None,
+        );
+
+        match outcome {
+            DriveOutcome::Returned(value) => assert_eq!(
+                atom_str(&value),
+                Some("done"),
+                "the napping target must run to completion"
+            ),
+            DriveOutcome::Wedged(snapshot) => panic!(
+                "a program that naps twelve times is not wedged; the idle budget \
+                 accumulated across naps instead of restarting on progress:\n{snapshot}"
+            ),
+            DriveOutcome::Abnormal(_)
+            | DriveOutcome::Crashed(_)
+            | DriveOutcome::NodeDown(_)
+            | DriveOutcome::BudgetExceeded
+            | DriveOutcome::SpawnLoop { .. }
+            | DriveOutcome::HaltRequested(_) => {
+                panic!("the napping target must reach a normal return")
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1803,7 +1911,14 @@ mod tests {
         );
 
         // The boot pump must recover the stranded waiter rather than wedging.
-        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None, None);
+        let outcome = drive_until_exit(
+            &mut sched,
+            &target,
+            DEFAULT_APPLY_SLOT_BUDGET,
+            RETRY_SLEEP_BUDGET_MS,
+            None,
+            None,
+        );
         match outcome {
             DriveOutcome::Returned(value) => match value.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {
@@ -1876,7 +1991,14 @@ mod tests {
         const PARK_BUDGET: usize = 256;
 
         let start = Instant::now();
-        let outcome = drive_until_exit(&mut sched, &target, PARK_BUDGET, None, None);
+        let outcome = drive_until_exit(
+            &mut sched,
+            &target,
+            PARK_BUDGET,
+            RETRY_SLEEP_BUDGET_MS,
+            None,
+            None,
+        );
         let elapsed = start.elapsed();
 
         match outcome {

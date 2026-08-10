@@ -11566,18 +11566,25 @@ async fn run_until_signal(
 }
 
 /// Settle a completed inbound handshake without blocking on an active one.
-async fn service_inbound_listener(distribution: &mut DistributionRuntime) {
+///
+/// Returns whether a handshake actually settled. The boot idle hook reports
+/// progress from this answer, and "the listener had nothing for us" is not
+/// progress.
+async fn service_inbound_listener(distribution: &mut DistributionRuntime) -> bool {
     match distribution.service_listener().await {
         Some(InboundListenerEvent::Accepted(peer)) => {
             daemon_note!("dreamvm daemon: accepted inbound peer {peer}");
+            true
         }
         Some(InboundListenerEvent::Rejected(error)) => {
             eprintln!("warning: inbound handshake failed: {error}");
+            true
         }
         Some(InboundListenerEvent::TaskFailed(error)) => {
             eprintln!("error: inbound-accept task did not complete cleanly: {error}");
+            true
         }
-        Some(InboundListenerEvent::Stopped) | None => {}
+        Some(InboundListenerEvent::Stopped) | None => false,
     }
 }
 
@@ -12078,10 +12085,16 @@ fn drain_on_demand_stop_requests(
 /// pool while we block on the bounded bring-up (epmd register + listener bind) and
 /// per-step serve, so the IO driver keeps ticking on the other worker threads.
 ///
-/// Returns `true` when it drove any work (a request was answered, or an active
-/// node was served a step), so the [`dreamvm_sched::BootIdleHook`] caller naps and
-/// re-drives `run_one` to resume the now-resolvable trap; `false` when there was
-/// nothing to do, so the boot driver's existing wedge handling runs unchanged.
+/// Returns `true` when it drove any work (a request was answered, a peer
+/// handshake settled, a worker batch drained, or a node step moved something),
+/// so the [`dreamvm_sched::BootIdleHook`] caller naps and re-drives `run_one` to
+/// resume the now-resolvable trap; `false` when there was nothing to do, so the
+/// boot driver's own idle handling -- timers above all -- runs unchanged.
+///
+/// The answer preempts every later branch of that handling, including the one
+/// that sleeps to a pending `receive ... after` deadline, so an idle node must
+/// report `false`. Claiming progress merely because distribution is up turns
+/// every such sleep into a poll.
 fn pump_on_demand_dist_boot(
     scheduler: &mut Scheduler,
     on_demand: &mut Option<OnDemandDist>,
@@ -12125,19 +12138,21 @@ fn pump_on_demand_dist_boot(
         progressed = true;
     }
     if let Some(dist) = on_demand.as_mut() {
-        tokio::task::block_in_place(|| {
-            handle.block_on(service_inbound_listener(&mut dist.runtime));
-            handle.block_on(drain_on_demand_dist_workers(dist, scheduler));
-            handle.block_on(drive_on_demand_dist_owner_step(dist, scheduler));
-            handle.block_on(service_inbound_listener(&mut dist.runtime));
+        progressed |= tokio::task::block_in_place(|| {
+            let mut moved = handle.block_on(service_inbound_listener(&mut dist.runtime));
+            moved |= handle.block_on(drain_on_demand_dist_workers(dist, scheduler));
+            moved |= handle.block_on(drive_on_demand_dist_owner_step(dist, scheduler));
+            moved |= handle.block_on(service_inbound_listener(&mut dist.runtime));
+            moved
         });
-        progressed = true;
     }
     progressed
 }
 
 /// Drain one bounded batch of sibling scheduler operations.
-async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
+///
+/// Returns whether the batch moved anything; an empty drain is not progress.
+async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut Scheduler) -> bool {
     if dist.workers.is_some() {
         match dist.runtime.drive_dynamic_worker_ops(scheduler).await {
             Ok(drained) if drained > 0 => {
@@ -12145,8 +12160,9 @@ async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut S
                     drained,
                     "drove active dynamic distribution worker operations"
                 );
+                return true;
             }
-            Ok(_) => {}
+            Ok(_) => return false,
             Err(error) => {
                 if let Some(workers) = &dist.workers {
                     workers.fail_terminal();
@@ -12158,20 +12174,32 @@ async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut S
             }
         }
     }
+    false
 }
 
 /// Drive one network-owner step for a node started by `net_kernel`.
 ///
 /// The reusable node step owns scheduler routing and peer polling. The listener
 /// driver owns the off-scheduler handshake task for this node.
-async fn drive_on_demand_dist_owner_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
-    if let Err(error) = dist
+///
+/// Returns whether the step moved anything: a peer event routed into the
+/// scheduler, or a poll failure worth another slot. A quiet node returns
+/// `false` so the boot idle hook does not report progress it did not make.
+async fn drive_on_demand_dist_owner_step(
+    dist: &mut OnDemandDist,
+    scheduler: &mut Scheduler,
+) -> bool {
+    match dist
         .runtime
         .node_mut()
         .drive_scheduler_once(scheduler)
         .await
     {
-        tracing::debug!(%error, "on-demand distribution poll failed");
+        Ok(routed) => routed > 0,
+        Err(error) => {
+            tracing::debug!(%error, "on-demand distribution poll failed");
+            true
+        }
     }
 }
 
