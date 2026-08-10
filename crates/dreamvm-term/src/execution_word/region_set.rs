@@ -44,6 +44,11 @@ use super::{
     ObjectStorageWord, RegionOwnerGeneration, TermScopeEpoch,
 };
 
+#[allow(
+    unsafe_code,
+    reason = "ADR 0049 confines the canonical B5 storage kernel to this private module"
+)]
+mod storage;
 mod storage_kernel;
 
 pub use storage_kernel::{

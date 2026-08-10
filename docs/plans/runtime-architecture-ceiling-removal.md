@@ -281,10 +281,17 @@ RegionSet convergence uses these review boundaries:
   holders and `LegacyRootsetAdapter` remain `Term`, so this packet pulls
   neither 5b heap replacement nor 5c attachment trace and reuse authority
   forward.
-- [ ] Close B5's fallible checked layout, exact partial-initialization cleanup,
-  provenance-derived projection, deallocation layout, stopped relocation and
-  pre-swap rollback, complete root and interior rewrite, valid-graph and DAG
-  admission, map, atom, HAMT, and all five binary-vheap policy laws. Rerun
+- [x] Implement the private selected B5 fresh-owner precursor in
+  `execution_word/region_set/storage.rs`: fallible checked layout, exact
+  initialized-prefix cleanup, one coallocation, provenance-derived direct and
+  qualified cold-record projection, retained deallocation layout,
+  prepublication rollback, three-clock rejection, and exactly-once close,
+  exhaustion, and drop terminals. It remains unreachable from `ProcessHeap`
+  and grants no production constructor.
+- [ ] Extend B5 through growth, stopped relocation and pre-swap rollback,
+  complete root and interior rewrite, valid-graph and DAG admission, complete
+  term-family coverage, map, atom, HAMT, and all five binary-vheap policy laws.
+  Rerun
   current-main `ProcessHeap`, `Process`, allocator, 10K, and 100K density;
   historical 72-byte and 784-byte figures are not admissible.
 - [ ] Delete B4 source, feature, selector, candidate report and session, hot

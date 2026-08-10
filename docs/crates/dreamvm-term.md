@@ -341,6 +341,16 @@ corruption quarantine, deterministic fault conservation, and pinned Miri
 teardown for that control. Those historical results do not reopen selection;
 B5's production lifecycle and current-main evidence remain open.
 
+The private selected `execution_word/region_set/storage.rs` module now contains
+the first production-shaped B5 precursor. It closes checked fresh-owner layout
+and one-allocation construction, exact initialized-prefix rollback,
+provenance-derived direct and qualified cold-record projection, retained
+deallocation layout, and exactly-once close, exhaustion, and drop terminals.
+The precursor remains unreachable from `ProcessHeap` and exposes no production
+constructor. Growth, stopped relocation, complete root and interior rewriting,
+collection, complete term-family coverage, and current-main density, allocator,
+and workload evidence remain open.
+
 The policy result rejects an ADR 0009 representation fork because no safe
 physical fallback satisfies the production structural bounds. ADR 0046 now
 authorizes exactly one evidence-only direct-crate feature for an audited B4
@@ -980,11 +990,13 @@ contains its audited tagged-pointer kernel.
   reports without exposing an address, raw layout, backing reference, or owned
   handle. Detected descriptor corruption clears the core and quarantines the
   still-live backing without claiming deallocation. ADR 0049 already selects
-  B5 as the sole 64-bit production representation. Its production module,
-  durable-owner lifecycle, qualified projection, roots and interior rewrite,
-  collection, current-main density, allocator usable-size observation, and
-  representative workloads remain implementation and admission gaps. B4, the
-  feature, and tournament scaffolding are deletion inputs before 5b.
+  B5 as the sole 64-bit production representation. Its private production
+  module now closes the fresh-owner allocation, qualified projection, rollback,
+  and terminal teardown precursor. Growth, stopped relocation, roots and
+  interior rewrite, collection, complete family coverage, current-main density,
+  allocator usable-size observation, and representative workloads remain
+  implementation and admission gaps. B4, the feature, and tournament
+  scaffolding are deletion inputs before 5b.
   Attachment publication is independent optional 5c work and is not part of
   the selected B5 production proof.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the

@@ -164,12 +164,17 @@ contract. The production module will have one eight-byte `ProcessHeap` handle,
 one 32-byte header allocation when empty, and one audited private unsafe
 module. It has no candidate discriminant, safe physical peer, feature,
 selector, or shadow owner. The current B4 lifecycle code remains only as
-production-unreachable decision evidence; B5 is not implemented yet.
+production-unreachable decision evidence. The private selected
+`execution_word/region_set/storage.rs` module now contains an inactive B5
+precursor for checked fresh-owner layout and construction, initialized-prefix
+rollback, provenance-derived direct and qualified cold-record projection,
+retained deallocation layout, and exactly-once terminal teardown. It remains
+unreachable from `ProcessHeap` and grants no production constructor.
 
-The next C1 train closes B5's fallible layout, partial initialization,
-provenance, deallocation, stopped relocation, rollback, complete roots and
-interiors, valid graphs, DAG sharing, map and HAMT behavior, five binary-vheap
-policy words, and current-main density. It then deletes the B4 source,
+The next C1 train extends that fresh-owner precursor through growth, stopped
+relocation and rollback, complete roots and interiors, valid graphs, DAG
+sharing, complete term families, map and HAMT behavior, five binary-vheap policy
+words, and current-main density. It then deletes the B4 source,
 tournament feature, selector vocabulary, report and session types, hot ledger,
 quarantine, attachment-initialization, and fault scaffolding before the direct
 5b switch. Slice 5b is heap-only and carries no dormant attachment arm. Slice
