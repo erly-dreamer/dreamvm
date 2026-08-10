@@ -9,9 +9,9 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-59 suites, 1460 cases, 1404 agreeing with C BEAM. 38 suites match completely.
+65 suites, 1526 cases, 1462 agreeing with C BEAM. 42 suites match completely.
 
-**Coverage: 59 of 268 suites in the fetched corpus have a baseline; 209 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 65 of 268 suites in the fetched corpus have a baseline; 203 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
@@ -30,6 +30,12 @@ not DREAM's and is not listed.
 | `unique_SUITE.erl` | `erts/emulator/test/unique_SUITE.erl` | 4 | 3 | 1 |
 | `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 10 | 8 |
 | `error_handler_SUITE.erl` | `lib/kernel/test/error_handler_SUITE.erl` | 3 | 3 | 0 |
+| `logger_formatter_SUITE.erl` | `lib/kernel/test/logger_formatter_SUITE.erl` | 20 | 20 | 0 |
+| `logger_legacy_SUITE.erl` | `lib/kernel/test/logger_legacy_SUITE.erl` | 10 | 10 | 0 |
+| `logger_olp_SUITE.erl` | `lib/kernel/test/logger_olp_SUITE.erl` | 3 | 3 | 0 |
+| `logger_proxy_SUITE.erl` | `lib/kernel/test/logger_proxy_SUITE.erl` | 10 | 4 | 6 |
+| `logger_simple_h_SUITE.erl` | `lib/kernel/test/logger_simple_h_SUITE.erl` | 8 | 6 | 2 |
+| `logger_stress_SUITE.erl` | `lib/kernel/test/logger_stress_SUITE.erl` | 15 | 15 | 0 |
 | `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 0 |
 | `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 0 |
 | `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 0 |
@@ -187,6 +193,24 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 - **`spawn_opt3`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`spawn_opt5`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
 - **`wilderness`** — VERIFY. Fails on BOTH engines, so the two-engine baseline does not attribute it to DREAM: these cases need setup the corpus harness does not yet provide (bif_SUITE drives peer nodes through helpers beyond ?CT_PEER). Recorded so the pair stays visible; re-check once the harness covers it, at which point this either disappears or becomes a real divergence.
+
+### `logger_proxy_SUITE.erl`
+
+`lib/kernel/test/logger_proxy_SUITE.erl`
+
+- **`emulator`** — ADDRESS. An emulator-generated log event reaches the handler with the wrong shape. The suite asserts the event the EMULATOR itself logs, and DREAM delivers `{error, #{pid => _}, #{error_logger => #{tag => error}, gl => _, pid => _, report_cb => fun error_logger:_/_, time => _}}` where OTP delivers the emulator's own form. So the event is produced and routed — the proxy works — but it is dressed as an `error_logger` report rather than as an emulator event, which is what `logger_proxy` exists to distinguish. `remote_emulator` fails identically across a node boundary, so the defect is in how the emulator event is CONSTRUCTED, not in how it is forwarded.
+- **`remote`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP cannot start this case's peer under the corpus harness (`{badmatch,...}` on the peer bring-up) while DREAM's run reports `ok`. A pass that the reference engine cannot itself reproduce is not evidence of parity, so this is recorded rather than counted. Re-check once the harness provides the peer setup this suite wants; the verdict then either becomes a real match or a real divergence.
+- **`remote_disconnect`** — VERIFY. Same harness-side peer gap as `remote`: OTP fails the case under the corpus harness and DREAM reports `ok`. Recorded so the pair stays visible rather than being read as DREAM outperforming the reference.
+- **`remote_emulator`** — ADDRESS. Same defect as `emulator`, observed across a node boundary: the emulator's own log event is delivered as an `error_logger`-tagged report instead of an emulator event. Recorded separately because a fix that only corrected the local path would leave this one failing.
+- **`restart_after`** — ADDRESS. `erlang:system_info(system_logger)` raises `badarg`; DREAM does not implement that key. The case reads it to prove `logger_proxy` was restarted and re-registered as the emulator's system logger, so the missing key hides the actual assertion rather than merely failing it. Implementing it means wiring the emulator-side logger identity, not returning `undefined`: a stub would turn a loud failure into a silent pass on a proxy that never restarted.
+- **`terminate`** — ADDRESS. Same missing `erlang:system_info(system_logger)` key as `restart_after`. This case asserts the emulator falls back to `undefined` after the proxy terminates, so it needs the key to answer honestly in BOTH states, which is the reason a constant stub would be worse than the current badarg.
+
+### `logger_simple_h_SUITE.erl`
+
+`lib/kernel/test/logger_simple_h_SUITE.erl`
+
+- **`start_crash`** — ADDRESS. `{badmatch,nomatch}` from the same early-boot output grep as `start_debug`, on a node deliberately crashed during boot. Recorded separately because it covers the abnormal-exit path: a crash before the default handler is installed must still reach the user through `logger_simple_h`.
+- **`start_debug`** — ADDRESS. `{badmatch,nomatch}`: the case starts a node with `-kernel logger_level debug` and greps its early-boot output for the events `logger_simple_h` should have buffered and printed before the real handler exists. DREAM's node produces output the pattern does not find. The simple handler is the ONLY logging a node has between `kernel` starting and the default handler being installed, so a gap here is invisible until something fails during boot — exactly when the log matters most.
 
 ### `binary_module_SUITE.erl`
 
