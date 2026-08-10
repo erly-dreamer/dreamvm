@@ -959,6 +959,11 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-ecosystem-anchors"],
             None,
         ),
+        (
+            "check-corpus-classification",
+            &["xtask", "check-corpus-classification"],
+            None,
+        ),
         // The full integrity-gate set that `just gate` runs (justfile gate
         // recipe). preflight is documented as the full local CI sweep and
         // prints "all required gates green", so it must run every gate `just

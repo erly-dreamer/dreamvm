@@ -80,178 +80,508 @@ name = "release_test.exs"
 case = "test assembles a bootable release with ERTS"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test assembles a bootable release without distribution"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test assembles a rebootable release with runtime configuration"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test assembles a release without ERTS and with custom options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The assembled release reports `protocols_consolidated?: false` where the case
+asserts `true`. The release builds and boots: the case reads a map back out of
+the running release and every other key in it matches.
 
+ADDRESS, and the third place in this corpus where protocol consolidation does
+not take: `Protocol.consolidated?/1` answers `false` after `Mix.install/2`
+(two `mix_test` cases), and the consolidated beam is absent from `_build`
+after an umbrella path dependency changes (`umbrella_test`). Three different
+entry points, one subject, so they are worth investigating as one.
+
+Silent, and a performance cliff rather than a wrong answer: unconsolidated
+protocol dispatch still works, it just takes the slow path, so a release ships
+slower than intended with nothing reporting it.
 """
 
 [[suite.divergence]]
 case = "test customize custom overlays"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test customize env, vm.args and overlays templates"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test customize env, vm.args and overlays templates with custom rel_templates_path"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test customize include_executables_for and strip_beams"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test customize steps"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test does not validate compile_env if opted out"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test executes rpc instructions"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test requires confirmation if release already exists unless overwriting"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test runs eval and version commands"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test runs in daemon mode"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The assembled release reports `protocols_consolidated?: false` where the case
+asserts `true`. The release builds and boots: the case reads a map back out of
+the running release and every other key in it matches.
 
+ADDRESS, and the third place in this corpus where protocol consolidation does
+not take: `Protocol.consolidated?/1` answers `false` after `Mix.install/2`
+(two `mix_test` cases), and the consolidated beam is absent from `_build`
+after an umbrella path dependency changes (`umbrella_test`). Three different
+entry points, one subject, so they are worth investigating as one.
+
+Silent, and a performance cliff rather than a wrong answer: unconsolidated
+protocol dispatch still works, it just takes the slow path, so a release ships
+slower than intended with nothing reporting it.
 """
 
 [[suite.divergence]]
 case = "test tar with default options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test tar without ERTS and custom path"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test tar without ERTS when a previous build included ERTS"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test validates compile_env"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test works properly with a relative symlink to release"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """
 
 [[suite.divergence]]
 case = "test works properly with an absolute symlink to release"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`mix release` with `include_erts` copies out of a tree that does not exist on
+disk:
 
+    ** (File.CopyError) could not copy recursively from
+    "/__dream_embedded_otp__/erts-17.0.5/bin" to ... : no such file or directory
+        (mix) lib/mix/release.ex:797: Mix.Release.copy_erts/1
+
+ADDRESS, and the visible consumer of the `code:root_dir/0` row the parity
+register already carries: DREAM re-derives the root from the live code path,
+loading one application out of the in-binary OTP archive rewrites it to the
+virtual `/__dream_embedded_otp__`, and that root has no on-disk existence at
+all, so `File.cp_r!/3` cannot read from it.
+
+Recorded across every case here that assembles a release with ERTS, because
+they share one cause and one fix. That fix has two parts the register already
+separates: pin the root for the VM's lifetime, and decide what an
+embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
+cannot serve `include_erts`.
 """

@@ -98,6 +98,12 @@ integrity-core: _guard-cargo-target
     cargo xtask check-version-stamps
     cargo xtask check-ecosystem-anchors
     cargo xtask corpus-status --check
+    # Reads only the committed baselines: no corpus checkout, no toolchain, no
+    # network, so it belongs with the fast invariants rather than with the
+    # corpus tier itself. A re-record stamps `UNCLASSIFIED` on every new
+    # divergence, which is the honest default; this is what makes somebody
+    # read it, so the baselines cannot become where parity bugs retire.
+    cargo xtask check-corpus-classification
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
     cargo xtask check-runtime-shims
