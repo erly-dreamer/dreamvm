@@ -5195,11 +5195,17 @@ mod tests {
         )
     }
 
-    /// Build a tight infinite-loop module: `Label(1); Jump Label(1)`.
+    /// Build a tight infinite-loop module: `Label(1); CallOnly Label(1)`.
     ///
-    /// Each iteration is two instructions (Label + Jump), so the process burns
-    /// reductions without ever returning. Used to prove the reduction-budget
-    /// preemption yields the slot instead of looping to completion (A.3).
+    /// This is the shape `loop() -> loop().` actually compiles to: the only
+    /// iteration construct Erlang has is recursion, so the compiler emits a
+    /// `call_only` back to the function's own entry label. It matters that the
+    /// fixture is that shape rather than a bare `Jump`: reductions are charged
+    /// per *call*, so a call-free backward branch burns no reductions at all
+    /// and only ever ends its slot on the `SLOT_STEP_CAP` safety valve. The
+    /// self tail call charges one reduction per iteration, so the process burns
+    /// a full `SLOT_BUDGET` per slot and yields at the reduction boundary --
+    /// which is what the preemption tests are about (A.3).
     fn infinite_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
         make_module(
             atom_table,
@@ -5209,7 +5215,10 @@ mod tests {
             1,
             vec![
                 Instruction::Label { n: 1 },
-                Instruction::Jump { label: Label(1) },
+                Instruction::CallOnly {
+                    arity: 0,
+                    label: Label(1),
+                },
             ],
         )
     }
@@ -5250,32 +5259,35 @@ mod tests {
         )
     }
 
-    /// Build a tight loop that calls a multi-cost BIF every iteration:
-    /// `Label(1); CallExt os:timestamp/0; CallExt os:timestamp/0; Jump Label(1)`.
+    /// Build a tail-recursive loop that calls a multi-cost BIF every iteration,
+    /// aligned so the slot's reduction boundary falls *inside* the BIF charge.
     ///
-    /// `os:timestamp/0` has a declared reduction cost of 2 (charged inside the
-    /// BIF dispatch), the two `CallExt` instructions cost 1 each, and the
-    /// `Jump` costs 1, so each iteration burns 1+2+1+2+1 = 7 reductions.
-    /// Because `SLOT_BUDGET` (4000 = 2^5 * 5^3) is not a multiple of 7, the
-    /// final iteration of a slot charges a multi-cost op when fewer reductions
-    /// remain than the op spends, driving `fcalls` *negative*, a deterministic
-    /// overshoot. It exercises the overshoot carry-forward accounting: the
-    /// per-process reduction tally must count the overshoot, not clamp it at
-    /// the budget. The loop never returns; the scheduler preempts it at the
-    /// reduction boundary.
+    /// ```text
+    /// Label(1)  CallOnly Label(2)          -- 1 reduction  \  two-reduction
+    /// Label(2)  CallOnly Label(3)          -- 1 reduction  /  prologue
+    /// Label(3)  CallExt  os:timestamp/0    -- 1 (call) + 2 (BIF body)  \ loop,
+    ///           CallOnly Label(3)          -- 1 reduction              / 4 each
+    /// ```
+    ///
+    /// Only calls and returns charge a reduction, and an *instruction* charge
+    /// is always 1, so an instruction can never drive `fcalls` below zero: the
+    /// dispatcher subtracts the cost and yields on `fcalls <= 0` before running
+    /// the instruction, landing exactly on zero. Overshoot can therefore only
+    /// come from a BIF body charging more than the budget left after the
+    /// `CallExt` that reached it -- which is precisely the accounting under
+    /// test, and precisely what the alignment below arranges.
+    ///
+    /// The loop costs 4 reductions per iteration and `SLOT_BUDGET` is 4000, a
+    /// multiple of 4, so entering the loop with the full budget would put every
+    /// boundary on a call instruction and never overshoot. The two-reduction
+    /// prologue offsets the loop's starting budget to 3998 == 2 (mod 4), so
+    /// after 999 iterations the loop head is reached with exactly 2 reductions
+    /// left: the `CallExt` takes it to 1 (no yield), and `os:timestamp/0`'s
+    /// declared cost of 2 takes it to -1. The loop never returns; the scheduler
+    /// preempts it at the reduction boundary.
     fn timestamp_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
         let os = atom_table.intern("os").unwrap();
         let timestamp_fn = atom_table.intern("timestamp").unwrap();
-        let timestamp_call = |module: AtomIndex, function: AtomIndex| Instruction::CallExt {
-            arity: 0,
-            dest: ExtFunc {
-                module,
-                function,
-                arity: 0,
-                bif_slot: None,
-            },
-        };
-        let ok = atom_table.intern("ok").unwrap();
         make_module(
             atom_table,
             name,
@@ -5284,17 +5296,29 @@ mod tests {
             1,
             vec![
                 Instruction::Label { n: 1 },
-                // One cost-1 Move shifts the budget's parity so the slot's
-                // reduction boundary falls on a cost-2 BIF charge (which skips
-                // over zero into the negatives) rather than on a cost-1 op
-                // (which lands exactly on zero). This makes the overshoot
-                // deterministic.
-                Instruction::Move {
-                    src: lit!(Term::from(ok)),
-                    dst: Register::X(0),
+                Instruction::CallOnly {
+                    arity: 0,
+                    label: Label(2),
                 },
-                timestamp_call(os.clone(), timestamp_fn.clone()),
-                Instruction::Jump { label: Label(1) },
+                Instruction::Label { n: 2 },
+                Instruction::CallOnly {
+                    arity: 0,
+                    label: Label(3),
+                },
+                Instruction::Label { n: 3 },
+                Instruction::CallExt {
+                    arity: 0,
+                    dest: ExtFunc {
+                        module: os,
+                        function: timestamp_fn,
+                        arity: 0,
+                        bif_slot: None,
+                    },
+                },
+                Instruction::CallOnly {
+                    arity: 0,
+                    label: Label(3),
+                },
             ],
         )
     }
@@ -5958,12 +5982,12 @@ mod tests {
     // `SLOT_BUDGET - max(0, fcalls)`, silently dropping the overshoot. R4
     // removes the clamp.
     //
-    // The `os:timestamp/0` loop charges 3 reductions per iteration (CallExt 1
-    // + BIF 2); 4000 is not a multiple of 3, so the slot is guaranteed to
-    // overshoot. The reduction tally after the yield slot must therefore be
-    // STRICTLY GREATER than SLOT_BUDGET. Before the fix it was exactly
-    // SLOT_BUDGET. A passing assertion on `> SLOT_BUDGET` would have failed
-    // under the old clamp.
+    // `timestamp_loop_module` is aligned so the last `os:timestamp/0` of the
+    // slot is entered with one reduction left and charges two, driving `fcalls`
+    // to -1 (see that fixture's arithmetic). The reduction tally after the
+    // yield slot must therefore be STRICTLY GREATER than SLOT_BUDGET. Before
+    // the fix it was exactly SLOT_BUDGET. A passing assertion on
+    // `> SLOT_BUDGET` would have failed under the old clamp.
     #[test]
     fn boundary_op_overshoot_is_counted_in_reductions_r4() {
         use dreamvm_interp::SchedulingPolicy;

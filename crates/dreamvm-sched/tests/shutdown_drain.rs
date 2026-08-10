@@ -459,9 +459,16 @@ fn explicit_shutdown_deadline_bounds_a_nonreturning_shutdown_func() {
         .intern("wedged_shutdown_hook")
         .expect("intern module");
     let run = sched.atom_table().intern("run").expect("intern run");
+    // `Label(1); CallOnly Label(1)`: the self tail call a non-returning
+    // `run(_) -> run(_).` compiles to. Reductions are charged per call, so the
+    // tail call is what keeps this hook burning its slot budget instead of
+    // running to the interpreter's step-count safety valve.
     let instructions = vec![
         Instruction::Label { n: 1 },
-        Instruction::Jump { label: Label(1) },
+        Instruction::CallOnly {
+            arity: 1,
+            label: Label(1),
+        },
     ];
     let mut labels = dreamvm_ir::LabelOffsets::new();
     labels.insert(Label(1), 0);

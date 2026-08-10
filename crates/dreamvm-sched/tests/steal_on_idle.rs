@@ -42,9 +42,16 @@ fn local_pid_key(pid: &DreamPid, domain: &dreamvm_term::VmIdentityDomain) -> (u3
         .expect("steal oracle only tracks pids owned by this VM")
 }
 
-/// A tight infinite CPU loop: `Label(1); Jump Label(1)`. Stays runnable forever
-/// (yields each slot on reduction-budget exhaustion, re-enqueues), so it is always
-/// a steal candidate and its `reductions` advance every slot it runs.
+/// A tight infinite CPU loop: `Label(1); CallOnly Label(1)`, the self tail call
+/// `loop() -> loop().` compiles to. Stays runnable forever (yields each slot on
+/// reduction-budget exhaustion, re-enqueues), so it is always a steal candidate
+/// and its `reductions` advance every slot it runs.
+///
+/// The self *call* is what makes those claims true. Reductions are charged per
+/// call, matching OTP, so a bare `Jump` back to the label would charge nothing:
+/// the process would end its slot on the interpreter's `SLOT_STEP_CAP` safety
+/// valve with `reductions` frozen at 0, and every progress assertion below
+/// would be reading a counter that never moves.
 fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
     let mod_name = atoms
         .intern(&format!("busy_{suffix}"))
@@ -52,7 +59,10 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     let func_name = atoms.intern("loop").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
-        Instruction::Jump { label: Label(1) },
+        Instruction::CallOnly {
+            arity: 0,
+            label: Label(1),
+        },
     ];
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);

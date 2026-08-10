@@ -43,9 +43,15 @@ fn local_pid_key(scheduler: &Scheduler, pid: &DreamPid) -> LocalPidKey {
         .expect("a scheduler test pid belongs to this VM")
 }
 
-/// A tight infinite CPU loop: `Label(1); Jump Label(1)`. Stays runnable across
-/// slots (yields on reduction-budget exhaustion, re-enqueues), so it is always
+/// A tight infinite CPU loop: `Label(1); CallOnly Label(1)`, the self tail call
+/// `loop() -> loop().` compiles to. Stays runnable across slots (yields on
+/// reduction-budget exhaustion, re-enqueues), so it is always
 /// migratable/runnable and its `reductions` advance every slot it runs.
+///
+/// The self *call* is what makes the `reductions` claim true: reductions are
+/// charged per call, so a bare `Jump` back to the label charges nothing and
+/// leaves the counter frozen at 0 while the slot ends on the interpreter's
+/// `SLOT_STEP_CAP` safety valve instead.
 fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
     let mod_name = atoms
         .intern(&format!("busy_{suffix}"))
@@ -53,7 +59,10 @@ fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
     let func_name = atoms.intern("loop").expect("intern function name");
     let instructions = vec![
         Instruction::Label { n: 1 },
-        Instruction::Jump { label: Label(1) },
+        Instruction::CallOnly {
+            arity: 0,
+            label: Label(1),
+        },
     ];
     let mut label_offsets = LabelOffsets::new();
     label_offsets.insert(Label(1), 0);

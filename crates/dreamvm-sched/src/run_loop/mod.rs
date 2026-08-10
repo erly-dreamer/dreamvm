@@ -5585,15 +5585,23 @@ mod same_process_continuation_tests {
         DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
     };
 
-    /// A tight `Label(1); Jump Label(1)` loop: burns a full `SLOT_BUDGET` of
+    /// A tight `Label(1); CallOnly Label(1)` self tail call -- the shape
+    /// `loop() -> loop().` compiles to. It burns a full `SLOT_BUDGET` of
     /// reductions per slot and never returns, so every slot ends on a
     /// budget-exhaustion `Yielded` -- the same-process continuation path.
+    ///
+    /// The self *call* is load-bearing: reductions are charged per call, so a
+    /// bare `Jump` back to the label would charge nothing and end its slot on
+    /// the `SLOT_STEP_CAP` safety valve instead of the reduction boundary.
     fn spinner_module(atoms: &AtomTable, name: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
         let mod_name = atoms.intern(name).unwrap();
         let func = atoms.intern("run").unwrap();
         let instructions = vec![
             Instruction::Label { n: 1 },
-            Instruction::Jump { label: Label(1) },
+            Instruction::CallOnly {
+                arity: 0,
+                label: Label(1),
+            },
         ];
         let mut label_offsets = LabelOffsets::new();
         for (i, instr) in instructions.iter().enumerate() {
@@ -6437,14 +6445,17 @@ mod native_resume_probe_tests {
         Scheduler::new(AtomTable::default(), BifTable::new())
     }
 
-    /// A tight `Label(1); Jump Label(1)` loop module: spawned to place a runnable
-    /// process on this worker's run queue.
+    /// A tight `Label(1); CallOnly Label(1)` self-tail-call loop module:
+    /// spawned to place a runnable process on this worker's run queue.
     fn spinner(atoms: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
         let mod_name = atoms.intern("nr_probe_spinner").unwrap();
         let func = atoms.intern("run").unwrap();
         let instructions = vec![
             Instruction::Label { n: 1 },
-            Instruction::Jump { label: Label(1) },
+            Instruction::CallOnly {
+                arity: 0,
+                label: Label(1),
+            },
         ];
         let mut label_offsets = LabelOffsets::new();
         label_offsets.insert(Label(1), 0);

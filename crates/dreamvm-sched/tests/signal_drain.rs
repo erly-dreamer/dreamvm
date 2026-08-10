@@ -124,9 +124,17 @@ fn spin_forever_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
     let mod_name = atom_table.intern("spin_test").expect("intern");
     let func_name = atom_table.intern("run").expect("intern");
 
+    // `Label(1); CallOnly Label(1)` -- the self tail call `run() -> run().`
+    // compiles to. Reductions are charged per call, so the tail call is what
+    // makes the slot end on the reduction boundary this test is about; a bare
+    // `Jump` charges nothing and would fall through to the interpreter's
+    // `SLOT_STEP_CAP` safety valve instead.
     let instructions = vec![
         Instruction::Label { n: 1 },
-        Instruction::Jump { label: Label(1) },
+        Instruction::CallOnly {
+            arity: 0,
+            label: Label(1),
+        },
     ];
 
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();

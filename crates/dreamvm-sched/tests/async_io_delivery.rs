@@ -59,13 +59,19 @@ fn trivial_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex
 }
 
 /// Build a tight infinite-loop module (used as a never-exiting spinner that
-/// keeps the scheduler slotting while async IO drains).
+/// keeps the scheduler slotting while async IO drains). `Label(1); CallOnly
+/// Label(1)` is the self tail call `run() -> run().` compiles to; reductions
+/// are charged per call, so the tail call is what ends each slot on the
+/// reduction boundary rather than on the interpreter's step-count safety valve.
 fn spinner_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
     let name_idx = atom_table.intern(name).unwrap();
     let func_idx = atom_table.intern("run").unwrap();
     let instructions = vec![
         Instruction::Label { n: 1 },
-        Instruction::Jump { label: Label(1) },
+        Instruction::CallOnly {
+            arity: 0,
+            label: Label(1),
+        },
     ];
     let mut label_offsets = dreamvm_ir::LabelOffsets::new();
     label_offsets.insert(Label(1), 0);
