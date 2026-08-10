@@ -934,6 +934,72 @@ impl<'a> From<&'a ProcessServices> for ProcessServicesCtx<'a> {
     }
 }
 
+/// Every native dispatch table an MFA can be implemented by, borrowed together
+/// so one predicate can answer "does Rust serve this MFA?".
+///
+/// Call sites that ENTER an MFA without first executing a bytecode call
+/// instruction -- a spawn target, a hibernate resume point -- have to preserve
+/// the same native-before-bytecode-stub precedence that `dispatch_resolved_mfa`
+/// applies to an ordinary `call_ext`. Without it they resolve `erlang:error/1`
+/// to the loaded `erlang.beam`'s `nif_error` stub and answer `{undefined, ...}`
+/// where OTP runs the BIF.
+///
+/// Keeping the inventory in one type is what stops the interpreter's copy and
+/// the scheduler's copy from drifting apart: both build this and ask
+/// [`Self::implements`].
+#[derive(Default, Clone, Copy)]
+pub struct NativeMfaTables<'a> {
+    /// Static (`#[bif]`) dispatch table.
+    pub bif_table: Option<&'a dreamvm_bif_erlang::BifTable>,
+    /// Process-aware BIF dispatch table.
+    pub process_bif_table: Option<&'a ProcessBifTable>,
+    /// Higher-order `lists:*` BIF dispatch table.
+    pub lists_ho_bif_table: Option<&'a ListsHoBifTable>,
+    /// Higher-order `maps:*` BIF dispatch table.
+    pub maps_ho_bif_table: Option<&'a MapsHoBifTable>,
+    /// ETS BIF dispatch table.
+    pub ets_bif_table: Option<&'a EtsBifTable>,
+    /// Higher-order ETS BIF dispatch table.
+    pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
+    /// Higher-order `ssl:*` BIF dispatch table.
+    pub ssl_ho_bif_table: Option<&'a SslHoBifTable>,
+}
+
+impl NativeMfaTables<'_> {
+    /// Whether any borrowed table implements `Module:Function/Arity`.
+    ///
+    /// A `None` table is one this call site was not given, and contributes no
+    /// match -- the same "that dispatch route is disabled for this slot"
+    /// meaning the individual `Option` fields already carry on
+    /// [`ProcessBifCtx`].
+    #[must_use]
+    pub fn implements(&self, module: &str, function: &str, arity: u32) -> bool {
+        self.process_bif_table
+            .is_some_and(|table| table.lookup(module, function, arity).is_some())
+            || self.bif_table.is_some_and(|table| {
+                table
+                    .lookup(module, function, arity)
+                    .is_some_and(|bif_ref| table.entry_view(bif_ref).is_some())
+            })
+            || self
+                .lists_ho_bif_table
+                .is_some_and(|table| table.lookup(module, function, arity).is_some())
+            || self
+                .maps_ho_bif_table
+                .is_some_and(|table| table.lookup(module, function, arity).is_some())
+            || (module == "ets"
+                && (self
+                    .ets_bif_table
+                    .is_some_and(|table| table.lookup(function, arity).is_some())
+                    || self
+                        .ets_ho_bif_table
+                        .is_some_and(|table| table.lookup(function, arity).is_some())))
+            || self
+                .ssl_ho_bif_table
+                .is_some_and(|table| table.lookup(module, function, arity).is_some())
+    }
+}
+
 /// Scheduler-owned context threaded into process-aware BIF dispatch.
 ///
 /// Carries resident-process authority and the calling process's narrower slot
@@ -3862,14 +3928,28 @@ enum HibernateSetup {
 
 /// Validate and resolve an `erlang:hibernate(Module, Function, Args)` call.
 ///
-/// Reads `x0 = Module`, `x1 = Function`, `x2 = Args` from `x_regs`, validates
-/// per OTP's `hibernate_3`, and resolves `Module:Function/length(Args)` through
-/// the module table. Pure: it does not mutate the process; the caller performs
-/// the stack discard and register setup once a [`HibernateSetup::Ready`] is
-/// returned.
+/// Reads `x0 = Module`, `x1 = Function`, `x2 = Args` from `x_regs` and
+/// validates per OTP's `hibernate_3`, then resolves `Module:Function/arity` the
+/// way an ordinary `call_ext` to that MFA would: a natively-implemented target
+/// wins over a loaded module's export, and only then does the module table
+/// decide. Pure: it does not mutate the process; the caller performs the stack
+/// discard and register setup once a [`HibernateSetup::Ready`] is returned.
+///
+/// OTP resumes a hibernated process at `beam_run_process` with `arity = 3`
+/// (`bif.c` `hibernate_3`), so the wake goes through `apply/3` and finds
+/// whatever `apply/3` finds -- BIFs included. DREAM resolves the resume point
+/// eagerly because parking needs a resume IP, so a native target is entered
+/// through the one-frame trampoline
+/// [`DreamModule::native_entry_trampoline`], which is the same shape a spawn
+/// into a native MFA uses. Resolving through the module table alone found the
+/// `nif_error` stub in a loaded `erlang.beam` instead, and
+/// `erlang:hibernate(erlang, error, [dont_wake_me])` -- which
+/// `ets_SUITE:evil_rename` does 14 000 times -- crashed the process on the spot
+/// with `{undefined, [{erlang, nif_error, ...}]}` rather than parking it.
 fn resolve_hibernate3(
     x_regs: &[Term],
     proc_ctx: &Option<&mut ProcessBifCtx<'_>>,
+    native: NativeMfaTables<'_>,
 ) -> HibernateSetup {
     let m = &x_regs[0];
     let f = &x_regs[1];
@@ -3912,6 +3992,19 @@ fn resolve_hibernate3(
         function: f_idx.clone(),
         args: args.to_vec(),
     };
+
+    // Native-before-bytecode, exactly as `call_ext` dispatch orders them. A
+    // loaded BEAM file for a native module carries only a `nif_error` stub for
+    // the function, so consulting the module table first would resume into the
+    // stub and raise `undefined` instead of running the BIF.
+    if native.implements(m_idx.atom().as_str(), f_idx.atom().as_str(), arity) {
+        return HibernateSetup::Ready {
+            entry_ip: 0,
+            module: Arc::new(DreamModule::native_entry_trampoline(&m_idx, &f_idx, arity)),
+            args,
+        };
+    }
+
     let Some(ctx) = proc_ctx.as_ref() else {
         return undef_with(&args);
     };
@@ -13609,6 +13702,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
+        // A hibernated process wakes on a SIGNAL as readily as on a message,
+        // and its resume MFA is arbitrary user code that runs from an empty
+        // stack -- there is no `loop_rec` between the wake and the first
+        // instruction to drain that signal at. So apply it here, exactly where
+        // OTP's `erts_proc_sig_fetch` runs it: `erts_hibernate`
+        // (`beam_common.c`) leaves the process message-driven and the fetch
+        // happens as the woken process is scheduled in, BEFORE
+        // `beam_run_process` applies the MFA.
+        //
+        // Without this an `exit(Pid, kill)` -- unconditional and untrappable --
+        // merely WOKE the target, which then ran its resume function to
+        // completion and exited with that function's own reason. Measured
+        // against OTP 29.0.5 on a process parked at
+        // `erlang:hibernate(erlang, error, [dont_wake_me])`: OTP answers the
+        // monitor `killed` and logs nothing, DREAM answered
+        // `{dont_wake_me, [{erlang, error, 1, []}]}` and logged a crash report
+        // per victim. `ets_SUITE:evil_rename` kills 30 000 such processes
+        // through `wait_for_test_procs(true)`.
+        if self.process.hibernating {
+            let caller = self.process.pid.clone();
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                drain_signals(ctx, &caller)?;
+            }
+        }
+
         // Clear the hibernate-parked marker the instant before the resumed MFA
         // executes: a same-slot introspect was already served above WITH the
         // marker (reporting `{erlang, hibernate, 3}`), and from here the process
@@ -22827,8 +22945,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.save_dispatch_module();
                 Some(Err(InterpError::Hibernate { continuation }))
             }
-            3 => Some(
-                match resolve_hibernate3(&self.process.x_regs, &self.proc_ctx) {
+            3 => {
+                // Bound in its own statement so the shared borrows the
+                // resolution takes on `self` end before the arms below mutate
+                // the process.
+                let setup = resolve_hibernate3(
+                    &self.process.x_regs,
+                    &self.proc_ctx,
+                    self.hibernate_native_tables(),
+                );
+                Some(match setup {
                     HibernateSetup::Ready {
                         entry_ip,
                         module: target_mod,
@@ -22871,9 +22997,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ),
                         ))
                     }
-                },
-            ),
+                })
+            }
             _ => None,
+        }
+    }
+
+    /// Borrow every native dispatch table this slot was given, so a hibernate
+    /// resume point resolves with the same native-before-bytecode precedence an
+    /// ordinary `call_ext` applies.
+    fn hibernate_native_tables(&self) -> NativeMfaTables<'_> {
+        let ctx = self.proc_ctx.as_ref();
+        NativeMfaTables {
+            bif_table: self.process.bif_table.as_deref(),
+            process_bif_table: ctx.map(|ctx| ctx.process_bif_table),
+            lists_ho_bif_table: ctx.and_then(|ctx| ctx.lists_ho_bif_table),
+            maps_ho_bif_table: ctx.and_then(|ctx| ctx.maps_ho_bif_table),
+            ets_bif_table: ctx.and_then(|ctx| ctx.ets_bif_table),
+            ets_ho_bif_table: ctx.and_then(|ctx| ctx.ets_ho_bif_table),
+            ssl_ho_bif_table: ctx.and_then(|ctx| ctx.ssl_ho_bif_table),
         }
     }
 

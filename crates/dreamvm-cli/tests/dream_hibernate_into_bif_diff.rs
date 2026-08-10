@@ -1,0 +1,188 @@
+//! Differential: `erlang:hibernate(M, F, A)` where `M:F/A` is a BIF, DREAM vs
+//! the pinned OTP 29.
+//!
+//! OTP does not resolve the hibernate MFA at all. `hibernate_3`
+//! (`erts/emulator/beam/bif.c`) validates the arguments, discards the stack,
+//! and traps to `beam_run_process` with `arity = 3`, so the wake runs
+//! `apply(M, F, A)` and finds exactly what `apply/3` finds -- BIFs included.
+//!
+//! DREAM has to resolve the resume point eagerly, because parking needs a
+//! resume instruction pointer. Resolving it through the module table alone
+//! consulted the wrong authority: for `erlang:error/1` it found the
+//! `nif_error` stub inside a loaded `erlang.beam` and entered *that*, so the
+//! process died on the spot with
+//! `{undefined, [{erlang, nif_error, [undefined], _} | _]}` instead of parking.
+//! With no `erlang.beam` in the table the same lookup missed entirely and
+//! raised `undef` at the hibernate call.
+//!
+//! `ets_SUITE:evil_rename` hibernates 15 000 processes into
+//! `erlang:error/1` precisely because it wants them ALIVE and parked while it
+//! renames a table they hold fixed. A VM that kills them instead has removed
+//! the thing the case measures.
+//!
+//! ## Signals reach a hibernating process before its resume function does
+//!
+//! `erts_hibernate` leaves the process purely message-driven, and OTP's
+//! `erts_proc_sig_fetch` runs as the woken process is scheduled in -- BEFORE
+//! `beam_run_process` applies the MFA. DREAM had no drain between the wake and
+//! the first resumed instruction, so an untrappable `exit(Pid, kill)` merely
+//! WOKE the target, which then ran its resume function to completion and died
+//! with that function's reason plus a crash report. `ets_SUITE:evil_rename`
+//! tears down its 30 000 fixers with exactly that call.
+//!
+//! ## Where DREAM still differs
+//!
+//! A native resume target is entered through a one-frame trampoline, so the
+//! resumed BIF has an interpreter caller frame that OTP's `beam_run_process`
+//! entry does not. The exit REASON matches; the stacktrace carries one extra
+//! frame. That is the same residual difference a `spawn(erlang, error, [_])`
+//! already has, and this test pins the reason exactly while asserting only the
+//! shape of the trace.
+
+mod support;
+
+use support::{otp_root, tempdir};
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const PROBE_SRC: &str = r#"-module(dream_hibernate_bif_probe).
+-export([main/0, park/2]).
+
+%% Announce, then hibernate into the requested MFA. The process must survive
+%% the call: hibernate/3 parks, it does not run the target.
+park(Parent, {M, F, A}) ->
+    Parent ! {parked, self()},
+    erlang:hibernate(M, F, A).
+
+%% Park one process on `MFA`, prove it is really parked, then wake it and
+%% report how it left. `Tag` names the shape in the oracle line.
+probe(MFA, Tag) ->
+    Self = self(),
+    P = spawn(fun() -> dream_hibernate_bif_probe:park(Self, MFA) end),
+    receive {parked, P} -> ok after 5000 -> erlang:error({no_park, Tag}) end,
+    receive after 200 -> ok end,
+    Status = case erlang:process_info(P, status) of
+                 {status, S} -> S;
+                 undefined -> died_before_wake
+             end,
+    io:format("~s_status -> ~p~n", [Tag, Status]),
+    Mon = erlang:monitor(process, P),
+    P ! wake,
+    Reason = receive {'DOWN', Mon, process, P, R} -> R after 5000 -> no_down end,
+    io:format("~s_exit -> ~p~n", [Tag, classify(Reason)]).
+
+%% Park one process on `MFA`, then SIGNAL it instead of waking it. An exit
+%% signal must terminate a hibernating process with the signal's own reason:
+%% its resume function is never entitled to run.
+signal_probe(MFA, Signal, Tag) ->
+    Self = self(),
+    P = spawn(fun() -> dream_hibernate_bif_probe:park(Self, MFA) end),
+    receive {parked, P} -> ok after 5000 -> erlang:error({no_park, Tag}) end,
+    receive after 200 -> ok end,
+    Mon = erlang:monitor(process, P),
+    exit(P, Signal),
+    Reason = receive {'DOWN', Mon, process, P, R} -> R after 5000 -> no_down end,
+    io:format("~s -> ~p~n", [Tag, classify(Reason)]).
+
+%% The exit REASON is the cross-VM invariant. The stacktrace beside it is not:
+%% OTP resumes with an empty stack, DREAM through a one-frame trampoline, so
+%% report only whether a trace was attached.
+classify(normal) -> normal;
+classify(killed) -> killed;
+classify({Reason, Trace}) when is_list(Trace) -> {Reason, trace};
+classify(Other) -> Other.
+
+main() ->
+    %% Load erlang.beam first: its `nif_error` stubs are what a module-table
+    %% resolution wrongly preferred over the BIF.
+    {module, erlang} = code:ensure_loaded(erlang),
+    probe({erlang, error, [dont_wake_me]}, "error_bif"),
+    probe({erlang, self, []}, "self_bif"),
+    probe({lists, reverse, [[a,b,c]]}, "lists_reverse"),
+    signal_probe({erlang, error, [dont_wake_me]}, kill, "kill_hibernated"),
+    signal_probe({erlang, error, [dont_wake_me]}, shutdown, "shutdown_hibernated"),
+    halt(0).
+"#;
+
+fn run(mut command: Command) -> String {
+    let out = command.output().expect("run probe");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn verdicts(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.contains(" -> "))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
+    let mut command = Command::new(binary);
+    if dream {
+        command.arg("erl");
+    }
+    command
+        .args(["-noshell", "-pa"])
+        .arg(dir)
+        .args(["-eval", "dream_hibernate_bif_probe:main()."])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    command
+}
+
+/// Both engines must PARK the hibernating process and then exit it with the
+/// BIF's own reason. Before the fix DREAM answered `died_before_wake` plus an
+/// `undefined` / `undef` exit on the `erlang:error/1` and `erlang:self/0`
+/// shapes, which is what killed `ets_SUITE:evil_rename`'s 15 000 fixers.
+#[test]
+fn dream_hibernates_into_a_bif_like_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("hibernate-into-bif");
+    let path = dir.join("dream_hibernate_bif_probe.erl");
+    std::fs::write(&path, PROBE_SRC).expect("write probe source");
+    let status = Command::new(otp_root.join("bin").join("erlc"))
+        .arg("-o")
+        .arg(&*dir)
+        .arg(&path)
+        .status()
+        .expect("run erlc");
+    assert!(status.success(), "the pinned erlc must compile the probe");
+
+    let oracle = run(erl_command(
+        otp_root.join("bin").join("erl"),
+        false,
+        &otp_root,
+        &dir,
+    ));
+    let observed = run(erl_command(support::dream_bin(), true, &otp_root, &dir));
+
+    let expected = verdicts(&oracle);
+    assert_eq!(
+        expected,
+        vec![
+            "error_bif_status -> waiting",
+            "error_bif_exit -> {dont_wake_me,trace}",
+            "self_bif_status -> waiting",
+            "self_bif_exit -> normal",
+            "lists_reverse_status -> waiting",
+            "lists_reverse_exit -> normal",
+            "kill_hibernated -> killed",
+            "shutdown_hibernated -> shutdown",
+        ],
+        "the pinned OTP oracle changed shape:\n{oracle}"
+    );
+    assert_eq!(
+        verdicts(&observed),
+        expected,
+        "DREAM diverged from the pinned OTP oracle.\nDREAM:\n{observed}\nOTP:\n{oracle}"
+    );
+}

@@ -3556,6 +3556,51 @@ impl DreamModule {
         }
     }
 
+    /// Build the one-frame bytecode entry that enters a natively-implemented
+    /// `Module:Function/Arity` from a call site that has no bytecode to jump to.
+    ///
+    /// Process entry points normally resolve to an exported label in a loaded
+    /// module. A native target has no such label: its loaded BEAM file usually
+    /// carries only a `nif_error` stub, and jumping into that stub answers
+    /// `{undefined, [{erlang, nif_error, ...}]}` instead of running the BIF.
+    /// This tiny unregistered module executes an ordinary non-tail `CallExt`
+    /// followed by `Return`, so the target gets the same dispatch, trap,
+    /// exception, and higher-order continuation path as a call from real BEAM
+    /// code. Naming its sole function after the requested MFA also keeps
+    /// process introspection on the user-visible entry rather than exposing a
+    /// DREAM helper name.
+    ///
+    /// Callers place the arguments in `X[0..arity]` and start at instruction
+    /// offset 0, which is the module's only label.
+    #[must_use]
+    pub fn native_entry_trampoline(module: &AtomIndex, function: &AtomIndex, arity: u32) -> Self {
+        let entry = Label(1);
+        let mut label_offsets = LabelOffsets::new();
+        label_offsets.insert(entry, 0);
+        Self::with_defaults(
+            module.clone(),
+            vec![FunctionIr {
+                name: function.clone(),
+                arity,
+                entry,
+            }],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::CallExt {
+                    arity,
+                    dest: ExtFunc {
+                        module: module.clone(),
+                        function: function.clone(),
+                        arity,
+                        bif_slot: None,
+                    },
+                },
+                Instruction::Return,
+            ],
+            label_offsets,
+        )
+    }
+
     /// Lookup a large `select_val` case table through the lazy per-module index.
     ///
     /// Returns:

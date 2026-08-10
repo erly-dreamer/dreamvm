@@ -268,31 +268,20 @@ impl BifDispatch {
     ///
     /// Call sites that enter an MFA without first executing a bytecode call
     /// instruction use this to preserve the same native-before-stub precedence
-    /// as the interpreter. Keep the inventory here in step with
-    /// `ProcessImpl::dispatch_resolved_mfa`.
+    /// as the interpreter. The inventory itself lives once, on
+    /// [`dreamvm_interp::NativeMfaTables`], because the interpreter's hibernate
+    /// resume point asks the same question about the same tables.
     pub(crate) fn is_native_target(&self, module: &str, function: &str, arity: u32) -> bool {
-        self.process_bif_table
-            .lookup(module, function, arity)
-            .is_some()
-            || self
-                .bif_table
-                .lookup(module, function, arity)
-                .is_some_and(|bif_ref| self.bif_table.entry_view(bif_ref).is_some())
-            || self
-                .lists_ho_bif_table
-                .lookup(module, function, arity)
-                .is_some()
-            || self
-                .maps_ho_bif_table
-                .lookup(module, function, arity)
-                .is_some()
-            || (module == "ets"
-                && (self.ets_bif_table.lookup(function, arity).is_some()
-                    || self.ets_ho_bif_table.lookup(function, arity).is_some()))
-            || self
-                .ssl_ho_bif_table
-                .lookup(module, function, arity)
-                .is_some()
+        dreamvm_interp::NativeMfaTables {
+            bif_table: Some(&self.bif_table),
+            process_bif_table: Some(&self.process_bif_table),
+            lists_ho_bif_table: Some(&self.lists_ho_bif_table),
+            maps_ho_bif_table: Some(&self.maps_ho_bif_table),
+            ets_bif_table: Some(&self.ets_bif_table),
+            ets_ho_bif_table: Some(&self.ets_ho_bif_table),
+            ssl_ho_bif_table: Some(&self.ssl_ho_bif_table),
+        }
+        .implements(module, function, arity)
     }
 }
 
