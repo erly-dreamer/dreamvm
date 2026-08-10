@@ -115,25 +115,59 @@ name = "gen_event_SUITE.erl"
 case = "send_request_check_reqid_collection"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A `gen_event` request whose server was killed reports a different error term.
+Both cases build a `reqid_collection`, kill the manager, and expect a specific
+shape back from `gen_event:receive_response/3` and `check_response/3`; DREAM
+delivers `{error, {killed, <0.285.0>}}` for the outstanding request where the
+suite's helper expects the response it was written for.
 
+ADDRESS, not yet isolated to which half is wrong: the error CLASS reaching the
+caller, or the point in the collection at which it is delivered (the same run
+still carries three unanswered request ids in the collection map). The suite's
+own helper name, `send_request_receive_reqid_collection_error/3`, says the
+error path is the subject, so the comparison to make is the exact term OTP
+delivers for a killed manager against DREAM's, on a collection with more than
+one outstanding request.
 """
 
 [[suite.divergence]]
 case = "send_request_receive_reqid_collection"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A `gen_event` request whose server was killed reports a different error term.
+Both cases build a `reqid_collection`, kill the manager, and expect a specific
+shape back from `gen_event:receive_response/3` and `check_response/3`; DREAM
+delivers `{error, {killed, <0.285.0>}}` for the outstanding request where the
+suite's helper expects the response it was written for.
 
+ADDRESS, not yet isolated to which half is wrong: the error CLASS reaching the
+caller, or the point in the collection at which it is delivered (the same run
+still carries three unanswered request ids in the collection map). The suite's
+own helper name, `send_request_receive_reqid_collection_error/3`, says the
+error path is the subject, so the comparison to make is the exact term OTP
+delivers for a killed manager against DREAM's, on a collection with more than
+one outstanding request.
 """
 
 [[suite.divergence]]
 case = "start_opt"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "DEFERRED"
 note = """
+`{min_heap_size, N}` passed through `gen_event`'s `spawn_opt` does not reach
+the process. The case starts a manager with
+`{spawn_opt, [{min_heap_size, MinHeapSz}]}` and then asserts
+`HeapSz > MinHeapSz` from `erlang:process_info(Pid, heap_size)`
+(`gen_event_SUITE.erl:291`); DREAM's heap is smaller.
 
+DEFERRED, as the `min_heap_size` row the parity register already carries:
+observable only through `process_info` heap-size edges and GC timing, with a
+tiny behavioural impact, and DREAM is granted its own allocation strategy by
+the BEAM-compatibility stewardship doc. Recorded here so the row has a
+concrete upstream assertion attached to it rather than only a description.
 """

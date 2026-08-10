@@ -57,34 +57,74 @@ name = "error_logger_h_SUITE.erl"
 case = "logfile"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An emulator-generated log event does not render the way `error_logger`'s own
+handler renders it. All four cases route the same emulator error through the
+tty and logfile handlers and then run `match_emulator_error/1` over the written
+text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
 
+ADDRESS, and the same defect the corpus already records for `logger` from the
+handler side: the emulator's own log event reaches the handler with the wrong
+shape, tagged as an `error_logger` report rather than as an emulator event, so
+whatever formats it downstream produces different text. Recorded here as well
+because these four cases test the FORMATTED OUTPUT rather than the event term,
+and a fix has to satisfy both.
 """
 
 [[suite.divergence]]
 case = "logfile_truncated"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An emulator-generated log event does not render the way `error_logger`'s own
+handler renders it. All four cases route the same emulator error through the
+tty and logfile handlers and then run `match_emulator_error/1` over the written
+text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
 
+ADDRESS, and the same defect the corpus already records for `logger` from the
+handler side: the emulator's own log event reaches the handler with the wrong
+shape, tagged as an `error_logger` report rather than as an emulator event, so
+whatever formats it downstream produces different text. Recorded here as well
+because these four cases test the FORMATTED OUTPUT rather than the event term,
+and a fix has to satisfy both.
 """
 
 [[suite.divergence]]
 case = "tty"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An emulator-generated log event does not render the way `error_logger`'s own
+handler renders it. All four cases route the same emulator error through the
+tty and logfile handlers and then run `match_emulator_error/1` over the written
+text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
 
+ADDRESS, and the same defect the corpus already records for `logger` from the
+handler side: the emulator's own log event reaches the handler with the wrong
+shape, tagged as an `error_logger` report rather than as an emulator event, so
+whatever formats it downstream produces different text. Recorded here as well
+because these four cases test the FORMATTED OUTPUT rather than the event term,
+and a fix has to satisfy both.
 """
 
 [[suite.divergence]]
 case = "tty_truncated"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An emulator-generated log event does not render the way `error_logger`'s own
+handler renders it. All four cases route the same emulator error through the
+tty and logfile handlers and then run `match_emulator_error/1` over the written
+text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
 
+ADDRESS, and the same defect the corpus already records for `logger` from the
+handler side: the emulator's own log event reaches the handler with the wrong
+shape, tagged as an `error_logger` report rather than as an emulator event, so
+whatever formats it downstream produces different text. Recorded here as well
+because these four cases test the FORMATTED OUTPUT rather than the event term,
+and a fix has to satisfy both.
 """

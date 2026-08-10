@@ -135,34 +135,79 @@ name = "prim_file_SUITE.erl"
 case = "cur_dir_1"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:nif_error/1` is undefined, so `prim_file`'s own NIF stub raises the
+wrong exception. The case calls `prim_file:get_dcwd/1`, which reaches
+`prim_file:get_device_cwd_nif/1`; DREAM does not intercept that function, so
+the pure-Erlang body runs and calls `erlang:nif_error(_)`, which is itself
+missing: `undefined function erlang:nif_error/1` at `prim_file.erl:869`.
 
+ADDRESS, and two separable pieces. `erlang:nif_error/1,2` is a documented BIF
+whose whole job is to raise on behalf of an unloaded NIF, and every OTP module
+with a NIF stub calls it, so its absence turns "this NIF is not loaded" into
+"the emulator is missing a BIF" everywhere, not only here. Separately,
+`get_device_cwd_nif/1` (the per-drive cwd, a Windows concept) has no DREAM
+implementation; on a POSIX host OTP still answers rather than raising.
 """
 
 [[suite.divergence]]
 case = "large_write"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`os:cmd/1` refuses a deep iolist. The case builds its command as
+`["df -k '", Path, "'"]` and DREAM raises `badarg` from `os:cmd/1`, where OTP
+flattens it and runs the command.
 
+ADDRESS. `os:cmd/1`'s documented argument type is `os:os_command()`, which is
+`atom() | io_lib:chars()`, so a nested character list is the ordinary way to
+build one and refusing it is an over-strict argument check rather than a
+missing capability. The case never reaches what it is testing (a write larger
+than 2 GB), so closing this only turns the entry into a real verdict.
 """
 
 [[suite.divergence]]
 case = "make_del_dir"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`prim_file` accepts an ATOM where OTP rejects it, on two entry points.
 
+`make_del_dir` asserts `{error, badarg} = prim_file:make_dir('mk-dir')`
+(`prim_file_SUITE.erl:248`) and DREAM answers `ok`, so it CREATES a directory
+named after the atom. `rename` asserts
+`{error, badarg} = prim_file:rename(Name1, foobar)`
+(`prim_file_SUITE.erl:1293`) and DREAM answers `{error, enoent}`, so it treated
+the atom as a path and then reported the path missing.
+
+ADDRESS, and the `make_dir` half is the serious one: a typo that OTP catches at
+the API boundary silently creates a directory here. One shape, two call sites:
+the filename argument is coerced instead of type-checked. OTP's rule is in
+`prim_file.erl` itself, which guards on `is_list`/`is_binary` before reaching
+the NIF.
 """
 
 [[suite.divergence]]
 case = "rename"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`prim_file` accepts an ATOM where OTP rejects it, on two entry points.
 
+`make_del_dir` asserts `{error, badarg} = prim_file:make_dir('mk-dir')`
+(`prim_file_SUITE.erl:248`) and DREAM answers `ok`, so it CREATES a directory
+named after the atom. `rename` asserts
+`{error, badarg} = prim_file:rename(Name1, foobar)`
+(`prim_file_SUITE.erl:1293`) and DREAM answers `{error, enoent}`, so it treated
+the atom as a path and then reported the path missing.
+
+ADDRESS, and the `make_dir` half is the serious one: a typo that OTP catches at
+the API boundary silently creates a directory here. One shape, two call sites:
+the filename argument is coerced instead of type-checked. OTP's rule is in
+`prim_file.erl` itself, which guards on `is_list`/`is_binary` before reaching
+the NIF.
 """

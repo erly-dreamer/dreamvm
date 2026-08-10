@@ -53,7 +53,15 @@ name = "records_SUITE.erl"
 case = "doctests"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ct_doctest` disagrees on documentation examples in this module: `{7, errors}`
+for `records_SUITE`'s `doctests` case and `{3, errors}` for `zstd_SUITE`'s.
 
+ADDRESS, and the same class as the `sofs` documentation-example row the parity
+register carries. A `-doc` example is executable documentation: an example that
+does not reproduce is a user-visible wrong answer with a published expected
+value beside it, which makes these unusually cheap to isolate. Not yet reduced
+to individual calls; `ct_doctest` prints each failing example in the case's own
+log, so the next step is reading them rather than instrumenting anything.
 """

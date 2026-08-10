@@ -73,25 +73,51 @@ name = "zstd_SUITE.erl"
 case = "cstream_with_dict"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`zstd:get_frame_header/1` is not implemented: `pledge` and `cstream_with_dict`
+both raise `badarg` from `zstd:get_frame_header_nif/1` (`zstd.erl:794`), the
+second by way of `zstd:get_dict_id/1`. `doctests` reports `{3, errors}` from
+`ct_doctest` over the `zstd` module's own documentation examples.
 
+ADDRESS. Frame-header inspection is how a caller learns a frame's content size
+and dictionary id before decompressing it, which is what `pledge/1` needs to
+size its output buffer, so the gap is a capability rather than a detail. The
+rest of the `zstd` surface passes, so this is a bounded addition rather than a
+backend question.
 """
 
 [[suite.divergence]]
 case = "doctests"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ct_doctest` disagrees on documentation examples in this module: `{7, errors}`
+for `records_SUITE`'s `doctests` case and `{3, errors}` for `zstd_SUITE`'s.
 
+ADDRESS, and the same class as the `sofs` documentation-example row the parity
+register carries. A `-doc` example is executable documentation: an example that
+does not reproduce is a user-visible wrong answer with a published expected
+value beside it, which makes these unusually cheap to isolate. Not yet reduced
+to individual calls; `ct_doctest` prints each failing example in the case's own
+log, so the next step is reading them rather than instrumenting anything.
 """
 
 [[suite.divergence]]
 case = "pledge"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`zstd:get_frame_header/1` is not implemented: `pledge` and `cstream_with_dict`
+both raise `badarg` from `zstd:get_frame_header_nif/1` (`zstd.erl:794`), the
+second by way of `zstd:get_dict_id/1`. `doctests` reports `{3, errors}` from
+`ct_doctest` over the `zstd` module's own documentation examples.
 
+ADDRESS. Frame-header inspection is how a caller learns a frame's content size
+and dictionary id before decompressing it, which is what `pledge/1` needs to
+size its output buffer, so the gap is a capability rather than a detail. The
+rest of the `zstd` surface passes, so this is a bounded addition rather than a
+backend question.
 """

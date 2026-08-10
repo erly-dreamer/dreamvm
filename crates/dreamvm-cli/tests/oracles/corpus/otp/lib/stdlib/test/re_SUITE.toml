@@ -123,36 +123,78 @@ name = "re_SUITE.erl"
 case = "combined_options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`re:compile/2` ACCEPTS a pattern OTP refuses. The suite's `ctest`/`crtest`
+helpers assert that `"(?<FOO>ABC)|(?<FOO>DEF)"` fails to compile without the
+`dupnames` option (`re_SUITE.erl:119` and `:321`); DREAM compiles it and the
+helper returns its `error` sentinel.
 
+ADDRESS. Duplicate subpattern names are a real ambiguity, which is why PCRE
+makes the caller opt in with `dupnames` before it will resolve them, and
+accepting the pattern silently means a later `{capture, ['FOO'], _}` resolves
+to whichever branch the engine happens to prefer. The `dupnames` option itself
+already works, so this is the missing refusal rather than a missing feature.
 """
 
 [[suite.divergence]]
 case = "compile_options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`re:compile/2` ACCEPTS a pattern OTP refuses. The suite's `ctest`/`crtest`
+helpers assert that `"(?<FOO>ABC)|(?<FOO>DEF)"` fails to compile without the
+`dupnames` option (`re_SUITE.erl:119` and `:321`); DREAM compiles it and the
+helper returns its `error` sentinel.
 
+ADDRESS. Duplicate subpattern names are a real ambiguity, which is why PCRE
+makes the caller opt in with `dupnames` before it will resolve them, and
+accepting the pattern silently means a later `{capture, ['FOO'], _}` resolves
+to whichever branch the engine happens to prefer. The `dupnames` option itself
+already works, so this is the missing refusal rather than a missing feature.
 """
 
 [[suite.divergence]]
 case = "error_handling"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A capture specification DREAM accepts where OTP refuses it, and a named-capture
+list DREAM ignores.
 
+`error_handling` asserts that an invalid capture list element raises `badarg`:
+`re:run("apa", "p", [{capture,[1,{a}]},global])` is
+`{'EXIT',{badarg,[{re,run,...}|_]}}` on OTP 29.0.5 and `{match,[[{-1,0}]]}`
+here, so a typo in a capture list becomes a phantom "match at offset -1"
+instead of an error.
+
+`opt_dupnames` asks for twenty named captures under `dupnames`
+(`{capture, ['S','u','b',...], binary}`) and DREAM answers a bare `match` where
+OTP answers `{match, [<<"S">>, <<"u">>, ...]}`, so the requested captures are
+dropped rather than returned.
+
+ADDRESS, both silent: one invents a result, the other loses one.
 """
 
 [[suite.divergence]]
 case = "error_info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Nine of `re`'s `error_info` maps disagree with OTP. `error_info_lib` compares
+the `error_info` map on each `re` BIF's `badarg` against OTP's, and the case
+reports `{test_case_failed, {9, errors}}`.
 
+ADDRESS, and already carried by the parity register's BIF `error_info` row,
+which records that the class and reason are right throughout and only the
+explanation is absent or blames the wrong argument. That row also separates the
+`re` entries that differ ONLY in the regex engine's own compile diagnostic,
+which are a `c-pcre2` matter rather than an `error_info` one; this case counts
+both kinds together, so closing the `error_info` half will lower the number
+without taking it to zero.
 """
 
 [[suite.divergence]]
@@ -168,196 +210,528 @@ note = """
 case = "import"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`re:import/1` does not rebuild a working pattern from an exported one.
+`import_do/2` exports a compiled pattern, re-imports it, and asserts
+`match = re:run("exported", Imported, [{capture,none}])`; DREAM answers
+`nomatch`.
 
+ADDRESS, and the in-DREAM half of the export row the parity register already
+carries. That row is about the export tuple DREAM produces being rejected by
+C BEAM; this is the round trip failing inside DREAM itself, on the fallback
+paths the case exercises (a tuple whose fallback binary has been replaced, and
+one whose PCRE version has been bumped so the fallback must be used). The
+export tuple carries the pattern SOURCE precisely so it can be recompiled by a
+foreign engine, so both halves are reachable from the same fix.
 """
 
 [[suite.divergence]]
 case = "kill_yielding"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`re:run/2,3` runs to completion in one uninterrupted native body.
+`yield_on_subject_validation` traces the matching process with
+`erlang:trace(P, true, [running])` and requires at least five `out`/`in` pairs
+while a large subject is validated; DREAM produces none. `kill_yielding`
+spawns a match, kills the process mid-run, and requires the exit reason to be
+`killed`; DREAM's process is already `normal` because the match finished before
+the signal was handled.
 
+ADDRESS, and a consumer of the two register rows that own this class: long
+native bodies that do not yield, and a suspended BIF reporting the caller's MFA
+in the `running` trace. Both are needed here, since the case counts trace pairs
+by name. Scheduler-visible rather than cosmetic: a long `re:run` stalls every
+other process on its scheduler and cannot be interrupted.
 """
 
 [[suite.divergence]]
 case = "last_test"
 otp = "skipped"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
+`erts_debug:set_internal_state(available_internal_state, true)` raises `badarg`
+on the case's first line. Everything after it reads
+`erts_debug:get_internal_state(re_yield_coverage)`, a C BEAM counter recording
+which of the emulator's `re` yield points the run touched.
 
+OUT-OF-DOMAIN. `erts_debug`'s internal-state surface is C BEAM emulator
+introspection (ADR 0016), and `re_yield_coverage` in particular reports on the
+C `re` NIF's own trap points, which do not exist in a Rust backend. Same
+boundary as the other `erts_debug:set_internal_state/2` entries in this corpus.
 """
 
 [[suite.divergence]]
 case = "match_limit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`{match_limit, N}`, `{match_limit_recursion, N}` and `report_errors` are
+accepted and then ignored. Measured on both engines:
+`re:run("aaaaaaaaaaaaaz", "(a+)*zz", [{match_limit,3000}, report_errors])` is
+`{error, match_limit}` on OTP 29.0.5 and `nomatch` here. `re_infinite_loop`
+asserts the same shape for a catastrophically-backtracking email pattern.
 
+ADDRESS. Silently ignoring an accepted option is the wrong failure mode
+whichever way it is fixed: a caller that passes `report_errors` is asking to be
+told the difference between "no match" and "gave up", and DREAM currently
+collapses the two. The option is only meaningful for a backtracking engine, and
+the default backend is one, so this is not a backend-capability boundary the
+way the unsupported-construct group is.
 """
 
 [[suite.divergence]]
 case = "old_pcre1"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\\X` is `Invalid escape: \\X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
 
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
 """
 
 [[suite.divergence]]
 case = "opt_dupnames"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A capture specification DREAM accepts where OTP refuses it, and a named-capture
+list DREAM ignores.
 
+`error_handling` asserts that an invalid capture list element raises `badarg`:
+`re:run("apa", "p", [{capture,[1,{a}]},global])` is
+`{'EXIT',{badarg,[{re,run,...}|_]}}` on OTP 29.0.5 and `{match,[[{-1,0}]]}`
+here, so a typo in a capture list becomes a phantom "match at offset -1"
+instead of an error.
+
+`opt_dupnames` asks for twenty named captures under `dupnames`
+(`{capture, ['S','u','b',...], binary}`) and DREAM answers a bare `match` where
+OTP answers `{match, [<<"S">>, <<"u">>, ...]}`, so the requested captures are
+dropped rather than returned.
+
+ADDRESS, both silent: one invents a result, the other loses one.
 """
 
 [[suite.divergence]]
 case = "opt_never_utf"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\\X` is `Invalid escape: \\X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
 
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
 """
 
 [[suite.divergence]]
 case = "opt_no_start_optimize"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\\X` is `Invalid escape: \\X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
 
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
 """
 
 [[suite.divergence]]
 case = "pcre2"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\\X` is `Invalid escape: \\X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
 
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
 """
 
 [[suite.divergence]]
 case = "pcre2_incompat"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Run-time options are DROPPED when the pattern is already compiled. Measured on
+both engines from the same two expressions:
 
+    {ok, RE} = re:compile("abc", []),
+    re:run("ABCabcdABC", RE,    [anchored])   % OTP nomatch, DREAM {match,[{3,3}]}
+    re:run("ABCabcdABC", "abc", [anchored])   % nomatch on both
+
+so the inline form honours `anchored` and the pre-compiled form ignores it.
+`pcre2_incompat` is the same defect on the refusal side: OTP raises `badarg`
+when `re:run/3` is handed a `{newline, _}` that contradicts the pattern's
+compile-time setting, and DREAM accepts it silently.
+
+ADDRESS, and silent, which makes it the more dangerous half of this suite:
+pre-compiling a pattern is the documented way to make repeated matching cheap,
+and doing so currently changes the ANSWER rather than only the cost. The
+options reach `re:run/3` in both forms, so the fix is on the compiled-pattern
+path rather than in option parsing.
 """
 
 [[suite.divergence]]
 case = "pcre_compile_workspace_overflow"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "DEFERRED"
 note = """
+Both engines REFUSE the pattern; only the diagnostic text differs. The case
+compiles 1180 nested groups and accepts either of two PCRE2 messages,
+`"regular expression is too complicated"` or
+`"parentheses are too deeply nested (stack check)"`. DREAM answers
+`{error,{"Pattern too deeply nested",63}}`, which is its own backend's message
+for the same refusal.
 
+DEFERRED for the same reason the parity register already gives for the `re`
+entries in its `error_info` row: the expected strings are PCRE2's own compile
+diagnostics, so reproducing them verbatim means being PCRE2. Nothing about the
+outcome differs, only the text a user reads, and the safe default reports the
+message its engine actually produced rather than copying a string from an
+engine it is not.
 """
 
 [[suite.divergence]]
 case = "re_backwards_accented"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\\X` is `Invalid escape: \\X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
 
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
 """
 
 [[suite.divergence]]
 case = "re_infinite_loop"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`{match_limit, N}`, `{match_limit_recursion, N}` and `report_errors` are
+accepted and then ignored. Measured on both engines:
+`re:run("aaaaaaaaaaaaaz", "(a+)*zz", [{match_limit,3000}, report_errors])` is
+`{error, match_limit}` on OTP 29.0.5 and `nomatch` here. `re_infinite_loop`
+asserts the same shape for a catastrophically-backtracking email pattern.
 
+ADDRESS. Silently ignoring an accepted option is the wrong failure mode
+whichever way it is fixed: a caller that passes `report_errors` is asking to be
+told the difference between "no match" and "gave up", and DREAM currently
+collapses the two. The option is only meaningful for a backtracking engine, and
+the default backend is one, so this is not a backend-capability boundary the
+way the unsupported-construct group is.
 """
 
 [[suite.divergence]]
 case = "re_version"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+`re:version/0` names DREAM's own engine, not a PCRE release. Measured on both
+engines: OTP 29.0.5 answers `<<"10.47 2025-10-21">>` and DREAM answers
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`. The case asserts the value
+matches `^\\d{2}\\.\\d{2} 20\\d{2}-\\d{2}-\\d{2}`, which is the PCRE2
+version-and-date form, so it can only pass on a PCRE2-backed build.
 
+FEATURE-FLAG, for the same ADR 0027 reason as the unsupported-construct group:
+the default build is deliberately not PCRE2, and reporting a PCRE2 release
+string from a backend that is not PCRE2 would be a false claim about which
+constructs the engine supports, which is worse than failing this assertion.
 """
 
 [[suite.divergence]]
 case = "replace_autogen"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\\X` is `Invalid escape: \\X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
 
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
 """
 
 [[suite.divergence]]
 case = "replace_return"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three `re:replace/4` and `re:split/3` argument and encoding gaps.
 
+`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
+`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
+once per match. Same shape as the `binary:replace/3,4` fun row the parity
+register already carries, and it needs the same thing: a native body that can
+call back into a fun.
+
+`replace_return`: without the `unicode` option DREAM re-encodes the subject.
+`re:replace("ABC\\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
+is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
+latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
+call agree, so this is the non-unicode path specifically.
+
+`split_options`: `re:split/3` refuses a character list carrying codepoints
+above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
+accepts it against a unicode-compiled pattern.
+
+ADDRESS. The first is a missing capability, the second is a wrong answer, and
+the third is an over-strict argument check.
 """
 
 [[suite.divergence]]
 case = "replace_with_fun"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three `re:replace/4` and `re:split/3` argument and encoding gaps.
 
+`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
+`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
+once per match. Same shape as the `binary:replace/3,4` fun row the parity
+register already carries, and it needs the same thing: a native body that can
+call back into a fun.
+
+`replace_return`: without the `unicode` option DREAM re-encodes the subject.
+`re:replace("ABC\\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
+is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
+latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
+call agree, so this is the non-unicode path specifically.
+
+`split_options`: `re:split/3` refuses a character list carrying codepoints
+above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
+accepts it against a unicode-compiled pattern.
+
+ADDRESS. The first is a missing capability, the second is a wrong answer, and
+the third is an over-strict argument check.
 """
 
 [[suite.divergence]]
 case = "run_options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Run-time options are DROPPED when the pattern is already compiled. Measured on
+both engines from the same two expressions:
 
+    {ok, RE} = re:compile("abc", []),
+    re:run("ABCabcdABC", RE,    [anchored])   % OTP nomatch, DREAM {match,[{3,3}]}
+    re:run("ABCabcdABC", "abc", [anchored])   % nomatch on both
+
+so the inline form honours `anchored` and the pre-compiled form ignores it.
+`pcre2_incompat` is the same defect on the refusal side: OTP raises `badarg`
+when `re:run/3` is handed a `{newline, _}` that contradicts the pattern's
+compile-time setting, and DREAM accepts it silently.
+
+ADDRESS, and silent, which makes it the more dangerous half of this suite:
+pre-compiling a pattern is the documented way to make repeated matching cheap,
+and doing so currently changes the ANSWER rather than only the cost. The
+options reach `re:run/3` in both forms, so the fix is on the compiled-pattern
+path rather than in option parsing.
 """
 
 [[suite.divergence]]
 case = "split_autogen"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "FEATURE-FLAG"
 note = """
+The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\\X` is `Invalid escape: \\X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
 
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
 """
 
 [[suite.divergence]]
 case = "split_options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three `re:replace/4` and `re:split/3` argument and encoding gaps.
 
+`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
+`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
+once per match. Same shape as the `binary:replace/3,4` fun row the parity
+register already carries, and it needs the same thing: a native body that can
+call back into a fun.
+
+`replace_return`: without the `unicode` option DREAM re-encodes the subject.
+`re:replace("ABC\\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
+is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
+latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
+call agree, so this is the non-unicode path specifically.
+
+`split_options`: `re:split/3` refuses a character list carrying codepoints
+above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
+accepts it against a unicode-compiled pattern.
+
+ADDRESS. The first is a missing capability, the second is a wrong answer, and
+the third is an over-strict argument check.
 """
 
 [[suite.divergence]]
 case = "sub_binaries"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Captured binaries do not reference the subject. The case matches against a
+4096-byte binary and asserts `binary:referenced_byte_size(B) =:= 4096` for each
+`{capture, _, binary}` result, which is how OTP proves the capture is a
+sub-binary into the subject rather than a copy. DREAM answers 288, the size of
+the captured slice itself.
 
+ADDRESS, measurable as memory rather than as a wrong value: every capture over
+a large subject copies its bytes, so a global match over a big binary
+allocates proportionally to the total captured length where OTP allocates
+sub-binary headers. `binary:referenced_byte_size/1` is a documented public
+function, so the difference is observable and not only an allocation strategy.
 """
 
 [[suite.divergence]]
 case = "yield_on_subject_validation"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`re:run/2,3` runs to completion in one uninterrupted native body.
+`yield_on_subject_validation` traces the matching process with
+`erlang:trace(P, true, [running])` and requires at least five `out`/`in` pairs
+while a large subject is validated; DREAM produces none. `kill_yielding`
+spawns a match, kills the process mid-run, and requires the exit reason to be
+`killed`; DREAM's process is already `normal` because the match finished before
+the signal was handled.
 
+ADDRESS, and a consumer of the two register rows that own this class: long
+native bodies that do not yield, and a suspended BIF reporting the caller's MFA
+in the `running` trace. Both are needed here, since the case counts trace pairs
+by name. Scheduler-visible rather than cosmetic: a long `re:run` stalls every
+other process on its scheduler and cannot be interrupted.
 """

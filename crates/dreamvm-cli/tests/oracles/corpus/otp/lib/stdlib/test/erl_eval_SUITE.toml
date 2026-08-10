@@ -141,16 +141,38 @@ name = "erl_eval_SUITE.erl"
 case = "custom_stacktrace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Stack-trace entries from `erl_eval` interpreted funs carry no location.
+`remove_error_info/1` has no clause for what DREAM produces
+(`{erl_eval, '-inside-an-interpreted-fun-', [a]}` and `{erl_eval, foo, 2}`),
+because the helper is written for OTP's four-element entries with a
+`[{file,_},{line,_}]` tail.
 
+ADDRESS. A stack trace is a documented value: `erlang:get_stacktrace`-shaped
+terms flow into `erl_error`, into every crash report, and into user code that
+pattern-matches on them, so a missing location element changes what a caller
+can read rather than only how a message prints. The two cases cover the two
+producers, an interpreted fun and a local function call under
+`erl_eval:local_func/8`, so they are one shape rather than two.
 """
 
 [[suite.divergence]]
 case = "otp_14826"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Stack-trace entries from `erl_eval` interpreted funs carry no location.
+`remove_error_info/1` has no clause for what DREAM produces
+(`{erl_eval, '-inside-an-interpreted-fun-', [a]}` and `{erl_eval, foo, 2}`),
+because the helper is written for OTP's four-element entries with a
+`[{file,_},{line,_}]` tail.
 
+ADDRESS. A stack trace is a documented value: `erlang:get_stacktrace`-shaped
+terms flow into `erl_error`, into every crash report, and into user code that
+pattern-matches on them, so a missing location element changes what a caller
+can read rather than only how a message prints. The two cases cover the two
+producers, an interpreted fun and a local function call under
+`erl_eval:local_func/8`, so they are one shape rather than two.
 """

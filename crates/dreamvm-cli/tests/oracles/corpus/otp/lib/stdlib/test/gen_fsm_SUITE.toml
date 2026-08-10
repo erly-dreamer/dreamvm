@@ -127,7 +127,17 @@ name = "gen_fsm_SUITE.erl"
 case = "hibernate"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A hibernating process does not report `erlang:hibernate/3` as its current
+function. The case hibernates a `gen_fsm` and then checks
+`erlang:process_info(Pid, current_function)`, failing with
+`{test_case_failed, not_in_erlang_hibernate_3}`.
 
+ADDRESS. `current_function` reporting `{erlang, hibernate, 3}` is how OTP's own
+code, and every process-inspection tool built on `process_info/2`, tells a
+hibernated process apart from a merely idle one. DREAM hibernates (the case
+reaches this check, so the process did suspend); it is the reported current
+function that differs, which is the same class as the register's row about a
+suspended BIF reporting the caller's MFA rather than its own.
 """

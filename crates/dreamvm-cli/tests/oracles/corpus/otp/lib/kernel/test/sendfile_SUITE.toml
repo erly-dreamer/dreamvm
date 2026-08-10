@@ -77,52 +77,130 @@ name = "sendfile_SUITE.erl"
 case = "t_sendfile_arguments"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
 
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
 """
 
 [[suite.divergence]]
 case = "t_sendfile_big_all"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
 
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
 """
 
 [[suite.divergence]]
 case = "t_sendfile_big_size"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
 
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
 """
 
 [[suite.divergence]]
 case = "t_sendfile_closeduring"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
 
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
 """
 
 [[suite.divergence]]
 case = "t_sendfile_recvduring"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "DEFERRED"
 note = """
+A DREAM socket is a REFERENCE where an OTP socket is a PORT, and the case's
+`case Sock of {'$inet', Handler, _} -> ...` finds no clause for it:
+`{case_clause, #Ref<0.2110289424.32551.0>}` at `sendfile_SUITE.erl:98`.
 
+Measured directly on both engines: `gen_tcp:listen(0, [binary,{active,false}])`
+answers `#Port<0.3>` on OTP 29.0.5 and `#Ref<0.4163671376.32723.0>` here, so
+`is_port(Sock)` is `true` there and `false` here.
+
+DEFERRED, as the port-versus-resource impedance the parity register already
+records for `prim_inet:open/3,4`: OTP hands back an `is_port`-guarded linked
+driver port and DREAM has no linked-in driver to hand back. The consequence is
+wider than that row's wording suggests, though, and this case is the evidence:
+any upstream code that discriminates a socket with `is_port/1`, or that reaches
+for `erlang:port_info/1,2` or `port_close/1` on one, takes a different branch
+on DREAM. Worth carrying as its own register row rather than only as the
+`prim_inet` entry.
 """
 
 [[suite.divergence]]
 case = "t_sendfile_sendduring"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "DEFERRED"
 note = """
+A DREAM socket is a REFERENCE where an OTP socket is a PORT, and the case's
+`case Sock of {'$inet', Handler, _} -> ...` finds no clause for it:
+`{case_clause, #Ref<0.2110289424.32551.0>}` at `sendfile_SUITE.erl:98`.
 
+Measured directly on both engines: `gen_tcp:listen(0, [binary,{active,false}])`
+answers `#Port<0.3>` on OTP 29.0.5 and `#Ref<0.4163671376.32723.0>` here, so
+`is_port(Sock)` is `true` there and `false` here.
+
+DEFERRED, as the port-versus-resource impedance the parity register already
+records for `prim_inet:open/3,4`: OTP hands back an `is_port`-guarded linked
+driver port and DREAM has no linked-in driver to hand back. The consequence is
+wider than that row's wording suggests, though, and this case is the evidence:
+any upstream code that discriminates a socket with `is_port/1`, or that reaches
+for `erlang:port_info/1,2` or `port_close/1` on one, takes a different branch
+on DREAM. Worth carrying as its own register row rather than only as the
+`prim_inet` entry.
 """

@@ -125,187 +125,549 @@ name = "zlib_SUITE.erl"
 case = "api_deflate"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "api_deflateEnd"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "api_deflateInit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM does not raise the zlib-specific error OTP raises for a misused stream.
+The suite drives each error path and asserts the exit reason by name:
+`zlib:inflateInit/1` on an already-initialised stream is
+`?m(?EXIT(already_initialized), ...)` and answers `ok` here;
+`zlib:inflateSetDictionary/2` and `inflateGetDictionary/1` out of sequence are
+`?m(?EXIT(stream_error), ...)` and raise a plain `badarg` here;
+`zlib:uncompress/1` and `zlib:unzip/1` on non-deflate input are
+`?m(?EXIT(data_error), ...)` and answer `<<>>` and `<<"~~~~">>` here;
+`zlib:deflateInit/6` with an out-of-range argument is `?m(?EXIT(_), ...)` and
+answers `ok`.
 
+Two failure modes under one cause -- the stream's state and the inflate result
+are not checked before answering -- so a caller either gets an unhelpful
+`badarg` where OTP names the fault, or silently gets a WRONG ANSWER where OTP
+refuses. The second half is the serious one: `zlib:uncompress(<<"gurka">>)`
+returning `<<>>` instead of exiting turns corrupt input into empty output.
+
+ADDRESS. OTP's reason atoms come straight from zlib's own `Z_STREAM_ERROR` /
+`Z_DATA_ERROR` returns, so they are reproducible against any zlib-equivalent
+backend rather than being C-BEAM internals.
 """
 
 [[suite.divergence]]
 case = "api_deflateReset"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "api_deflateSetDictionary"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "api_g_un_zip"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`zlib:gunzip/1` decompresses only the FIRST member of a concatenated gzip
+stream. Measured on both engines:
+`zlib:gunzip([zlib:gzip(<<1,11,1,23,45>>), zlib:gzip(<<1,11,1,23,45>>)])`
+answers `<<1,11,1,23,45,1,11,1,23,45>>` on OTP 29.0.5 and
+`<<1,11,1,23,45>>` here.
 
+ADDRESS, and silent: a multi-member `.gz` (what `gzip` itself produces when
+files are concatenated, and what several log rotators write) loses every
+member after the first with no error. RFC 1952 specifies the member sequence,
+so this is format conformance rather than a zlib-implementation detail.
 """
 
 [[suite.divergence]]
 case = "api_inflate2"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "api_inflate3"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "api_inflateEnd"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "api_inflateGetDictionary"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM does not raise the zlib-specific error OTP raises for a misused stream.
+The suite drives each error path and asserts the exit reason by name:
+`zlib:inflateInit/1` on an already-initialised stream is
+`?m(?EXIT(already_initialized), ...)` and answers `ok` here;
+`zlib:inflateSetDictionary/2` and `inflateGetDictionary/1` out of sequence are
+`?m(?EXIT(stream_error), ...)` and raise a plain `badarg` here;
+`zlib:uncompress/1` and `zlib:unzip/1` on non-deflate input are
+`?m(?EXIT(data_error), ...)` and answer `<<>>` and `<<"~~~~">>` here;
+`zlib:deflateInit/6` with an out-of-range argument is `?m(?EXIT(_), ...)` and
+answers `ok`.
 
+Two failure modes under one cause -- the stream's state and the inflate result
+are not checked before answering -- so a caller either gets an unhelpful
+`badarg` where OTP names the fault, or silently gets a WRONG ANSWER where OTP
+refuses. The second half is the serious one: `zlib:uncompress(<<"gurka">>)`
+returning `<<>>` instead of exiting turns corrupt input into empty output.
+
+ADDRESS. OTP's reason atoms come straight from zlib's own `Z_STREAM_ERROR` /
+`Z_DATA_ERROR` returns, so they are reproducible against any zlib-equivalent
+backend rather than being C-BEAM internals.
 """
 
 [[suite.divergence]]
 case = "api_inflateInit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM does not raise the zlib-specific error OTP raises for a misused stream.
+The suite drives each error path and asserts the exit reason by name:
+`zlib:inflateInit/1` on an already-initialised stream is
+`?m(?EXIT(already_initialized), ...)` and answers `ok` here;
+`zlib:inflateSetDictionary/2` and `inflateGetDictionary/1` out of sequence are
+`?m(?EXIT(stream_error), ...)` and raise a plain `badarg` here;
+`zlib:uncompress/1` and `zlib:unzip/1` on non-deflate input are
+`?m(?EXIT(data_error), ...)` and answer `<<>>` and `<<"~~~~">>` here;
+`zlib:deflateInit/6` with an out-of-range argument is `?m(?EXIT(_), ...)` and
+answers `ok`.
 
+Two failure modes under one cause -- the stream's state and the inflate result
+are not checked before answering -- so a caller either gets an unhelpful
+`badarg` where OTP names the fault, or silently gets a WRONG ANSWER where OTP
+refuses. The second half is the serious one: `zlib:uncompress(<<"gurka">>)`
+returning `<<>>` instead of exiting turns corrupt input into empty output.
+
+ADDRESS. OTP's reason atoms come straight from zlib's own `Z_STREAM_ERROR` /
+`Z_DATA_ERROR` returns, so they are reproducible against any zlib-equivalent
+backend rather than being C-BEAM internals.
 """
 
 [[suite.divergence]]
 case = "api_inflateSetDictionary"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM does not raise the zlib-specific error OTP raises for a misused stream.
+The suite drives each error path and asserts the exit reason by name:
+`zlib:inflateInit/1` on an already-initialised stream is
+`?m(?EXIT(already_initialized), ...)` and answers `ok` here;
+`zlib:inflateSetDictionary/2` and `inflateGetDictionary/1` out of sequence are
+`?m(?EXIT(stream_error), ...)` and raise a plain `badarg` here;
+`zlib:uncompress/1` and `zlib:unzip/1` on non-deflate input are
+`?m(?EXIT(data_error), ...)` and answer `<<>>` and `<<"~~~~">>` here;
+`zlib:deflateInit/6` with an out-of-range argument is `?m(?EXIT(_), ...)` and
+answers `ok`.
 
+Two failure modes under one cause -- the stream's state and the inflate result
+are not checked before answering -- so a caller either gets an unhelpful
+`badarg` where OTP names the fault, or silently gets a WRONG ANSWER where OTP
+refuses. The second half is the serious one: `zlib:uncompress(<<"gurka">>)`
+returning `<<>>` instead of exiting turns corrupt input into empty output.
+
+ADDRESS. OTP's reason atoms come straight from zlib's own `Z_STREAM_ERROR` /
+`Z_DATA_ERROR` returns, so they are reproducible against any zlib-equivalent
+backend rather than being C-BEAM internals.
 """
 
 [[suite.divergence]]
 case = "api_un_compress"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM does not raise the zlib-specific error OTP raises for a misused stream.
+The suite drives each error path and asserts the exit reason by name:
+`zlib:inflateInit/1` on an already-initialised stream is
+`?m(?EXIT(already_initialized), ...)` and answers `ok` here;
+`zlib:inflateSetDictionary/2` and `inflateGetDictionary/1` out of sequence are
+`?m(?EXIT(stream_error), ...)` and raise a plain `badarg` here;
+`zlib:uncompress/1` and `zlib:unzip/1` on non-deflate input are
+`?m(?EXIT(data_error), ...)` and answer `<<>>` and `<<"~~~~">>` here;
+`zlib:deflateInit/6` with an out-of-range argument is `?m(?EXIT(_), ...)` and
+answers `ok`.
 
+Two failure modes under one cause -- the stream's state and the inflate result
+are not checked before answering -- so a caller either gets an unhelpful
+`badarg` where OTP names the fault, or silently gets a WRONG ANSWER where OTP
+refuses. The second half is the serious one: `zlib:uncompress(<<"gurka">>)`
+returning `<<>>` instead of exiting turns corrupt input into empty output.
+
+ADDRESS. OTP's reason atoms come straight from zlib's own `Z_STREAM_ERROR` /
+`Z_DATA_ERROR` returns, so they are reproducible against any zlib-equivalent
+backend rather than being C-BEAM internals.
 """
 
 [[suite.divergence]]
 case = "api_un_zip"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM does not raise the zlib-specific error OTP raises for a misused stream.
+The suite drives each error path and asserts the exit reason by name:
+`zlib:inflateInit/1` on an already-initialised stream is
+`?m(?EXIT(already_initialized), ...)` and answers `ok` here;
+`zlib:inflateSetDictionary/2` and `inflateGetDictionary/1` out of sequence are
+`?m(?EXIT(stream_error), ...)` and raise a plain `badarg` here;
+`zlib:uncompress/1` and `zlib:unzip/1` on non-deflate input are
+`?m(?EXIT(data_error), ...)` and answer `<<>>` and `<<"~~~~">>` here;
+`zlib:deflateInit/6` with an out-of-range argument is `?m(?EXIT(_), ...)` and
+answers `ok`.
 
+Two failure modes under one cause -- the stream's state and the inflate result
+are not checked before answering -- so a caller either gets an unhelpful
+`badarg` where OTP names the fault, or silently gets a WRONG ANSWER where OTP
+refuses. The second half is the serious one: `zlib:uncompress(<<"gurka">>)`
+returning `<<>>` instead of exiting turns corrupt input into empty output.
+
+ADDRESS. OTP's reason atoms come straight from zlib's own `Z_STREAM_ERROR` /
+`Z_DATA_ERROR` returns, so they are reproducible against any zlib-equivalent
+backend rather than being C-BEAM internals.
 """
 
 [[suite.divergence]]
 case = "chunk_bench_rand"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timetrap timeout, not a wrong answer. The three `*_bench_rand` cases loop
+deflate/inflate over randomly-generated data under a per-case timetrap and
+DREAM does not finish inside it; every other `zlib` path in this suite
+completes, so this is throughput rather than a hang.
 
+ADDRESS, blocked on the interpreter-throughput row the parity register already
+carries (interpreted Erlang at 15-65x C BEAM's instruction count). Not
+DEFERRED: no external library or safe-Rust constraint stands in the way, only
+work that has not been done, and "we will get to it later" is not a deferral
+reason. These three are a cheap probe for that row, being pure compute with no
+I/O, so re-check them when it moves.
 """
 
 [[suite.divergence]]
 case = "compress_usage"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "deflate_bench_rand"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timetrap timeout, not a wrong answer. The three `*_bench_rand` cases loop
+deflate/inflate over randomly-generated data under a per-case timetrap and
+DREAM does not finish inside it; every other `zlib` path in this suite
+completes, so this is throughput rather than a hang.
 
+ADDRESS, blocked on the interpreter-throughput row the parity register already
+carries (interpreted Erlang at 15-65x C BEAM's instruction count). Not
+DEFERRED: no external library or safe-Rust constraint stands in the way, only
+work that has not been done, and "we will get to it later" is not a deferral
+reason. These three are a cheap probe for that row, being pure compute with no
+I/O, so re-check them when it moves.
 """
 
 [[suite.divergence]]
 case = "dictionary_usage"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "inflate_bench_rand"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timetrap timeout, not a wrong answer. The three `*_bench_rand` cases loop
+deflate/inflate over randomly-generated data under a per-case timetrap and
+DREAM does not finish inside it; every other `zlib` path in this suite
+completes, so this is throughput rather than a hang.
 
+ADDRESS, blocked on the interpreter-throughput row the parity register already
+carries (interpreted Erlang at 15-65x C BEAM's instruction count). Not
+DEFERRED: no external library or safe-Rust constraint stands in the way, only
+work that has not been done, and "we will get to it later" is not a deferral
+reason. These three are a cheap probe for that row, being pure compute with no
+I/O, so re-check them when it moves.
 """
 
 [[suite.divergence]]
 case = "smp"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """
 
 [[suite.divergence]]
 case = "zip_usage"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's streaming `zlib` calls return a BINARY where OTP returns an IOLIST.
+Measured on both engines from the same expression: after
+`zlib:deflateInit(Z, default)`,
+`zlib:deflate(Z, <<"hello world hello world">>, finish)` answers
+`[<<120,156,...>>]` on OTP 29.0.5 and `<<120,156,...>>` here. The suite asserts
+the documented shape directly -- `?m(L when is_list(L), ...)`,
+`?m([B] when is_binary(B), ...)`, `?m([], ...)` -- so `is_list/1` on the result
+is the whole failure.
 
+One divergence, not eleven: `deflate/2,3`, `deflateEnd/1`, `deflateReset/1`,
+`deflateSetDictionary/2`, `inflate/2,3` and `inflateEnd/1` all share it, and
+`zip_usage`, `compress_usage`, `dictionary_usage` and `smp` fail downstream of
+the same value -- `zip_usage`'s reason is a `badarg` from
+`erlang:list_to_binary/1`, which is what calling that function on a binary
+does.
+
+ADDRESS. The documented return type is `iolist()` (`zlib` in OTP 29.0.5), and
+a caller that pattern-matches it, iterates it, or passes it to
+`list_to_binary/1` breaks on DREAM. Returning `[Bin]` costs one cons and makes
+every case in this group a real verdict.
 """

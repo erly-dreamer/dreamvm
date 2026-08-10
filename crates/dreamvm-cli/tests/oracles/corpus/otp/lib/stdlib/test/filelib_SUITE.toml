@@ -93,25 +93,64 @@ name = "filelib_SUITE.erl"
 case = "find_source"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`filelib:find_source/1,3` cannot find sources under DREAM's embedded OTP root.
+`find_source_otp` says so exactly:
+`{failed_to_find, "socket_registry",
+"/__dream_embedded_otp__/lib/erts-17.0.5/ebin/socket_registry.beam",
+{error,not_found}}`. `find_source` and `find_source_subdir` fail the same way
+on their own staged trees, with `{error, not_found}`.
 
+ADDRESS, and downstream of the `code:root_dir/0` row the parity register
+already carries: `filelib:find_source/1` walks up from a beam file's directory
+looking for `src/`, and DREAM's beams are served from an in-binary archive
+rooted at a virtual path with no on-disk existence, so there is nothing to walk
+up to. The visible consumers are the same class as that row's `mix release`
+case: anything that maps a loaded module back to its source (a debugger, a
+coverage tool, `ct_doctest` on an OTP module).
 """
 
 [[suite.divergence]]
 case = "find_source_otp"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`filelib:find_source/1,3` cannot find sources under DREAM's embedded OTP root.
+`find_source_otp` says so exactly:
+`{failed_to_find, "socket_registry",
+"/__dream_embedded_otp__/lib/erts-17.0.5/ebin/socket_registry.beam",
+{error,not_found}}`. `find_source` and `find_source_subdir` fail the same way
+on their own staged trees, with `{error, not_found}`.
 
+ADDRESS, and downstream of the `code:root_dir/0` row the parity register
+already carries: `filelib:find_source/1` walks up from a beam file's directory
+looking for `src/`, and DREAM's beams are served from an in-binary archive
+rooted at a virtual path with no on-disk existence, so there is nothing to walk
+up to. The visible consumers are the same class as that row's `mix release`
+case: anything that maps a loaded module back to its source (a debugger, a
+coverage tool, `ct_doctest` on an OTP module).
 """
 
 [[suite.divergence]]
 case = "find_source_subdir"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`filelib:find_source/1,3` cannot find sources under DREAM's embedded OTP root.
+`find_source_otp` says so exactly:
+`{failed_to_find, "socket_registry",
+"/__dream_embedded_otp__/lib/erts-17.0.5/ebin/socket_registry.beam",
+{error,not_found}}`. `find_source` and `find_source_subdir` fail the same way
+on their own staged trees, with `{error, not_found}`.
 
+ADDRESS, and downstream of the `code:root_dir/0` row the parity register
+already carries: `filelib:find_source/1` walks up from a beam file's directory
+looking for `src/`, and DREAM's beams are served from an in-binary archive
+rooted at a virtual path with no on-disk existence, so there is nothing to walk
+up to. The visible consumers are the same class as that row's `mix release`
+case: anything that maps a loaded module back to its source (a debugger, a
+coverage tool, `ct_doctest` on an OTP module).
 """

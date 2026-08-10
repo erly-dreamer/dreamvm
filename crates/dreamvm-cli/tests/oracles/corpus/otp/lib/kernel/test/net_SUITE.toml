@@ -73,97 +73,317 @@ name = "net_SUITE.erl"
 case = "api_b_gethostname"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "api_b_getifaddrs"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "api_b_getservbyname"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "api_b_getservbyport"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "api_b_name_and_addr_info"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "api_b_name_and_index"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "api_m_getservbyname_overflow"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "end_per_group"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "init_per_group"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """
 
 [[suite.divergence]]
 case = "init_per_suite"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
 
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 """

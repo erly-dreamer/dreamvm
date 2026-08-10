@@ -77,16 +77,38 @@ name = "beam_lib_SUITE.erl"
 case = "strip"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
+cases strip a set of modules and then reload each one with
+`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
+`{error, badfile}` here.
 
+ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
+already carries: that row is about the loader ACCEPTING a beam missing a chunk
+it should require, and this is the loader REFUSING a beam that is missing only
+chunks stripping is allowed to remove. Isolating it means diffing the chunk
+list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
+the suite already produces on disk. Loud rather than silent, so nothing wrong
+runs; the cost is that a stripped release does not load at all.
 """
 
 [[suite.divergence]]
 case = "strip_add_chunks"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
+cases strip a set of modules and then reload each one with
+`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
+`{error, badfile}` here.
 
+ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
+already carries: that row is about the loader ACCEPTING a beam missing a chunk
+it should require, and this is the loader REFUSING a beam that is missing only
+chunks stripping is allowed to remove. Isolating it means diffing the chunk
+list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
+the suite already produces on disk. Loud rather than silent, so nothing wrong
+runs; the cost is that a stripped release does not load at all.
 """

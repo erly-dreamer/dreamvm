@@ -51,7 +51,16 @@ name = "format_SUITE.erl"
 case = "hang_1"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`io:format/3` with an invalid device answers `ok` where OTP raises. The case
+asserts `?assertException(error, _, io:format({}, "", []))`
+(`format_SUITE.erl:65`) and records `{unexpected_success, ok}`: DREAM accepted
+`{}` as an io device and wrote through it.
 
+ADDRESS, and the same family as the `io` device rows the parity register
+carries for `calling_self` and for an unregistered atom device that writes to
+the default device instead of raising. One rule underneath all of them: an
+unrecognised device must be refused at the API boundary rather than fall
+through to the default output.
 """

@@ -59,25 +59,61 @@ name = "multi_load_SUITE.erl"
 case = "basic_atomic_load"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code:which/1` answers `preloaded` for a module loaded from a binary through
+`code:prepare_loading/1` and `code:finish_loading/1`. The case asserts
+`[F = code:which(M) || {M,F,_} <- MsVer2]` (`multi_load_SUITE.erl:87`), where
+`F` is the filename the module was loaded from, and DREAM answers the atom
+`preloaded` instead. `basic_errors` fails on the same suite's error taxonomy
+for `code:atomic_load/1`, and `on_load_failing` exceeds its timetrap while
+waiting for a failing `on_load` to be reported.
 
+ADDRESS. `code:which/1` is how tooling locates a module's beam file, so
+answering `preloaded` for something that was demonstrably loaded from a path
+makes `code:which/1` unusable as a locator after any atomic load. The
+loader already knows the filename it was given, so this is a bookkeeping gap
+rather than a missing mechanism.
 """
 
 [[suite.divergence]]
 case = "basic_errors"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code:which/1` answers `preloaded` for a module loaded from a binary through
+`code:prepare_loading/1` and `code:finish_loading/1`. The case asserts
+`[F = code:which(M) || {M,F,_} <- MsVer2]` (`multi_load_SUITE.erl:87`), where
+`F` is the filename the module was loaded from, and DREAM answers the atom
+`preloaded` instead. `basic_errors` fails on the same suite's error taxonomy
+for `code:atomic_load/1`, and `on_load_failing` exceeds its timetrap while
+waiting for a failing `on_load` to be reported.
 
+ADDRESS. `code:which/1` is how tooling locates a module's beam file, so
+answering `preloaded` for something that was demonstrably loaded from a path
+makes `code:which/1` unusable as a locator after any atomic load. The
+loader already knows the filename it was given, so this is a bookkeeping gap
+rather than a missing mechanism.
 """
 
 [[suite.divergence]]
 case = "on_load_failing"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code:which/1` answers `preloaded` for a module loaded from a binary through
+`code:prepare_loading/1` and `code:finish_loading/1`. The case asserts
+`[F = code:which(M) || {M,F,_} <- MsVer2]` (`multi_load_SUITE.erl:87`), where
+`F` is the filename the module was loaded from, and DREAM answers the atom
+`preloaded` instead. `basic_errors` fails on the same suite's error taxonomy
+for `code:atomic_load/1`, and `on_load_failing` exceeds its timetrap while
+waiting for a failing `on_load` to be reported.
 
+ADDRESS. `code:which/1` is how tooling locates a module's beam file, so
+answering `preloaded` for something that was demonstrably loaded from a path
+makes `code:which/1` unusable as a locator after any atomic load. The
+loader already knows the filename it was given, so this is a bookkeeping gap
+rather than a missing mechanism.
 """

@@ -65,25 +65,52 @@ name = "pdict_SUITE.erl"
 case = "complicated"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two timetrap timeouts and one `badarg`. `complicated` and `heavy` exceed their
+timetraps while hammering the process dictionary with large key sets;
+`mixed` raises `badarg` inside `pdict_SUITE:do_mixed/5`
+(`pdict_SUITE.erl:452`), which is a real disagreement rather than a slow one.
 
+ADDRESS. The two timeouts belong to the interpreter-throughput row the parity
+register carries, and are a useful probe for it because the process dictionary
+is pure in-VM work with no I/O. The `badarg` is separate and not yet isolated:
+`do_mixed/5` interleaves `put/2`, `get/1`, `erase/1` and `get_keys/1` over a
+generated key sequence, so isolating it means bisecting that sequence.
 """
 
 [[suite.divergence]]
 case = "heavy"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two timetrap timeouts and one `badarg`. `complicated` and `heavy` exceed their
+timetraps while hammering the process dictionary with large key sets;
+`mixed` raises `badarg` inside `pdict_SUITE:do_mixed/5`
+(`pdict_SUITE.erl:452`), which is a real disagreement rather than a slow one.
 
+ADDRESS. The two timeouts belong to the interpreter-throughput row the parity
+register carries, and are a useful probe for it because the process dictionary
+is pure in-VM work with no I/O. The `badarg` is separate and not yet isolated:
+`do_mixed/5` interleaves `put/2`, `get/1`, `erase/1` and `get_keys/1` over a
+generated key sequence, so isolating it means bisecting that sequence.
 """
 
 [[suite.divergence]]
 case = "mixed"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two timetrap timeouts and one `badarg`. `complicated` and `heavy` exceed their
+timetraps while hammering the process dictionary with large key sets;
+`mixed` raises `badarg` inside `pdict_SUITE:do_mixed/5`
+(`pdict_SUITE.erl:452`), which is a real disagreement rather than a slow one.
 
+ADDRESS. The two timeouts belong to the interpreter-throughput row the parity
+register carries, and are a useful probe for it because the process dictionary
+is pure in-VM work with no I/O. The `badarg` is separate and not yet isolated:
+`do_mixed/5` interleaves `put/2`, `get/1`, `erase/1` and `get_keys/1` over a
+generated key sequence, so isolating it means bisecting that sequence.
 """
