@@ -1,10 +1,10 @@
 //! Private immutable storage shared by binaries, bitstrings, and match contexts.
 //!
-//! Ordinary binaries stay on the direct `Arc<[u8]>` path. A second, cold path
-//! carries canonical value bytes together with an independently retained root.
-//! The latter covers unaligned repacks. A closed third path retains an exact
-//! native-resource binary lease without accepting arbitrary external owners.
-//! A fourth path carries a binary accumulator's over-allocated buffer, so a
+//! Ordinary binaries stay on the direct `Arc<[u8]>` path. One cold path carries
+//! everything else, in three shapes: canonical value bytes together with an
+//! independently retained root, which covers unaligned repacks; an exact
+//! native-resource binary lease, retained without accepting arbitrary external
+//! owners; and a binary accumulator's over-allocated buffer, so a
 //! `<<Acc/binary, ...>>` loop grows one allocation instead of building a
 //! right-sized one per iteration.
 
