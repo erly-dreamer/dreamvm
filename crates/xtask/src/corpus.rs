@@ -371,7 +371,14 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
             // is to catch a hang, not to police a slow host.
             let budget = (otp.took.max(dream.took) * 3).max(MIN_BUDGET);
             let aborts: Vec<Abort> = otp.aborted.into_iter().chain(dream.aborted).collect();
-            write_baseline(&root, &suite, &otp.verdicts, &dream.verdicts, budget, &aborts)
+            write_baseline(
+                &root,
+                &suite,
+                &otp.verdicts,
+                &dream.verdicts,
+                budget,
+                &aborts,
+            )
         }
         _ => Err("usage: cargo xtask corpus <run|regen> <suite>".to_owned()),
     }
@@ -760,8 +767,29 @@ fn toml_key(name: &str) -> String {
 ///
 /// A literal string (`'''`) would avoid the escaping, but it cannot contain
 /// an apostrophe, and notes are prose.
+///
+/// Control characters are escaped for the same reason and a sharper one: TOML
+/// forbids them raw in a basic string, and the bodies written through here are
+/// no longer only hand-written prose. A partial record embeds what a killed
+/// engine last printed, and a BEAM emitting a crash report writes ANSI escapes
+/// and carriage returns into it. One `\x1b` would produce a baseline that
+/// nothing in this module can read -- including the next re-record, which is
+/// the failure mode that makes this expensive rather than obvious.
 fn toml_multiline(body: &str) -> String {
-    body.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
+    let mut out = String::with_capacity(body.len());
+    for ch in body.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            // Newline and tab are legal raw, and a newline is load-bearing:
+            // this is a multi-line string precisely so output keeps its shape.
+            '\n' | '\t' => out.push(ch),
+            control if control.is_control() => {
+                out.push_str(&format!("\\u{:04X}", control as u32));
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.replace("\"\"\"", "\\\"\\\"\\\"")
 }
 
 /// Split an absolute suite path into the app directory to run from and the
@@ -3271,6 +3299,25 @@ mod tests {
         assert_eq!(record.classification, "UNCLASSIFIED");
         // Visible at a glance, on the first line, before any verdict.
         assert!(rendered.starts_with("# INCOMPLETE RUN."), "{rendered}");
+    }
+
+    /// A partial record embeds what the killed engine last printed, and a BEAM
+    /// writing a crash report emits ANSI escapes and carriage returns. TOML
+    /// forbids a raw control character in a basic string, so one of those would
+    /// produce a baseline nothing in this module can read.
+    #[test]
+    fn a_control_character_in_captured_output_survives_a_round_trip() {
+        let captured = "\u{1b}[31merror\u{1b}[0m\r\nline two\tindented\u{0}";
+        let document = format!("detail = \"\"\"\n{}\n\"\"\"\n", toml_multiline(captured));
+
+        let parsed: toml::Value = toml::from_str(&document).expect("captured output must parse");
+        assert_eq!(
+            parsed["detail"]
+                .as_str()
+                .expect("detail is a string")
+                .trim(),
+            captured.trim()
+        );
     }
 
     /// A partial record cannot report agreement. A truncated run has no
