@@ -85,21 +85,30 @@ discarded without permitting handle-key reuse after `2^32` allocations.
 - Closing a socket stops its reader task, removes the registry entry, and
   releases the host descriptor. Process exit closes sockets owned by that
   process.
-- Closing a socket also *ends every wait already parked on it*, with
-  `{error, closed}`. This is a separate obligation from releasing the
-  descriptor, because each wait-bearing path clones the socket handle out of
-  the resource before awaiting: the clone keeps the descriptor open on its own,
-  so emptying or removing the resource leaves the wait sitting on an fd no BEAM
-  process can reach again. Every such path therefore races an explicit close
-  signal against its wait. Two rules keep that signal correct. The wakeup is a
-  broadcast (`Notify::notify_waiters`), because a close is a state transition
-  every waiter must observe and more than one can be parked on a socket at
-  once; a single-waiter wakeup leaves the rest hung. And because a broadcast
-  stores no permit for a waiter that arrives after it fires, the closed state
-  is also durable (an emptied cell for the listeners,
-  `udp::UdpInner::closed` for the datagram sockets), and each waiter arms its
-  `Notified` *before* reading that state, so a close landing in the gap is seen
-  by one of the two rather than missed by both.
+- **Closing a socket ends every wait already parked on it**, with the same
+  `{error, closed}` value OTP gives. Removing the registry entry is not enough:
+  every wait-bearing path clones the socket or listener out of the resource
+  before awaiting, and that clone keeps the descriptor open on its own, so a
+  wait left unwoken sits on a descriptor no BEAM process can reach again. The
+  signal needs two parts, because either alone loses a close. It is a
+  *broadcast* (`notify_waiters`), since one descriptor can carry an active
+  reader and a passive receive at the same time and a single-waiter wakeup
+  strands the rest. It is paired with *durable closed state* read after the
+  waiter registers, since a broadcast stores no permit for a waiter that
+  arrives later; close writes the state before notifying and each waiter arms
+  its `Notified` before reading it, so a close landing between the two is seen
+  by one of them rather than missed by both. The listener cells encode that
+  state as an emptied cell; a connected socket cannot, because its halves live
+  behind async mutexes a synchronous `close/1` must not take, so it carries an
+  explicit `SocketInner::closed`. Any new wait-bearing path in this crate
+  inherits the obligation.
+- **A `listen`/`open` option list is applied to the descriptor before
+  `bind(2)`,** which is the order OTP uses (`inet:open_setopts/5` runs
+  `prim_inet:setopts/2` and only then `bind/3`). The order is observable, not
+  cosmetic: `SO_REUSEADDR` and `IPV6_V6ONLY` mean nothing once the socket is
+  bound, so applying them afterwards is a silent no-op that shows up as a
+  restarted acceptor pool failing `eaddrinuse` and as `{ipv6_v6only, true}`
+  reading back `false`.
 - Socket-holder processes remain pinned while they own live classic sockets;
   scheduler migration must not strand registry-local resources.
 - Packet framing state is shared by passive receives and active readers.
@@ -119,6 +128,16 @@ VM identity or socket ownership.
 ## Supported surface
 
 ### Classic TCP and UDP
+
+`gen_tcp:listen/2` takes its bind address and bind port from the option list as
+well as from its positional argument. `inet_tcp:listen/2` folds
+`[{port, Port} | Opts]`, so the positional port is the first entry of a
+last-wins fold and any `{port, _}` in the option list overrides it, and
+`{ip, _}` and `{ifaddr, _}` are one field rather than two, so the last of either
+kind chooses the address and an IPv6 value of either infers `inet6`. This is the
+only way Ranch passes a port at all — `ranch_tcp:listen/1` calls
+`gen_tcp:listen(0, [..., {port, P}])` — so it is the shape every Cowboy acceptor
+pool and every Phoenix endpoint on the Cowboy adapter arrives in.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,

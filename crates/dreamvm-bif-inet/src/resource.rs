@@ -821,12 +821,29 @@ pub fn listener_close(cell: &ListenerCell) {
 pub(crate) struct SocketInner {
     pub(crate) read_half: Arc<TokioMutex<Option<OwnedReadHalf>>>,
     pub(crate) write_half: Arc<TokioMutex<Option<OwnedWriteHalf>>>,
-    /// Signals the active-mode reader task to stop. Notified by `socket_close`
-    /// so a `close/1` issued while the reader is parked in `read().await` (no
-    /// inbound data, no EOF) does not deadlock: the reader races its read
-    /// against this notify in a `select!` and, on notification, drops the read
-    /// future and exits.
+    /// Signals every waiter on this socket that it has been closed. Notified by
+    /// `socket_close` so a `close/1` issued while the active-mode reader is
+    /// parked in `read().await` (no inbound data, no EOF) does not deadlock,
+    /// and so a passive `gen_tcp:recv/2,3` parked on the same descriptor ends
+    /// with `{error, closed}` the way OTP's does.
+    ///
+    /// `notify_waiters`, not `notify_one`: a close is a state transition every
+    /// waiter must observe, and there can be more than one -- the active reader
+    /// and a passive receive are different tasks on one descriptor. A
+    /// single-waiter wakeup leaves the others parked forever.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    /// Durable "this socket has been closed" state, paired with [`Self::shutdown`].
+    ///
+    /// A broadcast notification stores no permit for a waiter that arrives
+    /// after it fires, so the flag carries the same fact for anyone who was not
+    /// yet registered. `socket_close` sets it BEFORE notifying, and every
+    /// waiter arms its `Notified` before reading it, so a close landing in the
+    /// gap between the two is caught by one of them rather than missed by both.
+    ///
+    /// The listener cells encode this state as an emptied cell instead; a
+    /// connected socket cannot, because its halves live behind async mutexes a
+    /// synchronous `gen_tcp:close/1` must not take.
+    pub(crate) closed: Arc<std::sync::atomic::AtomicBool>,
     /// Dup of the underlying TCP socket fd, captured before `into_split`.
     /// Used by `inet:setopts/2` and `inet:getopts/2` to apply and read kernel
     /// socket options synchronously via `socket2::SockRef` without needing to
@@ -1450,6 +1467,7 @@ impl SocketState {
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 socket_fd,
                 peer_addr,
                 local_addr,
@@ -1760,9 +1778,19 @@ pub fn spawn_socket_reader(
             // for fresh bytes -- essential for the ssh handshake, where the
             // client's KEXINIT is already buffered and no new bytes arrive until
             // the server responds.
+            // Arm the close broadcast, then read the durable flag: unlike the
+            // `notify_one` this used to be, `notify_waiters` stores no permit
+            // for a close that fired while this loop was between iterations,
+            // so the flag is what carries it. See `SocketInner::closed`.
+            let closed = shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             let read_result = tokio::select! {
                 biased;
-                _ = shutdown.notified() => break,
+                () = &mut closed => break,
                 _ = rearm.notified() => {
                     let outcome = drain_active_frames(&inner, &[], &tx);
                     if outcome.packet_error {
@@ -3068,12 +3096,47 @@ pub(crate) async fn socket_recv_http(
 ///
 /// OTP: `gen_tcp:close/1`.
 pub fn socket_close(inner: &SocketInner) {
-    // Signal the active-mode reader to stop. If no reader is running, the
-    // notification is latched and harmlessly consumed on the next (never-)
-    // select! iteration.
-    inner.shutdown.notify_one();
+    // Set the durable state BEFORE broadcasting: a waiter that registers after
+    // the notification reads the flag instead, so no order of the two loses the
+    // close. See `SocketInner::closed`.
+    inner
+        .closed
+        .store(true, std::sync::atomic::Ordering::Release);
+    // Wake the active-mode reader AND any passive `gen_tcp:recv/2,3` parked on
+    // this descriptor. A receive parked here would otherwise sit on an fd no
+    // BEAM process can reach again, where OTP answers `{error, closed}`.
+    inner.shutdown.notify_waiters();
     // The halves drop when the last Arc clone of SocketInner releases after
     // the resource table entry is removed by the caller.
+}
+
+/// The error a closed socket reports to a receive, in flight or not.
+///
+/// `UnexpectedEof` is what [`crate::tcp`]'s `io_error_term` maps to the atom
+/// `closed`, which is what OTP's `gen_tcp:recv/2,3` answers on a socket closed
+/// under it.
+pub(crate) fn socket_closed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "socket is closed")
+}
+
+/// Resolve once this socket has been closed, immediately if it already has.
+///
+/// The arm-then-check discipline [`SocketInner::closed`] describes, in one
+/// place so every waiter inherits it: register interest in the broadcast
+/// first, then read the durable flag. A close that lands before the arm is
+/// seen through the flag; one that lands after is seen through the broadcast.
+///
+/// Held by a `select!` arm rather than polled, so a receive parked on a
+/// descriptor nobody will ever write to still ends when the socket is closed.
+pub async fn socket_closed_signal(inner: &SocketInner) {
+    let closed = inner.shutdown.notified();
+    tokio::pin!(closed);
+    // `notify_waiters` only reaches waiters already registered when it runs.
+    closed.as_mut().enable();
+    if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    closed.await;
 }
 
 /// Half-close a socket via the duplicated fd kept for socket options.
@@ -3085,7 +3148,11 @@ pub fn socket_shutdown(inner: &SocketInner, how: std::net::Shutdown) -> std::io:
     let result = socket2::SockRef::from(&*inner.socket_fd).shutdown(how);
 
     if matches!(how, std::net::Shutdown::Read | std::net::Shutdown::Both) {
-        inner.shutdown.notify_one();
+        // Broadcast for the same reason `socket_close` does. No durable flag
+        // here: `shutdown(2)` on the read side makes the kernel return EOF, so
+        // a receive that arrives later ends on its own and must keep reporting
+        // EOF rather than the closed state of a socket that is still open.
+        inner.shutdown.notify_waiters();
     }
 
     result
@@ -3241,7 +3308,9 @@ pub fn socket_set_broadcast(fd: impl AsFd, val: bool) {
 /// but the syscall still succeeds and `getsockopt` round-trips the value,
 /// matching OTP, where `setopts` on a live socket likewise just stores the
 /// flag. The before-bind write that actually enables port sharing happens in
-/// the open path (`reuseport_bound_tcp_listener` / `reuseport_bound_udp_socket`).
+/// the open path: `gen_tcp:listen/2` applies its whole option list to a
+/// pre-bind `socket2` socket, and `gen_udp:open/2` uses
+/// `reuseport_bound_udp_socket`.
 ///
 /// Platforms without `SO_REUSEPORT` (Solaris/illumos/cygwin, non-Unix) have no
 /// `socket2` setter; the call is a no-op there, matching the getopts side that
@@ -3260,37 +3329,6 @@ pub fn socket_set_reuse_port(fd: impl AsFd, val: bool) {
     not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
 )))]
 pub fn socket_set_reuse_port(_fd: impl AsFd, _val: bool) {}
-
-/// Build a TCP listener with `SO_REUSEPORT` set *before* `bind`, then `listen`.
-///
-/// The default classic-listen path binds via `std::net::TcpListener::bind`,
-/// which does `socket(2)` + `bind(2)` + `listen(2)` atomically -- so a
-/// `{reuseport, true}` write in the post-bind option loop is too late to enable
-/// port sharing. OTP applies `SO_REUSEPORT` at open, before its own bind
-/// (`inet_drv.c inet_set_opts` runs at `INET_REQ_OPEN`), so two listeners on the
-/// same port both bind. This helper reproduces that ordering with `socket2`,
-/// keeping the common no-reuseport path on the untouched std fast path.
-///
-/// The listen backlog matches Rust std's `TcpListener::bind` (`128`); it is not
-/// observable in the differential surface and preserves the prior queue depth.
-///
-/// On targets without `SO_REUSEPORT` there is nothing to set before bind, so the
-/// helper falls back to a plain bind, matching the no-op setter above.
-#[cfg(all(
-    unix,
-    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
-))]
-pub fn reuseport_bound_tcp_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.set_reuse_port(true)?;
-    socket.bind(&addr.into())?;
-    socket.listen(128)?;
-    Ok(socket.into())
-}
 
 /// Create a socket inside the network namespace named by `path`.
 ///
@@ -3334,41 +3372,10 @@ pub fn namespace_socket(
     })
 }
 
-/// Bind and listen without `SO_REUSEADDR`.
-///
-/// `std::net::TcpListener::bind` sets `SO_REUSEADDR` on Unix before binding.
-/// OTP does not: `gen_tcp:listen/2` sets it only when the caller passes
-/// `{reuseaddr, true}`, and `inet:getopts(L, [reuseaddr])` on a plain listener
-/// answers `false`. The difference is observable twice over -- through
-/// `getopts`, and through a bind that succeeds against a port still in
-/// `TIME_WAIT` where OTP reports `eaddrinuse` -- so the listener is built
-/// explicitly and the option is left to the caller.
-///
-/// The backlog matches `std`'s.
-pub fn bound_tcp_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.bind(&addr.into())?;
-    socket.listen(128)?;
-    Ok(socket.into())
-}
-
-/// Plain-bind fallback for targets without `SO_REUSEPORT`.
-#[cfg(not(all(
-    unix,
-    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
-)))]
-pub fn reuseport_bound_tcp_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    std::net::TcpListener::bind(addr)
-}
-
 /// Build a UDP socket with `SO_REUSEPORT` set *before* `bind`.
 ///
-/// The datagram analogue of [`reuseport_bound_tcp_listener`]: the default open
-/// path binds via `std::net::UdpSocket::bind` before applying options, so
+/// The datagram analogue of what `gen_tcp:listen/2` does inline: the default
+/// open path binds via `std::net::UdpSocket::bind` before applying options, so
 /// `SO_REUSEPORT` must be set on a pre-bind `socket2` socket for two UDP sockets
 /// to share the port as they do under OTP.
 #[cfg(all(

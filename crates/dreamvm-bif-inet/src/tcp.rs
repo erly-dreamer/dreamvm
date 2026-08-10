@@ -744,28 +744,6 @@ fn active_mode_from_listen_opts(opts: &Term) -> InitialActive {
     initial_active_from_opts(opts)
 }
 
-/// Whether the option proplist requests `{reuseport, true}`.
-///
-/// Used to route the classic open path through the before-bind SO_REUSEPORT
-/// construction ([`crate::resource::reuseport_bound_tcp_listener`]) instead of
-/// the default std fast bind, so two listeners can share a port as under OTP.
-pub(crate) fn opts_request_reuseport(opts: &Term) -> bool {
-    let mut cur = opts;
-    while let ReprView::Cons(cell_h, cell_t) = cur.view() {
-        if let ReprView::Tuple(elems) = cell_h.view()
-            && elems.len() == 2
-            && let ReprView::Atom(key) = elems[0].view()
-            && key.atom().as_str() == "reuseport"
-            && let ReprView::Atom(val) = elems[1].view()
-            && val.atom().as_str() == "true"
-        {
-            return true;
-        }
-        cur = cell_t;
-    }
-    false
-}
-
 /// The `{netns, Path}` open option's path bytes, if present.
 ///
 /// OTP accepts the path as a `string()` or a binary and hands the bytes to
@@ -815,23 +793,45 @@ fn listen_badarg() -> Exception {
     Exception::exit(Term::atom(atom_badarg()))
 }
 
-/// Select the bind address for `gen_tcp:listen/2` with OTP's option-ordering
-/// rules.
+/// Select the bind address AND bind port for `gen_tcp:listen/2` with OTP's
+/// option-ordering rules.
 ///
 /// `inet:tcp_module/1` chooses the first explicit `inet` / `inet6` family. If
-/// neither appears, an IPv6 `{ip, Address}` selects `inet6`; otherwise `inet`
-/// is the default. `inet:listen_options/2` independently folds every `{ip, _}`
-/// entry, so the last address wins. Finally, `any` and `loopback` are
+/// neither appears, an IPv6 address selects `inet6`; otherwise `inet` is the
+/// default. `inet:listen_options/2` independently folds the address and the
+/// port, so the last entry of each wins. Finally, `any` and `loopback` are
 /// translated in the selected family. An explicit family paired with a
 /// concrete address from the other family exits with `badarg` in the selected
 /// family module.
 ///
-/// OTP: `lib/kernel/src/inet.erl` `tcp_module/1`, `mod/4`,
+/// **`{ifaddr, Addr}` is the same field as `{ip, Addr}`**, not a separate one:
+/// `inet:list_opt/3` writes both into `#listen_opts.ifaddr`, so the last of
+/// either kind chooses the bind address and an IPv6 `{ifaddr, _}` infers
+/// `inet6` exactly as an IPv6 `{ip, _}` does.
+///
+/// **`{port, P}` overrides the positional `Port` argument.** `inet_tcp:listen/2`
+/// folds `[{port, Port} | Opts]`, so the positional argument is merely the
+/// FIRST entry of the same last-wins fold and any `{port, _}` in the option
+/// list wins over it. That is not a corner: Ranch -- and therefore Cowboy and
+/// every Phoenix endpoint on the Cowboy adapter -- calls
+/// `gen_tcp:listen(0, [..., {port, P}])` and never passes a port positionally.
+/// Ignoring the option bound the acceptor pool to an ephemeral port, so the
+/// listener came up, reported itself running, and refused every connection to
+/// the port the application had configured.
+///
+/// A `{port, _}` value that is not an integer in `0..=65535` exits with
+/// `badarg`, which is what the `?port(BPort)` guard on `inet_tcp:listen/2`'s
+/// only matching clause produces. Note a service-name atom is NOT accepted
+/// here even though the positional argument accepts one: `getserv/1` resolves
+/// the argument before the fold, and the option never passes through it.
+///
+/// OTP: `lib/kernel/src/inet.erl` `tcp_module/1`, `mod/4`, `list_opt/3`,
 /// `listen_options/2`, and `translate_ip/2`; `inet_tcp.erl` /
 /// `inet6_tcp.erl` `listen/2`.
 fn listen_bind_addr(opts: &Term, port: u16) -> Result<SocketAddr, Exception> {
     let mut family = None;
     let mut ip = ListenIp::Any;
+    let mut bind_port = port;
     let mut current = opts;
 
     while let ReprView::Cons(head, tail) = current.view() {
@@ -841,19 +841,25 @@ fn listen_bind_addr(opts: &Term, port: u16) -> Result<SocketAddr, Exception> {
                 "inet6" => family = Some(ListenFamily::Inet6),
                 _ => {}
             },
-            ReprView::Tuple(elems)
-                if elems.len() == 2
-                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ip") =>
-            {
-                ip = match elems[1].view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "any" => ListenIp::Any,
-                    ReprView::Atom(a) if a.atom().as_str() == "loopback" => ListenIp::Loopback,
-                    ReprView::Tuple(address) => {
-                        ListenIp::Address(parse_ip_tuple(address).map_err(|_| listen_badarg())?)
-                    }
-                    _ => return Err(listen_badarg()),
-                };
-            }
+            ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+                ReprView::Atom(a) if matches!(a.atom().as_str(), "ip" | "ifaddr") => {
+                    ip = match elems[1].view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "any" => ListenIp::Any,
+                        ReprView::Atom(a) if a.atom().as_str() == "loopback" => ListenIp::Loopback,
+                        ReprView::Tuple(address) => {
+                            ListenIp::Address(parse_ip_tuple(address).map_err(|_| listen_badarg())?)
+                        }
+                        _ => return Err(listen_badarg()),
+                    };
+                }
+                ReprView::Atom(a) if a.atom().as_str() == "port" => {
+                    bind_port = match elems[1].view() {
+                        ReprView::Int(n) if (0..=65535).contains(&n) => n as u16,
+                        _ => return Err(listen_badarg()),
+                    };
+                }
+                _ => {}
+            },
             _ => {}
         }
         current = tail;
@@ -877,7 +883,7 @@ fn listen_bind_addr(opts: &Term, port: u16) -> Result<SocketAddr, Exception> {
         _ => return Err(listen_badarg()),
     };
 
-    Ok(SocketAddr::new(address, port))
+    Ok(SocketAddr::new(address, bind_port))
 }
 
 /// Scan a listen option list for a Unix-domain bind address
@@ -1103,35 +1109,63 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     // later used in an async context (accept/recv); we fetch + report it
     // here for the same "graceful fail" stance as before.
     let _handle = tokio_handle()?;
-    // `{reuseport, true}` must reach SO_REUSEPORT *before* bind for two listeners
-    // to share a port, as they do under OTP. The default path keeps the untouched
-    // std fast bind; only a reuseport listen takes the socket2 before-bind route.
     // `{netns, Path}` fixes the descriptor's network namespace at `socket(2)`,
     // so it is resolved before the bind rather than applied afterwards. An
     // unreachable namespace fails the open with the host's own reason, which is
     // what OTP reports; leaving the option accepted and binding in the default
     // namespace instead would silently put the listener on the wrong network.
     let netns = opts_netns_path(&opts);
-    let std_listener_result = match netns.as_deref() {
-        Some(path) => crate::resource::namespace_socket(
-            path,
-            socket2::Domain::for_address(addr),
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )
-        .and_then(|socket| {
-            if opts_request_reuseport(&opts) {
-                socket.set_reuse_port(true)?;
+    // The listen option list is applied to the descriptor BEFORE `bind(2)`,
+    // which is the order OTP uses: `inet:open_setopts/5` runs
+    // `prim_inet:setopts(S, Opts)` and only then `bind/3`.
+    //
+    // The order is observable, not cosmetic, because several options mean
+    // nothing once the socket is bound. `SO_REUSEADDR` is the one that matters
+    // in practice: an acceptor pool that has served a connection leaves that
+    // connection in `TIME_WAIT` on the listen port, so restarting it needs
+    // `SO_REUSEADDR` to have reached the descriptor before `bind` -- and Ranch,
+    // Cowboy and Thousand Island all pass `{reuseaddr, true}` for exactly that
+    // reason. Applied afterwards it is a silent no-op and the restart fails
+    // `eaddrinuse` where OTP succeeds. `IPV6_V6ONLY` is the same shape: Linux
+    // only honours it before `bind`, so `{ipv6_v6only, true}` read back as
+    // `false`. `SO_REUSEPORT` was already routed through a pre-bind
+    // construction for this reason; that special case is now the general rule.
+    //
+    // A rejected option fails the open with `{error, einval}`, which is where
+    // it failed before -- OTP likewise closes the descriptor and returns the
+    // `setopts` error rather than binding a half-configured socket.
+    let mut option_error = false;
+    let std_listener_result = (|| -> std::io::Result<std::net::TcpListener> {
+        let domain = socket2::Domain::for_address(addr);
+        let socket = match netns.as_deref() {
+            Some(path) => crate::resource::namespace_socket(
+                path,
+                domain,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )?,
+            None => {
+                socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?
             }
-            socket.bind(&addr.into())?;
-            socket.listen(128)?;
-            Ok(socket.into())
-        }),
-        None if opts_request_reuseport(&opts) => {
-            crate::resource::reuseport_bound_tcp_listener(addr)
+        };
+        let mut cur = &opts;
+        while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+            if inet_apply_kernel_opt(cell_h, &socket).is_err() {
+                option_error = true;
+                return Err(std::io::Error::other("rejected listen option"));
+            }
+            cur = cell_t;
         }
-        None => crate::resource::bound_tcp_listener(addr),
-    };
+        socket.bind(&addr.into())?;
+        // The value `std::net::TcpListener::bind` and the previous
+        // `{netns, _}` / `{reuseport, _}` constructions all used. DREAM does
+        // not yet honour `{backlog, N}` at listen time on either family.
+        socket.listen(128)?;
+        Ok(socket.into())
+    })();
+    if option_error {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+    }
     let listener_result = std_listener_result.and_then(|std_listener| {
         std_listener.set_nonblocking(true)?;
         TcpListener::from_std(std_listener)
@@ -1139,20 +1173,6 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 
     match listener_result {
         Ok(listener) => {
-            // Apply the open-time KERNEL options (SO_RCVBUF/SO_SNDBUF,
-            // TCP_NODELAY, SO_KEEPALIVE, SO_REUSEADDR, SO_LINGER, IP_TOS, and
-            // SO_PRIORITY) to the listener's own fd. `getopts` must read these
-            // back live. Linux `accept(2)` carries the ordinarily inherited
-            // options onto each accepted socket; SO_PRIORITY is the exception,
-            // so the accept paths explicitly reapply its stored value below.
-            // `SockRef` borrows the `TcpListener` fd; all calls are synchronous.
-            let mut cur = &opts;
-            while let ReprView::Cons(cell_h, cell_t) = cur.view() {
-                if inet_apply_kernel_opt(cell_h, &listener).is_err() {
-                    return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
-                }
-                cur = cell_t;
-            }
             // Record the owning pid (the process calling `listen/2`, captured
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
@@ -2300,16 +2320,29 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
     // (`recv_io_to_term`, run in-slot at resume): a list-mode charlist then
     // lands on the resuming process's GC-reclaimable young heap instead of the
     // off-slot storage a worker-side build would require.
+    // A second handle for the close race below. `gen_tcp:close/1` from another
+    // process must end this receive with `{error, closed}`, as OTP's does: the
+    // receive holds a clone of the socket, so removing the resource entry
+    // leaves it parked on an fd nothing can reach.
+    let closing = inner_arc.clone();
     trap_io_build(
         async move {
-            // {packet, http*} carries the parsed struct; else the de-framed bytes.
-            match frame_mode {
-                Some(FrameMode::Http { binary }) => RecvIo::Http {
-                    binary,
-                    parsed: socket_recv_http(&inner_arc).await,
-                },
-                Some(fm) => RecvIo::Data(socket_recv_framed(&inner_arc, fm).await),
-                None => RecvIo::Data(socket_recv(&inner_arc, length).await),
+            let recv = async {
+                // {packet, http*} carries the parsed struct; else the de-framed bytes.
+                match frame_mode {
+                    Some(FrameMode::Http { binary }) => RecvIo::Http {
+                        binary,
+                        parsed: socket_recv_http(&inner_arc).await,
+                    },
+                    Some(fm) => RecvIo::Data(socket_recv_framed(&inner_arc, fm).await),
+                    None => RecvIo::Data(socket_recv(&inner_arc, length).await),
+                }
+            };
+            tokio::select! {
+                io = recv => io,
+                () = crate::resource::socket_closed_signal(&closing) => {
+                    RecvIo::Data(Err(crate::resource::socket_closed_error()))
+                }
             }
         },
         move |io| recv_io_to_term(io, binary_mode, header),
@@ -2450,16 +2483,29 @@ pub fn bif_recv_3(
     // Under `{mode, _}`: a binary (binary mode) or an Erlang string of byte
     // integers (list mode) for raw / length-prefix / line modes, or a parsed
     // `http_*` tuple for `{packet, http*}`.
+    // See `recv/2`: a close from another process must end this receive rather
+    // than leave it parked. With a finite timeout the wrong answer is quieter
+    // and no less wrong -- `{error, timeout}` where OTP says `{error, closed}`,
+    // which a caller that distinguishes the two acts on.
+    let closing = inner_arc.clone();
     trap_io_build(
         async move {
             let recv = async {
-                match frame_mode {
-                    Some(FrameMode::Http { binary }) => RecvIo::Http {
-                        binary,
-                        parsed: socket_recv_http(&inner_arc).await,
-                    },
-                    Some(fm) => RecvIo::Data(socket_recv_framed(&inner_arc, fm).await),
-                    None => RecvIo::Data(socket_recv(&inner_arc, length).await),
+                let io = async {
+                    match frame_mode {
+                        Some(FrameMode::Http { binary }) => RecvIo::Http {
+                            binary,
+                            parsed: socket_recv_http(&inner_arc).await,
+                        },
+                        Some(fm) => RecvIo::Data(socket_recv_framed(&inner_arc, fm).await),
+                        None => RecvIo::Data(socket_recv(&inner_arc, length).await),
+                    }
+                };
+                tokio::select! {
+                    io = io => io,
+                    () = crate::resource::socket_closed_signal(&closing) => {
+                        RecvIo::Data(Err(crate::resource::socket_closed_error()))
+                    }
                 }
             };
             match timeout_ms {
