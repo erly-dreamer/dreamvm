@@ -4412,6 +4412,16 @@ async fn run_node(
         clear_deferred_remsh_noshell(&mut scheduler);
     }
 
+    // `user_sup` has run (or been skipped) by here, so the `-nouser` that kept
+    // it away from `-user peer` has done its job. Drop it before any BEAM code
+    // can observe a flag the operator never passed; the `peer:start/0` below
+    // reads the `user` entry, which was never touched. The condition repeats
+    // `configure_init_args`' -- an operator's OWN `-nouser` must survive, and
+    // only the appended occurrence is popped.
+    if defers_custom_user_start(custom_user_mod(&scheduler).as_deref()) {
+        clear_deferred_user_nouser(&mut scheduler);
+    }
+
     // Install the kernel I/O names before any `-s`/`-run`/`-eval` dispatch.
     // `standard_error` always gets a host-backed io_server. `user` gets the
     // no-TTY server unless an interactive or custom user process already owns
@@ -6151,6 +6161,30 @@ fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
         .any(|t| t.as_str() == "-user")
 }
 
+/// True when the flag stream installs OTP's `peer` as the custom user process.
+///
+/// `peer:command_line/2` (`lib/stdlib/src/peer.erl`) is the only producer of
+/// this pair: it assembles `NameArg ++ CmdOpts ++ ["-detached",
+/// "-peer_detached", "-user", "peer", "-origin", Base64]` (or the shorter
+/// `["-user", "peer"]` for a `standard_io` connection). `lib.rs`'s
+/// `is_peer_self_spawn` recognises a peer child by the same pair.
+///
+/// Scanning stops at `-extra` / `++S`: past either, tokens are program
+/// arguments rather than launcher flags.
+fn erl_flags_have_peer_user(tokens: &[String]) -> bool {
+    let flags = &tokens[..tokens
+        .iter()
+        .position(|token| matches!(token.as_str(), "-extra" | "++S"))
+        .unwrap_or(tokens.len())];
+    flags
+        .windows(2)
+        .any(|pair| pair[0] == "-user" && pair[1] == PEER_USER_MODULE)
+}
+
+/// The `-user` value a `peer` child carries, and the one custom user DREAM
+/// starts in place of `user_sup`. See [`defers_custom_user_start`].
+const PEER_USER_MODULE: &str = "peer";
+
 /// KA-5 / CB-Gleam: prepend `-boot no_dot_erlang` to a scripting-mode `erl`
 /// invocation that would otherwise run with no boot script and thus no live
 /// `application_controller`.
@@ -6180,9 +6214,30 @@ fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
 /// Both the basename-`erl` launcher and the `dreamvm erl` subcommand call this so
 /// the real AC boots identically on every scripted
 /// `erl` path -- the asymmetry KA-5 closed was the subcommand bypassing it.
+///
+/// # Why `-user peer` is a second trigger
+///
+/// `peer:command_line/2` (`lib/stdlib/src/peer.erl`) assembles
+/// `NameArg ++ CmdOpts ++ ["-detached", "-peer_detached", "-user", "peer",
+/// "-origin", Base64]` and never a scripting flag, so nothing in a peer child's
+/// argv used to ask for a boot script. The child came up with no
+/// `application_controller` and no `kernel_sup` -- no `rex`, no `inet_db`, no
+/// `logger`, no `global_group` -- and every distributed corpus suite was
+/// measuring its peer's boot rather than its own subject. OTP's `erl` boots a
+/// `.boot` script unconditionally, so an OTP peer always has `kernel`.
+///
+/// This trigger is `-user peer` rather than `-user` in general because a
+/// booting `kernel` brings `user_sup` with it, and `user_sup` applying
+/// `<Mod>:start/0` is a SECOND application on top of DREAM's own
+/// (`start_custom_user_process`). `peer` is the module DREAM keeps `user_sup`
+/// away from (see [`defers_custom_user_start`]); the other custom-user
+/// launchers -- the Elixir family -- pass `-boot no_dot_erlang` themselves, so
+/// they never reach this branch and their start ordering is left alone.
 pub(crate) fn inject_scripted_boot(erl_flags: Vec<String>, clap_boot_present: bool) -> Vec<String> {
     let already_booted = clap_boot_present || extract_boot_flag(&erl_flags).is_some();
-    if !already_booted && erl_flags_has_eval_or_run(&erl_flags) {
+    let needs_kernel =
+        erl_flags_has_eval_or_run(&erl_flags) || erl_flags_have_peer_user(&erl_flags);
+    if !already_booted && needs_kernel {
         let mut with_boot = vec!["-boot".to_string(), "no_dot_erlang".to_string()];
         with_boot.extend(erl_flags);
         with_boot
@@ -6721,6 +6776,47 @@ fn configure_init_args(
     if deferred_remsh.is_some() {
         // Appended last because user_sup uses last matching shell-control flag.
         pairs.push(("-noshell".to_owned(), Vec::new()));
+    }
+
+    // Keep `-user peer` away from `user_sup` for the duration of the boot
+    // script: DREAM applies `peer:start/0` itself, later.
+    //
+    // OTP's `kernel_sup` orders its children `[..., InetDb | DistChildren] ++
+    // ... ++ [SigSrv | Peer] ++ [User, ...]` (`lib/kernel/src/kernel.erl`), so
+    // by the time `user_sup` runs, `erl_distribution` has already brought
+    // distribution up. DREAM owns distribution NATIVELY and binds it long after
+    // the boot script, which inverts that order. A `peer:start_link/1` child
+    // (`-user peer`) makes a synchronous `gen_server:call(OriginProcess,
+    // {starting, node()})` inside `peer:start/0`
+    // (`lib/stdlib/src/peer.erl::start_peer_channel_handler/0`), so applying it
+    // from `user_sup:start_user/3` during the boot script parks forever: no
+    // serve loop exists to dial the origin, flush the send, or deliver the
+    // reply, and `peer:start/0`'s `catch _:_ -> erlang:halt(1)` turns the
+    // timeout into a dead child.
+    //
+    // Suppressing it here restores OTP's *relative* order -- distribution
+    // before the user process -- with DREAM's native transport in place of
+    // `net_sup`: `spawn_custom_user_process_concurrent` runs the apply after
+    // the dist listener is bound and the sync_nodes barrier has passed, and
+    // `start_custom_user_process` does it inline on the non-distributed path.
+    //
+    // It also removes a double-start. With a boot script in play, `user_sup`
+    // and DREAM's own start EACH applied `peer:start/0`, and the second
+    // `register(user, RelayPid)` raises `badarg` into that same `halt(1)`.
+    //
+    // `-nouser` (not "drop the `user` entry") is the right suppressor because
+    // `user_sup:check_flags/3` folds last-match-wins over
+    // `init:get_arguments/0` and defaults to `{user_drv, start, []}`: dropping
+    // the entry would start `user_drv`, which registers `user` and collides
+    // with DREAM's start just the same. `{nouser, []}` makes `user_sup:init/1`
+    // return `ignore`, leaving the name free.
+    let custom_user = pairs
+        .iter()
+        .find(|(name, _)| name.trim_start_matches(['-', '+']) == "user")
+        .and_then(|(_, values)| values.first())
+        .map(String::as_str);
+    if defers_custom_user_start(custom_user) {
+        pairs.push(("-nouser".to_owned(), Vec::new()));
     }
 
     let config_descriptors = args
@@ -9574,19 +9670,57 @@ fn spawn_remote_shell_concurrent(
 /// operator-supplied shell-control flag, so every `noshell` entry here is the
 /// implementation-only one.
 fn clear_deferred_remsh_noshell(scheduler: &mut Scheduler) {
+    pop_boot_only_init_flag(scheduler, "noshell");
+}
+
+/// Whether DREAM, rather than the booted `user_sup`, applies `<Mod>:start/0`
+/// for a custom `-user <Mod>` -- and therefore whether `configure_init_args`
+/// appends the boot-only `-nouser` that keeps `user_sup` off it.
+///
+/// Only `peer` takes this route, because `peer:start/0` is the one custom user
+/// that BLOCKS on machinery DREAM has not started yet: a synchronous
+/// `gen_server:call(OriginProcess, {starting, node()})` over distribution,
+/// which DREAM binds long after the boot script. `spawn_custom_user_process_concurrent`
+/// runs it once the serve loop can carry that call, and
+/// `start_custom_user_process` does it inline for a `standard_io` peer, which
+/// has no dist dependency.
+///
+/// The Elixir family also passes a custom `-user`, and is deliberately NOT
+/// deferred. `elixir:start/0` does not block on anything DREAM defers, and its
+/// launchers order the rest of the Elixir CLI around `user_sup` having already
+/// run: suppressing it there left `iex -S mix` with no `user` and no output.
+/// Those launchers pass `-boot no_dot_erlang` themselves, so `user_sup` starts
+/// their user process exactly as OTP does.
+fn defers_custom_user_start(custom_user_mod: Option<&str>) -> bool {
+    custom_user_mod == Some(PEER_USER_MODULE)
+}
+
+/// Remove the temporary `-nouser` inserted by `configure_init_args` to keep a
+/// custom `-user <Mod>` away from `user_sup` while the boot script ran.
+///
+/// Dropping it here (before any `-eval`/`-s`/`-run` MFA and before the deferred
+/// `<Mod>:start/0`) restores the flag set the operator actually supplied, so
+/// `init:get_arguments/0` reports `{user, [Mod]}` with no `{nouser, []}` -- what
+/// `peer:start_peer_channel_handler/0` filters on when it hands a non-detached
+/// peer's flags back to `user_sup:init/1`.
+fn clear_deferred_user_nouser(scheduler: &mut Scheduler) {
+    pop_boot_only_init_flag(scheduler, "nouser");
+}
+
+/// Drop the last occurrence of an implementation-only init flag from both the
+/// keyed and the ordered views, so `init:get_argument/1` and
+/// `init:get_arguments/0` agree that it is gone.
+fn pop_boot_only_init_flag(scheduler: &mut Scheduler, flag: &str) {
     let current = Arc::clone(&*scheduler.init_args());
     let mut flags = current.flags.clone();
-    if let Some(values) = flags.get_mut("noshell") {
+    if let Some(values) = flags.get_mut(flag) {
         values.pop();
         if values.is_empty() {
-            flags.remove("noshell");
+            flags.remove(flag);
         }
     }
     let mut ordered_flags = current.ordered_flags.clone();
-    if let Some(index) = ordered_flags
-        .iter()
-        .rposition(|(name, _)| name == "noshell")
-    {
+    if let Some(index) = ordered_flags.iter().rposition(|(name, _)| name == flag) {
         ordered_flags.remove(index);
     }
     let mut updated = current.as_ref().clone();
@@ -14145,6 +14279,72 @@ mod tests {
         assert!(!erl_flags_have_custom_user(&toks(&[
             "-extra", "-user", "peer"
         ])));
+    }
+
+    // -- `-user peer`: the peer child's boot script and user-start owner --
+
+    #[test]
+    fn peer_child_flags_get_a_boot_script() {
+        // `peer:command_line/2` emits no scripting flag, so nothing else in a
+        // peer child's argv asks for a boot. Without one the child has no
+        // `kernel`: no `rex`, no `inet_db`, no `logger`.
+        let flags = toks(&[
+            "-sname",
+            "ctp_1",
+            "-detached",
+            "-peer_detached",
+            "-user",
+            "peer",
+            "-origin",
+            "g2gCZA",
+        ]);
+        let booted = inject_scripted_boot(flags, false);
+        assert_eq!(&booted[..2], &["-boot".to_string(), "no_dot_erlang".into()]);
+    }
+
+    #[test]
+    fn a_non_peer_custom_user_does_not_gain_a_boot_script() {
+        // The Elixir family passes its own `-boot no_dot_erlang`; injecting one
+        // for every `-user` would also add a boot (and so a second
+        // `<Mod>:start/0` from `user_sup`) to launchers that have neither.
+        let flags = toks(&["-noshell", "-user", "elixir"]);
+        assert_eq!(inject_scripted_boot(flags.clone(), false), flags);
+    }
+
+    #[test]
+    fn an_explicit_boot_still_wins_for_a_peer_child() {
+        let flags = toks(&["-boot", "start_clean", "-user", "peer"]);
+        assert_eq!(inject_scripted_boot(flags.clone(), false), flags);
+        assert_eq!(
+            inject_scripted_boot(
+                toks(&["-user", "peer"]),
+                /* clap_boot_present = */ true
+            ),
+            toks(&["-user", "peer"])
+        );
+    }
+
+    #[test]
+    fn peer_user_after_extra_is_a_plain_arg() {
+        // Same rule as every other flag scan: past `-extra` the tokens belong
+        // to the program, so this is not a peer child.
+        assert!(!erl_flags_have_peer_user(&toks(&[
+            "-extra", "-user", "peer"
+        ])));
+        assert!(erl_flags_have_peer_user(&toks(&[
+            "-user", "peer", "-extra"
+        ])));
+    }
+
+    #[test]
+    fn only_peer_takes_the_user_start_away_from_user_sup() {
+        // `peer:start/0` blocks on distribution DREAM has not bound yet, so
+        // DREAM starts it. Every other custom user stays on `user_sup`, which
+        // is what `iex -S mix` depends on.
+        assert!(defers_custom_user_start(Some("peer")));
+        assert!(!defers_custom_user_start(Some("elixir")));
+        assert!(!defers_custom_user_start(Some("dreamvm_user_io")));
+        assert!(!defers_custom_user_start(None));
     }
 
     // -- -boot_var Var Dir extraction (init.erl::get_boot_vars/2) --
