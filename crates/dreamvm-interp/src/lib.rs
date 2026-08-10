@@ -46927,16 +46927,37 @@ mod tests {
         // Both numbers are above OTP's and are pinned here as the open
         // residual, not as parity. Measured on the pinned OTP 29, a loop body
         // of one send plus its tail call costs 2.0 reductions for `P ! M` and
-        // 2.0 for `erlang:send(P, M)` alike: OTP charges ONE for a send to a
-        // local process. `ERTS_VBUMP_REDS(p, 4)` (`bif.c`) sits on the
-        // options-carrying `send/3` path, not on either of these. DREAM
-        // charges `SEND_COST = 4` on both, and the BIF form pays one more for
-        // the `CallExt` that reached it, which is the same double-charge every
+        // 2.0 for `erlang:send(P, M)` alike -- one for the BIF call, one for
+        // the tail call, and nothing for the send itself.
+        //
+        // That is NOT because OTP charges less. `erl_send` (`bif.c`), which
+        // both `!` and `send/2` reach, runs `ERTS_VBUMP_REDS(p, 4)`. The macro
+        // (`bif.h`) subtracts 4 from `p->fcalls` AND adds 4 to
+        // `erts_proc_sched_data(p)->virtual_reds`, and every reduction readout
+        // subtracts `virtual_reds` back out: `erts_current_reductions` returns
+        // `REDS_IN(c_p) - reds_left - virtual_reds` (`beam_common.c`) and
+        // schedule-out folds `actual_reds = context_reds - reds -
+        // esdp->virtual_reds` (`erl_process.c`). A send therefore SHORTENS the
+        // slot by four while staying invisible to `process_info(P, reductions)`
+        // and `statistics(reductions)`.
+        //
+        // So `SEND_COST = 4` is the right budget charge and stays; what DREAM
+        // is missing is the virtual-reduction split that keeps it out of the
+        // per-process tally. The BIF form pays one more still, for the
+        // `CallExt` that reached it -- the same double-charge every
         // externally-called BIF carries. Both belong to the BIF-cost surface
-        // rather than the instruction cost model; see the reduction row in
+        // rather than the instruction cost model; see the two reduction rows in
         // `docs/reference/otp-parity-gaps.md`.
-        assert_eq!(operator, 5, "SEND_COST + Return, one above OTP's two");
-        assert_eq!(bif, 6, "CallExt + SEND_COST + Return, two above OTP's two");
+        assert_eq!(
+            operator, 5,
+            "SEND_COST + Return; three above OTP's two, because OTP's four are \
+             virtual and DREAM's are not"
+        );
+        assert_eq!(
+            bif, 6,
+            "CallExt + SEND_COST + Return; four above OTP's two, the virtual \
+             split plus the external-BIF double-charge"
+        );
         assert_eq!(
             failed_cost(&operator_module, &atom_table),
             0,
