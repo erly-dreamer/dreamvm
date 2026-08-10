@@ -64,8 +64,13 @@ impl SystemFlagState {
         };
         Self {
             error_logger: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(b"false"))),
+            // `logger`, not `undefined`: the emulator boots with the kernel
+            // `logger` process as its system logger and only ever leaves that
+            // atom when `logger_proxy` claims the role.
+            // OTP: `erl_trace.c::erts_init_trace` --
+            // `erts_atomic_init_nob(&system_logger, am_logger)`.
             system_logger: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
-                b"undefined",
+                b"logger",
             ))),
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
                 b"undefined",
@@ -108,6 +113,27 @@ impl SystemFlagState {
             detached,
         )
         .into_term()
+    }
+
+    /// The current system-logger destination: `logger`, `undefined`, or a
+    /// local pid.
+    ///
+    /// Read by `erlang:system_info(system_logger)` and by the emulator's own
+    /// log path, which routes `{log, Level, Format, Args, Meta}` here rather
+    /// than through any Erlang-level logging API.
+    ///
+    /// OTP: `erl_trace.c::erts_get_system_logger`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `system_logger` `Mutex` is poisoned, i.e. a prior
+    /// holder of the lock panicked while holding it.
+    pub fn system_logger(&self) -> dreamvm_term::Term {
+        self.system_logger
+            .lock()
+            .expect("system_logger lock poisoned")
+            .as_term()
+            .clone()
     }
 
     /// Replace the VM's logical CPU topology and return its prior value.

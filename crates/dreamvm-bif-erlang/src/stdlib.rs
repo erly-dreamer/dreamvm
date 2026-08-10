@@ -1901,11 +1901,36 @@ pub fn bif_system_flag_2(
                 },
 
                 // ----------------------------------------------------------
-                // system_logger -- system-level log destination.
+                // system_logger -- where the EMULATOR sends the log events it
+                // generates itself (uncaught-error crash reports, GC warnings).
+                //
+                // `kernel`'s `logger_proxy` owns this flag: it claims the role
+                // in `init/1`, releases it to `undefined` while in drop mode or
+                // after an overload kill, and hands it back to `whereis(logger)`
+                // on an ordinary terminate. `erlang:system_info(system_logger)`
+                // reads it back, which is how `logger_proxy_SUITE` proves the
+                // proxy restarted.
+                //
+                // Exactly three value shapes are accepted -- the atom `logger`,
+                // the atom `undefined`, or a LOCAL pid. Anything else is
+                // `badarg`, including a remote pid: the emulator's system
+                // message dispatcher can only enqueue into a local mailbox.
+                //
+                // OTP: `bif.c::system_flag_2` `system_logger` ->
+                // `erl_trace.c::erts_set_system_logger`, which returns
+                // `THE_NON_VALUE` (-> `badarg`) for anything outside that set.
                 // ----------------------------------------------------------
-                "system_logger" => Ok(crate::vm_registries::with_current_or_fallback(|vm| {
-                    vm.system_flags.swap_system_logger(&value)
-                })),
+                "system_logger" => {
+                    match value.view() {
+                        ReprView::Atom(a)
+                            if matches!(a.atom().as_str(), "logger" | "undefined") => {}
+                        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => {}
+                        _ => return Err(Exception::badarg_no_interner()),
+                    }
+                    Ok(crate::vm_registries::with_current_or_fallback(|vm| {
+                        vm.system_flags.swap_system_logger(&value)
+                    }))
+                }
 
                 _ => Err(Exception::badarg_no_interner()),
             }
@@ -9168,13 +9193,28 @@ mod phase4_iter_tests {
         assert_eq!(prior_limit_a, Term::int(64));
         assert_eq!(prior_limit_b, Term::int(64));
 
+        // A fresh VM boots with the kernel `logger` process as its system
+        // logger, and `undefined` is the value `logger_proxy` writes when it
+        // gives the role up -- so the swap reports `logger` first, then
+        // whatever the previous swap stored.
         let prior_system_logger = sysflag_on_vm(
             std::sync::Arc::clone(&vm_a),
             atom("system_logger"),
-            Term::tuple(vec![atom("file"), bin("system.log")]),
+            atom("undefined"),
         )
         .unwrap();
-        assert_eq!(prior_system_logger, atom("undefined"));
+        assert_eq!(prior_system_logger, atom("logger"));
+        // Only `logger`, `undefined`, and a local pid are accepted; the
+        // `{file, _}` shape `error_logger` takes is `badarg` here.
+        assert!(
+            sysflag_on_vm(
+                std::sync::Arc::clone(&vm_a),
+                atom("system_logger"),
+                Term::tuple(vec![atom("file"), bin("system.log")]),
+            )
+            .is_err(),
+            "system_logger rejects everything outside logger | undefined | local pid"
+        );
 
         let prior_topology_a = sysflag_on_vm(
             vm_a,

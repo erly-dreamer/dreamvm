@@ -1434,6 +1434,21 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(tuple(vec![atom("sequential_tracer"), val]))
         }
 
+        // `system_logger` -- where the emulator sends the log events it
+        // generates itself. `logger` (the boot value, meaning the registered
+        // `logger` process), `undefined` (drop them), or the pid that claimed
+        // the role -- in practice `logger_proxy`.
+        //
+        // Unlike `sequential_tracer` this is the bare value, not a
+        // `{Key, Value}` tuple: `logger_proxy_SUITE` matches it directly
+        // against `whereis(logger_proxy)`.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `system_logger` ->
+        // `erl_trace.c::erts_get_system_logger`.
+        "system_logger" => Some(dreamvm_bif_erlang::vm_registries::with_current_or_fallback(
+            |vm| vm.system_flags.system_logger(),
+        )),
+
         // ---------------------------------------------------------------------------
         // observer_cli unblock keys (B4 -- Phase 10 observer_cli investigation)
         // ---------------------------------------------------------------------------

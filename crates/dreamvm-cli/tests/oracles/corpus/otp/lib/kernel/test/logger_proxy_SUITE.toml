@@ -55,8 +55,8 @@ name = "logger_proxy_SUITE.erl"
 "remote" = "ok"
 "remote_disconnect" = "ok"
 "remote_emulator" = "failed"
-"restart_after" = "failed"
-"terminate" = "failed"
+"restart_after" = "ok"
+"terminate" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
@@ -95,22 +95,4 @@ dream = "failed"
 classification = "ADDRESS"
 note = """
 Same defect as `emulator`, observed across a node boundary: the emulator's own log event is delivered as an `error_logger`-tagged report instead of an emulator event. Recorded separately because a fix that only corrected the local path would leave this one failing.
-"""
-
-[[suite.divergence]]
-case = "restart_after"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-`erlang:system_info(system_logger)` raises `badarg`; DREAM does not implement that key. The case reads it to prove `logger_proxy` was restarted and re-registered as the emulator's system logger, so the missing key hides the actual assertion rather than merely failing it. Implementing it means wiring the emulator-side logger identity, not returning `undefined`: a stub would turn a loud failure into a silent pass on a proxy that never restarted.
-"""
-
-[[suite.divergence]]
-case = "terminate"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Same missing `erlang:system_info(system_logger)` key as `restart_after`. This case asserts the emulator falls back to `undefined` after the proxy terminates, so it needs the key to answer honestly in BOTH states, which is the reason a constant stub would be worse than the current badarg.
 """
