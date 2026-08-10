@@ -447,6 +447,30 @@ for months without it.
 
 ## Known blockers found while harvesting
 
+- **A suite whose helper module lives in another application's test directory
+  never gets that helper, so it fails in `init_per_suite` on BOTH engines.**
+  `copy_suite_inputs` resolves siblings by reading the suite's own directory
+  only. That is right for the common case and wrong whenever upstream shares a
+  helper across applications. Two confirmed instances, and they are the two
+  largest `Unknown` blocks the OTP page carries that are not environmental:
+  `lib/stdlib/test/io_proto_SUITE` needs `rtnode` from `lib/kernel/test`
+  (29 of its 30 cases), and `lib/stdlib/test/io_ansi_SUITE` needs
+  `shell_test_lib` from the same place (7 of 8). Both record `init_per_suite`
+  as failed on the oracle as well as on DREAM, so they contribute no divergence
+  and read on the page as silence rather than as a gap.
+
+  This is the sharp edge of the tier's otherwise sound property that
+  inapplicable tests cost nothing: a symmetric failure is only free when the
+  symmetry is genuinely environmental. Here it is caused by setup the harness
+  declines to perform, which converts real coverage into silence. Note that
+  `run_erl` and `to_erl` are both present on the pinned toolchain and on PATH,
+  so the capability these suites want is available; only the helper is missing.
+
+  The fix is to resolve a helper across the manifest's `paths` rather than
+  within one directory, keeping the existing rule that other `_SUITE` modules
+  are never dragged in. `logger_stress_SUITE` skips 14 of 15 for a different
+  reason and is not covered by this.
+
 - **`io_SUITE` cannot be recorded at all, so it has no baseline to hold its own
   findings.** With the io-device hang fixed the suite gets much further, but
   `cargo xtask corpus regen otp/lib/stdlib/test/io_SUITE.erl` still times out;
