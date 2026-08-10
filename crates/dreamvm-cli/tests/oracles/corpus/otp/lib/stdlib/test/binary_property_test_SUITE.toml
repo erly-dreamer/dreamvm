@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 163
+budget_secs = 120
 
 [[suite]]
 name = "binary_property_test_SUITE.erl"
@@ -98,288 +98,79 @@ name = "binary_property_test_SUITE.erl"
 [suite.dream]
 "at_case" = "ok"
 "at_invalid_index_case" = "ok"
-"at_invalid_subject_case" = "failed"
+"at_invalid_subject_case" = "ok"
 "bin_to_list_1_case" = "ok"
 "bin_to_list_2_3_case" = "ok"
 "bin_to_list_2_3_invalid_range_case" = "ok"
-"bin_to_list_invalid_subject_case" = "failed"
+"bin_to_list_invalid_subject_case" = "ok"
 "compile_pattern_case" = "ok"
-"compile_pattern_invalid_pattern_case" = "failed"
+"compile_pattern_invalid_pattern_case" = "ok"
 "copy_2_invalid_n_case" = "ok"
 "copy_case" = "ok"
-"copy_invalid_subject_case" = "failed"
+"copy_invalid_subject_case" = "ok"
 "decode_hex_case" = "ok"
 "decode_hex_invalid_chars_case" = "ok"
-"decode_hex_invalid_subject_case" = "failed"
-"decode_unsigned_2_invalid_endianness_case" = "failed"
+"decode_hex_invalid_subject_case" = "ok"
+"decode_unsigned_2_invalid_endianness_case" = "ok"
 "decode_unsigned_case" = "ok"
-"decode_unsigned_invalid_subject_case" = "failed"
-"encode_hex_2_invalid_case_case" = "failed"
+"decode_unsigned_invalid_subject_case" = "ok"
+"encode_hex_2_invalid_case_case" = "ok"
 "encode_hex_case" = "ok"
-"encode_hex_invalid_subject_case" = "failed"
-"encode_unsigned_2_invalid_endianness_case" = "failed"
+"encode_hex_invalid_subject_case" = "ok"
+"encode_unsigned_2_invalid_endianness_case" = "ok"
 "encode_unsigned_case" = "ok"
 "encode_unsigned_invalid_integer_case" = "ok"
 "end_per_group" = "ok"
 "end_per_suite" = "ok"
 "first_case" = "ok"
-"first_invalid_subject_case" = "failed"
+"first_invalid_subject_case" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
 "last_case" = "ok"
-"last_invalid_subject_case" = "failed"
+"last_invalid_subject_case" = "ok"
 "list_to_bin_case" = "ok"
 "list_to_bin_invalid_bytes_case" = "ok"
 "longest_common_prefix_case" = "ok"
-"longest_common_prefix_invalid_subject_case" = "failed"
+"longest_common_prefix_invalid_subject_case" = "ok"
 "longest_common_suffix_case" = "ok"
-"longest_common_suffix_invalid_subject_case" = "failed"
+"longest_common_suffix_invalid_subject_case" = "ok"
 "match_3_invalid_scope_case" = "ok"
 "match_case" = "ok"
-"match_invalid_pattern_case" = "failed"
-"match_invalid_subject_case" = "failed"
+"match_invalid_pattern_case" = "ok"
+"match_invalid_subject_case" = "ok"
 "matches_3_invalid_scope_case" = "ok"
 "matches_case" = "ok"
-"matches_invalid_pattern_case" = "failed"
-"matches_invalid_subject_case" = "failed"
+"matches_invalid_pattern_case" = "ok"
+"matches_invalid_subject_case" = "ok"
 "part_case" = "ok"
 "part_invalid_range_case" = "ok"
-"part_invalid_subject_case" = "failed"
+"part_invalid_subject_case" = "ok"
 "replace_4_invalid_insert_replaced_case" = "ok"
 "replace_4_invalid_scope_case" = "ok"
 "replace_case" = "failed"
-"replace_invalid_pattern_case" = "failed"
-"replace_invalid_replacement_case" = "failed"
-"replace_invalid_subject_case" = "failed"
+"replace_invalid_pattern_case" = "ok"
+"replace_invalid_replacement_case" = "ok"
+"replace_invalid_subject_case" = "ok"
 "split_3_invalid_scope_case" = "ok"
 "split_case" = "ok"
-"split_invalid_pattern_case" = "failed"
-"split_invalid_subject_case" = "failed"
+"split_invalid_pattern_case" = "ok"
+"split_invalid_subject_case" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
-case = "at_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "bin_to_list_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "compile_pattern_invalid_pattern_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "copy_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "decode_hex_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "decode_unsigned_2_invalid_endianness_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "decode_unsigned_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "encode_hex_2_invalid_case_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "encode_hex_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "encode_unsigned_2_invalid_endianness_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "first_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "last_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "longest_common_prefix_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "longest_common_suffix_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "match_invalid_pattern_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "match_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "matches_invalid_pattern_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "matches_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "part_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
 case = "replace_case"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The parity register's "`binary:replace/3,4` refuses a fun replacement" row,
+reached by a generator instead of by hand. PropEr shrank it to the smallest
+witness there is:
 
-"""
+    binary:replace(<<>>, <<0>>, Fun, [])  ->  error:badarg
 
-[[suite.divergence]]
-case = "replace_invalid_pattern_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "replace_invalid_replacement_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "replace_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "split_invalid_pattern_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "split_invalid_subject_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+Nothing new about the gap; what is new is that the property suite reproduces
+it independently and will keep failing until the register row closes, which
+makes this case that row's standing regression test."""

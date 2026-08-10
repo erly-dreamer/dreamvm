@@ -77,7 +77,31 @@ name = "shell_docs_SUITE.erl"
 case = "render_prop"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM hands Common Test a RELATIVE `data_dir`, so the property group cannot
+find its sources. `ct_property_test:init_per_suite/1` derives the property
+directory from `data_dir`'s parent; CT has already changed cwd to the log
+directory by then, so a relative path resolves against the wrong place:
 
-"""
+    file:set_cwd("./property_test") returned {error,enoent}.
+    Cwd = ".../logs/ct_run.nonode@nohost..."
+
+`init_per_group` then fails with "Property test compilation failed in
+./property_test" and every case in the group auto-skips. Measured side by
+side, same work directory, same suite:
+
+    C BEAM  {data_dir, ".../shell-docs-SUITE-erl-cbeam/shell_docs_SUITE_data/"}
+    DREAM   {data_dir, "./shell_docs_SUITE_data/"}
+
+`test_server_ctrl` builds `data_dir` as `filename:dirname(code:which(Suite))`
+plus `_data`, so DREAM's code server is reporting a bare `shell_docs_SUITE.beam`
+for this suite where OTP reports the absolute path. Not universal: the same
+harness gives DREAM an absolute `data_dir` for `lists_property_test_SUITE`, and
+a standalone probe of `code:which/1` over a module loaded from an added path
+agrees on both engines. So the trigger is narrower than "code:which is
+relative" and is not yet isolated.
+
+Anything reading `data_dir` or `priv_dir` as a path is exposed, which is most
+suites with a `_data` directory -- this one is simply where it became
+visible."""

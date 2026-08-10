@@ -48,27 +48,6 @@ name = "hash_property_test_SUITE.erl"
 "end_per_suite" = "ok"
 "init_per_group" = "ok"
 "init_per_suite" = "ok"
-"test_phash2_no_diff" = "failed"
+"test_phash2_no_diff" = "ok"
 "test_phash2_no_diff_between_versions" = "skipped"
-"test_phash2_no_diff_long" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test_phash2_no_diff"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test_phash2_no_diff_long"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"test_phash2_no_diff_long" = "ok"

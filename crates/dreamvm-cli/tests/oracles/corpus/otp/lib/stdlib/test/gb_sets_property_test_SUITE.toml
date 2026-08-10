@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 126
+budget_secs = 169
 
 [[suite]]
 name = "gb_sets_property_test_SUITE.erl"
@@ -57,188 +57,23 @@ name = "gb_sets_property_test_SUITE.erl"
 "take_smallest_case" = "ok"
 
 [suite.dream]
-"add_case" = "failed"
-"balance_case" = "failed"
-"delete_any_case" = "failed"
-"delete_case" = "failed"
-"difference_case" = "failed"
+"add_case" = "ok"
+"balance_case" = "ok"
+"delete_any_case" = "ok"
+"delete_case" = "ok"
+"difference_case" = "ok"
 "end_per_suite" = "ok"
-"from_ordset_case" = "failed"
-"from_ordset_invalid_case" = "failed"
+"from_ordset_case" = "ok"
+"from_ordset_invalid_case" = "ok"
 "init_per_suite" = "ok"
-"insert_case" = "failed"
-"is_member_case" = "failed"
-"iterator_case" = "failed"
-"iterator_from_case" = "failed"
-"larger_case" = "failed"
-"largest_case" = "failed"
-"singleton_case" = "failed"
-"smaller_case" = "failed"
-"smallest_case" = "failed"
-"take_largest_case" = "failed"
-"take_smallest_case" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "add_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "balance_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_any_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "difference_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "from_ordset_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "from_ordset_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "insert_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "is_member_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "iterator_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "iterator_from_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "larger_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "largest_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "singleton_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "smaller_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "smallest_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "take_largest_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "take_smallest_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"insert_case" = "ok"
+"is_member_case" = "ok"
+"iterator_case" = "ok"
+"iterator_from_case" = "ok"
+"larger_case" = "ok"
+"largest_case" = "ok"
+"singleton_case" = "ok"
+"smaller_case" = "ok"
+"smallest_case" = "ok"
+"take_largest_case" = "ok"
+"take_smallest_case" = "ok"

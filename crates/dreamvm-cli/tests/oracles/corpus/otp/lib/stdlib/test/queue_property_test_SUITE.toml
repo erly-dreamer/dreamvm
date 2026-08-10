@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 340
+budget_secs = 345
 
 [[suite]]
 name = "queue_property_test_SUITE.erl"
@@ -111,719 +111,77 @@ name = "queue_property_test_SUITE.erl"
 "to_list_invalid_case" = "ok"
 
 [suite.dream]
-"all_case" = "failed"
-"all_invalid_case" = "failed"
-"any_case" = "failed"
-"any_invalid_case" = "failed"
-"cons_case" = "failed"
-"cons_invalid_case" = "failed"
-"daeh_case" = "failed"
-"daeh_invalid_case" = "failed"
-"delete_case" = "failed"
-"delete_invalid_case" = "failed"
-"delete_r_case" = "failed"
-"delete_r_invalid_case" = "failed"
-"delete_with_case" = "failed"
-"delete_with_invalid_case" = "failed"
-"delete_with_r_case" = "failed"
-"delete_with_r_invalid_case" = "failed"
-"drop_case" = "failed"
-"drop_invalid_case" = "failed"
-"drop_r_case" = "failed"
-"drop_r_invalid_case" = "failed"
+"all_case" = "ok"
+"all_invalid_case" = "ok"
+"any_case" = "ok"
+"any_invalid_case" = "ok"
+"cons_case" = "ok"
+"cons_invalid_case" = "ok"
+"daeh_case" = "ok"
+"daeh_invalid_case" = "ok"
+"delete_case" = "ok"
+"delete_invalid_case" = "ok"
+"delete_r_case" = "ok"
+"delete_r_invalid_case" = "ok"
+"delete_with_case" = "ok"
+"delete_with_invalid_case" = "ok"
+"delete_with_r_case" = "ok"
+"delete_with_r_invalid_case" = "ok"
+"drop_case" = "ok"
+"drop_invalid_case" = "ok"
+"drop_r_case" = "ok"
+"drop_r_invalid_case" = "ok"
 "end_per_suite" = "ok"
-"filter_case" = "failed"
-"filter_invalid_case" = "failed"
-"filtermap_case" = "failed"
-"filtermap_invalid_case" = "failed"
-"fold_case" = "failed"
-"fold_invalid_case" = "failed"
-"from_list_invalid_case" = "failed"
-"get_case" = "failed"
-"get_invalid_case" = "failed"
-"get_r_case" = "failed"
-"get_r_invalid_case" = "failed"
-"head_case" = "failed"
-"head_invalid_case" = "failed"
-"in_case" = "failed"
-"in_invalid_case" = "failed"
-"in_r_case" = "failed"
-"in_r_invalid_case" = "failed"
-"init_case" = "failed"
-"init_invalid_case" = "failed"
+"filter_case" = "ok"
+"filter_invalid_case" = "ok"
+"filtermap_case" = "ok"
+"filtermap_invalid_case" = "ok"
+"fold_case" = "ok"
+"fold_invalid_case" = "ok"
+"from_list_invalid_case" = "ok"
+"get_case" = "ok"
+"get_invalid_case" = "ok"
+"get_r_case" = "ok"
+"get_r_invalid_case" = "ok"
+"head_case" = "ok"
+"head_invalid_case" = "ok"
+"in_case" = "ok"
+"in_invalid_case" = "ok"
+"in_r_case" = "ok"
+"in_r_invalid_case" = "ok"
+"init_case" = "ok"
+"init_invalid_case" = "ok"
 "init_per_suite" = "ok"
-"is_empty_case" = "failed"
-"is_empty_invalid_case" = "failed"
-"is_queue_case" = "failed"
-"join_case" = "failed"
-"join_invalid_case" = "failed"
-"last_case" = "failed"
-"last_invalid_case" = "failed"
-"len_case" = "failed"
-"len_invalid_case" = "failed"
-"liat_case" = "failed"
-"liat_invalid_case" = "failed"
-"list_conversion_case" = "failed"
-"member_case" = "failed"
-"member_invalid_case" = "failed"
+"is_empty_case" = "ok"
+"is_empty_invalid_case" = "ok"
+"is_queue_case" = "ok"
+"join_case" = "ok"
+"join_invalid_case" = "ok"
+"last_case" = "ok"
+"last_invalid_case" = "ok"
+"len_case" = "ok"
+"len_invalid_case" = "ok"
+"liat_case" = "ok"
+"liat_invalid_case" = "ok"
+"list_conversion_case" = "ok"
+"member_case" = "ok"
+"member_invalid_case" = "ok"
 "new_case" = "ok"
-"ops_case" = "failed"
-"out_case" = "failed"
-"out_invalid_case" = "failed"
-"out_r_case" = "failed"
-"out_r_invalid_case" = "failed"
-"peek_case" = "failed"
-"peek_invalid_case" = "failed"
-"peek_r_case" = "failed"
-"peek_r_invalid_case" = "failed"
-"reverse_case" = "failed"
-"reverse_invalid_case" = "failed"
-"snoc_case" = "failed"
-"snoc_invalid_case" = "failed"
-"split_case" = "failed"
-"split_invalid_case" = "failed"
-"tail_case" = "failed"
-"tail_invalid_case" = "failed"
-"to_list_invalid_case" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "all_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "all_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "any_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "any_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "cons_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "cons_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "daeh_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "daeh_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_r_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_r_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_with_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_with_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_with_r_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "delete_with_r_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "drop_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "drop_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "drop_r_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "drop_r_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "filter_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "filter_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "filtermap_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "filtermap_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "fold_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "fold_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "from_list_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "get_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "get_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "get_r_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "get_r_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "head_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "head_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "in_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "in_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "in_r_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "in_r_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "init_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "init_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "is_empty_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "is_empty_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "is_queue_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "join_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "join_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "last_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "last_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "len_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "len_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "liat_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "liat_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "list_conversion_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "member_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "member_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "ops_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "out_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "out_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "out_r_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "out_r_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "peek_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "peek_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "peek_r_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "peek_r_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "reverse_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "reverse_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "snoc_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "snoc_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "split_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "split_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "tail_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "tail_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "to_list_invalid_case"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"ops_case" = "ok"
+"out_case" = "ok"
+"out_invalid_case" = "ok"
+"out_r_case" = "ok"
+"out_r_invalid_case" = "ok"
+"peek_case" = "ok"
+"peek_invalid_case" = "ok"
+"peek_r_case" = "ok"
+"peek_r_invalid_case" = "ok"
+"reverse_case" = "ok"
+"reverse_invalid_case" = "ok"
+"snoc_case" = "ok"
+"snoc_invalid_case" = "ok"
+"split_case" = "ok"
+"split_invalid_case" = "ok"
+"tail_case" = "ok"
+"tail_invalid_case" = "ok"
+"to_list_invalid_case" = "ok"

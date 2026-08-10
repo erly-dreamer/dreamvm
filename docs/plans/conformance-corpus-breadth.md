@@ -376,20 +376,19 @@ This is the same defect shape as the `write_baseline` union bug found while
 harvesting Elixir: something absent, nothing failing, so nothing drawing
 attention. The rule above exists to stop it recurring at the version level.
 
-## A symmetric skip is the same defect one level down
+## Provisioning the property testing tool
 
-The rule above catches a suite with no baseline. It does not catch a suite
-whose baseline is **all `skipped`, on both engines**. That reads as a recorded
-measurement, contributes zero divergences, and renders on the status page
-beside suites that genuinely pass.
-
-Thirteen upstream suites were in exactly that state, for one reason: no
-property-based testing tool was installed. `ct_property_test:init_tool/1`
-searches the code path for `eqc`, `proper` and `triq`, and returns
-`{skip, "No property testing tool found"}` when it finds none — so **370 cases**
-over `lists`, `binary`, `queue`, `sets`, `base64`, `gb_sets`, `calendar`,
-`ets`, `uri_string`, `array`, `json`, `shell_docs` and the emulator's own
-`hash_property_test_SUITE` recorded silence as coverage.
+The `Unknown` column now names the suites whose oracle skipped, so a suite that
+measured nothing no longer reads as a suite that agreed. Thirteen suites sat at
+`Unknown` for one reason, and it was a provisioning gap rather than a parity
+one: no property-based testing tool was installed.
+`ct_property_test:init_tool/1` searches the code path for `eqc`, `proper` and
+`triq`, and returns `{skip, "No property testing tool found"}` when it finds
+none — so every case over `lists`, `binary`, `queue`, `sets`, `base64`,
+`gb_sets`, `calendar`, `ets`, `uri_string`, `array`, `json`, `shell_docs` and
+the emulator's own `hash_property_test_SUITE` had never run on either engine.
+They were the bulk of the OTP page's `Unknown` column; read the generated page
+for the current count rather than a number repeated here.
 
 Randomised differential testing is worth more against a VM under development
 than most hand-written cases, and this project has the scars to prove it: the
@@ -413,6 +412,38 @@ vendored or linked.
 The tool is built once per checkout with the **reference** `erlc`, exactly as
 the suites themselves are, so both engines run the same bytecode and the
 comparison stays about the engine.
+
+### What running them found
+
+Three DREAM defects, in a strict order — each one had to be fixed before the
+next was even reachable, which is the argument for provisioning over
+classifying.
+
+1. **The embedded OTP archive packed only `ebin`, `include` and `priv` per
+   application.** `ct_property_test:init_tool_extensions/1` puts
+   `common_test`'s `proper_ext` on the code path itself, with a `true =` match
+   that turns a missing directory into a crash, so every property suite died in
+   `init_per_suite` with `{badmatch,{error,bad_directory}}`.
+2. **`binary_to_term/1` rejected `ATOM_INTERNAL_REF2` / `ATOM_INTERNAL_REF3`.**
+   `ct_proper_ext:existing_atom/0` draws an atom by decoding
+   `<<131, 75, Index:24>>` rather than inventing a name, so every property
+   using `?CT_SAFE_ANY()` or `?CT_EXISTING_ATOM()` died in the generator —
+   140 cases across six suites, all one defect.
+3. **`lists:concat/1` rendered a non-ASCII atom as UTF-8 bytes instead of
+   codepoints.** This is the one worth the whole exercise: a genuine parity bug
+   nobody knew about, found by a randomly generated input and shrunk by PropEr
+   to `lists:concat([-2.0, -2, 'ätöm'])`.
+   `thing_to_list(X) when is_atom(X)` is `atom_to_list/1`, which yields one
+   integer per character; DREAM's native implementation iterated the name's
+   UTF-8 bytes, so `lists:concat(['ätöm'])` was `[195,164,116,195,182,109]`
+   against OTP's `[228,116,246,109]` — the wrong LENGTH as well as the wrong
+   contents. `atom_to_list/1` itself was always right, which is why no
+   hand-written test caught it: the bug lived in one arm of one helper, on the
+   input class a fixed test list never contains.
+
+That is the case for randomised differential testing stated as a measurement.
+`concat_case` is one of 109 cases in one of thirteen suites, and the tier ran
+for months without it.
 
 ## Known blockers found while harvesting
 
