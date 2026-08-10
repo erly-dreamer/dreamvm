@@ -471,15 +471,14 @@ impl BifTable {
                 None => true,
                 Some(tag) => enabled.contains(&tag),
             };
-            if admitted {
-                if mfa_index_insert(&mut by_mfa, reg.module, reg.function, reg.arity, bif_ref)
+            if admitted
+                && mfa_index_insert(&mut by_mfa, reg.module, reg.function, reg.arity, bif_ref)
                     .is_some()
-                {
-                    panic!(
-                        "duplicate BIF registration in inventory for {}:{}/{} at index {idx}",
-                        reg.module, reg.function, reg.arity,
-                    );
-                }
+            {
+                panic!(
+                    "duplicate BIF registration in inventory for {}:{}/{} at index {idx}",
+                    reg.module, reg.function, reg.arity,
+                );
             }
             let resolved = cost_overlay.resolve(
                 BifCostPole::Stateless,
