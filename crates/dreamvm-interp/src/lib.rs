@@ -23621,6 +23621,241 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// [`dreamvm_ir::ExtFunc::process_bif_index`]. It is consumed only after
     /// all intercepts that precede process-BIF dispatch have had a chance to
     /// fire.
+    /// Whether any arm of [`Self::run_intercept_chain`] can claim a call into
+    /// `module_name`.
+    ///
+    /// Each arm of that chain begins by rejecting every module but its own, so
+    /// this is the union of those modules. A call into any other module -- every
+    /// ordinary OTP library module and all user code -- skips the chain.
+    ///
+    /// Keeping this in step with the chain is enforced twice: a debug build
+    /// runs the chain regardless and asserts that nothing fired for a module
+    /// this excludes, and `module_may_intercept_covers_the_chains_modules`
+    /// pins the two module lists that live in other crates.
+    fn module_may_intercept(module_name: &str) -> bool {
+        matches!(
+            module_name,
+            // erlang / erts_internal / dreamvm: hibernate, pdict,
+            // get_stacktrace, process_info, apply/2,3, check_process_code,
+            // runtime BIFs, ports, send, monitor, demonitor.
+            "erlang"
+                | "erts_internal"
+                | "dreamvm"
+                // code loading and purging.
+                | "code"
+                | "erts_code_purger"
+                // boot, distribution, and loader entry points.
+                | "init"
+                | "net_kernel"
+                | "erl_prim_loader"
+                // file access, including the embedded-OTP virtual root.
+                | "file"
+                | "prim_file"
+                // OS monitoring (`OS_MON_MODULES`).
+                | "os_mon"
+                // password NIF wrappers (`PASSWORD_NIF_MODULES`).
+                | "Elixir.Bcrypt.Base"
+                | "Elixir.Argon2.Base"
+                | "Elixir.Pbkdf2.Base"
+                // application, release, and node lifecycle.
+                | "application_controller"
+                | "release_handler"
+                | "heart"
+                | "standard_error"
+                // sockets whose owner handover flushes the caller's mailbox.
+                | "gen_tcp"
+                | "gen_udp"
+                // remaining single-module arms.
+                | "persistent_term"
+                | "unicode"
+                | "error_logger"
+        )
+    }
+
+    /// The ordered intercept chain: the arms `dispatch_resolved_mfa` runs
+    /// before the BIF tables, in the order their doc comments require.
+    ///
+    /// Every arm keys on a specific module, which is why the funnel skips this
+    /// whole chain for a module no arm can claim -- see
+    /// [`Self::module_may_intercept`]. Returns `None` when no arm claimed the
+    /// call, in which case the funnel continues to the static BIF table.
+    fn run_intercept_chain(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<MfaDispatchOutcome> {
+        use MfaDispatchOutcome::Handled;
+
+        // --- Ordered intercept chain (shared with the direct CallExt path) ---
+        // erlang:hibernate/{0,3}: /0 parks + resumes, /3 discards the stack and
+        // re-enters via apply(M,F,A). Shared between tail/non-tail (the stack
+        // discard makes them behaviourally identical).
+        if let Some(res) = self.try_intercept_hibernate(module_name, func_name, arity) {
+            return Some(Handled(res));
+        }
+        // Pdict intercept: erlang:{get,put,erase,get_keys}. The BIF table holds
+        // misroute stubs for these (is_builtin/3 + IR-lowering bookkeeping), so
+        // the intercept must fire before the BIF lookup below.
+        if module_name == "erlang" && Self::is_pdict_intercept(func_name, arity) {
+            self.dispatch_pdict_intercept(func_name, arity);
+            return Some(Handled(self.advance_after_intercept(is_tail)));
+        }
+        if let Some(reply) = self.try_intercept_get_stacktrace(module_name, func_name, arity) {
+            self.process.x_regs[0] = reply;
+            return Some(Handled(self.advance_after_intercept(is_tail)));
+        }
+        if let Some(reply) = self.try_process_info_self_intercept(module_name, func_name, arity) {
+            self.process.x_regs[0] = reply;
+            return Some(Handled(self.advance_after_intercept(is_tail)));
+        }
+        if let Some(res) =
+            self.try_process_info_cross_intercept(module_name, func_name, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_apply2(module_name, func_name, arity, is_tail) {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_apply3(module_name, func_name, arity, is_tail) {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_check_process_code(module_name, func_name, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_code(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_init(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_net_kernel(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        // Embedded-OTP read paths (`file`/`prim_file` read_file/open over the
+        // virtual root) must be checked before the on-disk `file` intercept and
+        // the `prim_file` BIF, which would `open` a nonexistent OS path.
+        if let Some(res) =
+            self.try_intercept_embedded_file(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_file(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_password_nif(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_os_mon(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_application_controller(
+            module_name,
+            func_name,
+            dest_arity,
+            arity,
+            is_tail,
+        ) {
+            return Some(Handled(res));
+        }
+        // Must run before `release_handler.beam`'s `do_install_release` ever
+        // gets a chance to reach `heart:set_cmd/1` -- see the doc comment.
+        if let Some(res) =
+            self.try_intercept_release_handler_install(module_name, func_name, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_heart(module_name, func_name, arity, is_tail) {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_standard_error(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_runtime_bif(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_port(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_monitor_port(module_name, func_name, arity, is_tail) {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_demonitor_port(module_name, func_name, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_inet_controlling_process(module_name, func_name, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        if let Some(res) =
+            self.try_intercept_persistent_term(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+        // unicode:characters_to_{binary,list}/2 with a UTF-16 / UTF-32 encoding:
+        // redirect to the pure-Erlang `*_int/2` (the C BIF's `BIF_TRAP2` target).
+        // Must fire BEFORE the static BIF table so the native `/2` BIF (which
+        // handles only utf8/latin1) does not shadow the conversion.
+        if let Some(res) =
+            self.try_intercept_unicode_encoding_trap(module_name, func_name, arity, is_tail)
+        {
+            return Some(Handled(res));
+        }
+
+        // error_logger:get_format_depth/0 + limit_term/1 read the live kernel
+        // `error_logger_format_depth` env in OTP. DREAM serves them as native
+        // BIFs over a `dreamvm-logging` singleton; mirror the live `ac_tab`
+        // value into that singleton just before either dispatches so a
+        // post-boot `application:set_env(kernel, error_logger_format_depth, N)`
+        // is reflected in the next crash report's truncation. Near-free for the
+        // common case (a single module-name compare); the ETS read only fires
+        // for these two error_logger MFAs.
+        if module_name == "error_logger"
+            && matches!(
+                (func_name, arity),
+                ("get_format_depth", 0) | ("limit_term", 1)
+            )
+        {
+            self.refresh_error_logger_format_depth();
+        }
+
+        None
+    }
+
     fn dispatch_resolved_mfa(
         &mut self,
         module_name: &str,
@@ -23769,168 +24004,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Handled(res);
         }
 
-        // --- Ordered intercept chain (shared with the direct CallExt path) ---
-        // erlang:hibernate/{0,3}: /0 parks + resumes, /3 discards the stack and
-        // re-enters via apply(M,F,A). Shared between tail/non-tail (the stack
-        // discard makes them behaviourally identical).
-        if let Some(res) = self.try_intercept_hibernate(module_name, func_name, arity) {
-            return Handled(res);
-        }
-        // Pdict intercept: erlang:{get,put,erase,get_keys}. The BIF table holds
-        // misroute stubs for these (is_builtin/3 + IR-lowering bookkeeping), so
-        // the intercept must fire before the BIF lookup below.
-        if module_name == "erlang" && Self::is_pdict_intercept(func_name, arity) {
-            self.dispatch_pdict_intercept(func_name, arity);
-            return Handled(self.advance_after_intercept(is_tail));
-        }
-        if let Some(reply) = self.try_intercept_get_stacktrace(module_name, func_name, arity) {
-            self.process.x_regs[0] = reply;
-            return Handled(self.advance_after_intercept(is_tail));
-        }
-        if let Some(reply) = self.try_process_info_self_intercept(module_name, func_name, arity) {
-            self.process.x_regs[0] = reply;
-            return Handled(self.advance_after_intercept(is_tail));
-        }
-        if let Some(res) =
-            self.try_process_info_cross_intercept(module_name, func_name, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) = self.try_intercept_apply2(module_name, func_name, arity, is_tail) {
-            return Handled(res);
-        }
-        if let Some(res) = self.try_intercept_apply3(module_name, func_name, arity, is_tail) {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_check_process_code(module_name, func_name, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_code(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_init(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_net_kernel(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        // Embedded-OTP read paths (`file`/`prim_file` read_file/open over the
-        // virtual root) must be checked before the on-disk `file` intercept and
-        // the `prim_file` BIF, which would `open` a nonexistent OS path.
-        if let Some(res) =
-            self.try_intercept_embedded_file(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_file(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_password_nif(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_os_mon(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) = self.try_intercept_application_controller(
-            module_name,
-            func_name,
-            dest_arity,
-            arity,
-            is_tail,
-        ) {
-            return Handled(res);
-        }
-        // Must run before `release_handler.beam`'s `do_install_release` ever
-        // gets a chance to reach `heart:set_cmd/1` -- see the doc comment.
-        if let Some(res) =
-            self.try_intercept_release_handler_install(module_name, func_name, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) = self.try_intercept_heart(module_name, func_name, arity, is_tail) {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_standard_error(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_runtime_bif(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_port(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) = self.try_intercept_monitor_port(module_name, func_name, arity, is_tail) {
-            return Handled(res);
-        }
-        if let Some(res) = self.try_intercept_demonitor_port(module_name, func_name, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_inet_controlling_process(module_name, func_name, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        if let Some(res) =
-            self.try_intercept_persistent_term(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Handled(res);
-        }
-        // unicode:characters_to_{binary,list}/2 with a UTF-16 / UTF-32 encoding:
-        // redirect to the pure-Erlang `*_int/2` (the C BIF's `BIF_TRAP2` target).
-        // Must fire BEFORE the static BIF table so the native `/2` BIF (which
-        // handles only utf8/latin1) does not shadow the conversion.
-        if let Some(res) =
-            self.try_intercept_unicode_encoding_trap(module_name, func_name, arity, is_tail)
-        {
-            return Handled(res);
-        }
-
-        // error_logger:get_format_depth/0 + limit_term/1 read the live kernel
-        // `error_logger_format_depth` env in OTP. DREAM serves them as native
-        // BIFs over a `dreamvm-logging` singleton; mirror the live `ac_tab`
-        // value into that singleton just before either dispatches so a
-        // post-boot `application:set_env(kernel, error_logger_format_depth, N)`
-        // is reflected in the next crash report's truncation. Near-free for the
-        // common case (a single module-name compare); the ETS read only fires
-        // for these two error_logger MFAs.
-        if module_name == "error_logger"
-            && matches!(
-                (func_name, arity),
-                ("get_format_depth", 0) | ("limit_term", 1)
-            )
-        {
-            self.refresh_error_logger_format_depth();
+        // The whole ordered chain below keys on a module name, so a call into
+        // a module no arm can claim skips all of it rather than paying every
+        // arm's compare. That is the common case: every ordinary library and
+        // user module reaches its BIF or its bytecode through this funnel.
+        //
+        // In a debug build the chain runs whatever the pre-filter says, and an
+        // arm that fires for an unadmitted module trips the assertion below --
+        // so a module missing from `module_may_intercept` fails loudly in the
+        // test suite instead of silently losing its intercept in release.
+        let intercepts_admitted = Self::module_may_intercept(module_name);
+        if intercepts_admitted || cfg!(debug_assertions) {
+            if let Some(outcome) =
+                self.run_intercept_chain(module_name, func_name, dest_arity, arity, is_tail)
+            {
+                debug_assert!(
+                    intercepts_admitted,
+                    "intercept chain claimed {module_name}:{func_name}/{arity}, \
+                     which module_may_intercept excludes"
+                );
+                return outcome;
+            }
         }
 
         // --- Static BIF table ---
@@ -46695,6 +46789,38 @@ mod tests {
             ],
             label_offsets,
         )
+    }
+
+    /// The intercept-chain pre-filter must admit every module the chain keys
+    /// on, including the two module lists that live in other crates.
+    ///
+    /// The hardcoded names are covered a second way: a debug build runs the
+    /// chain whatever the pre-filter says and asserts nothing fires for an
+    /// excluded module, so every test that calls an intercepted MFA exercises
+    /// the filter. These two lists are pinned here because a change in the
+    /// password or os_mon crate would otherwise reach the filter only through
+    /// a test that happens to call one of their functions.
+    #[test]
+    fn module_may_intercept_covers_the_chains_modules() {
+        for module in dreamvm_bif_password::PASSWORD_NIF_MODULES
+            .iter()
+            .chain(dreamvm_bif_os_mon::OS_MON_MODULES.iter())
+        {
+            assert!(
+                Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),
+                "{module} has an intercept arm but the pre-filter excludes it"
+            );
+        }
+        // The other half of the filter's value: ordinary library modules must
+        // stay excluded, so the funnel keeps skipping the chain for them. A
+        // filter widened until it admits everything costs nothing to notice
+        // here and about a tenth of an `ets:lookup` in production.
+        for module in ["lists", "ets", "maps", "io_lib", "gen_server", "binary"] {
+            assert!(
+                !Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),
+                "{module} has no intercept arm but the pre-filter admits it"
+            );
+        }
     }
 
     /// OTP charges one reduction for the send instruction/call and four more
