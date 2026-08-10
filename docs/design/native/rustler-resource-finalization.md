@@ -85,17 +85,18 @@ A resource-backed binary is another owner of the existing immutable
 borrowed pointer with an independently managed lifetime. The resource layer
 accepts a higher-ranked selector,
 `for<'a> FnOnce(&'a T) -> &'a [u8]`, and safely yokes its result to the exact
-erased allocation `Arc`. This contract permits a field, an interior window, an
-empty window, or static bytes. It rejects a closure that returns a slice from
-unrelated captured local storage.
+closed allocation manifest. This contract permits a field, an interior window,
+an empty window, or static bytes. It rejects a closure that returns a slice
+from unrelated captured local storage.
 
-The private yoke owner implements the term layer's opaque external-binary
-contract. The initial term retains it even for zero-length and small windows;
-large derived windows continue to share it and small derived values follow the
-term layer's OTP copy threshold. Querying an owned binary recovers the exact
-erased allocation, including its stable reference and old generation lease.
+The private `NativeResourceBinaryLease` is the term layer's closed binary
+contract. It stores no callback or general byte-provider surface. The initial
+term retains it even for zero-length and small windows; large derived windows
+and unaligned repacks continue to share it, while small derived values follow
+the term layer's OTP copy threshold. Querying an owned binary recovers the
+exact allocation, including its stable reference and old generation lease.
 There is no second `Drop`, destructor callback, close state, or VM lookup:
-release of the final binary owner follows the ordinary resource finalizer path
+release of the final binary lease follows the ordinary resource finalizer path
 exactly once.
 
 Selector execution is a native boundary. A panic is caught before a binary

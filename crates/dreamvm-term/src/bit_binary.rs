@@ -13,8 +13,7 @@
 //! This keeps predicates, equality, ordering, and hashing independent of the
 //! hidden backing layout.
 
-use std::any::Any;
-
+use crate::NativeResourceBinaryLease;
 use crate::binary_data::ON_HEAP_BINARY_LIMIT;
 use crate::binary_storage::{BinaryRefcInfo, BinaryStorage};
 
@@ -51,7 +50,7 @@ impl std::error::Error for BitstringBoundsError {}
 /// `erl_bits.c` always reads from the most significant bit down). The
 /// Ordinary backing bytes use [`std::sync::Arc`]. Small extracted values own
 /// right-sized storage; large extracted values and message sends can share
-/// either that ordinary root or a cold compatibility-owned root without
+/// either that ordinary root or a cold native-resource binary lease without
 /// copying. Atomic root ownership is the refc-binary semantic.
 ///
 /// Mirrors OTP's `ErlSubBits`: `bit_offset` is `start`, `bit_len` is
@@ -95,7 +94,7 @@ impl BitBinary {
     /// Construct a large view while preserving its storage root.
     ///
     /// Callers apply OTP's 512-bit small-copy threshold before entering this
-    /// constructor. A small value must never retain this owner.
+    /// constructor. A small value must never retain this root.
     #[inline]
     pub(crate) fn new_retained(data: BinaryStorage, bit_offset: u64, bit_len: u64) -> Self {
         debug_assert!(bit_len > ON_HEAP_BITS_LIMIT);
@@ -119,8 +118,8 @@ impl BitBinary {
     }
 
     #[inline]
-    pub(crate) fn external_owner<T: Any>(&self) -> Option<&T> {
-        self.data.external_owner()
+    pub(crate) fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        self.data.native_resource_lease()
     }
 
     #[cfg(test)]

@@ -42,7 +42,6 @@
 //! IR-internal operand handle, not a BEAM term; the IR layer wraps it in its
 //! own operand enum.
 
-use std::any::Any;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -60,7 +59,7 @@ use crate::bit_binary::{self, BitBinary, ON_HEAP_BITS_LIMIT};
 use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
 use crate::tagged::{self, Boxed};
-use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ReprView};
+use crate::{AtomIndex, MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref, ReprView};
 
 /// The maximum entry count for a `Repr::Map` (sorted-Vec representation).
 /// Maps with more entries use `Repr::HamtMap`. Matches OTP's `MAP_SMALL_MAP_LIMIT`
@@ -1646,23 +1645,17 @@ impl Term {
         Term::from_boxed(Boxed::Binary(BinaryData::from_vec(bytes)))
     }
 
-    /// Construct a binary whose immutable bytes are retained by an opaque
-    /// compatibility owner.
+    /// Construct a binary whose immutable bytes retain one exact native
+    /// resource allocation and owner-local binary lease.
     ///
-    /// This is an internal cross-crate seam for native compatibility layers.
+    /// This is an internal cross-crate seam for the native-resource layer.
     /// Ordinary DREAM code should use [`Term::binary`]. The initial binary
-    /// retains `owner` at every size, including zero bytes; checked derived
+    /// retains its lease at every size, including zero bytes; checked derived
     /// values still apply OTP's ordinary small-copy threshold.
     #[doc(hidden)]
     #[inline]
-    pub fn compat_binary_from_owner<T>(owner: Arc<T>, retained_byte_size: usize) -> Term
-    where
-        T: AsRef<[u8]> + Any + Send + Sync + 'static,
-    {
-        Term::from_boxed(Boxed::Binary(BinaryData::from_external(
-            owner,
-            retained_byte_size,
-        )))
+    pub fn native_resource_binary(lease: NativeResourceBinaryLease) -> Term {
+        Term::from_boxed(Boxed::Binary(BinaryData::from_native_resource(lease)))
     }
 
     /// Construct a bitstring `Term` from a bit-granular view.
@@ -1969,18 +1962,18 @@ impl Term {
         }
     }
 
-    /// Borrow a compatibility owner retained by this binary root.
+    /// Borrow the exact native-resource binary lease retained by this root.
     ///
-    /// This internal typed query never affects binary equality, ordering,
-    /// hashing, ETF encoding, or byte projections. Small copied subranges and
-    /// materialized binaries have no owner and therefore return `None`.
+    /// This internal query never affects binary equality, ordering, hashing,
+    /// ETF encoding, or byte projections. Small copied subranges and
+    /// materialized binaries have no lease and therefore return `None`.
     #[doc(hidden)]
     #[inline]
-    pub fn compat_binary_owner<T: Any>(&self) -> Option<&T> {
+    pub fn native_resource_binary_lease(&self) -> Option<&NativeResourceBinaryLease> {
         if let Some(binary) = tagged::binary_data(self) {
-            return binary.external_owner();
+            return binary.native_resource_lease();
         }
-        self.as_bit_binary()?.external_owner()
+        self.as_bit_binary()?.native_resource_lease()
     }
 
     /// Borrow the inner [`BitBinary`] if this term has a partial final byte.
@@ -6774,6 +6767,7 @@ mod tests {
     struct CountedBinaryOwner {
         bytes: Box<[u8]>,
         drops: Arc<AtomicUsize>,
+        reference: Ref,
     }
 
     impl CountedBinaryOwner {
@@ -6781,13 +6775,29 @@ mod tests {
             Self {
                 bytes: bytes.into_boxed_slice(),
                 drops,
+                reference: Ref::external(
+                    erly_symbols::Ref::new(
+                        erly_symbols::Atom::known("nonode@nohost"),
+                        0,
+                        &[17, 0, 0],
+                    )
+                    .expect("test reference"),
+                ),
             }
         }
     }
 
-    impl AsRef<[u8]> for CountedBinaryOwner {
-        fn as_ref(&self) -> &[u8] {
-            &self.bytes
+    impl crate::NativeResourceAllocationManifest for CountedBinaryOwner {
+        fn reference(&self) -> &Ref {
+            &self.reference
+        }
+
+        fn value_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
         }
     }
 
@@ -6795,6 +6805,23 @@ mod tests {
         fn drop(&mut self) {
             self.drops.fetch_add(1, AtomicOrdering::SeqCst);
         }
+    }
+
+    fn native_resource_binary(owner: Arc<CountedBinaryOwner>) -> Term {
+        let allocation = crate::NativeResourceAllocationLease::from_manifest(owner);
+        let lease = crate::NativeResourceBinaryLease::from_selector(allocation, |manifest| {
+            &manifest
+                .as_any()
+                .downcast_ref::<CountedBinaryOwner>()
+                .expect("test native allocation")
+                .bytes
+        });
+        Term::native_resource_binary(lease)
+    }
+
+    fn native_resource_binary_owner(term: &Term) -> Option<&CountedBinaryOwner> {
+        term.native_resource_binary_lease()?
+            .recover_manifest::<CountedBinaryOwner>()
     }
 
     // Helper: make an AtomIndex from a string atom, zeroed packed bits.
@@ -8566,13 +8593,10 @@ mod tests {
 
     #[test]
     fn binary_storage_keeps_the_ordinary_arc_path_compact_and_direct() {
-        assert!(
-            std::mem::size_of::<BinaryStorage>() <= 24,
-            "the storage discriminant must not turn the ordinary Arc into cold metadata"
-        );
-        assert!(std::mem::size_of::<BinaryData>() <= 40);
-        assert!(std::mem::size_of::<BitBinary>() <= 40);
-        assert!(std::mem::size_of::<BinaryMatchContext>() <= 40);
+        assert_eq!(std::mem::size_of::<BinaryStorage>(), 16);
+        assert_eq!(std::mem::size_of::<BinaryData>(), 32);
+        assert_eq!(std::mem::size_of::<BitBinary>(), 32);
+        assert_eq!(std::mem::size_of::<BinaryMatchContext>(), 32);
 
         let backing: Arc<[u8]> = Arc::from(vec![0xA5; 128]);
         let binary = Term::bitstring(Arc::clone(&backing), 0, 128 * 8);
@@ -8584,24 +8608,21 @@ mod tests {
             storage.ordinary_arc().expect("ordinary direct Arc"),
             &backing
         ));
-        assert!(binary.compat_binary_owner::<CountedBinaryOwner>().is_none());
+        assert!(native_resource_binary_owner(&binary).is_none());
     }
 
     #[test]
-    fn initial_external_binary_retains_zero_and_small_owners() {
+    fn initial_native_resource_binary_retains_zero_and_small_allocation() {
         for bytes in [Vec::new(), vec![1, 2, 3]] {
             let drops = Arc::new(AtomicUsize::new(0));
             let owner = Arc::new(CountedBinaryOwner::new(bytes.clone(), Arc::clone(&drops)));
             let owner_ptr = Arc::as_ptr(&owner);
-            let binary =
-                Term::compat_binary_from_owner(Arc::clone(&owner), bytes.len().saturating_add(17));
+            let binary = native_resource_binary(Arc::clone(&owner));
             drop(owner);
 
             assert_eq!(binary.as_binary(), Some(bytes.as_slice()));
             assert!(std::ptr::eq(
-                binary
-                    .compat_binary_owner::<CountedBinaryOwner>()
-                    .expect("initial external owner"),
+                native_resource_binary_owner(&binary).expect("initial native allocation"),
                 owner_ptr
             ));
             assert_eq!(drops.load(AtomicOrdering::SeqCst), 0);
@@ -8611,14 +8632,14 @@ mod tests {
     }
 
     #[test]
-    fn external_binary_subranges_copy_through_512_bits_and_retain_above() {
+    fn native_resource_binary_subranges_copy_through_512_bits_and_retain_above() {
         let drops = Arc::new(AtomicUsize::new(0));
         let owner = Arc::new(CountedBinaryOwner::new(
             vec![0xA5; 1024],
             Arc::clone(&drops),
         ));
         let owner_ptr = Arc::as_ptr(&owner);
-        let source = Term::compat_binary_from_owner(Arc::clone(&owner), 4_096);
+        let source = native_resource_binary(Arc::clone(&owner));
 
         let bytes64 = source.binary_subrange(9, 64).expect("64-byte range");
         let bytes65 = source.binary_subrange(9, 65).expect("65-byte range");
@@ -8628,32 +8649,23 @@ mod tests {
 
         for copied in [&bytes64, &bits511, &bits512] {
             assert!(
-                copied.compat_binary_owner::<CountedBinaryOwner>().is_none(),
-                "a value through the small-copy boundary must release its external root"
+                native_resource_binary_owner(copied).is_none(),
+                "a value through the small-copy boundary must release its native allocation"
             );
         }
         for retained in [&bytes65, &bits513] {
             assert!(std::ptr::eq(
-                retained
-                    .compat_binary_owner::<CountedBinaryOwner>()
-                    .expect("large view retains external owner"),
+                native_resource_binary_owner(retained)
+                    .expect("large view retains native allocation"),
                 owner_ptr
             ));
-            assert_eq!(retained.bitstring_referenced_byte_size(), Some(4_096));
+            assert_eq!(retained.bitstring_referenced_byte_size(), Some(1_024));
         }
 
         let nested_large = bytes65.binary_subrange(0, 65).expect("nested large range");
         let nested_small = bytes65.binary_subrange(0, 64).expect("nested small range");
-        assert!(
-            nested_large
-                .compat_binary_owner::<CountedBinaryOwner>()
-                .is_some()
-        );
-        assert!(
-            nested_small
-                .compat_binary_owner::<CountedBinaryOwner>()
-                .is_none()
-        );
+        assert!(native_resource_binary_owner(&nested_large).is_some());
+        assert!(native_resource_binary_owner(&nested_small).is_none());
 
         drop(owner);
         drop(source);
@@ -8664,7 +8676,7 @@ mod tests {
     }
 
     #[test]
-    fn external_owner_survives_unaligned_matching_clone_and_destination_copy() {
+    fn native_resource_lease_survives_unaligned_matching_clone_and_destination_copy() {
         let value: Vec<u8> = (0..=255).collect();
         let drops = Arc::new(AtomicUsize::new(0));
         let owner = Arc::new(CountedBinaryOwner::new(
@@ -8672,15 +8684,13 @@ mod tests {
             Arc::clone(&drops),
         ));
         let owner_ptr = Arc::as_ptr(&owner);
-        let source = Term::compat_binary_from_owner(Arc::clone(&owner), 1_024);
+        let source = native_resource_binary(Arc::clone(&owner));
         let repacked = source
             .bitstring_subrange(1, 200 * 8)
             .expect("large unaligned whole-byte range");
         assert_eq!(repacked.as_binary(), Some(&value[..200]));
         assert!(std::ptr::eq(
-            repacked
-                .compat_binary_owner::<CountedBinaryOwner>()
-                .expect("unaligned repack retains owner"),
+            native_resource_binary_owner(&repacked).expect("unaligned repack retains allocation"),
             owner_ptr
         ));
 
@@ -8700,14 +8710,12 @@ mod tests {
         let mut context = repacked.binary_match_context().expect("match context");
         let small = context.get_binary(64 * 8).expect("small matched prefix");
         let large = context.get_binary(65 * 8).expect("large matched range");
-        assert!(small.compat_binary_owner::<CountedBinaryOwner>().is_none());
-        assert!(large.compat_binary_owner::<CountedBinaryOwner>().is_some());
+        assert!(native_resource_binary_owner(&small).is_none());
+        assert!(native_resource_binary_owner(&large).is_some());
 
         for retained in [&cloned, &copied, detached.as_term(), &large] {
             assert!(std::ptr::eq(
-                retained
-                    .compat_binary_owner::<CountedBinaryOwner>()
-                    .expect("copy retains exact owner"),
+                native_resource_binary_owner(retained).expect("copy retains exact allocation"),
                 owner_ptr
             ));
         }

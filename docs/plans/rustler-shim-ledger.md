@@ -788,8 +788,9 @@ What forces the design pass:
 - **Identity across copies (landed for normal calls).** A resource term sent
   between processes keeps the same allocation and stable reference identity;
   the payload drops once after the final Rust or BEAM owner.
-- **Resource binaries (landed).** Safe `make_binary` roots an erased resource
-  owner behind the selected byte window. The selector uses
+- **Resource binaries (landed).** Safe `make_binary` roots a named binary lease
+  and its closed resource-allocation manifest behind the selected byte window.
+  The selector uses
   `for<'a> FnOnce(&'a T) -> &'a [u8]`, strengthening Rustler 0.37.4's weak
   published lifetime so unrelated captured storage cannot enter the binary.
   A retained binary decodes as the exact resource type and generation. Derived

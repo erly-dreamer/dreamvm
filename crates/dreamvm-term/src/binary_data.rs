@@ -6,9 +6,9 @@
 //! its original root: OTP exposes that ownership through
 //! `binary:referenced_byte_size/1` even though consumers need aligned bytes.
 
-use std::any::Any;
 use std::sync::Arc;
 
+use crate::NativeResourceBinaryLease;
 use crate::binary_storage::{BinaryRefcInfo, BinaryStorage};
 
 /// OTP's largest on-heap binary, in bytes (`ERL_ONHEAP_BINARY_LIMIT`).
@@ -36,16 +36,13 @@ impl BinaryData {
         }
     }
 
-    /// Build a whole binary over compatibility-owned immutable bytes.
+    /// Build a whole binary over one exact native-resource binary lease.
     ///
     /// Unlike a derived small subrange, the initial value always retains its
-    /// owner, including at zero length.
+    /// allocation, including at zero length.
     #[inline]
-    pub(crate) fn from_external<T>(owner: Arc<T>, retained_byte_size: usize) -> Self
-    where
-        T: AsRef<[u8]> + Any + Send + Sync + 'static,
-    {
-        let backing = BinaryStorage::external(owner, retained_byte_size);
+    pub(crate) fn from_native_resource(lease: NativeResourceBinaryLease) -> Self {
+        let backing = BinaryStorage::native_resource(lease);
         let byte_len = backing.len();
         Self {
             backing,
@@ -163,8 +160,8 @@ impl BinaryData {
     }
 
     #[inline]
-    pub(crate) fn external_owner<T: Any>(&self) -> Option<&T> {
-        self.backing.external_owner()
+    pub(crate) fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        self.backing.native_resource_lease()
     }
 }
 

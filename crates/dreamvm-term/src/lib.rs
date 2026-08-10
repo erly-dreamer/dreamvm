@@ -184,6 +184,7 @@ mod legacy_family_bridge;
 mod legacy_owning_term_abi;
 mod magic;
 pub mod match_context;
+mod native_resource;
 #[allow(unsafe_code)]
 mod off_heap;
 pub mod portable_hash;
@@ -299,6 +300,11 @@ pub use legacy_family_bridge::{
 pub use legacy_owning_term_abi::LegacyOwningTermAbi;
 pub use magic::{MagicPayload, MagicReferenceRecovery, MagicReferenceSaveError};
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
+#[doc(hidden)]
+pub use native_resource::{
+    NativeResourceAllocationLease, NativeResourceAllocationManifest, NativeResourceBinaryLease,
+    WeakNativeResourceAllocationLease,
+};
 pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};

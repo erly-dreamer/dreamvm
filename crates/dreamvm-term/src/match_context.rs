@@ -19,10 +19,10 @@
 //! aligned sub-binaries alias storage without per-field copies. A large
 //! whole-byte value repacked from an unaligned offset keeps its original root
 //! behind the private storage abstraction; later large extractions propagate
-//! that owner while reading canonical bytes. The same cold path can retain an
-//! opaque compatibility owner without changing value operations. A context
-//! can also be seeded *from* a sub-byte bitstring (re-matching a `BitBinary`
-//! tail) via [`BinaryMatchContext::from_bitstring`].
+//! that owner while reading canonical bytes. The same cold path can retain one
+//! exact native-resource binary lease without changing value operations. A
+//! context can also be seeded *from* a sub-byte bitstring (re-matching a
+//! `BitBinary` tail) via [`BinaryMatchContext::from_bitstring`].
 
 use std::sync::Arc;
 

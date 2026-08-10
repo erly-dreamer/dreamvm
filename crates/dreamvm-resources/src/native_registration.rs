@@ -22,8 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::native_resource::{
-    ErasedNativeResource, ErasedNativeResourceAllocation, NativeResourceAllocationKey,
-    NativeResourceDownJob,
+    ErasedNativeResource, NativeResourceAllocationKey, NativeResourceDownJob,
 };
 
 /// Hard correctness bound for resource types owned by one module generation.
@@ -360,7 +359,7 @@ impl NativeResourceDomain {
         }
 
         let allocation = resource.allocation();
-        let allocation_key = allocation.allocation_key();
+        let allocation_key = NativeResourceAllocationKey::from_lease(allocation);
         let mut entries = self
             .magic_references
             .lock()
@@ -368,7 +367,7 @@ impl NativeResourceDomain {
         if let Some(existing) = entries.get(&key)
             && let Some(existing_allocation) = existing.allocation.upgrade()
         {
-            if Arc::ptr_eq(&existing_allocation, allocation) {
+            if existing_allocation.same_allocation(allocation) {
                 return Ok(());
             }
             return Err(dreamvm_term::MagicReferenceSaveError::IdentityCollision);
@@ -376,7 +375,7 @@ impl NativeResourceDomain {
         entries.insert(
             key,
             NativeResourceMagicReferenceEntry {
-                allocation: Arc::downgrade(allocation),
+                allocation: allocation.downgrade(),
                 allocation_key,
             },
         );
@@ -649,7 +648,8 @@ impl NativeResourceDomain {
 
     pub(crate) fn monitor_process(
         &self,
-        allocation: &Arc<dyn ErasedNativeResourceAllocation>,
+        allocation: &dreamvm_term::NativeResourceAllocationLease,
+        lease: &NativeResourceTypeLease,
         pid: &dreamvm_term::Pid,
     ) -> Option<NativeResourceMonitor> {
         let mut state = self
@@ -662,7 +662,8 @@ impl NativeResourceDomain {
         let bound_domain = state.pid_domain.clone()?;
         let target_key = LocalNativeResourcePid::from_pid(pid, &bound_domain)?;
         let liveness = state.process_liveness.as_ref()?.upgrade()?;
-        allocation.lease().registration.down_callback()?;
+        lease.registration.down_callback()?;
+        let allocation_key = NativeResourceAllocationKey::from_lease(allocation);
 
         let monitor = NativeResourceMonitor {
             serial: NEXT_NATIVE_RESOURCE_MONITOR
@@ -674,17 +675,15 @@ impl NativeResourceDomain {
         if reserve_finalizer_locked(&mut state).is_err() {
             return None;
         }
-        if reserve_monitor_indexes_locked(&mut state, allocation.allocation_key(), target_key)
-            .is_err()
-        {
+        if reserve_monitor_indexes_locked(&mut state, allocation_key, target_key).is_err() {
             release_reservation_locked(&mut state);
             return None;
         }
         state.monitors.insert(
             monitor,
             NativeResourceMonitorEntry {
-                allocation: Arc::downgrade(allocation),
-                allocation_key: allocation.allocation_key(),
+                allocation: allocation.downgrade(),
+                allocation_key,
                 target: pid.clone(),
                 target_key,
                 pid_domain: bound_domain,
@@ -693,7 +692,7 @@ impl NativeResourceDomain {
         state.by_target.entry(target_key).or_default().push(monitor);
         state
             .by_allocation
-            .entry(allocation.allocation_key())
+            .entry(allocation_key)
             .or_default()
             .push(monitor);
         // Publish before the liveness read. If target exit removed the pid
@@ -900,7 +899,7 @@ impl Default for NativeResourceFinalizerState {
 }
 
 struct NativeResourceMonitorEntry {
-    allocation: Weak<dyn ErasedNativeResourceAllocation>,
+    allocation: dreamvm_term::WeakNativeResourceAllocationLease,
     allocation_key: NativeResourceAllocationKey,
     target: dreamvm_term::Pid,
     target_key: LocalNativeResourcePid,
@@ -908,7 +907,7 @@ struct NativeResourceMonitorEntry {
 }
 
 struct NativeResourceMagicReferenceEntry {
-    allocation: Weak<dyn ErasedNativeResourceAllocation>,
+    allocation: dreamvm_term::WeakNativeResourceAllocationLease,
     allocation_key: NativeResourceAllocationKey,
 }
 

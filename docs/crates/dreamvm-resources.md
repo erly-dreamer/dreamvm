@@ -219,33 +219,53 @@ type therefore remain distinct, while a lease can outlive delete and purge of
 its code-server binding. This is the ownership substrate for `ResourceArc`
 allocation and codecs.
 
-`native_resource` builds the allocation half on top of that lease. Its
-`NativeResourceArc<T>` and `ErasedNativeResource` handles clone one immutable
-`Arc` allocation, so typed Rust ownership and current BEAM-term ownership retain
-the same identity rather than copying `T`. The allocation stores one explicitly
-supplied `dreamvm_term::Ref`; typed, erased, cloned, and reconstructed handles
-all expose that stable identity without minting it from process-global state.
+`native_resource` builds the allocation half on top of that lease. One
+non-generic `NativeResourceAllocation` record owns the boxed arbitrary Rust
+value, its exact `TypeId`, committed `NativeResourceTypeLease`, canonical
+`dreamvm_term::Ref`, and finalizer permit. It is the sole production
+implementation of term's closed `NativeResourceAllocationManifest`.
+`NativeResourceArc<T>` and `ErasedNativeResource` carry the named
+`NativeResourceAllocationLease`, so typed Rust ownership, magic-reference term
+ownership, monitor jobs, and resource-binary ownership retain that one
+allocation rather than copying `T` or adding an independent owner authority.
 Typed access is a stable borrowed `&T` through `Deref`; erased access can either
 reconstruct an owned typed handle or lend a `&T` whose lifetime is bounded by
-the erased owner. Mutation is expressed by `T`'s own interior-mutability types.
-The allocation retains its exact committed lease, including after the code
-server purges the generation binding. Both erased access paths check the
-concrete Rust type and reject a mismatch rather than casting by registration
-name or by a process-global `TypeId` table.
+the erased lease. Mutation is expressed by `T`'s own interior-mutability types.
+The allocation retains its exact committed type lease after the code server
+purges the generation binding. Both erased access paths check the concrete
+Rust type and reject a mismatch rather than casting by registration name or by
+a process-global `TypeId` table. A structural workspace guard admits one
+production manifest implementation and one production path each for allocation
+publication, binary-lease construction, and term construction.
 
 The same allocation can safely own a selected binary window. The internal
 constructor accepts a higher-ranked selector
 `for<'a> FnOnce(&'a T) -> &'a [u8]`; this admits fields, interior slices,
 zero-length slices, and static bytes while rejecting bytes borrowed from an
-unrelated captured local. A `yoke::Yoke` binds the selected window to an
-`Arc<dyn ErasedNativeResourceAllocation>`, and the term layer retains that
-private owner through its external-binary path. The initial binary therefore
-keeps the exact allocation and generation lease alive at every selected size.
-An internal query recovers that same erased allocation identity for the
-compatibility shim. Selector panics are contained before any term is exposed
-and release the temporary allocation clone. The constructor only carries an
-explicit retained-window byte size into the term substrate; policy for the
-Rustler-facing `referenced_byte_size` value is not defined at this layer.
+unrelated captured local. A term-layer `NativeResourceBinaryLease` yokes the
+selected window to the closed allocation manifest. The selector is consumed
+and no byte-provider, callback, finalizer, registry lookup, or raw-pointer
+reconstruction crosses into `dreamvm-term`. The initial binary keeps the exact
+allocation and generation lease alive even for zero-length and short windows.
+Every selector mints a distinct BinRef-equivalent lease, so two selectors over
+one allocation remain separately accountable. Aligned derived windows and
+unaligned repacks share that binary lease, whose inner retains exactly one
+allocation-manifest edge; values through the 512-bit copy threshold release it.
+Selector panics are contained before any term is exposed and release the
+temporary lease. On the pinned toolchain, the cold path requests a 56-byte
+binary-lease allocation and a 64-byte retained wrapper beyond the preexisting
+resource allocation. It leaves the ordinary 16-byte `BinaryStorage` and
+32-byte binary, bit-binary, and match-context records unchanged and adds no
+`ProcessHeap` field.
+
+This follows pinned OTP 29.0.5's lifecycle shape rather than its C layout.
+`erts/emulator/beam/erl_nif.c::enif_make_resource_binary` increments the exact
+resource magic binary and wraps the selected byte window as a refcounted
+bitstring. `enif_get_resource` recovers the resource through either a magic
+reference or that bitstring's `BinRef`, and `run_resource_dtor` delays the final
+destructor until retained monitors and owners release. DREAM preserves those
+observable zero-copy and final-lifetime semantics through its named Rust
+leases; it does not reproduce ERTS allocation headers.
 
 This lifecycle is deliberately distinct from `Resource<T>`. It has no mutex,
 force-close operation, or tombstone. Dropping any typed or erased handle only

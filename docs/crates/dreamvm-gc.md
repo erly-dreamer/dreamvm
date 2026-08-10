@@ -355,8 +355,8 @@ graphs: they have shared payload identity but no separate owner-local BinRef
 identity. The private B5 precursor in `dreamvm-term` now distinguishes one
 qualified lease from its shared payload and scans it once, but no production
 `ProcessHeap` consumes that report yet. Exact alias accounting, cross-owner
-lease minting, Fragment and message transfer, and external-resource binary
-leases remain 5b dependencies. `process_info(Pid,
+lease minting, Fragment and message transfer, and native-resource destination
+lease adoption remain 5b dependencies. `process_info(Pid,
 garbage_collection_info)` reports both generations and both live limits.
 
 Limits are logical collection thresholds rather than Rust allocation

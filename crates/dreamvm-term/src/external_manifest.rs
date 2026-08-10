@@ -1967,7 +1967,7 @@ mod tests {
 
     use super::*;
     use crate::binary_storage::BinaryStorage;
-    use crate::{ErasedResource, MagicPayload, ResourceRef};
+    use crate::{ErasedResource, MagicPayload, Ref, ResourceRef};
 
     #[derive(Clone, Default)]
     struct CarrierCounters {
@@ -1998,11 +1998,20 @@ mod tests {
     struct CountedBinary {
         bytes: Vec<u8>,
         drops: Arc<AtomicU64>,
+        reference: Ref,
     }
 
-    impl AsRef<[u8]> for CountedBinary {
-        fn as_ref(&self) -> &[u8] {
-            &self.bytes
+    impl crate::NativeResourceAllocationManifest for CountedBinary {
+        fn reference(&self) -> &Ref {
+            &self.reference
+        }
+
+        fn value_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
         }
     }
 
@@ -2010,6 +2019,30 @@ mod tests {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn counted_binary_storage(bytes: Vec<u8>, drops: Arc<AtomicU64>) -> BinaryStorage {
+        let allocation =
+            crate::NativeResourceAllocationLease::from_manifest(Arc::new(CountedBinary {
+                bytes,
+                drops,
+                reference: Ref::external(
+                    erly_symbols::Ref::new(
+                        erly_symbols::Atom::known("nonode@nohost"),
+                        0,
+                        &[91, 0, 0],
+                    )
+                    .expect("test reference"),
+                ),
+            }));
+        let lease = crate::NativeResourceBinaryLease::from_selector(allocation, |manifest| {
+            &manifest
+                .as_any()
+                .downcast_ref::<CountedBinary>()
+                .expect("test native allocation")
+                .bytes
+        });
+        BinaryStorage::native_resource(lease)
     }
 
     struct CountedResource {
@@ -2058,12 +2091,9 @@ mod tests {
 
     impl TermCarrier {
         fn binary(counters: &CarrierCounters) -> Self {
-            Self::Binary(BinaryStorage::external(
-                Arc::new(CountedBinary {
-                    bytes: b"retained binary".to_vec(),
-                    drops: Arc::clone(&counters.binary_drops),
-                }),
-                4096,
+            Self::Binary(counted_binary_storage(
+                b"retained binary".to_vec(),
+                Arc::clone(&counters.binary_drops),
             ))
         }
 
@@ -2120,12 +2150,9 @@ mod tests {
 
         fn carrier(&self, force_closes: &Arc<AtomicU64>) -> TermCarrier {
             match self.kind {
-                ExternalLeaseKind::Binary => TermCarrier::Binary(BinaryStorage::external(
-                    Arc::new(CountedBinary {
-                        bytes: vec![self.generation as u8],
-                        drops: Arc::clone(&self.drops),
-                    }),
-                    1,
+                ExternalLeaseKind::Binary => TermCarrier::Binary(counted_binary_storage(
+                    vec![self.generation as u8],
+                    Arc::clone(&self.drops),
                 )),
                 ExternalLeaseKind::Resource => {
                     let resource: Arc<dyn ErasedResource> = Arc::new(CountedResource {
@@ -2597,12 +2624,9 @@ mod tests {
         let (_vm_owner, domain) = ExternalManifestVmOwner::new(VmIdentityDomain::new())
             .expect("active VM accepts a manifest domain");
         let payload_drops = Arc::new(AtomicU64::new(0));
-        let storage = BinaryStorage::external(
-            Arc::new(CountedBinary {
-                bytes: b"shared across segment descriptors".to_vec(),
-                drops: Arc::clone(&payload_drops),
-            }),
-            4096,
+        let storage = counted_binary_storage(
+            b"shared across segment descriptors".to_vec(),
+            Arc::clone(&payload_drops),
         );
         let (manifest, ids) = build_manifest(
             &domain,

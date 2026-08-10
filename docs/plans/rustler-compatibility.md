@@ -635,13 +635,13 @@ are independent programs whose status is owned by their own plans.
   resource destruction, purge and stopping, callback panic, final-owner
   ordering, concurrent demonitor/exit/final release, and sibling-scheduler
   process exit.
-- [x] Add safe resource-backed binary aliasing with an erased allocation owner
-  that outlives every retained binary view. Strengthen the selector to a
-  higher-ranked borrow, accept retained binaries in exact resource decoders,
-  preserve the 512-bit copied-view boundary, cover normal/dirty/init
-  authority, send, generation replacement, panic, copy/ETF identity loss, and
-  final ownership in focused and same-source tests, and keep the unchecked
-  helper absent.
+- [x] Add safe resource-backed binary aliasing with a closed allocation
+  manifest and named binary lease that outlive every retained binary view.
+  Strengthen the selector to a higher-ranked borrow, accept retained binaries
+  in exact resource decoders, preserve the 512-bit copied-view boundary, cover
+  normal/dirty/init authority, send, generation replacement, panic, copy/ETF
+  identity loss, and final ownership in focused and same-source tests, and keep
+  the unchecked helper absent.
 
 ### R4 — certification and ports
 

@@ -614,18 +614,30 @@ every typed edge, and reports one charge per reachable lease slot by its young
 or old generation. Traversal bounds, scratch allocation, and generation totals
 are checked and reject without changing source authority. Stopped relocation
 clones each source lease once through the stable descriptor-slot bijection and
-does not use Arc pointer identity. Ordinary payloads are admitted; an external
-resource-backed payload returns `NativeResourceBinaryLeaseRequired`. The
-concrete native-resource binary lease core is a later cross-crate dependency
-and is not an `Any`, callback, or renamed opaque wrapper in this packet.
+does not use Arc pointer identity. Ordinary payloads carry `Arc<[u8]>`. A closed
+native-resource variant carries one `NativeResourceBinaryLease`, whose BinRef
+identity is distinct from its retained allocation identity. The term-layer
+manifest exposes only exact `Ref`, payload `TypeId`, and resources-only checked
+recovery. It carries no byte-provider, finalizer, down callback, registry
+lookup, raw reconstruction, or general owner interface. One higher-ranked
+selector is consumed into a yoke and never retained as a callback. The
+resources crate supplies the sole production manifest and construction paths,
+enforced by a structural source guard. Relocation memoizes the qualified source
+lease, so aliases and repacks preserve one allocation-manifest edge while two
+selectors over one allocation remain distinct chargeable leases. Exact layout
+guards retain 16-byte `BinaryStorage` and 32-byte binary, bit-binary, and match
+context records. The cold resource path requests one 56-byte lease allocation
+and one 64-byte retained wrapper on the pinned toolchain, without changing
+`ProcessHeap` or production binary-vheap authority.
 
 Fun remains deferred until the final callable-generation and code lease exists;
 magic refs and resources need concrete manifest carriers, and HAMTs need
 `PersistentMapStore`. This is current private implementation evidence, not a
-production constructor, holder cutover, external-resource lease, or claim of
-unrestricted family closure. Production usage accounting, cross-owner minting,
-Fragment and message transfer, alias-sensitive introspection, and complete
-five-word binary-vheap adoption remain joined to the holder cut.
+production constructor, holder cutover, resource or magic-ref family carrier,
+or claim of unrestricted family closure. Production usage accounting,
+cross-owner destination-lease minting, Fragment and message transfer,
+alias-sensitive introspection, and complete five-word binary-vheap adoption
+remain joined to the holder cut.
 
 Every field in a migrated cons or tuple can contain any BEAM term, so every
 deferred family must have its descriptor before the first constructor changes.
@@ -2067,11 +2079,11 @@ work.
   nested values can cross. Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity
-  leases. Private ordinary binary windows, match contexts, and qualified lease
-  accounting are also implemented, but cross-owner minting, production usage,
-  external-resource binary leases, resource, magic, identity, literal, and
-  other deferred-family adapters still have not joined Fragment storage and
-  the consuming manifest nucleus.
+  leases. Private ordinary and native-resource binary windows, match contexts,
+  and qualified lease accounting are also implemented, but cross-owner
+  destination-lease minting, production usage, resource, magic, identity,
+  literal, and other deferred-family adapters still have not joined Fragment
+  storage and the consuming manifest nucleus.
 - Every arbitrary-term interpreter holder named in the
   [holder inventory](execution-word-holder-inventory.md) must be ready to
   change in the same 5b holder slice.

@@ -83,7 +83,7 @@ Carrier destruction always follows normal Rust field drop. The protocol does
 not invoke `ResourceRef::close`, native finalizers, or any carrier-specific
 callback. Tests wrap the real term-layer carrier shapes:
 
-- `BinaryStorage::external` over a counted retained root;
+- `BinaryStorage::native_resource` over a counted closed allocation manifest;
 - `ResourceRef` over an `ErasedResource` whose force-close calls are observed;
   and
 - `MagicPayload` over a counted opaque program.

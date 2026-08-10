@@ -14,13 +14,11 @@
 //! crates. DREAM-native code should use [`crate::Resource<T>`] and
 //! [`crate::ResourceRef`], which provide DREAM's canonical lifecycle.
 
-use std::any::TypeId;
+use std::any::{Any, TypeId};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-
-use yoke::Yoke;
 
 use crate::native_panic::CaughtDispatch;
 use crate::native_registration::{
@@ -31,42 +29,43 @@ use crate::native_registration::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NativeResourceAllocationKey(usize);
 
-pub(crate) trait ErasedNativeResourceAllocation: Send + Sync {
-    fn lease(&self) -> &NativeResourceTypeLease;
-    fn reference(&self) -> &dreamvm_term::Ref;
-    fn value(&self) -> &dyn std::any::Any;
-    fn value_type_id(&self) -> TypeId;
-    fn allocation_key(&self) -> NativeResourceAllocationKey;
+impl NativeResourceAllocationKey {
+    pub(crate) fn from_lease(lease: &dreamvm_term::NativeResourceAllocationLease) -> Self {
+        Self(lease.allocation_id())
+    }
 }
 
-struct NativeResourceAllocation<T: Send + Sync + 'static> {
+struct NativeResourceAllocation {
     // `Option` exists only so `Drop` can move the pre-boxed value into a
     // scheduler job without allocating.
     // It is always `Some` while any handle can observe this allocation.
-    value: Option<Box<T>>,
+    value: Option<Box<dyn Any + Send + Sync>>,
+    value_type_id: TypeId,
     lease: NativeResourceTypeLease,
     reference: dreamvm_term::Ref,
     finalizer_permit: Option<NativeResourceFinalizerPermit>,
 }
 
-impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResourceAllocation<T> {
-    fn lease(&self) -> &NativeResourceTypeLease {
-        &self.lease
-    }
-
+impl dreamvm_term::NativeResourceAllocationManifest for NativeResourceAllocation {
     fn reference(&self) -> &dreamvm_term::Ref {
         &self.reference
     }
 
-    fn value(&self) -> &dyn std::any::Any {
+    fn value_type_id(&self) -> TypeId {
+        self.value_type_id
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl NativeResourceAllocation {
+    fn value(&self) -> &(dyn Any + Send + Sync) {
         &**self
             .value
             .as_ref()
             .expect("live native resource allocation must retain its value")
-    }
-
-    fn value_type_id(&self) -> TypeId {
-        TypeId::of::<T>()
     }
 
     fn allocation_key(&self) -> NativeResourceAllocationKey {
@@ -74,12 +73,35 @@ impl<T: Send + Sync + 'static> ErasedNativeResourceAllocation for NativeResource
     }
 }
 
-impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
+fn native_allocation(
+    lease: &dreamvm_term::NativeResourceAllocationLease,
+) -> &NativeResourceAllocation {
+    lease
+        .recover_manifest::<NativeResourceAllocation>()
+        .expect("native allocation lease must retain the sole concrete manifest")
+}
+
+fn publish_native_allocation(
+    value: Box<dyn Any + Send + Sync>,
+    value_type_id: TypeId,
+    lease: NativeResourceTypeLease,
+    reference: dreamvm_term::Ref,
+    finalizer_permit: Option<NativeResourceFinalizerPermit>,
+) -> dreamvm_term::NativeResourceAllocationLease {
+    dreamvm_term::NativeResourceAllocationLease::from_manifest(Arc::new(NativeResourceAllocation {
+        value: Some(value),
+        value_type_id,
+        lease,
+        reference,
+        finalizer_permit,
+    }))
+}
+
+impl Drop for NativeResourceAllocation {
     fn drop(&mut self) {
-        self.lease.domain().remove_magic_reference(
-            &self.reference,
-            NativeResourceAllocationKey(self as *const Self as usize),
-        );
+        self.lease
+            .domain()
+            .remove_magic_reference(&self.reference, self.allocation_key());
 
         // Once Arc's strong count reaches zero, a racing target exit can no
         // longer upgrade this allocation's monitor weak pointer. Remove every
@@ -88,7 +110,7 @@ impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
         // and therefore prevents this Drop from starting.
         self.lease
             .domain()
-            .cancel_allocation_monitors(NativeResourceAllocationKey(self as *const Self as usize));
+            .cancel_allocation_monitors(self.allocation_key());
 
         let value = self
             .value
@@ -111,7 +133,7 @@ impl<T: Send + Sync + 'static> Drop for NativeResourceAllocation<T> {
 }
 
 pub(crate) struct NativeResourceDownJob {
-    allocation: Arc<dyn ErasedNativeResourceAllocation>,
+    allocation: dreamvm_term::NativeResourceAllocationLease,
     target: dreamvm_term::Pid,
     pid_domain: dreamvm_bif_traits::LocalPidDomain,
     monitor: NativeResourceMonitor,
@@ -119,7 +141,7 @@ pub(crate) struct NativeResourceDownJob {
 
 impl NativeResourceDownJob {
     pub(crate) fn new(
-        allocation: Arc<dyn ErasedNativeResourceAllocation>,
+        allocation: dreamvm_term::NativeResourceAllocationLease,
         target: dreamvm_term::Pid,
         pid_domain: dreamvm_bif_traits::LocalPidDomain,
         monitor: NativeResourceMonitor,
@@ -133,16 +155,16 @@ impl NativeResourceDownJob {
     }
 
     pub(crate) fn run(self, env: &mut dyn dreamvm_bif_traits::NifResourceCallbackEnv) {
-        let callback = self
-            .allocation
-            .lease()
+        let allocation = native_allocation(&self.allocation);
+        let callback = allocation
+            .lease
             .down_callback()
             .expect("a queued native resource monitor must retain its down callback");
-        let lease = self.allocation.lease().clone();
+        let lease = allocation.lease.clone();
         let _caught_dispatch = CaughtDispatch::new();
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             callback(
-                self.allocation.value(),
+                allocation.value(),
                 env,
                 lease,
                 self.target,
@@ -262,7 +284,7 @@ impl std::error::Error for NativeResourceTypeMismatch {}
 /// lifecycle.
 #[doc(hidden)]
 pub struct NativeResourceArc<T: Send + Sync + 'static> {
-    allocation: Arc<dyn ErasedNativeResourceAllocation>,
+    allocation: dreamvm_term::NativeResourceAllocationLease,
     _type: PhantomData<T>,
 }
 
@@ -327,12 +349,13 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             None
         };
         Ok(Self {
-            allocation: Arc::new(NativeResourceAllocation {
-                value: Some(Box::new(value)),
+            allocation: publish_native_allocation(
+                Box::new(value),
+                TypeId::of::<T>(),
                 lease,
                 reference,
                 finalizer_permit,
-            }),
+            ),
             _type: PhantomData,
         })
     }
@@ -375,19 +398,20 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             }
         };
         Ok(Self {
-            allocation: Arc::new(NativeResourceAllocation {
-                value: Some(Box::new(value)),
+            allocation: publish_native_allocation(
+                Box::new(value),
+                TypeId::of::<T>(),
                 lease,
                 reference,
                 finalizer_permit,
-            }),
+            ),
             _type: PhantomData,
         })
     }
 
     /// Exact committed resource-type lease retained by this allocation.
     pub fn lease(&self) -> &NativeResourceTypeLease {
-        self.allocation.lease()
+        &native_allocation(&self.allocation).lease
     }
 
     /// Stable BEAM reference identity retained by this allocation.
@@ -398,24 +422,24 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     /// Clone this allocation into the type-erased form intended for term owners.
     pub fn erase(&self) -> ErasedNativeResource {
         ErasedNativeResource {
-            allocation: Arc::clone(&self.allocation),
+            allocation: self.allocation.clone(),
         }
     }
 
     /// Whether two typed handles own the same allocation.
     pub fn same_allocation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.allocation, &other.allocation)
+        self.allocation.same_allocation(&other.allocation)
     }
 
     /// Whether this typed handle and an erased handle own the same allocation.
     pub fn same_erased_allocation(&self, other: &ErasedNativeResource) -> bool {
-        Arc::ptr_eq(&self.allocation, &other.allocation)
+        self.allocation.same_allocation(&other.allocation)
     }
 
     /// Whether this allocation belongs to one exact VM resource domain.
     #[doc(hidden)]
     pub fn belongs_to_domain(&self, domain: &Arc<crate::NativeResourceDomain>) -> bool {
-        Arc::ptr_eq(self.allocation.lease().domain(), domain)
+        Arc::ptr_eq(native_allocation(&self.allocation).lease.domain(), domain)
     }
 
     /// Construct a binary whose bytes are selected from this allocation.
@@ -442,36 +466,36 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     where
         F: for<'a> FnOnce(&'a T) -> &'a [u8],
     {
-        let allocation = Arc::clone(&self.allocation);
-        let owner = catch_unwind(AssertUnwindSafe(|| NativeResourceBinaryOwner {
-            selected: Yoke::attach_to_cart(allocation, move |allocation| {
+        let allocation = self.allocation.clone();
+        let lease = catch_unwind(AssertUnwindSafe(|| {
+            dreamvm_term::NativeResourceBinaryLease::from_selector(allocation, move |manifest| {
+                let allocation = manifest
+                    .as_any()
+                    .downcast_ref::<NativeResourceAllocation>()
+                    .expect("native binary lease must retain the concrete allocation");
                 let value = allocation
                     .value()
                     .downcast_ref::<T>()
                     .expect("typed native resource handle must retain its allocation type");
                 selector(value)
-            }),
+            })
         }))
         .map_err(|payload| {
             // Panic payload destruction is untrusted native code too.
             std::mem::forget(payload);
             NativeResourceBinaryError::SelectorPanicked
         })?;
-        let retained_byte_size = owner.as_ref().len();
 
-        Ok(dreamvm_term::Term::compat_binary_from_owner(
-            Arc::new(owner),
-            retained_byte_size,
-        ))
+        Ok(dreamvm_term::Term::native_resource_binary(lease))
     }
 
     /// Monitor one live local process from this resource allocation.
     #[doc(hidden)]
     pub fn monitor_process(&self, pid: &dreamvm_term::Pid) -> Option<NativeResourceMonitor> {
-        self.allocation
-            .lease()
+        native_allocation(&self.allocation)
+            .lease
             .domain()
-            .monitor_process(&self.allocation, pid)
+            .monitor_process(&self.allocation, self.lease(), pid)
     }
 
     /// Remove one exact monitor created by this resource allocation.
@@ -481,18 +505,21 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
         monitor: NativeResourceMonitor,
         caller_domain: Option<&dreamvm_bif_traits::LocalPidDomain>,
     ) -> bool {
-        self.allocation.lease().domain().demonitor_process(
-            self.allocation.allocation_key(),
-            monitor,
-            caller_domain,
-        )
+        native_allocation(&self.allocation)
+            .lease
+            .domain()
+            .demonitor_process(
+                native_allocation(&self.allocation).allocation_key(),
+                monitor,
+                caller_domain,
+            )
     }
 }
 
 impl<T: Send + Sync + 'static> Clone for NativeResourceArc<T> {
     fn clone(&self) -> Self {
         Self {
-            allocation: Arc::clone(&self.allocation),
+            allocation: self.allocation.clone(),
             _type: PhantomData,
         }
     }
@@ -502,7 +529,7 @@ impl<T: Send + Sync + 'static> Deref for NativeResourceArc<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.allocation
+        native_allocation(&self.allocation)
             .value()
             .downcast_ref::<T>()
             .expect("typed native resource handle must retain its allocation type")
@@ -535,15 +562,15 @@ impl<T: Send + Sync + 'static> std::fmt::Debug for NativeResourceArc<T> {
 /// [`crate::ResourceRef`].
 #[doc(hidden)]
 pub struct ErasedNativeResource {
-    allocation: Arc<dyn ErasedNativeResourceAllocation>,
+    allocation: dreamvm_term::NativeResourceAllocationLease,
 }
 
 impl ErasedNativeResource {
-    pub(crate) fn from_allocation(allocation: Arc<dyn ErasedNativeResourceAllocation>) -> Self {
+    pub(crate) fn from_allocation(allocation: dreamvm_term::NativeResourceAllocationLease) -> Self {
         Self { allocation }
     }
 
-    pub(crate) fn allocation(&self) -> &Arc<dyn ErasedNativeResourceAllocation> {
+    pub(crate) fn allocation(&self) -> &dreamvm_term::NativeResourceAllocationLease {
         &self.allocation
     }
 
@@ -558,7 +585,7 @@ impl ErasedNativeResource {
 
     /// Exact committed resource-type lease retained by this allocation.
     pub fn lease(&self) -> &NativeResourceTypeLease {
-        self.allocation.lease()
+        &native_allocation(&self.allocation).lease
     }
 
     /// Stable BEAM reference identity retained by this allocation.
@@ -575,7 +602,7 @@ impl ErasedNativeResource {
     /// the concrete `TypeId`, so it never fabricates a cast.
     pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Result<&T, NativeResourceTypeMismatch> {
         let actual = self.allocation.value_type_id();
-        self.allocation
+        native_allocation(&self.allocation)
             .value()
             .downcast_ref::<T>()
             .ok_or_else(|| NativeResourceTypeMismatch::new::<T>(actual))
@@ -596,14 +623,14 @@ impl ErasedNativeResource {
             return Err(NativeResourceTypeMismatch::new::<T>(actual));
         }
         Ok(NativeResourceArc {
-            allocation: Arc::clone(&self.allocation),
+            allocation: self.allocation.clone(),
             _type: PhantomData,
         })
     }
 
     /// Whether two erased handles own the same allocation.
     pub fn same_allocation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.allocation, &other.allocation)
+        self.allocation.same_allocation(&other.allocation)
     }
 
     /// Recover the exact allocation retained by a compatibility binary root.
@@ -611,10 +638,9 @@ impl ErasedNativeResource {
     /// Copied binary subranges and unrelated binaries have no resource owner
     /// and return `None`.
     #[doc(hidden)]
-    pub fn from_compat_binary(term: &dreamvm_term::Term) -> Option<Self> {
-        let owner = native_resource_binary_owner(term)?;
+    pub fn from_binary(term: &dreamvm_term::Term) -> Option<Self> {
         Some(Self {
-            allocation: Arc::clone(owner.selected.backing_cart()),
+            allocation: term.native_resource_binary_lease()?.allocation(),
         })
     }
 
@@ -623,12 +649,12 @@ impl ErasedNativeResource {
     /// Copied and materialized binary values have no compatible owner and
     /// return `None`.
     #[doc(hidden)]
-    pub fn compat_binary_lease(term: &dreamvm_term::Term) -> Option<&NativeResourceTypeLease> {
+    pub fn binary_type_lease(term: &dreamvm_term::Term) -> Option<&NativeResourceTypeLease> {
         Some(
-            native_resource_binary_owner(term)?
-                .selected
-                .backing_cart()
-                .lease(),
+            &term
+                .native_resource_binary_lease()?
+                .recover_manifest::<NativeResourceAllocation>()?
+                .lease,
         )
     }
 
@@ -637,11 +663,12 @@ impl ErasedNativeResource {
     /// The returned borrow is anchored in `term`, which owns the external
     /// binary root for the complete call.
     #[doc(hidden)]
-    pub fn compat_binary_downcast_ref<T: Send + Sync + 'static>(
+    pub fn binary_downcast_ref<T: Send + Sync + 'static>(
         term: &dreamvm_term::Term,
     ) -> Option<Result<&T, NativeResourceTypeMismatch>> {
-        let allocation = native_resource_binary_owner(term)?.selected.backing_cart();
-        let actual = allocation.value_type_id();
+        let lease = term.native_resource_binary_lease()?;
+        let allocation = lease.recover_manifest::<NativeResourceAllocation>()?;
+        let actual = allocation.value_type_id;
         Some(
             allocation
                 .value()
@@ -667,7 +694,7 @@ fn save_native_resource_reference(
 impl Clone for ErasedNativeResource {
     fn clone(&self) -> Self {
         Self {
-            allocation: Arc::clone(&self.allocation),
+            allocation: self.allocation.clone(),
         }
     }
 }
@@ -682,23 +709,10 @@ impl std::fmt::Debug for ErasedNativeResource {
     }
 }
 
-struct NativeResourceBinaryOwner {
-    selected: Yoke<&'static [u8], Arc<dyn ErasedNativeResourceAllocation>>,
-}
-
-fn native_resource_binary_owner(term: &dreamvm_term::Term) -> Option<&NativeResourceBinaryOwner> {
-    term.compat_binary_owner::<NativeResourceBinaryOwner>()
-}
-
-impl AsRef<[u8]> for NativeResourceBinaryOwner {
-    fn as_ref(&self) -> &[u8] {
-        self.selected.get()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -729,6 +743,88 @@ mod tests {
     fn allocation<T: Send + Sync + 'static>(value: T) -> NativeResourceArc<T> {
         let set = committed_set::<T>();
         NativeResourceArc::new(value, set.lease_for::<T>().unwrap(), reference(1)).unwrap()
+    }
+
+    #[test]
+    fn native_allocation_manifest_has_one_production_implementation_and_constructor() {
+        fn rust_sources(directory: &Path, output: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(directory).expect("read workspace crate sources") {
+                let entry = entry.expect("read workspace source entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    rust_sources(&path, output);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    output.push(path);
+                }
+            }
+        }
+
+        fn is_test_fixture(path: &Path, source: &str, offset: usize) -> bool {
+            if path
+                .components()
+                .any(|component| component.as_os_str() == "tests")
+            {
+                return true;
+            }
+            source
+                .find("#[cfg(test)]\nmod tests")
+                .is_some_and(|test_module| offset > test_module)
+        }
+
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("resources crate lives under workspace/crates");
+        let mut sources = Vec::new();
+        rust_sources(&workspace.join("crates"), &mut sources);
+
+        let implementation_needle = ["NativeResourceAllocation", "Manifest for"].join("");
+        let allocation_construction_needle =
+            ["NativeResourceAllocationLease", "::from_manifest("].join("");
+        let binary_construction_needle = ["NativeResourceBinaryLease", "::from_selector("].join("");
+        let term_construction_needle = ["Term", "::native_resource_binary("].join("");
+        let mut production_implementations = Vec::new();
+        let mut production_allocation_constructors = Vec::new();
+        let mut production_binary_constructors = Vec::new();
+        let mut production_term_constructors = Vec::new();
+        for path in sources {
+            let source = std::fs::read_to_string(&path).expect("read Rust source");
+            for (offset, _) in source.match_indices(&implementation_needle) {
+                if !is_test_fixture(&path, &source, offset) {
+                    production_implementations.push(path.clone());
+                }
+            }
+            for (offset, _) in source.match_indices(&allocation_construction_needle) {
+                if !is_test_fixture(&path, &source, offset) {
+                    production_allocation_constructors.push(path.clone());
+                }
+            }
+            for (offset, _) in source.match_indices(&binary_construction_needle) {
+                if !is_test_fixture(&path, &source, offset) {
+                    production_binary_constructors.push(path.clone());
+                }
+            }
+            for (offset, _) in source.match_indices(&term_construction_needle) {
+                if !is_test_fixture(&path, &source, offset) {
+                    production_term_constructors.push(path.clone());
+                }
+            }
+        }
+
+        let expected = workspace.join("crates/dreamvm-resources/src/native_resource.rs");
+        assert_eq!(production_implementations, std::slice::from_ref(&expected));
+        assert_eq!(
+            production_allocation_constructors,
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(
+            production_binary_constructors,
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(
+            production_term_constructors,
+            std::slice::from_ref(&expected)
+        );
     }
 
     #[derive(Debug)]
@@ -766,10 +862,29 @@ mod tests {
         assert_eq!(static_bytes.bitstring_referenced_byte_size(), Some(6));
         assert_eq!(empty.bitstring_referenced_byte_size(), Some(0));
 
+        let field_lease = field.native_resource_binary_lease().unwrap();
+        let interior_lease = interior.native_resource_binary_lease().unwrap();
+        assert!(!field_lease.same_binary_lease(interior_lease));
+        assert!(
+            field_lease
+                .allocation()
+                .same_allocation(&interior_lease.allocation()),
+            "two selectors mint distinct BinRefs over one exact allocation",
+        );
+        let mut field_info = Vec::new();
+        field.for_each_refc_binary(|info| field_info.push(info));
+        let mut interior_info = Vec::new();
+        interior.for_each_refc_binary(|info| interior_info.push(info));
+        assert_eq!(field_info.len(), 1);
+        assert_eq!(interior_info.len(), 1);
+        assert_ne!(field_info[0].id, interior_info[0].id);
+        assert_eq!(field_info[0].size, 2);
+        assert_eq!(interior_info[0].size, 3);
+
         for binary in [&field, &interior, &static_bytes, &empty] {
-            let owner =
-                ErasedNativeResource::from_compat_binary(binary).expect("resource binary owner");
-            assert!(resource.same_erased_allocation(&owner));
+            let allocation =
+                ErasedNativeResource::from_binary(binary).expect("resource binary allocation");
+            assert!(resource.same_erased_allocation(&allocation));
         }
     }
 
@@ -801,7 +916,7 @@ mod tests {
         let binary = resource
             .compat_binary_from_selector(|value| &value.bytes[1..3])
             .unwrap();
-        let owner = ErasedNativeResource::from_compat_binary(&binary).unwrap();
+        let owner = ErasedNativeResource::from_binary(&binary).unwrap();
 
         assert!(resource.same_erased_allocation(&owner));
         assert_eq!(owner.reference(), &reference(21));
@@ -820,7 +935,66 @@ mod tests {
     }
 
     #[test]
-    fn panicking_selector_is_contained_and_releases_its_temporary_owner() {
+    fn derived_small_copy_releases_while_large_and_repacked_views_keep_one_lease() {
+        struct Value {
+            bytes: Vec<u8>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let value: Vec<u8> = (0..=199).collect();
+        let mut prefixed = Vec::with_capacity(value.len() + 1);
+        prefixed.push(value[0] >> 1);
+        for pair in value.windows(2) {
+            prefixed.push((pair[0] << 7) | (pair[1] >> 1));
+        }
+        prefixed.push(value[value.len() - 1] << 7);
+        let expected_small = prefixed[..64].to_vec();
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = allocation(Value {
+            bytes: prefixed,
+            drops: Arc::clone(&drops),
+        });
+        let source = resource
+            .compat_binary_from_selector(|resource| &resource.bytes)
+            .unwrap();
+        let source_lease = source.native_resource_binary_lease().unwrap();
+        let small = source.binary_subrange(0, 64).unwrap();
+        let large = source.binary_subrange(0, 65).unwrap();
+        let repacked = source.bitstring_subrange(1, 200 * 8).unwrap();
+
+        assert!(small.native_resource_binary_lease().is_none());
+        assert!(
+            large
+                .native_resource_binary_lease()
+                .unwrap()
+                .same_binary_lease(source_lease)
+        );
+        assert!(
+            repacked
+                .native_resource_binary_lease()
+                .unwrap()
+                .same_binary_lease(source_lease)
+        );
+        assert_eq!(repacked.as_binary(), Some(value.as_slice()));
+
+        drop(resource);
+        drop(source);
+        drop(large);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(repacked);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(small.as_binary(), Some(expected_small.as_slice()));
+    }
+
+    #[test]
+    fn panicking_selector_is_contained_and_releases_its_temporary_lease() {
         struct Value(Arc<AtomicUsize>);
 
         impl Drop for Value {
@@ -845,10 +1019,10 @@ mod tests {
     }
 
     #[test]
-    fn resource_binary_owner_is_send_and_sync() {
+    fn resource_binary_lease_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
 
-        assert_send_sync::<NativeResourceBinaryOwner>();
+        assert_send_sync::<dreamvm_term::NativeResourceBinaryLease>();
     }
 
     struct EmptyCallbackEnv {
@@ -935,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_owner_does_not_duplicate_resource_destructor_or_drop() {
+    fn binary_lease_does_not_duplicate_resource_destructor_or_drop() {
         struct Value {
             bytes: Vec<u8>,
             callbacks: Arc<AtomicUsize>,

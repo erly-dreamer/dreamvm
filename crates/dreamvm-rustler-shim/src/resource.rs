@@ -338,11 +338,11 @@ where
             .flatten();
     }
 
-    let lease = ErasedNativeResource::compat_binary_lease(term.raw())?;
+    let lease = ErasedNativeResource::binary_type_lease(term.raw())?;
     if !expected.same_type(lease) {
         return None;
     }
-    ErasedNativeResource::compat_binary_downcast_ref::<T>(term.raw())?.ok()
+    ErasedNativeResource::binary_downcast_ref::<T>(term.raw())?.ok()
 }
 
 fn owned_matching_resource<T>(term: Term<'_>) -> Option<ErasedNativeResource>
@@ -352,7 +352,7 @@ where
     let expected = expected_resource_lease::<T>()?;
     let allocation = magic_resource(term)
         .cloned()
-        .or_else(|| ErasedNativeResource::from_compat_binary(term.raw()))?;
+        .or_else(|| ErasedNativeResource::from_binary(term.raw()))?;
     expected.same_type(allocation.lease()).then_some(allocation)
 }
 

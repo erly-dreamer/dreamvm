@@ -54,6 +54,7 @@ imbl = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
 arc-swap = { workspace = true }
 bytes = { workspace = true }
+yoke = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

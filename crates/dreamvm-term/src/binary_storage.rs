@@ -2,25 +2,26 @@
 //!
 //! Ordinary binaries stay on the direct `Arc<[u8]>` path. A second, cold path
 //! carries canonical value bytes together with an independently retained root.
-//! The latter covers both unaligned repacks and compatibility owners whose
-//! allocation is not itself an `Arc<[u8]>`.
+//! The latter covers unaligned repacks. A closed third path retains an exact
+//! native-resource binary lease without accepting arbitrary external owners.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
-/// Opaque ownership data for one refcounted binary root.
+use crate::NativeResourceBinaryLease;
+
+/// Opaque ownership data for one BinRef-equivalent binary root.
 ///
 /// This is a VM-internal diagnostic seam for surfaces such as
-/// `ets:info(Table, binary)`. `id` identifies the retained allocation for the
-/// lifetime of that allocation, `size` is its retained byte size, and
-/// `refcount` is DREAM's current strong-owner count. None of these fields are
+/// `ets:info(Table, binary)`. `id` identifies the retained binary lease for the
+/// lifetime of that lease, `size` is its retained byte size, and `refcount` is
+/// DREAM's current strong-owner count. None of these fields are
 /// part of binary value equality, ordering, hashing, or encoding.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BinaryRefcInfo {
-    /// Opaque process-local identity of the retained allocation.
+    /// Opaque owner-local identity of the retained binary lease.
     pub id: usize,
     /// Bytes retained by the allocation, including bytes outside a subrange.
     pub size: usize,
@@ -28,50 +29,18 @@ pub struct BinaryRefcInfo {
     pub refcount: usize,
 }
 
-trait ErasedExternalBinaryOwner: Any + Send + Sync {
-    fn as_bytes(&self) -> &[u8];
-    fn as_any(&self) -> &dyn Any;
-}
-
-impl<T> ErasedExternalBinaryOwner for T
-where
-    T: AsRef<[u8]> + Any + Send + Sync + 'static,
-{
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        self.as_ref()
-    }
-
-    #[inline]
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-struct BytesOwner(Arc<dyn ErasedExternalBinaryOwner>);
-
-impl AsRef<[u8]> for BytesOwner {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
-}
-
 #[derive(Clone)]
-enum RetainedBinaryRoot {
+pub(crate) enum RetainedBinaryRoot {
     Ordinary(Arc<[u8]>),
-    External {
-        owner: Arc<dyn ErasedExternalBinaryOwner>,
-        retained_byte_size: usize,
-    },
+    NativeResource(NativeResourceBinaryLease),
 }
 
 impl RetainedBinaryRoot {
     #[inline]
-    fn external_owner<T: Any>(&self) -> Option<&T> {
+    fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
             Self::Ordinary(_) => None,
-            Self::External { owner, .. } => owner.as_any().downcast_ref(),
+            Self::NativeResource(lease) => Some(lease),
         }
     }
 
@@ -79,9 +48,7 @@ impl RetainedBinaryRoot {
     fn retained_byte_size(&self) -> usize {
         match self {
             Self::Ordinary(root) => root.len(),
-            Self::External {
-                retained_byte_size, ..
-            } => *retained_byte_size,
+            Self::NativeResource(lease) => lease.retained_byte_size(),
         }
     }
 
@@ -98,30 +65,80 @@ impl RetainedBinaryRoot {
                     .saturating_add(storage_refcount)
                     .saturating_sub(1),
             },
-            Self::External {
-                owner,
-                retained_byte_size,
-            } => BinaryRefcInfo {
-                id: Arc::as_ptr(owner) as *const () as usize,
-                size: *retained_byte_size,
-                refcount: Arc::strong_count(owner),
+            Self::NativeResource(lease) => BinaryRefcInfo {
+                id: lease.binary_lease_id(),
+                size: lease.retained_byte_size(),
+                // `lease` owns one count on behalf of the retained storage.
+                // Account for every storage owner without double-counting it.
+                refcount: lease
+                    .strong_count()
+                    .saturating_add(storage_refcount)
+                    .saturating_sub(1),
             },
         }
     }
 }
 
-pub(crate) struct RetainedBinaryStorage {
-    /// Canonical bytes read by value operations.
-    bytes: Bytes,
-    /// Allocation whose lifetime and identity survive large derived views.
-    root: RetainedBinaryRoot,
+pub(crate) enum RetainedBinaryStorage {
+    NativeResource(NativeResourceBinaryLease),
+    Repacked {
+        /// Canonical bytes read by value operations.
+        bytes: Bytes,
+        /// Allocation whose lifetime and identity survive derived views.
+        root: RetainedBinaryRoot,
+    },
+}
+
+impl RetainedBinaryStorage {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::NativeResource(lease) => lease.as_slice(),
+            Self::Repacked { bytes, .. } => bytes,
+        }
+    }
+
+    #[inline]
+    fn retained_byte_size(&self) -> usize {
+        match self {
+            Self::NativeResource(lease) => lease.retained_byte_size(),
+            Self::Repacked { root, .. } => root.retained_byte_size(),
+        }
+    }
+
+    #[inline]
+    fn refc_info(&self, storage_refcount: usize) -> BinaryRefcInfo {
+        match self {
+            Self::NativeResource(lease) => BinaryRefcInfo {
+                id: lease.binary_lease_id(),
+                size: lease.retained_byte_size(),
+                // `lease` owns one count on behalf of retained storage. Add
+                // the storage's term owners without counting that edge twice.
+                refcount: lease
+                    .strong_count()
+                    .saturating_add(storage_refcount)
+                    .saturating_sub(1),
+            },
+            Self::Repacked { root, .. } => root.refc_info(storage_refcount),
+        }
+    }
+
+    #[inline]
+    fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
+        match self {
+            Self::NativeResource(lease) => Some(lease),
+            Self::Repacked { root, .. } => root.native_resource_lease(),
+        }
+    }
 }
 
 /// Immutable value bytes plus the root retained by large derived views.
 ///
 /// `Ordinary` is the common path: cloning it performs exactly one `Arc`
-/// refcount increment and allocates no metadata. `Retained` is reserved for
-/// unaligned repacks and compatibility-owned storage.
+/// refcount increment and allocates no metadata. `Retained` is the cold path
+/// for a closed native binary lease or an unaligned repack that must preserve
+/// an earlier ordinary or native root. Keeping two outer variants preserves
+/// the common 16-byte layout.
 #[derive(Clone)]
 pub(crate) enum BinaryStorage {
     Ordinary(Arc<[u8]>),
@@ -134,26 +151,10 @@ impl BinaryStorage {
         Self::Ordinary(bytes)
     }
 
-    /// Root bytes in an owner whose allocation is independent of `Arc<[u8]>`.
-    ///
-    /// `Bytes::from_owner` calls `AsRef` once after taking ownership, then
-    /// retains the owner until every `Bytes` clone disappears. The second Arc
-    /// stored as `root` makes the opaque owner available for checked
-    /// compatibility decoding without exposing it to ordinary value APIs.
+    /// Root bytes selected from one exact native-resource allocation.
     #[inline]
-    pub(crate) fn external<T>(owner: Arc<T>, retained_byte_size: usize) -> Self
-    where
-        T: AsRef<[u8]> + Any + Send + Sync + 'static,
-    {
-        let owner: Arc<dyn ErasedExternalBinaryOwner> = owner;
-        let bytes = Bytes::from_owner(BytesOwner(Arc::clone(&owner)));
-        Self::Retained(Arc::new(RetainedBinaryStorage {
-            bytes,
-            root: RetainedBinaryRoot::External {
-                owner,
-                retained_byte_size,
-            },
-        }))
+    pub(crate) fn native_resource(lease: NativeResourceBinaryLease) -> Self {
+        Self::Retained(Arc::new(RetainedBinaryStorage::NativeResource(lease)))
     }
 
     /// Repack value bytes while retaining this storage's original root.
@@ -161,9 +162,14 @@ impl BinaryStorage {
     pub(crate) fn repacked(&self, bytes: Vec<u8>) -> Self {
         let root = match self {
             Self::Ordinary(root) => RetainedBinaryRoot::Ordinary(Arc::clone(root)),
-            Self::Retained(storage) => storage.root.clone(),
+            Self::Retained(storage) => match &**storage {
+                RetainedBinaryStorage::NativeResource(lease) => {
+                    RetainedBinaryRoot::NativeResource(lease.clone())
+                }
+                RetainedBinaryStorage::Repacked { root, .. } => root.clone(),
+            },
         };
-        Self::Retained(Arc::new(RetainedBinaryStorage {
+        Self::Retained(Arc::new(RetainedBinaryStorage::Repacked {
             bytes: Bytes::from(bytes),
             root,
         }))
@@ -173,7 +179,7 @@ impl BinaryStorage {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Ordinary(bytes) => bytes,
-            Self::Retained(storage) => &storage.bytes,
+            Self::Retained(storage) => storage.as_slice(),
         }
     }
 
@@ -186,7 +192,7 @@ impl BinaryStorage {
     pub(crate) fn retained_byte_size(&self) -> usize {
         match self {
             Self::Ordinary(bytes) => bytes.len(),
-            Self::Retained(storage) => storage.root.retained_byte_size(),
+            Self::Retained(storage) => storage.retained_byte_size(),
         }
     }
 
@@ -206,15 +212,15 @@ impl BinaryStorage {
                 size: root.len(),
                 refcount: Arc::strong_count(root),
             },
-            Self::Retained(storage) => storage.root.refc_info(Arc::strong_count(storage)),
+            Self::Retained(storage) => storage.refc_info(Arc::strong_count(storage)),
         }
     }
 
     #[inline]
-    pub(crate) fn external_owner<T: Any>(&self) -> Option<&T> {
+    pub(crate) fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
             Self::Ordinary(_) => None,
-            Self::Retained(storage) => storage.root.external_owner(),
+            Self::Retained(storage) => storage.native_resource_lease(),
         }
     }
 

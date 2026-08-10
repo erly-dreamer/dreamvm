@@ -78,11 +78,15 @@ Whole-byte binaries keep their backing window private. `as_binary()` and the
 `ReprView` projections expose only value bytes; even `ReprViewMut::Binary` is a
 read-only slice because binaries and their offsets are immutable. Ordinary
 binaries retain the direct `Arc<[u8]>` path with no metadata allocation. A
-private cold backing path carries canonical `Bytes` plus either an ordinary
-retained root or an opaque compatibility owner. The same storage abstraction
-is threaded through `BinaryData`, `BitBinary`, and `BinaryMatchContext`, so a
-large derived view cannot accidentally lose its root during matching or an
-unaligned repack.
+private cold backing path carries either one exact native-resource binary lease
+or canonical `Bytes` plus an ordinary or native retained root. The same storage
+abstraction is threaded through `BinaryData`, `BitBinary`, and
+`BinaryMatchContext`, so a large derived view cannot accidentally lose its root
+during matching or an unaligned repack. The outer `BinaryStorage` remains 16
+bytes and all three value records remain 32 bytes. The cold native path adds
+two requested allocations beyond a preexisting native allocation: 56 bytes for
+the binary lease and 64 bytes for the retained wrapper on the pinned toolchain.
+Those are allocator `Layout::size()` requests, not usable-size or RSS claims.
 
 Use `Term::binary_subrange` for a checked byte view or
 `Term::bitstring_subrange` for a checked bit view. Both copy extracted values
@@ -96,19 +100,27 @@ original retained root; small values release that root. Clone, destination
 copy, detach, matching, comparison, and hashing preserve the value and
 applicable root ownership.
 
-The doc-hidden `compat_binary_from_owner` and typed
-`compat_binary_owner` methods are a narrow workspace seam for compatibility
-crates whose immutable allocation is not an `Arc<[u8]>`. They are not a second
-DREAM-native binary authoring API. Their caller supplies retained-size
-accounting; this crate only preserves it with the root.
+The doc-hidden `NativeResourceAllocationManifest` is the closed cross-layer
+lifetime seam for Rustler-compatible resource binaries. It exposes only the
+canonical `Ref`, exact payload `TypeId`, and checked resources-layer recovery.
+It has no byte-provider, callback, finalizer, registry, raw-pointer recovery,
+or general owner surface. `dreamvm-resources` supplies the sole production
+implementation and construction path, enforced by a workspace source guard.
+`NativeResourceBinaryLease` consumes one higher-ranked byte selector, stores no
+callback, and yokes that immutable window to the allocation. Each selector
+mints a distinct owner-local BinRef identity even when two selectors retain the
+same allocation. Derived aligned windows and unaligned repacks clone that one
+binary lease, whose shared inner retains exactly one allocation-manifest edge.
+The superseded generic compatibility-owner APIs and duplicate owner edge are
+deleted.
 
 The equally narrow `BinaryRefcInfo` and `Term::for_each_refc_binary` diagnostic
 seam reports each structurally reachable retained root occurrence. It omits
 ordinary values at or below OTP's 64-byte on-heap threshold, preserves shared
-root identity for large sub-binaries, and reports the current DREAM strong-owner
-count. ETS uses this for `ets:info(Table, binary)`; binary equality, ordering,
-hashing, encoding, and ordinary byte projections never consult allocation
-identity.
+BinRef identity for large sub-binaries, charges distinct resource-binary
+selectors separately, and reports the current DREAM strong-owner count. ETS
+uses this for `ets:info(Table, binary)`; binary equality, ordering, hashing,
+encoding, and ordinary byte projections never consult allocation identity.
 
 Small integers in `[-2^60, 2^60 - 1]`, atoms, nil, and the non-value sentinel
 are immediate words. Integers outside the immediate range become bignums.
@@ -353,28 +365,30 @@ codes match `owner-descriptor-v1`; identity records retain their exact VM or
 external-node lease, while flat-map and native-record records expose every
 resident child. The ordinary-binary prerequisite adds a concrete
 `BinaryLease` whose qualified cold slot is owner-local lease identity and whose
-`Arc<[u8]>` is only shared payload identity. Direct binary and bit-binary
-windows name that slot, inline values through 512 bits name no lease, and a
-typed match-context record exposes its exact source window and cursor. A
-bounded nonrecursive scan charges one reachable qualified lease once, charges
-distinct lease slots over one payload separately, and preserves that slot
-bijection during relocation. Checked traversal, allocation, and accounting
-overflow fail as typed errors without changing the source authority. External
-native-resource storage fails with the typed
-`NativeResourceBinaryLeaseRequired` dependency instead of entering an opaque
-owner.
+`Arc<[u8]>` is only shared payload identity. The same descriptor has a closed
+native-resource source variant carrying `NativeResourceBinaryLease`; its lease
+identity remains distinct from the exact retained allocation identity. Direct
+binary and bit-binary windows name that slot, inline values through 512 bits
+name no lease, and a typed match-context record exposes its exact source window
+and cursor. A bounded nonrecursive scan charges one reachable qualified lease
+once, charges distinct lease slots over one payload or native allocation
+separately, and preserves that slot bijection during relocation. Checked
+traversal, allocation, and accounting overflow fail as typed errors without
+changing the source authority. Relocation clones the closed binary lease by
+source slot, so rollback and commit retain the same allocation and final drop
+authority without an opaque owner.
 
-The exhaustive family table now admits those ordinary binary windows and match
-contexts while retaining exact dependency rejections for magic refs, funs,
-resources, and HAMTs. The admitted transaction validates every root and
-interior reference, rewrites mixed cycles and DAG aliases from replacement
-provenance without recursive traversal, preserves the three clocks and
-descriptor generations, and commits with one owner-handle replacement only
-after complete candidate validation. The source owner and original roots
-remain authoritative on every failure. The precursor remains unreachable from
-`ProcessHeap` and exposes no production constructor. Unrestricted valid-graph
-admission, collection, the remaining deferred families, external-resource
-binary leases, cross-owner lease minting, Fragment and message transfer,
+The exhaustive family table now admits ordinary and native-resource binary
+windows and match contexts while retaining exact dependency rejections for
+magic refs, funs, resources, and HAMTs. The admitted transaction validates
+every root and interior reference, rewrites mixed cycles and DAG aliases from
+replacement provenance without recursive traversal, preserves the three
+clocks and descriptor generations, and commits with one owner-handle
+replacement only after complete candidate validation. The source owner and
+original roots remain authoritative on every failure. The precursor remains
+unreachable from `ProcessHeap` and exposes no production constructor.
+Unrestricted valid-graph admission, collection, the remaining deferred
+families, cross-owner destination-lease minting, Fragment and message transfer,
 production binary-vheap accounting, and final density, allocator, and workload
 evidence remain open. The maintained 64-byte policy baseline remains a layout
 obligation; the reusable policy kernel and private B5 scan do not yet close the
@@ -1023,20 +1037,20 @@ contains its audited tagged-pointer kernel.
   module now closes fresh-owner allocation, qualified projection, terminal
   teardown, and checked stopped growth for tuple and cons plus exact typed
   big-int, float, ref, port, pid, flat-map, and native-record descriptors. It
-  also has exact ordinary `BinaryLease`, inline and leased binary-window, and
-  typed match-context records. Qualified lease slots, rather than shared
-  payload addresses, define accounting and relocation identity. The exhaustive
-  family table retains typed dependency rejection for fun, magic-ref, resource,
-  and HAMT families, plus a distinct native-resource-binary rejection. The
+  also has exact ordinary and native-resource `BinaryLease` sources, inline and
+  leased binary-window records, and typed match contexts. Qualified lease
+  slots, rather than shared payload or allocation addresses, define accounting
+  and relocation identity. The exhaustive family table retains typed
+  dependency rejection for fun, magic-ref, resource, and HAMT families. The
   transaction rewrites roots and interiors, including mixed cycles and shared
   DAG aliases, from replacement provenance and rolls back before the sole
   handle swap. Unrestricted valid-graph admission, collection, the remaining
-  deferred family joins, external-resource lease ownership, production
-  five-word binary-vheap accounting, final density, allocator usable-size
-  observation, and representative workloads remain implementation and
-  admission gaps. The current 64-byte policy baseline is retained arithmetic
-  only. B4, the feature, and tournament scaffolding are deletion inputs before
-  5b.
+  deferred family joins, cross-owner binary-lease minting and transfer,
+  production five-word binary-vheap accounting, final density, allocator
+  usable-size observation, and representative workloads remain implementation
+  and admission gaps. The current 64-byte policy baseline is retained
+  arithmetic only. B4, the feature, and tournament scaffolding are deletion
+  inputs before 5b.
   Attachment publication is independent optional 5c work and is not part of
   the selected B5 production proof.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the

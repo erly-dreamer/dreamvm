@@ -91,11 +91,20 @@ fn wait_for_drop(counter: &AtomicUsize, expected: usize, what: &str) {
 struct RetainedBytes {
     bytes: Vec<u8>,
     drops: Arc<AtomicUsize>,
+    reference: dreamvm_term::Ref,
 }
 
-impl AsRef<[u8]> for RetainedBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
+impl dreamvm_term::NativeResourceAllocationManifest for RetainedBytes {
+    fn reference(&self) -> &dreamvm_term::Ref {
+        &self.reference
+    }
+
+    fn value_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -106,8 +115,23 @@ impl Drop for RetainedBytes {
 }
 
 fn retained_binary(bytes: Vec<u8>, drops: Arc<AtomicUsize>) -> OwnedTerm {
-    let owner = Arc::new(RetainedBytes { bytes, drops });
-    let raw = Term::compat_binary_from_owner(Arc::clone(&owner), owner.bytes.len());
+    let owner = Arc::new(RetainedBytes {
+        bytes,
+        drops,
+        reference: dreamvm_term::Ref::external(
+            erly_symbols::Ref::new(atom("nonode@nohost"), 0, &[101, 0, 0])
+                .expect("test native resource reference"),
+        ),
+    });
+    let allocation = dreamvm_term::NativeResourceAllocationLease::from_manifest(Arc::clone(&owner));
+    let lease = dreamvm_term::NativeResourceBinaryLease::from_selector(allocation, |manifest| {
+        &manifest
+            .as_any()
+            .downcast_ref::<RetainedBytes>()
+            .expect("test native resource allocation")
+            .bytes
+    });
+    let raw = Term::native_resource_binary(lease);
     let owned = OwnedTerm::from_raw(&raw);
     drop(raw);
     drop(owner);
@@ -206,7 +230,7 @@ async fn async_and_blocking_owned_sends_preserve_large_and_deep_terms() {
 }
 
 #[test]
-fn same_vm_send_retains_resource_binary_owner_and_magic_payload() {
+fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
     let vm = runtime();
     let node = vm.node().clone();
     let (process, rx) = receiver(&node, 3);

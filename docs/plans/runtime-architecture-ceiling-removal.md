@@ -313,22 +313,37 @@ RegionSet convergence uses these review boundaries:
   identity from its shared `Arc<[u8]>` payload, admits inline and leased binary
   and bit-binary windows plus typed match contexts, scans each reachable lease
   slot once, and preserves the slot bijection across rollback-safe relocation.
-  External native-resource storage has a typed dependency rejection. The GC
-  kernel now preserves VM-local heap-table rounding, spawn initialization,
-  runtime floor-only updates, strict young and equality old pressure, minor
-  promotion with a stable old limit, and full-sweep resizing from pre-sweep
-  young overhead. This is a private prerequisite, not `ProcessHeap` usage or
-  closure of the production five-word policy.
+  At this packet boundary, external native-resource storage still had a typed
+  dependency rejection, which the following packet closes. The GC kernel now
+  preserves VM-local heap-table rounding, spawn initialization, runtime
+  floor-only updates, strict young and equality old pressure, minor promotion
+  with a stable old limit, and full-sweep resizing from pre-sweep young
+  overhead. This is a private prerequisite, not `ProcessHeap` usage or closure
+  of the production five-word policy.
+- [x] Replace the generic native resource-binary owner seam with the closed
+  term-layer `NativeResourceAllocationManifest` and
+  `NativeResourceBinaryLease`. One resources-layer allocation remains the
+  lifecycle authority for its exact `Ref`, payload type, generation lease,
+  monitors, finalizer, and selected zero-copy windows. Each selector mints a
+  distinct owner-local binary lease; derived windows and repacks share that
+  lease and its one allocation-manifest edge. The private B5 descriptor admits
+  this native source, scans one reachable qualified lease once, and relocates
+  it with unchanged-source rollback and exact final drop. Structural guards
+  enforce the sole production implementation and construction paths. Exact
+  layout and allocator tests preserve the 16-byte ordinary storage and 32-byte
+  value records while recording the two cold requested allocations. This is
+  still a private dependency packet, not `ProcessHeap` wiring, cross-owner
+  transfer, or resource and magic-ref term-family admission.
 - [ ] Complete unrestricted valid-graph and DAG admission, collection, the
   callable-generation and code lease for funs, concrete magic and resource
   manifest carriers, and the `PersistentMapStore` HAMT join. Close the binary
-  family with an external native-resource lease core, cross-owner destination
-  lease minting, Fragment and message transfer, alias-sensitive introspection,
-  and authoritative B5-to-`ProcessHeap` usage accounting for all five policy
-  words. The maintained 112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte
-  heap-policy model are current layout baselines, not a claim that production
-  implements those laws. Rerun allocator, 10K, and 100K density after the laws
-  and production owner are complete.
+  family with cross-owner destination-lease minting, Fragment and message
+  transfer, alias-sensitive introspection, and authoritative B5-to-
+  `ProcessHeap` usage accounting for all five policy words. The maintained
+  112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte heap-policy model are
+  current layout baselines, not a claim that production implements those laws.
+  Rerun allocator, 10K, and 100K density after the laws and production owner
+  are complete.
 - [ ] Delete B4 source, feature, selector, candidate report and session, hot
   ledger, observation, quarantine, attachment-initialization, fault, and
   tournament scaffolding before production authorization. Retain only the safe

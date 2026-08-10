@@ -2391,7 +2391,6 @@ dependencies = [
  "num-bigint",
  "tokio",
  "tracing",
- "yoke",
 ]
 
 [[package]]
@@ -2495,6 +2494,7 @@ dependencies = [
  "smallvec",
  "stats_alloc",
  "trybuild",
+ "yoke",
 ]
 
 [[package]]
