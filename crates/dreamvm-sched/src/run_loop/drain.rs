@@ -619,9 +619,17 @@ impl Scheduler {
     /// run queue before the `Drained` check. Draining swaps out the pending
     /// batch under a short lock and applies it after releasing the lock. A
     /// single-scheduler VM has no sibling producer, so the inbox stays empty.
-    pub(super) fn drain_scheduler_inbox(&mut self) {
+    ///
+    /// Returns whether any signal was applied. The caller uses that to decide
+    /// whether this slot must re-poll trap completions: several arms here
+    /// (`IntrospectReply`, the `{io_reply, Ref, _}` intercept a staged delivery
+    /// runs) resolve a trapped process's reply slot, and the slot's earlier
+    /// `resume_completed_traps` pass has already run by the time they do.
+    pub(super) fn drain_scheduler_inbox(&mut self) -> bool {
+        let mut applied = false;
         let routed = self.io.routed_pid_inbox_rx.drain();
         for signal in routed {
+            applied = true;
             #[cfg(feature = "test-observability")]
             self.authority_observation.record_wake_drain();
             #[cfg(feature = "test-observability")]
@@ -630,6 +638,7 @@ impl Scheduler {
         }
         let signals = self.io.sched_inbox_rx.drain();
         for signal in signals {
+            applied = true;
             #[cfg(feature = "test-observability")]
             if matches!(&signal, CrossSchedSignal::Wake { .. }) {
                 self.authority_observation.record_wake_drain();
@@ -640,6 +649,7 @@ impl Scheduler {
             }
             self.apply_cross_sched_signal(signal);
         }
+        applied
     }
 
     /// Settle scheduler-owned effects from a completed distribution
@@ -657,7 +667,7 @@ impl Scheduler {
         // remote output they produced after the old peer pool is gone.
         self.drain_host_ops();
         self.drain_dist_inbox();
-        self.drain_scheduler_inbox();
+        let _ = self.drain_scheduler_inbox();
         self.drain_table_signal_wakeups();
         self.kernel.table.clear_pending_distribution_incarnation();
         let _ = self.take_pending_dist_replies();

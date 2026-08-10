@@ -913,7 +913,7 @@ impl Scheduler {
         {
             let _vm_global_guard = self.install_vm_globals();
             self.drain_crashdump_requests();
-            self.drain_scheduler_inbox();
+            let _ = self.drain_scheduler_inbox();
             self.drain_substrate_queries();
             self.drain_native_resource_finalizers();
             self.drain_table_signal_wakeups();
@@ -1632,7 +1632,32 @@ impl Scheduler {
                     self.drain_spawn_child_requests();
                 }
 
-                self.drain_scheduler_inbox();
+                let inbound_signal_applied = self.drain_scheduler_inbox();
+
+                // An inbound cross-scheduler signal is frequently the very thing
+                // a process trapped on THIS scheduler is waiting for: the
+                // `IntrospectReply` that answers `process_info(SiblingPid, _)`,
+                // `suspend_process/1`, or `check_process_code/2`, and the
+                // `{io_reply, Ref, _}` intercept a staged delivery runs. Those
+                // arms fill the caller's reply slot, but the slot's
+                // `resume_completed_traps` pass has already run by the time they
+                // do, so the now-resolvable trap is not polled until some LATER
+                // slot -- and on an otherwise-idle scheduler there is no later
+                // slot to have, because the poke that carried the reply was
+                // consumed waking us for this drain. The scheduler therefore
+                // parks again on top of a completed trap and the caller waits out
+                // the idle backstop. Measured: the whole cross-scheduler round
+                // trip takes ~60 us, and `process_info` on a sibling's process
+                // still cost ~2 ms because of that one missed poll.
+                //
+                // This is the trap-completion twin of the second
+                // `drain_table_signal_wakeups` below, and it has the same rule:
+                // the poll must run after the last reply-producing drain of the
+                // slot, not before it. Gated on the drain having applied
+                // something, so an idle scheduler keeps its single poll per slot.
+                if inbound_signal_applied {
+                    self.resume_completed_traps();
+                }
 
                 // The first wakeup drain at the top of this slot ran before the
                 // inbound-event drains above
