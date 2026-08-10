@@ -233,9 +233,9 @@ pub enum BootExecError {
 /// let those tests do their real work rather than failing instantly.
 ///
 /// Liveness is bounded by mechanisms that actually measure it, and they stay:
-/// the `Drained` arm of [`drive_until_exit`] gives every idle reason
+/// the `Drained` arm of `drive_until_exit` gives every idle reason
 /// (autoload, hosted ingress, cross-scheduler, trap-waiting, ports, timers) its
-/// own wall-clock budget and returns [`DriveOutcome::Wedged`], and
+/// own wall-clock budget and returns `DriveOutcome::Wedged`, and
 /// `DEFAULT_SPAWN_LOOP_CAP` catches restart storms.
 ///
 /// What no longer self-terminates is a genuinely-running infinite loop, which
