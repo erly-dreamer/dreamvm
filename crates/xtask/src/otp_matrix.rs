@@ -18,6 +18,25 @@ pub(crate) struct OtpMatrix {
     pub(crate) elixir: String,
     pub(crate) gleam: String,
     pub(crate) corpora: Vec<Corpus>,
+    pub(crate) corpus_tools: Vec<CorpusTool>,
+}
+
+/// A tool an upstream corpus needs in order to run itself.
+///
+/// Separate from [`Corpus`] because it carries no `tag_rule`: a corpus is the
+/// pinned toolchain's own test suite and so derives its tag from
+/// `[canonical]`, while a tool versions on its own schedule and has to name a
+/// literal release. The commit is still recorded, so acquisition is immutable
+/// and `upstream-corpus refresh` can re-resolve the pair.
+#[derive(Debug)]
+pub(crate) struct CorpusTool {
+    /// Table key and, for a BEAM tool, its OTP application name.
+    pub(crate) name: String,
+    pub(crate) repo: String,
+    pub(crate) tag: String,
+    pub(crate) commit: String,
+    /// Cone sparse-checkout roots.
+    pub(crate) paths: Vec<String>,
 }
 
 /// One upstream conformance corpus.
@@ -92,12 +111,53 @@ impl OtpMatrix {
         }
         corpora.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let mut corpus_tools = Vec::new();
+        if let Some(table) = value.get("corpus_tool").and_then(toml::Value::as_table) {
+            for (name, entry) in table {
+                let text_field = |key: &str| -> Result<String, String> {
+                    entry
+                        .get(key)
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            format!("{}: [corpus_tool.{name}] has no {key}", path.display())
+                        })
+                };
+                let paths = entry
+                    .get("paths")
+                    .and_then(toml::Value::as_array)
+                    .ok_or_else(|| {
+                        format!("{}: [corpus_tool.{name}] has no paths", path.display())
+                    })?
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect();
+                corpus_tools.push(CorpusTool {
+                    name: name.clone(),
+                    repo: text_field("repo")?,
+                    tag: text_field("tag")?,
+                    commit: text_field("commit")?,
+                    paths,
+                });
+            }
+        }
+        corpus_tools.sort_by(|a, b| a.name.cmp(&b.name));
+
         Ok(Self {
             erlang: field("erlang")?,
             elixir: field("elixir")?,
             gleam: field("gleam")?,
             corpora,
+            corpus_tools,
         })
+    }
+
+    /// The manifest entry for one corpus tool.
+    pub(crate) fn corpus_tool(&self, name: &str) -> Result<&CorpusTool, String> {
+        self.corpus_tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or_else(|| format!("otp-matrix.toml has no [corpus_tool.{name}]"))
     }
 
     /// The Elixir version without its `-otp-NN` suffix, which upstream tags omit.

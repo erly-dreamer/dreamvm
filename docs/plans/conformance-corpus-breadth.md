@@ -376,6 +376,44 @@ This is the same defect shape as the `write_baseline` union bug found while
 harvesting Elixir: something absent, nothing failing, so nothing drawing
 attention. The rule above exists to stop it recurring at the version level.
 
+## A symmetric skip is the same defect one level down
+
+The rule above catches a suite with no baseline. It does not catch a suite
+whose baseline is **all `skipped`, on both engines**. That reads as a recorded
+measurement, contributes zero divergences, and renders on the status page
+beside suites that genuinely pass.
+
+Thirteen upstream suites were in exactly that state, for one reason: no
+property-based testing tool was installed. `ct_property_test:init_tool/1`
+searches the code path for `eqc`, `proper` and `triq`, and returns
+`{skip, "No property testing tool found"}` when it finds none — so **370 cases**
+over `lists`, `binary`, `queue`, `sets`, `base64`, `gb_sets`, `calendar`,
+`ets`, `uri_string`, `array`, `json`, `shell_docs` and the emulator's own
+`hash_property_test_SUITE` recorded silence as coverage.
+
+Randomised differential testing is worth more against a VM under development
+than most hand-written cases, and this project has the scars to prove it: the
+`rand:normal/0` ziggurat defect drew from a subtly wrong distribution, and the
+exact-term-order bug changed `term_to_binary/1`'s bytes for a map. Those are
+the class a generator finds and a fixed input list does not.
+
+**PropEr is now provisioned** by `[corpus_tool.proper]` in `otp-matrix.toml`.
+The acquisition is the corpus tier's own — `materialize_repo`, a blobless
+depth-1 fetch of a pinned commit into the target directory — rather than the
+Hex route, for three reasons: a Hex fetch would need a Mix project whose only
+purpose is to name the dependency; the Hex tarball ships sources that still
+need compiling; and a commit is content-addressed where a Hex version is not.
+`rebar3` is deliberately not used to build it: PropEr's `rebar.config` declares
+a `covertool` project plugin, so `rebar3 compile` would fetch from Hex and give
+the corpus tier a network dependency it otherwise does not have. A plain `erlc`
+with `vararg.erl` compiled first — upstream's own `erl_first_files` — is
+enough. PropEr is GPL-3.0, which is why it is fetched at test time and never
+vendored or linked.
+
+The tool is built once per checkout with the **reference** `erlc`, exactly as
+the suites themselves are, so both engines run the same bytecode and the
+comparison stays about the engine.
+
 ## Known blockers found while harvesting
 
 - **`io_SUITE` cannot be recorded at all, so it has no baseline to hold its own

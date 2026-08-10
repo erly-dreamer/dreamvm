@@ -413,7 +413,14 @@ fn run_suite(
             suite.path
         ));
     }
-    copy_suite_inputs(&suite_dir, module, &work)?;
+    let source = read_source(&suite_file)?;
+    // A suite driven by `ct_property_test` needs two things the plain recipe
+    // does not supply: the tool itself on the code path, and the sibling
+    // `property_test` directory whose modules `ct_property_test:init_per_suite/1`
+    // compiles. Without either it returns `{skip, ...}` for the whole suite --
+    // symmetrically, on both engines, so nothing in the comparison notices.
+    let needs_property_tool = suite_needs_property_tool(&source);
+    copy_suite_inputs(&suite_dir, module, &work, needs_property_tool)?;
     // `ts_install_cth` is OTP's own test-framework hook, declared by most
     // suites in `suite/0`. Without it CT refuses to start the suite at all.
     let ts_hook = corpus.join("lib/common_test/test_server/ts_install_cth.erl");
@@ -435,6 +442,17 @@ fn run_suite(
         }
     }
 
+    // Built with the reference `erlc` for BOTH engines, exactly as the suite
+    // itself is: the tool is part of the fixture, so compiling it twice would
+    // make the two runs disagree about the code under test rather than about
+    // the engine running it.
+    let property_tool = if needs_property_tool {
+        property_tool_ebin(root, &erlc)?
+    } else {
+        // Tells the driver there is no tool path to add.
+        PathBuf::from("-")
+    };
+
     std::fs::write(work.join("run.escript"), DRIVER).map_err(|e| format!("writing driver: {e}"))?;
 
     let mut command = match engine {
@@ -453,7 +471,7 @@ fn run_suite(
     // that need one. Sharing the host's epmd would let two corpus runs -- or a
     // corpus run and an unrelated node -- collide on a registered name. The
     // recipe is the one `dream_ct_peer_diff` already proves works.
-    let needs_distribution = suite_needs_distribution(&read_source(&suite_file)?);
+    let needs_distribution = suite_needs_distribution(&source);
     let epmd = if needs_distribution {
         // Retries its port: several suites harvesting at once can be handed the
         // same "free" port between choosing it and binding it.
@@ -482,6 +500,7 @@ fn run_suite(
         .arg(work.join("logs"))
         .arg(&node_name)
         .arg(CORPUS_COOKIE)
+        .arg(&property_tool)
         .envs(
             epmd.as_ref()
                 .map(|(_, port)| ("ERL_EPMD_PORT", port.to_string())),
@@ -579,6 +598,93 @@ fn suite_needs_distribution(source: &str) -> bool {
         "ct_slave:",
     ];
     MARKERS.iter().any(|marker| source.contains(marker))
+}
+
+/// Whether this suite drives its cases through a property-based testing tool.
+///
+/// `ct_property_test:init_tool/1` searches the code path for `eqc`, `proper`
+/// or `triq` and returns `{skip, "No property testing tool found"}` when it
+/// finds none. That skip lands on every case in the suite -- or every case in
+/// the property group, for the suites that only use it for one group -- and it
+/// lands identically on both engines, so the comparison sees no divergence and
+/// the baseline records silence as though it were coverage.
+///
+/// Detected from the source rather than the suite name because the property
+/// groups inside `array_SUITE`, `json_SUITE` and `shell_docs_SUITE` are not
+/// named `*_property_test_SUITE`.
+fn suite_needs_property_tool(source: &str) -> bool {
+    source.contains("ct_property_test")
+}
+
+/// Materialize and build the property testing tool, returning its `ebin`.
+///
+/// Cached beside the corpora and keyed by commit, so the build happens once per
+/// checkout per pin. The rename is what makes concurrent suite runs safe:
+/// several `corpus run-all` workers can reach this at the same time, and each
+/// compiles into a private directory that is published atomically. A worker
+/// that loses the race throws its copy away rather than writing into a
+/// directory another worker is already reading.
+fn property_tool_ebin(root: &Path, erlc: &Path) -> Result<PathBuf, String> {
+    let matrix = OtpMatrix::load(root)?;
+    let tool = matrix.corpus_tool("proper")?;
+    let checkout = crate::upstream_corpus::materialize_repo(
+        root,
+        &tool.name,
+        &tool.repo,
+        &tool.commit,
+        &tool.paths,
+    )?;
+    let ebin = checkout.join("ebin");
+    if ebin.join("proper.beam").is_file() {
+        return Ok(ebin);
+    }
+
+    let staging = checkout.join(format!("ebin.building.{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("creating {}: {e}", staging.display()))?;
+    let include = checkout.join("include");
+    let compile = |sources: &[PathBuf]| -> Result<(), String> {
+        let status = Command::new(erlc)
+            .arg("-pa")
+            .arg(&staging)
+            .arg("-I")
+            .arg(&include)
+            .arg("-o")
+            .arg(&staging)
+            .arg("+debug_info")
+            .args(sources)
+            .current_dir(&checkout)
+            .status()
+            .map_err(|e| format!("erlc on the property tool: {e}"))?;
+        status
+            .success()
+            .then_some(())
+            .ok_or_else(|| "erlc failed building the property tool".to_owned())
+    };
+    // `vararg` is a parse transform PropEr's own `proper_gen` applies, so it
+    // has to exist as a `.beam` before the rest of the sources compile. This
+    // is upstream's `erl_first_files` restated for a plain `erlc` build; the
+    // alternative, `rebar3`, would pull `project_plugins` from Hex at build
+    // time and make the corpus tier depend on network access it does not
+    // otherwise need.
+    let sources = sorted_erl_sources(&checkout.join("src"))?;
+    let first = checkout.join("src/vararg.erl");
+    compile(std::slice::from_ref(&first))?;
+    compile(&sources)?;
+
+    match std::fs::rename(&staging, &ebin) {
+        Ok(()) => Ok(ebin),
+        Err(_) if ebin.join("proper.beam").is_file() => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Ok(ebin)
+        }
+        Err(e) => Err(format!(
+            "publishing {} as {}: {e}",
+            staging.display(),
+            ebin.display()
+        )),
+    }
 }
 
 /// Read per-case verdicts out of CT's own `suite.log`.
@@ -947,12 +1053,27 @@ pub(crate) fn dream_binary(root: &Path) -> Result<PathBuf, String> {
 /// pattern, because several helpers are reached through a macro — `?SEV:foo()`
 /// where a header carries `-define(SEV, socket_test_evaluator)` — so the module
 /// name appears as a bare token and never before a colon.
-fn copy_suite_inputs(suite_dir: &Path, suite: &str, work: &Path) -> Result<(), String> {
+fn copy_suite_inputs(
+    suite_dir: &Path,
+    suite: &str,
+    work: &Path,
+    property_tests: bool,
+) -> Result<(), String> {
     let suite_source = suite_dir.join(format!("{suite}.erl"));
     copy_into(&suite_source, work)?;
     let data = suite_dir.join(format!("{suite}_data"));
     if data.is_dir() {
         copy_tree(&data, &work.join(format!("{suite}_data")))?;
+    }
+    // `ct_property_test:init_per_suite/1` derives the property directory from
+    // `data_dir`'s PARENT, so it must sit beside the suite in the work tree
+    // under that exact name. It is copied whole rather than per suite: the
+    // tool compiles every `.erl` it finds there with `make:all/1`, which is
+    // upstream's own arrangement, and a partial copy would be a different
+    // input from the one OTP tests against.
+    let property_test = suite_dir.join("property_test");
+    if property_tests && property_test.is_dir() {
+        copy_tree(&property_test, &work.join("property_test"))?;
     }
 
     let mut siblings: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -1070,8 +1191,9 @@ fn sorted_erl_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// runs, and reporting the whole suite as an error would lose that coverage.
 const DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
-main([Dir, Suite, LogDir, NodeName, Cookie]) ->
+main([Dir, Suite, LogDir, NodeName, Cookie, PropertyTool]) ->
     code:add_patha(Dir),
+    add_property_tool(PropertyTool),
     ok = filelib:ensure_dir(filename:join(LogDir, "x")),
     %% The emulator has already consumed ERL_FLAGS by the time main/1 runs, so
     %% clearing it costs this node nothing and keeps CHILD nodes from
@@ -1089,6 +1211,19 @@ main([Dir, Suite, LogDir, NodeName, Cookie]) ->
                      {logdir, LogDir}, {auto_compile, false}]),
     io:format("ct_result|~p~n", [R]),
     halt(0).
+
+add_property_tool("-") ->
+    %% This suite does not call ct_property_test, so no tool is needed.
+    ok;
+add_property_tool(Ebin) ->
+    %% `ct_property_test:init_tool/1` looks the tool up by calling
+    %% `proper:module_info()`, and the property modules resolve
+    %% `-include_lib("proper/include/proper.hrl")` through `code:lib_dir/1`.
+    %% Both are satisfied by one path entry, because the cached checkout is
+    %% named `proper-<commit>` -- which is the `<app>-<vsn>` shape `code`
+    %% already understands.
+    true = code:add_patha(Ebin),
+    ok.
 
 start_distribution("-", _Cookie) ->
     %% This suite never reaches for a peer, so it runs non-distributed.

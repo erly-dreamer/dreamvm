@@ -76,6 +76,27 @@ fn refresh(root: &Path, matrix: &OtpMatrix) -> Result<(), String> {
         ));
     }
 
+    // Corpus tools carry a literal tag rather than a derived one, so refresh
+    // cannot move the tag for them -- but it can keep the recorded commit
+    // honest. Re-resolving is what stops a hand-edited `tag` from sitting
+    // beside the previous release's commit.
+    for tool in &matrix.corpus_tools {
+        let resolved = resolve_tag_commit(&tool.repo, &tool.tag)?;
+        if resolved == tool.commit {
+            eprintln!(
+                "upstream-corpus: tool {} {} unchanged ({resolved})",
+                tool.name, tool.tag
+            );
+            continue;
+        }
+        let header = format!("[corpus_tool.{}]", tool.name);
+        text = replace_field(&text, &header, "commit", &tool.commit, &resolved)?;
+        moved.push(format!(
+            "  {} (tool): {} {} -> {resolved}",
+            tool.name, tool.tag, tool.commit
+        ));
+    }
+
     if moved.is_empty() {
         eprintln!("upstream-corpus: all corpora already at their canonical tags");
         return Ok(());
