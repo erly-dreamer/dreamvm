@@ -241,6 +241,82 @@ impl Verdict {
     }
 }
 
+/// Why one engine's run stopped before it reached the end of the suite.
+///
+/// Named rather than folded into a free-text message because the distinction is
+/// the first thing a reader wants: a timeout is a liveness defect in DREAM, a
+/// non-zero exit is usually a crash or a refused boot, and a harness error is
+/// this tool's own problem rather than the VM's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AbortReason {
+    /// The run exceeded the wall budget and was killed.
+    Timeout,
+    /// The run crossed the resident-set ceiling and was killed.
+    OutOfMemory,
+    /// The run ended on its own, with a non-zero status.
+    Exit,
+    /// The harness could not drive the run to a verdict at all.
+    Harness,
+}
+
+impl AbortReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::OutOfMemory => "out-of-memory",
+            Self::Exit => "exit",
+            Self::Harness => "harness-error",
+        }
+    }
+}
+
+/// One engine's run that did not finish.
+///
+/// Carried out of the runner as a VALUE rather than raised as an error, because
+/// an abort is a measurement about the suite. Raised, it took the whole record
+/// with it: `corpus regen` wrote a file only when both engines completed, so the
+/// suites with the most to say were the ones with nowhere to say it.
+pub(crate) struct Abort {
+    engine: Engine,
+    reason: AbortReason,
+    /// What the harness saw, trimmed to what a person can read in a baseline.
+    detail: String,
+}
+
+/// How much of a killed run's output is worth keeping in the baseline.
+///
+/// The tail rather than the head: a suite that dies after twenty minutes prints
+/// megabytes of progress first, and the interesting part is the last thing it
+/// managed to say.
+const ABORT_DETAIL_TAIL: usize = 2000;
+
+impl Abort {
+    fn new(engine: Engine, reason: AbortReason, detail: impl Into<String>) -> Self {
+        let detail: String = detail.into();
+        let detail = detail.trim();
+        let tail = detail
+            .char_indices()
+            .rev()
+            .nth(ABORT_DETAIL_TAIL)
+            .map_or(detail, |(at, _)| &detail[at..]);
+        Self {
+            engine,
+            reason,
+            detail: tail.trim().to_owned(),
+        }
+    }
+
+    /// The abort a bounded command's failure describes.
+    fn from_bounded(engine: Engine, error: &crate::BoundedCommandError) -> Self {
+        let reason = match error {
+            crate::BoundedCommandError::TimedOut { .. } => AbortReason::Timeout,
+            crate::BoundedCommandError::OutOfMemory { .. } => AbortReason::OutOfMemory,
+            crate::BoundedCommandError::Io(_) => AbortReason::Harness,
+        };
+        Self::new(engine, reason, error.to_string())
+    }
+}
+
 /// Ceiling for a suite with no recorded budget yet.
 ///
 /// Only used while recording. A routine run enforces the budget the baseline
@@ -256,23 +332,46 @@ pub(crate) fn cmd_corpus(action: Option<&str>, suite: Option<&str>) -> Result<()
         Some("run") => {
             let suite = suite.ok_or("usage: cargo xtask corpus run <suite>")?;
             let suite = resolve_suite(&root, suite)?;
+            // A partial record is not a comparison target, so the suite is not
+            // run at all. Checked BEFORE the run rather than at the comparison,
+            // because the alternative is spending the suite's whole budget to
+            // rediscover that there is nothing to compare against.
+            if let Some(summary) = partial_record_summary(&root, &suite)? {
+                eprintln!(
+                    "corpus: {suite} has only a PARTIAL record ({summary}), so there is nothing \
+                     to verify. Fix the abort and re-record with `cargo xtask corpus regen \
+                     {suite}`."
+                );
+                return Ok(());
+            }
             // A suite that hangs must fail as a suite, not as a hung xtask.
             // `lists_SUITE` once took minutes on DREAM for one BIF at 115x, and
             // `gen_tcp_misc_SUITE` carries a 20-minute timetrap on a single
             // case, so "it is still going" is not a distinguishable state.
             let budget = recorded_budget(&root, &suite)?.unwrap_or(UNBUDGETED_CEILING);
-            let (observed, _) = dispatch(&root, &suite, Engine::Dream, budget)?;
-            compare_to_baseline(&root, &suite, &observed)
+            let observed = dispatch(&root, &suite, Engine::Dream, budget)?;
+            // A verification run that aborts is a regression, not a new record:
+            // `run` never writes, so saying what happened is the whole job.
+            if let Some(abort) = observed.aborted {
+                return Err(format!(
+                    "corpus: {suite} did not finish under {} ({}):\n{}",
+                    engine_label(abort.engine),
+                    abort.reason.as_str(),
+                    abort.detail
+                ));
+            }
+            compare_to_baseline(&root, &suite, &observed.verdicts)
         }
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
             let suite = resolve_suite(&root, suite)?;
-            let (otp, otp_took) = dispatch(&root, &suite, Engine::CBeam, UNBUDGETED_CEILING)?;
-            let (dream, dream_took) = dispatch(&root, &suite, Engine::Dream, UNBUDGETED_CEILING)?;
+            let otp = dispatch(&root, &suite, Engine::CBeam, UNBUDGETED_CEILING)?;
+            let dream = dispatch(&root, &suite, Engine::Dream, UNBUDGETED_CEILING)?;
             // Budget from the slower engine with generous headroom: the point
             // is to catch a hang, not to police a slow host.
-            let budget = (otp_took.max(dream_took) * 3).max(MIN_BUDGET);
-            write_baseline(&root, &suite, &otp, &dream, budget)
+            let budget = (otp.took.max(dream.took) * 3).max(MIN_BUDGET);
+            let aborts: Vec<Abort> = otp.aborted.into_iter().chain(dream.aborted).collect();
+            write_baseline(&root, &suite, &otp.verdicts, &dream.verdicts, budget, &aborts)
         }
         _ => Err("usage: cargo xtask corpus <run|regen> <suite>".to_owned()),
     }
@@ -292,6 +391,23 @@ pub(crate) fn recorded_budget(root: &Path, suite: &SuiteId) -> Result<Option<Dur
         .map(|secs| Duration::from_secs(secs.max(1).unsigned_abs())))
 }
 
+/// A runner's answer: the verdicts it recovered, and the abort that stopped it.
+///
+/// `Some(abort)` alongside a non-empty map is the interesting case, and the
+/// reason this is a pair rather than an either: a suite killed at case 400 of
+/// 500 is carrying 400 real measurements, and throwing them away to report the
+/// abort loses more than it says.
+type RunOutcome = (BTreeMap<String, Verdict>, Option<Abort>);
+
+/// One engine's whole answer for one suite.
+struct EngineRun {
+    verdicts: BTreeMap<String, Verdict>,
+    /// Wall time, which is what the recorded hang budget is derived from.
+    took: Duration,
+    /// `None` when the run reached the end of the suite.
+    aborted: Option<Abort>,
+}
+
 /// Route a suite to the runner its project uses.
 ///
 /// An OTP suite is a Common Test `_SUITE` module; an Elixir suite is an ExUnit
@@ -302,16 +418,20 @@ fn dispatch(
     suite: &SuiteId,
     engine: Engine,
     budget: Duration,
-) -> Result<(BTreeMap<String, Verdict>, Duration), String> {
+) -> Result<EngineRun, String> {
     let started = Instant::now();
-    let verdicts = match suite.corpus.as_str() {
+    let (verdicts, aborted) = match suite.corpus.as_str() {
         "elixir" => run_elixir_suite(root, suite, engine, budget),
         "otp" => run_suite(root, suite, engine, budget),
         // A baselined ecosystem package, verified through the same harness
         // that recorded it rather than a second one that could drift from it.
         package => run_package_suite(root, suite, package, engine),
     }?;
-    Ok((verdicts, started.elapsed()))
+    Ok(EngineRun {
+        verdicts,
+        took: started.elapsed(),
+        aborted,
+    })
 }
 
 /// Drive one baselined ecosystem-package test file.
@@ -324,7 +444,7 @@ fn run_package_suite(
     suite: &SuiteId,
     package_name: &str,
     engine: Engine,
-) -> Result<BTreeMap<String, Verdict>, String> {
+) -> Result<RunOutcome, String> {
     let packages = crate::ecosystem::load(root)?;
     let package = packages
         .iter()
@@ -345,16 +465,35 @@ fn run_package_suite(
     // Outside the timing, deliberately. This engine compiles its own tree, and
     // on a cold root that is the whole project; timed, it would be recorded as
     // this one suite's cost. Warm, it costs about a second.
-    crate::ecosystem::compile_package(root, package, &project, &elixir, engine_label(engine))?;
-    let (verdicts, _) = crate::ecosystem::run_package_file(
+    //
+    // A compile that fails under one engine and not the other is an abort with
+    // nothing recovered rather than a hard error, for the same reason a killed
+    // run is: it is data about the suite, and a hard error would leave the
+    // corpus with no entry to hold it. Everything ABOVE this point is manifest
+    // and toolchain resolution, which is the harness being misconfigured rather
+    // than the suite saying anything, so those stay errors.
+    if let Err(error) =
+        crate::ecosystem::compile_package(root, package, &project, &elixir, engine_label(engine))
+    {
+        return Ok((
+            BTreeMap::new(),
+            Some(Abort::new(engine, AbortReason::Exit, error)),
+        ));
+    }
+    match crate::ecosystem::run_package_file(
         root,
         package,
         &project,
         &elixir,
         engine_label(engine),
         &suite.path,
-    )?;
-    Ok(verdicts)
+    ) {
+        Ok((verdicts, _)) => Ok((verdicts, None)),
+        Err(error) => Ok((
+            BTreeMap::new(),
+            Some(Abort::new(engine, AbortReason::Harness, error)),
+        )),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -372,7 +511,7 @@ fn run_suite(
     suite: &SuiteId,
     engine: Engine,
     budget: Duration,
-) -> Result<BTreeMap<String, Verdict>, String> {
+) -> Result<RunOutcome, String> {
     // The CT module name, which is the suite file's stem.
     let module = suite.stem();
     let matrix = OtpMatrix::load(root)?;
@@ -553,18 +692,31 @@ fn run_suite(
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .current_dir(&work);
-    let output = crate::run_command_bounded(&mut command, budget)
-        .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{suite} under {} exited {:?}:\n{}",
-            engine_label(engine),
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
+    let aborted = match crate::run_command_bounded(&mut command, budget) {
+        Err(error) => Some(Abort::from_bounded(engine, &error)),
+        Ok(output) if !output.status.success() => Some(Abort::new(
+            engine,
+            AbortReason::Exit,
+            format!(
+                "exited {:?}:\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )),
+        Ok(_) => None,
+    };
 
-    parse_suite_log(&work.join("logs"))
+    // Read the log whatever happened. Common Test appends `=case` / `=result`
+    // pairs as the suite runs, so the log of a killed run is exactly the prefix
+    // that did complete -- which is the whole reason an abort can still be
+    // recorded honestly instead of thrown away.
+    match parse_suite_log(&work.join("logs")) {
+        Ok(verdicts) => Ok((verdicts, aborted)),
+        // A run that finished and produced no log at all is the harness being
+        // broken, not the suite saying something, so it stays an error.
+        Err(error) if aborted.is_none() => Err(error),
+        Err(_) => Ok((BTreeMap::new(), aborted)),
+    }
 }
 
 /// Cookie shared by the corpus origin and any peer it starts.
@@ -914,6 +1066,7 @@ pub(crate) fn write_baseline(
     otp: &BTreeMap<String, Verdict>,
     dream: &BTreeMap<String, Verdict>,
     budget: Duration,
+    aborts: &[Abort],
 ) -> Result<(), String> {
     // The suite's OWN project, not always OTP: an Elixir baseline stamped with
     // the OTP commit would survive an Elixir-corpus bump unchanged. Ecosystem
@@ -921,8 +1074,131 @@ pub(crate) fn write_baseline(
     // rather than silently stamping an empty provenance.
     let (corpus_repo, corpus_tag, corpus_commit) = corpus_provenance(root, &suite.corpus)?;
     let matrix = OtpMatrix::load(root)?;
+    let provenance = BaselineProvenance {
+        corpus_repo,
+        corpus_tag,
+        corpus_commit,
+        otp_version: matrix.erlang,
+    };
+
+    let path = suite.baseline_path(root);
+    // A suite-level classification, and the classifications on individual
+    // divergences, survive a re-record; the verdicts do not. Read once, here,
+    // and hand the whole previous file to the renderer.
+    let previous = std::fs::read_to_string(&path).ok();
+    let body = render_baseline(
+        suite,
+        &provenance,
+        otp,
+        dream,
+        budget,
+        aborts,
+        previous.as_deref(),
+    );
+    let divergent = divergent_cases(otp, dream).len();
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, body).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    if aborts.is_empty() {
+        eprintln!(
+            "corpus: recorded {suite} ({} OTP cases, {} DREAM cases, {divergent} divergent)",
+            otp.len(),
+            dream.len(),
+        );
+    } else {
+        eprintln!(
+            "corpus: recorded {suite} as a PARTIAL record ({}); {} OTP cases and {} DREAM cases \
+             survived the abort. It counts for coverage, it does not count as agreement, and \
+             `corpus run` will not compare against it.",
+            aborts
+                .iter()
+                .map(|abort| format!("{} {}", engine_label(abort.engine), abort.reason.as_str()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            otp.len(),
+            dream.len(),
+        );
+    }
+    Ok(())
+}
+
+/// Where a baseline's corpus came from, resolved once and handed to the
+/// renderer so the rendering itself needs no manifests and no filesystem.
+struct BaselineProvenance {
+    corpus_repo: String,
+    corpus_tag: String,
+    corpus_commit: String,
+    otp_version: String,
+}
+
+/// The union of both engines' case names where the two engines disagree.
+///
+/// The UNION, not just DREAM's. A case OTP runs and DREAM never starts is a
+/// divergence -- arguably the most serious kind, because nothing failed and so
+/// nothing drew attention. Iterating DREAM's keys alone made those invisible:
+/// `base_test.exs` recorded 291 OTP cases against 182 DREAM cases and still
+/// reported "0 divergent".
+fn divergent_cases<'a>(
+    otp: &'a BTreeMap<String, Verdict>,
+    dream: &'a BTreeMap<String, Verdict>,
+) -> Vec<&'a String> {
+    otp.keys()
+        .chain(dream.keys())
+        .collect::<BTreeSet<&String>>()
+        .into_iter()
+        .filter(|case| otp.get(*case) != dream.get(*case))
+        .collect()
+}
+
+/// The whole baseline file, as text.
+///
+/// Pure on purpose: the format is the contract every other command in this
+/// module reads, so it has to be testable without a workspace, a corpus
+/// checkout or a toolchain.
+#[allow(clippy::too_many_arguments)]
+fn render_baseline(
+    suite: &SuiteId,
+    provenance: &BaselineProvenance,
+    otp: &BTreeMap<String, Verdict>,
+    dream: &BTreeMap<String, Verdict>,
+    budget: Duration,
+    aborts: &[Abort],
+    previous: Option<&str>,
+) -> String {
+    let BaselineProvenance {
+        corpus_repo,
+        corpus_tag,
+        corpus_commit,
+        otp_version,
+    } = provenance;
 
     let mut body = String::new();
+    // FIRST, above everything else, when the run did not finish. A reader who
+    // opens this file has to learn that it is a partial record before they read
+    // a single verdict out of it, and a tool that greps for the marker finds it
+    // on line one.
+    if !aborts.is_empty() {
+        body.push_str(
+            "# INCOMPLETE RUN. This file is a PARTIAL RECORD, not a baseline.\n\
+             #\n\
+             # An engine stopped before it reached the end of this suite. The cases\n\
+             # that ran before it stopped are recorded below because they are real\n\
+             # measurements and a suite that gets most of the way through is worth\n\
+             # more than an empty file -- but the run as a whole measured nothing,\n\
+             # so nothing here counts as agreement with C BEAM.\n\
+             #\n\
+             # `cargo xtask corpus run` refuses to compare against this file, and the\n\
+             # generated status page counts every case in it as Unknown. The\n\
+             # `[incomplete]` table below says which engine stopped and why, and\n\
+             # carries the register classification for the abort itself.\n\
+             #\n\
+             # A re-record that COMPLETES replaces this file outright, `[incomplete]`\n\
+             # table and all.\n\n",
+        );
+    }
     body.push_str(&format!(
         "# Per-case verdicts for upstream conformance suites.\n\
          #\n\
@@ -948,10 +1224,9 @@ pub(crate) fn write_baseline(
          # project and the in-project path to know which suite this is.\n\n\
          corpus = \"{}\"\nsuite_path = \"{}\"\ncorpus_repo = \"{corpus_repo}\"\n\
          corpus_tag = \"{corpus_tag}\"\ncorpus_commit = \"{corpus_commit}\"\n\
-         otp_version = \"{}\"\nbudget_secs = {}\n",
+         otp_version = \"{otp_version}\"\nbudget_secs = {}\n",
         suite.corpus,
         suite.path,
-        matrix.erlang,
         budget.as_secs()
     ));
 
@@ -960,9 +1235,7 @@ pub(crate) fn write_baseline(
     // the boundary that makes it so -- not an observation about a particular
     // run, so regenerating verdicts must not silently drop it and hand the
     // whole suite back to per-case review.
-    let path = suite.baseline_path(root);
-    let previous = std::fs::read_to_string(&path).ok();
-    if let Some((classification, note)) = previous.as_deref().and_then(suite_classification) {
+    if let Some((classification, note)) = previous.and_then(suite_classification) {
         body.push_str(&format!(
             "\n# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one\n\
              # structural reason, so its divergences are not reviewed case by case.\n\
@@ -970,6 +1243,43 @@ pub(crate) fn write_baseline(
              suite_classification_note = \"\"\"\n{}\n\"\"\"\n",
             toml_multiline(&note)
         ));
+    }
+
+    // The `[incomplete]` table, between the top-level provenance and the
+    // `[[suite]]` verdicts. It has to sit here to be valid TOML at all -- every
+    // bare key belongs to the document root until the first table header -- and
+    // that is also where a reader wants it: after "which suite is this" and
+    // before "what did it do".
+    if !aborts.is_empty() {
+        // The abort's own register classification, carried forward across
+        // repeated failed harvests so a human judgement about WHY the suite
+        // cannot run is not re-asked every time. Kept inside `[incomplete]`
+        // rather than reusing `suite_classification`, so that a run which
+        // finally completes drops the whole table and leaves nothing stale
+        // behind.
+        let (classification, note) = previous
+            .and_then(incomplete_classification)
+            .unwrap_or_else(|| ("UNCLASSIFIED".to_owned(), String::new()));
+        body.push_str(&format!(
+            "\n# Classify the ABORT itself: ADDRESS / DEFERRED / OUT-OF-DOMAIN. A suite\n\
+             # DREAM cannot finish is data about the suite, so it is recorded with a\n\
+             # classification rather than left out of the corpus.\n\
+             [incomplete]\nclassification = \"{classification}\"\nnote = \"\"\"\n{}\n\"\"\"\n",
+            toml_multiline(&note)
+        ));
+        for abort in aborts {
+            let recovered = match abort.engine {
+                Engine::CBeam => otp.len(),
+                Engine::Dream => dream.len(),
+            };
+            body.push_str(&format!(
+                "\n[[incomplete.abort]]\nengine = \"{}\"\nreason = \"{}\"\n\
+                 recovered_cases = {recovered}\ndetail = \"\"\"\n{}\n\"\"\"\n",
+                engine_label(abort.engine),
+                abort.reason.as_str(),
+                toml_multiline(&abort.detail)
+            ));
+        }
     }
     body.push('\n');
     body.push_str(&format!("[[suite]]\nname = \"{}\"\n\n", suite.name()));
@@ -986,34 +1296,32 @@ pub(crate) fn write_baseline(
         body.push_str(&format!("{} = \"{}\"\n", toml_key(case), verdict.as_str()));
     }
 
-    // The UNION of both engines' case names, not just DREAM's. A case OTP runs
-    // and DREAM never starts is a divergence -- arguably the most serious kind,
-    // because nothing failed and so nothing drew attention. Iterating DREAM's
-    // keys alone made those invisible: `base_test.exs` recorded 291 OTP cases
-    // against 182 DREAM cases and still reported "0 divergent". The rendering
-    // below already had an `absent` arm for exactly this, which never fired.
-    let divergent: Vec<&String> = otp
-        .keys()
-        .chain(dream.keys())
-        .collect::<BTreeSet<&String>>()
-        .into_iter()
-        .filter(|case| otp.get(*case) != dream.get(*case))
-        .collect();
+    let divergent = divergent_cases(otp, dream);
     // Carry forward the classification and note for any case that is still
     // divergent. Verdicts are regenerated from the engines, but the taxonomy
     // and the reasoning are the human contribution to this file -- discarding
     // them on every re-record would make the classification discipline
     // unenforceable in practice.
-    let retained = previous
-        .as_deref()
-        .map(retained_classifications)
-        .unwrap_or_default();
+    let retained = previous.map(retained_classifications).unwrap_or_default();
 
     if !divergent.is_empty() {
         body.push_str(
             "\n# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.\n\
              # `absent` means that engine never ran the case at all.\n",
         );
+        // A partial record's divergences are not a review queue: half of them
+        // are "the engine that was killed never reached this case", which no
+        // classification can make true or false. The `[incomplete]` table takes
+        // the suite out of per-case review for exactly that reason. They are
+        // still written, because the recovered prefix is a real measurement and
+        // because a classification a human already made must survive a harvest
+        // that happened to abort.
+        if !aborts.is_empty() {
+            body.push_str(
+                "# This run did not finish, so these are not a review queue: see\n\
+                 # `[incomplete]` above.\n",
+            );
+        }
         for case in &divergent {
             let (classification, note) = retained
                 .get(*case)
@@ -1029,19 +1337,101 @@ pub(crate) fn write_baseline(
             ));
         }
     }
+    body
+}
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+/// What a baseline records about a run that did not finish.
+///
+/// The presence of this is the single fact everything downstream keys on: the
+/// file is a partial record rather than a baseline. `corpus run` will not
+/// compare against it, the status page counts its cases as Unknown rather than
+/// as agreement, and `check-corpus-classification` asks for the abort to be
+/// classified instead of asking for its divergences to be.
+struct IncompleteRecord {
+    classification: String,
+    note: String,
+    /// One row per engine that stopped: engine label, reason, cases recovered.
+    aborts: Vec<(String, String, usize)>,
+}
+
+impl IncompleteRecord {
+    /// A one-line rendering for a terminal: which engine stopped, and why.
+    fn summary(&self) -> String {
+        self.aborts
+            .iter()
+            .map(|(engine, reason, recovered)| {
+                format!("{engine} {reason} after {recovered} case(s)")
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
-    std::fs::write(&path, body).map_err(|e| format!("writing {}: {e}", path.display()))?;
-    eprintln!(
-        "corpus: recorded {suite} ({} OTP cases, {} DREAM cases, {} divergent)",
-        otp.len(),
-        dream.len(),
-        divergent.len()
-    );
-    Ok(())
+}
+
+/// The `[incomplete]` table of a baseline, if it has one.
+fn incomplete_record(text: &str) -> Option<IncompleteRecord> {
+    let value = toml::from_str::<toml::Value>(text).ok()?;
+    let table = value.get("incomplete")?;
+    let field = |key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let aborts = table
+        .get("abort")
+        .and_then(toml::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|abort| {
+                    let text = |key: &str| {
+                        abort
+                            .get(key)
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned()
+                    };
+                    let recovered = abort
+                        .get("recovered_cases")
+                        .and_then(toml::Value::as_integer)
+                        .unwrap_or_default();
+                    (
+                        text("engine"),
+                        text("reason"),
+                        recovered.unsigned_abs() as usize,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(IncompleteRecord {
+        classification: field("classification"),
+        note: field("note"),
+        aborts,
+    })
+}
+
+/// The abort's own classification and note, for carry-forward across repeated
+/// failed harvests.
+fn incomplete_classification(text: &str) -> Option<(String, String)> {
+    let record = incomplete_record(text)?;
+    (!record.classification.is_empty()).then_some((record.classification, record.note))
+}
+
+/// A one-line description of a committed PARTIAL record, or `None` when the
+/// suite's baseline is a real one (or absent).
+fn partial_record_summary(root: &Path, suite: &SuiteId) -> Result<Option<String>, String> {
+    let path = suite.baseline_path(root);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    // Parsed rather than grepped: a comment banner is for people, and a tool
+    // that decided this on a substring would be fooled by a classification note
+    // that quotes one.
+    toml::from_str::<toml::Value>(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    Ok(incomplete_record(&text).map(|record| record.summary()))
 }
 
 /// Existing `case -> (classification, note)` pairs from a baseline file.
@@ -1528,7 +1918,7 @@ fn run_elixir_suite(
     suite: &SuiteId,
     engine: Engine,
     budget: Duration,
-) -> Result<BTreeMap<String, Verdict>, String> {
+) -> Result<RunOutcome, String> {
     let matrix = OtpMatrix::load(root)?;
     let corpus_entry = matrix
         .corpora
@@ -1596,22 +1986,36 @@ fn run_elixir_suite(
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .current_dir(&cwd);
-    let output = crate::run_command_bounded(&mut command, budget)
-        .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;
-
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // A killed child's captured output is kept, not discarded: ExUnit's trace
+    // is written line by line as tests finish, so the output of a run that was
+    // stopped is the prefix that did run. That is the same recovery the Common
+    // Test runner gets from a partially-written `suite.log`.
+    //
+    // A NON-ZERO exit is deliberately not an abort here. ExUnit exits non-zero
+    // whenever any test fails, which is the ordinary case this tier exists to
+    // record.
+    let (text, aborted) = match crate::run_command_bounded(&mut command, budget) {
+        Ok(output) => (
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            None,
+        ),
+        Err(error) => (
+            error.captured_output(),
+            Some(Abort::from_bounded(engine, &error)),
+        ),
+    };
     let verdicts = parse_exunit_trace(&text);
-    if verdicts.is_empty() {
+    if verdicts.is_empty() && aborted.is_none() {
         return Err(format!(
             "{suite} under {} produced no per-test lines:\n{text}",
             engine_label(engine)
         ));
     }
-    Ok(verdicts)
+    Ok((verdicts, aborted))
 }
 
 /// Extract per-test verdicts from ExUnit's trace output.
@@ -1717,6 +2121,14 @@ struct SuiteStatus {
     /// perform, it turns real coverage into silence.
     unknown: usize,
     divergences: Vec<(String, String, String)>,
+    /// `Some` when the recorded run did not finish.
+    ///
+    /// A partial record cannot report agreement for the same reason a skipped
+    /// case cannot: nothing was measured end to end, so there is no result to
+    /// stand behind. Every case it recovered is counted as Unknown, and the page
+    /// names the suite in its own section rather than letting a truncated run
+    /// sit in the table looking like a small one.
+    incomplete: Option<IncompleteRecord>,
 }
 
 /// `cargo xtask corpus status [--check]` -- regenerate the per-language status
@@ -1820,8 +2232,12 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
     let path = suite.baseline_path(root);
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let parsed: toml::Value =
-        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    suite_status(&text, suite).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One suite's row on the status page, computed from its baseline text alone.
+fn suite_status(text: &str, suite: &SuiteId) -> Result<SuiteStatus, String> {
+    let parsed: toml::Value = toml::from_str(text).map_err(|e| format!("parsing: {e}"))?;
     let entry = parsed
         .get("suite")
         .and_then(toml::Value::as_array)
@@ -1830,7 +2246,7 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
                 .iter()
                 .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(suite.name()))
         })
-        .ok_or_else(|| format!("{} has no entry for {suite}", path.display()))?;
+        .ok_or_else(|| format!("no entry for {suite}"))?;
     let cases = entry
         .get("dream")
         .and_then(toml::Value::as_table)
@@ -1873,6 +2289,24 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
                 .collect()
         })
         .unwrap_or_default();
+    // A run that did not finish measured NOTHING, whatever its recovered prefix
+    // happens to say. This is the same rule the `unknown` column already
+    // encodes for a case the oracle skipped, applied one level up: with no
+    // completed reference run there is no comparison, so agreement cannot be
+    // claimed and divergence cannot be asserted. Folding a truncated run into
+    // the agreement count is precisely how an aborted suite would come to read
+    // as a small, healthy one.
+    if let Some(incomplete) = incomplete_record(text) {
+        return Ok(SuiteStatus {
+            name: suite.name().to_owned(),
+            path: suite.path.clone(),
+            cases,
+            agreeing: 0,
+            unknown: cases,
+            divergences: Vec::new(),
+            incomplete: Some(incomplete),
+        });
+    }
     Ok(SuiteStatus {
         name: suite.name().to_owned(),
         path: suite.path.clone(),
@@ -1890,6 +2324,7 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
         ),
         unknown,
         divergences,
+        incomplete: None,
     })
 }
 
@@ -1904,10 +2339,14 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     let total_agree: usize = suites.iter().map(|s| s.agreeing).sum();
     let total_unknown: usize = suites.iter().map(|s| s.unknown).sum();
     let total_compared = total_cases.saturating_sub(total_unknown);
+    // A suite whose run aborted before it recovered a single case has zero
+    // divergences and zero unknowns, so it would otherwise be counted among the
+    // clean ones by arithmetic alone.
     let clean = suites
         .iter()
-        .filter(|s| s.divergences.is_empty() && s.unknown == 0)
+        .filter(|s| s.divergences.is_empty() && s.unknown == 0 && s.incomplete.is_none())
         .count();
+    let partial: Vec<&SuiteStatus> = suites.iter().filter(|s| s.incomplete.is_some()).collect();
 
     let mut out = String::new();
     out.push_str(&format!("# {label} conformance status\n\n"));
@@ -1931,7 +2370,11 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
          is the reference, so when it skips there is nothing to compare against and\n\
          DREAM's behaviour there cannot be called right or wrong — even if DREAM ran the\n\
          case and produced a confident-looking answer. Folding those into the agreement\n\
-         count is how a suite that measured nothing reports as perfect.\n\n"
+         count is how a suite that measured nothing reports as perfect.\n\n\
+         A suite whose run *did not finish* is a **partial record**, not a baseline. Its\n\
+         cases are all counted as Unknown for the same reason: with no completed reference\n\
+         run there is nothing to compare against, so a truncated run cannot report\n\
+         agreement. Those suites are listed under **Suites that did not finish** below.\n\n"
     ));
     out.push_str(&format!(
         "{} suites, {total_cases} cases. **{total_compared} actually compared**, of which \
@@ -1941,11 +2384,12 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     ));
     if total_unknown > 0 {
         out.push_str(&format!(
-            "**{total_unknown} case(s) are Unknown: the upstream engine skipped them, so \
-             nothing was measured.** Not a divergence and not a defect on its own — but not \
-             coverage either. A skip is only free when it is genuinely environmental, and when \
-             it comes from setup this harness does not perform it turns real coverage into \
-             silence. The `Unknown` column says which suites carry it.\n\n"
+            "**{total_unknown} case(s) are Unknown: the upstream engine skipped them, or the \
+             run they belong to did not finish, so nothing was measured.** Not a divergence \
+             and not a defect on its own — but not coverage either. A skip is only free when \
+             it is genuinely environmental, and when it comes from setup this harness does not \
+             perform it turns real coverage into silence. The `Unknown` column says which \
+             suites carry it.\n\n"
         ));
     }
     if available > suites.len() {
@@ -1955,6 +2399,16 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
              nothing above speaks for it either way.\n\n",
             suites.len(),
             available - suites.len()
+        ));
+    }
+    if !partial.is_empty() {
+        out.push_str(&format!(
+            "**{} of those entries are partial records: the suite has a file, but the run \
+             behind it aborted.** Coverage counts them because a suite DREAM cannot finish is \
+             data about the suite and belongs in the corpus. Nothing else does: they report no \
+             agreement, no divergence, and `cargo xtask corpus run` will not compare against \
+             them.\n\n",
+            partial.len()
         ));
     }
 
@@ -1967,8 +2421,16 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
          |---|---|---:|---:|---:|---:|---:|\n",
     );
     for suite in suites {
+        // The marker rides in the row itself rather than only in the section
+        // below, because the numbers on a partial row are all zeroes and zeroes
+        // read as "small and healthy" unless the row says otherwise.
+        let marker = if suite.incomplete.is_some() {
+            " (did not finish)"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "| `{}` | `{}` | {} | {} | {} | {} | {} |\n",
+            "| `{}`{marker} | `{}` | {} | {} | {} | {} | {} |\n",
             suite.name,
             suite.path,
             suite.cases,
@@ -1980,6 +2442,38 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
                 .saturating_sub(suite.agreeing),
             suite.unknown
         ));
+    }
+
+    if !partial.is_empty() {
+        out.push_str("\n## Suites that did not finish\n\n");
+        out.push_str(
+            "An engine stopped part way through each of these, so the suite has a partial\n\
+             record instead of a baseline. The cases it reached are kept in the file because\n\
+             they are real measurements, but the run measured nothing end to end: none of it\n\
+             is counted as agreement anywhere on this page. The abort itself carries a\n\
+             register classification, exactly as a divergence does.\n\n",
+        );
+        for suite in &partial {
+            let Some(incomplete) = suite.incomplete.as_ref() else {
+                continue;
+            };
+            out.push_str(&format!("### `{}`\n\n`{}`\n\n", suite.name, suite.path));
+            for (engine, reason, recovered) in &incomplete.aborts {
+                out.push_str(&format!(
+                    "- `{engine}` stopped: **{reason}**, after {recovered} case(s).\n"
+                ));
+            }
+            let classification = if incomplete.classification.is_empty() {
+                "UNCLASSIFIED"
+            } else {
+                &incomplete.classification
+            };
+            out.push_str(&format!("- {classification}. "));
+            // Baseline notes are written in the Rust/TOML house style, which
+            // spells an em-dash `--`; this page is checked by `check-doc-style`.
+            out.push_str(&incomplete.note.trim().replace(" -- ", " — "));
+            out.push_str("\n\n");
+        }
     }
 
     out.push_str("\n## Divergences\n\n");
@@ -2243,12 +2737,40 @@ pub(crate) fn cmd_check_corpus_classification() -> Result<(), String> {
     let mut off_taxonomy: Vec<(String, String, String)> = Vec::new();
     let mut suite_wide = 0usize;
     let mut classified = 0usize;
+    let mut partial = 0usize;
 
     for suite in baselined_suites(&root)? {
         let path = suite.baseline_path(&root);
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
+        // A partial record is out of per-case review by construction: half its
+        // divergences are "the engine that was killed never reached this case",
+        // which no taxonomy entry can make true or false. What DOES need
+        // classifying is the abort, and it needs it for the same reason a
+        // divergence does -- otherwise the corpus becomes the place a suite
+        // DREAM cannot run quietly retires.
+        if let Some(incomplete) = incomplete_record(&text) {
+            partial += 1;
+            if incomplete.classification == "UNCLASSIFIED" || incomplete.classification.is_empty() {
+                unclassified.push((suite.qualified(), "<incomplete run>".to_owned()));
+            } else if !TAXONOMY.contains(&incomplete.classification.as_str()) {
+                off_taxonomy.push((
+                    suite.qualified(),
+                    "<incomplete run>".to_owned(),
+                    incomplete.classification,
+                ));
+            } else if incomplete.note.is_empty() {
+                return Err(format!(
+                    "{}: `[incomplete] classification = \"{}\"` with no `note`. A suite whose \
+                     run aborts is recorded rather than left out precisely so the reason lives \
+                     with the suite; a bare classification records nothing.",
+                    suite.qualified(),
+                    incomplete.classification
+                ));
+            }
+            continue;
+        }
         if let Some((classification, note)) = suite_classification(&text) {
             if !TAXONOMY.contains(&classification.as_str()) {
                 off_taxonomy.push((suite.qualified(), "<suite>".to_owned(), classification));
@@ -2283,7 +2805,7 @@ pub(crate) fn cmd_check_corpus_classification() -> Result<(), String> {
 
     eprintln!(
         "corpus classification: {classified} case(s) classified, {suite_wide} suite(s) \
-         classified whole, {} unclassified, {} off-taxonomy",
+         classified whole, {partial} partial record(s), {} unclassified, {} off-taxonomy",
         unclassified.len(),
         off_taxonomy.len()
     );
@@ -2310,7 +2832,9 @@ pub(crate) fn cmd_check_corpus_classification() -> Result<(), String> {
             "{} recorded divergence(s) are still UNCLASSIFIED. Classify each one in its baseline \
              with a taxonomy entry and a note saying what DREAM does differently, or -- when a \
              whole suite is off-target for one structural reason -- set `suite_classification` \
-             and `suite_classification_note` at the top of that baseline.",
+             and `suite_classification_note` at the top of that baseline. An `<incomplete run>` \
+             entry is the abort itself: fill in `[incomplete] classification` and `note` with \
+             why the suite cannot finish.",
             unclassified.len()
         ));
     }
@@ -2335,12 +2859,24 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
     let candidates = candidate_suites(&root)?;
 
     let mut missing_total = 0usize;
+    let mut partial_total = 0usize;
     let mut report = String::new();
     for (project, ids) in &candidates {
         let missing = ids.iter().filter(|id| !baselined.contains(*id)).count();
         missing_total += missing;
+        // Counted as present, and reported separately in the same breath.
+        // Coverage asks whether every suite is REPRESENTED, which a partial
+        // record satisfies; it would be a different check, silently, if
+        // "covered" also came to mean "measured".
+        let partial = ids
+            .iter()
+            .filter(|id| baselined.contains(*id))
+            .filter(|id| partial_record_summary(&root, id).ok().flatten().is_some())
+            .count();
+        partial_total += partial;
         report.push_str(&format!(
-            "  {project}: {} of {} suites baselined, {missing} without one\n",
+            "  {project}: {} of {} suites baselined, {missing} without one, {partial} of the \
+             baselines are partial records of a run that did not finish\n",
             ids.len() - missing,
             ids.len(),
         ));
@@ -2354,6 +2890,13 @@ pub(crate) fn cmd_corpus_coverage(check: bool) -> Result<(), String> {
         .collect();
 
     eprint!("corpus coverage:\n{report}");
+    if partial_total > 0 {
+        eprintln!(
+            "  {partial_total} of the baselines above are PARTIAL: the suite is represented, \
+             but the run behind it aborted, so it measures nothing. `cargo xtask corpus-status` \
+             lists them under \"Suites that did not finish\"."
+        );
+    }
     if !orphaned.is_empty() {
         eprintln!(
             "  orphaned baselines (suite gone from the corpus): {}",
@@ -2445,6 +2988,29 @@ pub(crate) fn cmd_corpus_run_all(jobs: Option<usize>, only: Option<&str>) -> Res
         .filter(|id| only.is_none_or(|pattern| id.qualified().contains(pattern)))
         .collect();
     queue.sort();
+    // Partial records are named here rather than run and quietly counted "ok".
+    // A verification sweep that reports 400 of 400 while a dozen of them were
+    // never comparable in the first place is exactly the overstatement the
+    // Unknown column exists to prevent, one level up.
+    let mut partial: Vec<(SuiteId, String)> = Vec::new();
+    for suite in &queue {
+        if let Some(summary) = partial_record_summary(&root, suite)? {
+            partial.push((suite.clone(), summary));
+        }
+    }
+    if !partial.is_empty() {
+        let skipped: BTreeSet<&SuiteId> = partial.iter().map(|(suite, _)| suite).collect();
+        queue.retain(|suite| !skipped.contains(suite));
+        eprintln!(
+            "corpus run-all: {} suite(s) have only a partial record and are NOT verified:\n  {}",
+            partial.len(),
+            partial
+                .iter()
+                .map(|(suite, summary)| format!("{suite} ({summary})"))
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        );
+    }
     if queue.is_empty() {
         eprintln!("corpus run-all: no committed baselines to verify");
         return Ok(());
@@ -2637,7 +3203,208 @@ fn default_jobs() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{SuiteId, included_headers, qualified_modules, toml_multiline};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use super::{
+        Abort, AbortReason, BaselineProvenance, Engine, SuiteId, SuiteStatus, Verdict,
+        incomplete_record, included_headers, qualified_modules, render_baseline, render_status,
+        suite_status, toml_multiline,
+    };
+
+    fn provenance() -> BaselineProvenance {
+        BaselineProvenance {
+            corpus_repo: "https://github.com/erlang/otp".to_owned(),
+            corpus_tag: "OTP-29.0.5".to_owned(),
+            corpus_commit: "5cf5f97".to_owned(),
+            otp_version: "29.0.5".to_owned(),
+        }
+    }
+
+    fn verdicts(cases: &[(&str, Verdict)]) -> BTreeMap<String, Verdict> {
+        cases
+            .iter()
+            .map(|(case, verdict)| ((*case).to_owned(), *verdict))
+            .collect()
+    }
+
+    /// A suite killed part way through is the case the whole partial-record
+    /// shape exists for: the file has to exist, has to parse, has to say which
+    /// engine stopped and why, and has to keep the cases that DID run. Before
+    /// this, `corpus regen` wrote nothing at all and the suite had no entry in
+    /// the corpus to hold any of it.
+    #[test]
+    fn an_aborted_run_records_what_happened_and_what_survived() {
+        let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+        let otp = verdicts(&[("a", Verdict::Ok), ("b", Verdict::Ok), ("c", Verdict::Ok)]);
+        let dream = verdicts(&[("a", Verdict::Ok), ("b", Verdict::Failed)]);
+        let abort = Abort::new(
+            Engine::Dream,
+            AbortReason::Timeout,
+            "timed out after 2700s: `\\X` was the last thing it printed",
+        );
+
+        let rendered = render_baseline(
+            &suite,
+            &provenance(),
+            &otp,
+            &dream,
+            Duration::from_secs(300),
+            std::slice::from_ref(&abort),
+            None,
+        );
+
+        let parsed: toml::Value = toml::from_str(&rendered).expect("a partial record must parse");
+        // The two cases DREAM reached are real measurements and are kept.
+        let recovered = parsed["suite"][0]["dream"]
+            .as_table()
+            .expect("dream verdicts");
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered["a"].as_str(), Some("ok"));
+
+        let record = incomplete_record(&rendered).expect("the record says it is incomplete");
+        assert_eq!(
+            record.aborts,
+            vec![("dream".to_owned(), "timeout".to_owned(), 2)]
+        );
+        // Nobody has looked at it yet, and that is what the file says.
+        assert_eq!(record.classification, "UNCLASSIFIED");
+        // Visible at a glance, on the first line, before any verdict.
+        assert!(rendered.starts_with("# INCOMPLETE RUN."), "{rendered}");
+    }
+
+    /// A partial record cannot report agreement. A truncated run has no
+    /// completed reference to compare against, so its cases are Unknown for the
+    /// same reason a case the oracle skipped is: nothing was measured.
+    #[test]
+    fn a_partial_record_reports_no_agreement() {
+        let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+        let both = verdicts(&[("a", Verdict::Ok), ("b", Verdict::Ok)]);
+        let complete = render_baseline(
+            &suite,
+            &provenance(),
+            &both,
+            &both,
+            Duration::from_secs(300),
+            &[],
+            None,
+        );
+        let status = suite_status(&complete, &suite).expect("complete status");
+        assert_eq!((status.cases, status.agreeing, status.unknown), (2, 2, 0));
+
+        let partial = render_baseline(
+            &suite,
+            &provenance(),
+            &both,
+            &both,
+            Duration::from_secs(300),
+            &[Abort::new(Engine::Dream, AbortReason::Timeout, "killed")],
+            None,
+        );
+        let status = suite_status(&partial, &suite).expect("partial status");
+        assert_eq!((status.cases, status.agreeing, status.unknown), (2, 0, 2));
+        assert!(status.divergences.is_empty());
+        assert!(status.incomplete.is_some());
+    }
+
+    /// The page has to say so too. Every number on a partial row is a zero, and
+    /// zeroes read as "small and healthy" unless the row is marked.
+    #[test]
+    fn the_status_page_names_a_suite_that_did_not_finish() {
+        let page = render_status(
+            "otp",
+            &[SuiteStatus {
+                name: "io_SUITE.erl".to_owned(),
+                path: "lib/stdlib/test/io_SUITE.erl".to_owned(),
+                cases: 41,
+                agreeing: 0,
+                unknown: 41,
+                divergences: Vec::new(),
+                incomplete: Some(super::IncompleteRecord {
+                    classification: "ADDRESS".to_owned(),
+                    note: "a process parks in `file_io_server`".to_owned(),
+                    aborts: vec![("dream".to_owned(), "timeout".to_owned(), 41)],
+                }),
+            }],
+            1,
+        );
+
+        assert!(page.contains("`io_SUITE.erl` (did not finish)"), "{page}");
+        assert!(page.contains("## Suites that did not finish"), "{page}");
+        assert!(page.contains("**timeout**, after 41 case(s)"), "{page}");
+        // Not counted as agreeing, and not counted among the clean suites.
+        assert!(page.contains("of which 0 agree with C BEAM"), "{page}");
+        assert!(
+            page.contains("0 suites are fully compared and fully agreeing"),
+            "{page}"
+        );
+    }
+
+    /// A run that finally completes replaces the partial record outright. A
+    /// leftover `[incomplete]` table would keep the suite out of comparison
+    /// forever, which is the stale-state failure this shape has to avoid.
+    #[test]
+    fn a_completed_re_record_leaves_no_partial_state_behind() {
+        let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+        let cases = verdicts(&[("a", Verdict::Ok)]);
+        let partial = render_baseline(
+            &suite,
+            &provenance(),
+            &cases,
+            &cases,
+            Duration::from_secs(300),
+            &[Abort::new(Engine::Dream, AbortReason::Timeout, "killed")],
+            None,
+        );
+
+        let completed = render_baseline(
+            &suite,
+            &provenance(),
+            &cases,
+            &cases,
+            Duration::from_secs(300),
+            &[],
+            Some(&partial),
+        );
+
+        assert!(incomplete_record(&completed).is_none(), "{completed}");
+        assert!(!completed.contains("INCOMPLETE RUN"), "{completed}");
+        assert!(
+            suite_status(&completed, &suite)
+                .expect("status")
+                .incomplete
+                .is_none()
+        );
+    }
+
+    /// The judgement about WHY a suite cannot finish is the human contribution
+    /// to a partial record, so a second harvest that aborts the same way must
+    /// not ask for it again. It is carried inside `[incomplete]` rather than in
+    /// `suite_classification` precisely so that the test above can delete it.
+    #[test]
+    fn an_abort_classification_survives_a_second_failed_harvest() {
+        let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+        let cases = verdicts(&[("a", Verdict::Ok)]);
+        let classified = format!(
+            "corpus = \"otp\"\nsuite_path = \"lib/stdlib/test/io_SUITE.erl\"\n\
+             [incomplete]\nclassification = \"ADDRESS\"\nnote = \"\"\"\nparks in \
+             `file_io_server`\n\"\"\"\n\n[[suite]]\nname = \"io_SUITE.erl\"\n"
+        );
+
+        let again = render_baseline(
+            &suite,
+            &provenance(),
+            &cases,
+            &cases,
+            Duration::from_secs(300),
+            &[Abort::new(Engine::Dream, AbortReason::Timeout, "killed")],
+            Some(&classified),
+        );
+
+        let record = incomplete_record(&again).expect("still incomplete");
+        assert_eq!(record.classification, "ADDRESS");
+        assert_eq!(record.note, "parks in `file_io_server`");
+    }
 
     /// A classification note quotes what DREAM actually did, which is often a
     /// regex or an escape, so a backslash in a note is routine. Writing one

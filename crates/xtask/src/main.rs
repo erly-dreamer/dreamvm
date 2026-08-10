@@ -2039,6 +2039,30 @@ fn resident_kib(pid: u32) -> Option<u64> {
     Some(pages.saturating_mul(4))
 }
 
+impl BoundedCommandError {
+    /// Whatever the child had written before it was stopped.
+    ///
+    /// A killed run is not a run that produced nothing: a test driver writes
+    /// its per-case progress as it goes, so the output captured up to the kill
+    /// is exactly the prefix that did complete. Callers that record results
+    /// keep it rather than discarding a partial measurement.
+    ///
+    /// An I/O failure is the harness losing the child rather than the child
+    /// saying something, so there is nothing to recover.
+    pub(crate) fn captured_output(&self) -> String {
+        match self {
+            Self::Io(_) => String::new(),
+            Self::TimedOut { stdout, stderr, .. } | Self::OutOfMemory { stdout, stderr, .. } => {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(stdout),
+                    String::from_utf8_lossy(stderr)
+                )
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for BoundedCommandError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

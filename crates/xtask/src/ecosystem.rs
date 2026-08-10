@@ -835,7 +835,9 @@ fn record_one_file(
     let (dream, dream_took) = run_package_file(root, package, project, elixir, "dream", file)?;
     let budget = (otp_took.max(dream_took) * 3).max(std::time::Duration::from_secs(120));
     let suite = crate::corpus::SuiteId::new(package.name.clone(), file);
-    crate::corpus::write_baseline(root, &suite, &otp, &dream, budget)
+    // Both runs above are `?`, so reaching here means both engines completed:
+    // there is no abort to record.
+    crate::corpus::write_baseline(root, &suite, &otp, &dream, budget, &[])
 }
 
 #[cfg(test)]
