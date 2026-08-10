@@ -440,6 +440,37 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **The rest of the runtime's enumeration surfaces still answer for one
+  scheduler.** `erlang:processes/0`, the `processes_iterator/0` batch, and
+  `erlang:system_info(process_count)` now read the shared `LiveSet`, so they
+  describe the node. Four neighbours still do not, each measured against the
+  pinned OTP with reporters spread across `+S 8` and each returning a
+  plausible, non-empty, silently short answer rather than an error:
+
+      erlang:ports/0                    boot scheduler 5, siblings 0 (OTP: 6)
+      system_info(port_count)           boot scheduler 5, siblings 0 (OTP: 6)
+      system_info(procs)                33-36 blocks, siblings 2-5 (OTP: 44-63)
+      erlang:trace(all|processes|
+                   existing, ...)       63 matched, siblings 2-13 (OTP: ~all)
+
+  These are not the same one-line fix. `processes/0` had a node-wide source
+  waiting for it; these do not.
+
+  `ports/0` and `port_count` read `PortTable`, whose `ports` map is per
+  scheduler. Only the identity domain, the ID generator, and the IO accounting
+  are shared today, so a node-wide answer needs a port-side peer of the
+  process `LiveSet` rather than a different call at the BIF.
+
+  `system_info(procs)` renders the OTP crash-dump text for every process, and
+  `erlang:trace(all, ...)` writes trace flags into each target's record. Both
+  need the sibling's process *record*, not just its identity, so they need the
+  cross-scheduler request path `check_process_code` fan-out already uses, or
+  the equivalent signal. The trace one also under-reports its own return
+  value, which is the count callers check.
+
+  The related `statistics(context_switches)` proxy counts residents too, but
+  it is a documented proxy for a counter DREAM does not keep, so widening it
+  is cosmetic until the real counter exists.
 - **A failed `-eval` in the example harness reports no reason.**
   `check_source_free_erl_eval` prints only `Error! Failed to eval:` followed by
   the expression it ran, matching OTP's `erl`. When the
