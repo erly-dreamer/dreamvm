@@ -234,8 +234,8 @@ orders the ADDRESS rows by impact — silent wrong behaviour ahead of
 loudly-missing capability — and records which items are held against the runtime
 architecture program's pending register-storage and call-convention decisions.
 
-The generated status pages — [OTP](corpus-status-otp.md) and
-[Elixir](corpus-status-elixir.md) — render the same baselines as a per-suite
+The generated status pages — [OTP](conformance/otp.md) and
+[Elixir](conformance/elixir.md) — render the same baselines as a per-suite
 view, so "how far along is DREAM" has an answer that regenerates rather than
 being remembered.
 

@@ -140,7 +140,7 @@ whole or in part.
 ### Generated status documents
 
 - [x] **`cargo xtask corpus status` emits
-      `docs/reference/corpus-status-{otp,elixir,gleam}.md`** from the committed
+      `docs/reference/conformance/<corpus>.md`** from the committed
       baselines, with a staleness check in the integrity tier. Hand-maintained
       status documents rot within two pin bumps — this project's own pitfall
       list names that failure mode — and the baselines already carry the

@@ -21,7 +21,7 @@ instead.
 
 ## Compatibility
 
-Four pages, four different questions:
+Five pages, five different questions:
 
 | Question | Page |
 | --- | --- |
@@ -29,6 +29,14 @@ Four pages, four different questions:
 | Is module X implemented? | [BEAM compatibility matrix](beam-compat-matrix.md) |
 | Does DREAM behave like OTP here? | [OTP parity gaps](otp-parity-gaps.md) |
 | What is proven end to end, and by which test? | [What works today](what-works.md) |
+| What do the upstream projects' own test suites say? | [Conformance status](conformance/) |
+
+[Conformance status](conformance/) is one generated page per project whose test
+suite DREAM runs unmodified against C BEAM — [Erlang/OTP](conformance/otp.md),
+[Elixir](conformance/elixir.md), [Phoenix](conformance/phoenix.md). It differs
+from the four above by being *measured* rather than written: each page is a
+projection of the committed per-case baselines, and the integrity tier fails
+when one drifts from them.
 
 - [Rustler compatibility report](rustler-compatibility-report.md) — which
   Rustler surfaces the shim supports.

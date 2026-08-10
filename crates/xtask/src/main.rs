@@ -431,8 +431,12 @@ fn main() {
             exit_on_err(corpus::cmd_check_corpus_classification())
         }
         Some("corpus-status") => {
-            let check = args.next().as_deref() == Some("--check");
-            exit_on_err(corpus::cmd_corpus_status(check))
+            let arg = args.next();
+            let check = arg.as_deref() == Some("--check");
+            // A bare word is a corpus name; `--check` is the integrity mode and
+            // never narrows (see `cmd_corpus_status`).
+            let only = if check { None } else { arg };
+            exit_on_err(corpus::cmd_corpus_status(check, only.as_deref()))
         }
         Some("corpus") => {
             let action = args.next();
@@ -586,7 +590,10 @@ fn usage() {
         "  upstream-corpus <refresh|path NAME> fetch upstream conformance suites by pinned commit"
     );
     eprintln!("  corpus <run|regen> SUITE  run an upstream suite and compare per-case verdicts");
-    eprintln!("  corpus-status [--check]  regenerate the per-language status pages");
+    eprintln!(
+        "  corpus-status [CORPUS|--check]  regenerate the per-corpus status pages under \
+         docs/reference/conformance/; with a corpus name, only that one"
+    );
     eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
     eprintln!("  check-corpus-classification  no recorded corpus divergence is still UNCLASSIFIED");
     eprintln!(

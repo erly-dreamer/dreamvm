@@ -1266,8 +1266,22 @@ fn strip_ansi(text: &str) -> String {
 // Generated status documents
 // ---------------------------------------------------------------------------
 
-/// Where the generated per-language status pages live.
-const STATUS_DIR: &str = "docs/reference";
+/// Where the generated per-corpus status pages live.
+///
+/// A directory of their own, and named for the corpus alone inside it. There
+/// is one page per corpus and the set grows with every project the tier
+/// admits, so flat `corpus-status-<project>.md` files spend most of their name
+/// restating what they have in common and crowd out the hand-written reference
+/// pages they sit beside. The path carries the shared part exactly once.
+///
+/// `conformance/` rather than `ecosystem/`: these pages cover the TOOLCHAIN
+/// corpora (OTP, Elixir) as well as ecosystem packages, and the two are
+/// deliberately different objects -- `otp-matrix.toml` pins the toolchain's
+/// own suites to one version because they are the same artifact, while
+/// `ecosystem-matrix.toml` tracks packages whose published contract is a
+/// *range* of releases. Naming the directory for one of them would blur a
+/// distinction the manifests keep on purpose. The tier's own name covers both.
+const STATUS_DIR: &str = "docs/reference/conformance";
 
 /// One suite's contribution to a status page.
 struct SuiteStatus {
@@ -1292,7 +1306,7 @@ struct SuiteStatus {
 /// `--check` regenerates into memory and fails on any difference, which is what
 /// the integrity tier runs: a stale page is then a gate failure rather than
 /// something a reader has to notice.
-pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
+pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;
     // Coverage belongs on the page, not only behind a command. The count of
     // suites WITHOUT a baseline is the number most easily lost track of, and a
@@ -1308,13 +1322,19 @@ pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
     }
 
     let mut stale = Vec::new();
+    let mut matched = false;
     for (project, mut suites) in by_project {
+        // `--check` deliberately ignores the filter: the integrity tier asks
+        // whether ANY page has drifted, and a narrowed check that passes says
+        // nothing about the pages it skipped.
+        if !check && only.is_some_and(|wanted| wanted != project) {
+            continue;
+        }
+        matched = true;
         suites.sort_by(|a, b| a.path.cmp(&b.path));
         let available = candidates.get(&project).map_or(0, Vec::len);
         let rendered = render_status(&project, &suites, available);
-        let path = root
-            .join(STATUS_DIR)
-            .join(format!("corpus-status-{project}.md"));
+        let path = root.join(STATUS_DIR).join(format!("{project}.md"));
         let current = std::fs::read_to_string(&path).unwrap_or_default();
         if current == rendered {
             continue;
@@ -1322,10 +1342,29 @@ pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
         if check {
             stale.push(path.display().to_string());
         } else {
+            // A new corpus's first page lands in a directory that may not
+            // exist yet -- the tier admits projects by manifest entry, and
+            // nothing else creates this.
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
             std::fs::write(&path, &rendered)
                 .map_err(|e| format!("writing {}: {e}", path.display()))?;
             eprintln!("corpus status: wrote {}", path.display());
         }
+    }
+
+    // A filter that names no corpus is a typo, and silently doing nothing is
+    // the worst answer to one -- the caller believes a page was regenerated.
+    if let Some(wanted) = only
+        && !check
+        && !matched
+    {
+        return Err(format!(
+            "no corpus named {wanted:?} has a baseline; pass one of the corpora under \
+             crates/dreamvm-cli/tests/oracles/corpus/, or no argument to regenerate every page"
+        ));
     }
 
     if stale.is_empty() {
@@ -1334,9 +1373,21 @@ pub(crate) fn cmd_corpus_status(check: bool) -> Result<(), String> {
         }
         return Ok(());
     }
+    // Name the narrowest command that fixes each page. `corpus-status` with no
+    // argument still regenerates all of them.
+    let fixes: Vec<String> = stale
+        .iter()
+        .map(|path| {
+            let project = std::path::Path::new(path).file_stem().map_or_else(
+                || "<corpus>".to_owned(),
+                |stem| stem.to_string_lossy().into(),
+            );
+            format!("{path}\n      cargo xtask corpus-status {project}")
+        })
+        .collect();
     Err(format!(
-        "generated corpus status pages are stale:\n  {}\nRun `cargo xtask corpus status`.",
-        stale.join("\n  ")
+        "generated corpus status pages are stale:\n  {}",
+        fixes.join("\n  ")
     ))
 }
 
@@ -1399,11 +1450,17 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
 
     let mut out = String::new();
     out.push_str(&format!("# {label} conformance status\n\n"));
-    out.push_str(
-        "**Generated by `cargo xtask corpus status` — do not edit.** The source of truth is the\n\
-         per-case baselines under `crates/dreamvm-cli/tests/oracles/corpus/`, and the integrity\n\
-         tier fails when this page drifts from them.\n\n",
-    );
+    // The command that regenerates THIS page, not the one that regenerates
+    // every page. A reader who has just seen this file go stale wants the
+    // narrowest thing that fixes it, and the whole-tier command re-reads every
+    // baseline in the repo to rewrite one file. Note the hyphen: `corpus
+    // status` with a space is a different (and unrecognised) subcommand.
+    out.push_str(&format!(
+        "**Generated by `cargo xtask corpus-status {project}` — do not edit.** The source of \
+         truth is the\nper-case baselines under \
+         `crates/dreamvm-cli/tests/oracles/corpus/{project}/`, and the integrity\ntier fails \
+         when this page drifts from them.\n\n"
+    ));
     out.push_str(&format!(
         "Each suite below is {label}'s **own** test suite, run unmodified on both C BEAM and\n\
          DREAM. A case only appears as a divergence when the two engines *disagree*: anything\n\
