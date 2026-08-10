@@ -3240,7 +3240,7 @@ mod tests {
 
     use super::{
         Abort, AbortReason, BaselineProvenance, Engine, SuiteId, SuiteStatus, Verdict,
-        incomplete_record, included_headers, qualified_modules, render_baseline, render_status,
+        included_headers, incomplete_record, qualified_modules, render_baseline, render_status,
         suite_status, toml_multiline,
     };
 
