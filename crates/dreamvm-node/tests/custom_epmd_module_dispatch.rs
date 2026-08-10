@@ -27,7 +27,7 @@
 //! Skips when no OTP installation is available to host the compiler modules.
 
 use std::future::Future;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
