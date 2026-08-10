@@ -9,78 +9,79 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-A case both engines *skip* is counted separately, because agreeing and being
-compared are not the same thing. DREAM matched C BEAM there, so it is no
-divergence — but nothing was measured either, and folding those into the
-agreement count is how a suite that tested nothing reports as perfect.
+A case the upstream engine *skipped* is **Unknown**, not agreement. The oracle
+is the reference, so when it skips there is nothing to compare against and
+DREAM's behaviour there cannot be called right or wrong — even if DREAM ran the
+case and produced a confident-looking answer. Folding those into the agreement
+count is how a suite that measured nothing reports as perfect.
 
 61 suites, 958 cases. **958 actually compared**, of which 949 agree with C BEAM. 59 suites are fully compared and fully agreeing.
 
 **Coverage: 61 of 62 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
-| Suite | In corpus | Cases | Skipped both | Compared | Agreeing | Divergent |
+| Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
-| `phoenix_test.exs` | `test/mix/phoenix_test.exs` | 12 | 0 | 12 | 12 | 0 |
-| `phx.digest.clean_test.exs` | `test/mix/tasks/phx.digest.clean_test.exs` | 2 | 0 | 2 | 2 | 0 |
-| `phx.digest_test.exs` | `test/mix/tasks/phx.digest_test.exs` | 4 | 0 | 4 | 4 | 0 |
-| `injector_test.exs` | `test/mix/tasks/phx.gen.auth/injector_test.exs` | 31 | 0 | 31 | 31 | 0 |
-| `phx.gen.cert_test.exs` | `test/mix/tasks/phx.gen.cert_test.exs` | 3 | 0 | 3 | 2 | 1 |
-| `phx.gen.channel_test.exs` | `test/mix/tasks/phx.gen.channel_test.exs` | 9 | 0 | 9 | 9 | 0 |
-| `phx.gen.context_test.exs` | `test/mix/tasks/phx.gen.context_test.exs` | 18 | 0 | 18 | 18 | 0 |
-| `phx.gen.embedded_test.exs` | `test/mix/tasks/phx.gen.embedded_test.exs` | 7 | 0 | 7 | 7 | 0 |
-| `phx.gen.html_test.exs` | `test/mix/tasks/phx.gen.html_test.exs` | 16 | 0 | 16 | 16 | 0 |
-| `phx.gen.json_test.exs` | `test/mix/tasks/phx.gen.json_test.exs` | 15 | 0 | 15 | 15 | 0 |
-| `phx.gen.live_test.exs` | `test/mix/tasks/phx.gen.live_test.exs` | 17 | 0 | 17 | 17 | 0 |
-| `phx.gen.notifier_test.exs` | `test/mix/tasks/phx.gen.notifier_test.exs` | 5 | 0 | 5 | 5 | 0 |
-| `phx.gen.presence_test.exs` | `test/mix/tasks/phx.gen.presence_test.exs` | 3 | 0 | 3 | 3 | 0 |
-| `phx.gen.release_test.exs` | `test/mix/tasks/phx.gen.release_test.exs` | 5 | 0 | 5 | 5 | 0 |
-| `phx.gen.schema_test.exs` | `test/mix/tasks/phx.gen.schema_test.exs` | 36 | 0 | 36 | 36 | 0 |
-| `phx.gen.secret_test.exs` | `test/mix/tasks/phx.gen.secret_test.exs` | 4 | 0 | 4 | 4 | 0 |
-| `phx.gen.socket_test.exs` | `test/mix/tasks/phx.gen.socket_test.exs` | 8 | 0 | 8 | 8 | 0 |
-| `phx.routes_test.exs` | `test/mix/tasks/phx.routes_test.exs` | 7 | 0 | 7 | 7 | 0 |
-| `phx_test.exs` | `test/mix/tasks/phx_test.exs` | 2 | 0 | 2 | 2 | 0 |
-| `channel_test.exs` | `test/phoenix/channel_test.exs` | 6 | 0 | 6 | 6 | 0 |
-| `code_reloader_test.exs` | `test/phoenix/code_reloader_test.exs` | 3 | 0 | 3 | 3 | 0 |
-| `config_test.exs` | `test/phoenix/config_test.exs` | 5 | 0 | 5 | 5 | 0 |
-| `controller_test.exs` | `test/phoenix/controller/controller_test.exs` | 70 | 0 | 70 | 70 | 0 |
-| `flash_test.exs` | `test/phoenix/controller/flash_test.exs` | 15 | 0 | 15 | 15 | 0 |
-| `pipeline_test.exs` | `test/phoenix/controller/pipeline_test.exs` | 15 | 0 | 15 | 15 | 0 |
-| `render_test.exs` | `test/phoenix/controller/render_test.exs` | 22 | 0 | 22 | 22 | 0 |
-| `debug_test.exs` | `test/phoenix/debug_test.exs` | 9 | 0 | 9 | 9 | 0 |
-| `gzip_test.exs` | `test/phoenix/digester/gzip_test.exs` | 1 | 0 | 1 | 1 | 0 |
-| `digester_test.exs` | `test/phoenix/digester_test.exs` | 26 | 0 | 26 | 26 | 0 |
-| `endpoint_test.exs` | `test/phoenix/endpoint/endpoint_test.exs` | 23 | 0 | 23 | 23 | 0 |
-| `render_errors_test.exs` | `test/phoenix/endpoint/render_errors_test.exs` | 23 | 0 | 23 | 23 | 0 |
-| `supervisor_test.exs` | `test/phoenix/endpoint/supervisor_test.exs` | 11 | 0 | 11 | 11 | 0 |
-| `watcher_test.exs` | `test/phoenix/endpoint/watcher_test.exs` | 2 | 0 | 2 | 2 | 0 |
-| `endpoint_test.exs` | `test/phoenix/integration/endpoint_test.exs` | 4 | 0 | 4 | 4 | 0 |
-| `long_poll_channels_test.exs` | `test/phoenix/integration/long_poll_channels_test.exs` | 72 | 0 | 72 | 72 | 0 |
-| `long_poll_socket_test.exs` | `test/phoenix/integration/long_poll_socket_test.exs` | 8 | 0 | 8 | 8 | 0 |
-| `websocket_channels_test.exs` | `test/phoenix/integration/websocket_channels_test.exs` | 8 | 0 | 8 | 0 | 97 |
-| `websocket_socket_test.exs` | `test/phoenix/integration/websocket_socket_test.exs` | 18 | 0 | 18 | 18 | 0 |
-| `logger_test.exs` | `test/phoenix/logger_test.exs` | 11 | 0 | 11 | 11 | 0 |
-| `naming_test.exs` | `test/phoenix/naming_test.exs` | 11 | 0 | 11 | 11 | 0 |
-| `param_test.exs` | `test/phoenix/param_test.exs` | 7 | 0 | 7 | 7 | 0 |
-| `presence_test.exs` | `test/phoenix/presence_test.exs` | 21 | 0 | 21 | 21 | 0 |
-| `console_formatter_test.exs` | `test/phoenix/router/console_formatter_test.exs` | 6 | 0 | 6 | 6 | 0 |
-| `forward_test.exs` | `test/phoenix/router/forward_test.exs` | 9 | 0 | 9 | 9 | 0 |
-| `group_by_test.exs` | `test/phoenix/router/group_by_test.exs` | 3 | 0 | 3 | 3 | 0 |
-| `helpers_test.exs` | `test/phoenix/router/helpers_test.exs` | 39 | 0 | 39 | 39 | 0 |
-| `pipeline_test.exs` | `test/phoenix/router/pipeline_test.exs` | 9 | 0 | 9 | 9 | 0 |
-| `resource_test.exs` | `test/phoenix/router/resource_test.exs` | 10 | 0 | 10 | 10 | 0 |
-| `resources_test.exs` | `test/phoenix/router/resources_test.exs` | 22 | 0 | 22 | 22 | 0 |
-| `route_test.exs` | `test/phoenix/router/route_test.exs` | 5 | 0 | 5 | 5 | 0 |
-| `routing_test.exs` | `test/phoenix/router/routing_test.exs` | 35 | 0 | 35 | 35 | 0 |
-| `scope_test.exs` | `test/phoenix/router/scope_test.exs` | 16 | 0 | 16 | 16 | 0 |
-| `message_test.exs` | `test/phoenix/socket/message_test.exs` | 3 | 0 | 3 | 3 | 0 |
-| `socket_test.exs` | `test/phoenix/socket/socket_test.exs` | 12 | 0 | 12 | 12 | 0 |
-| `transport_test.exs` | `test/phoenix/socket/transport_test.exs` | 23 | 0 | 23 | 23 | 0 |
-| `v1_json_serializer_test.exs` | `test/phoenix/socket/v1_json_serializer_test.exs` | 5 | 0 | 5 | 5 | 0 |
-| `v2_json_serializer_test.exs` | `test/phoenix/socket/v2_json_serializer_test.exs` | 13 | 0 | 13 | 13 | 0 |
-| `channel_test.exs` | `test/phoenix/test/channel_test.exs` | 41 | 0 | 41 | 41 | 0 |
-| `conn_test.exs` | `test/phoenix/test/conn_test.exs` | 47 | 0 | 47 | 47 | 0 |
-| `token_test.exs` | `test/phoenix/token_test.exs` | 21 | 0 | 21 | 21 | 0 |
-| `verified_routes_test.exs` | `test/phoenix/verified_routes_test.exs` | 44 | 0 | 44 | 44 | 0 |
+| `phoenix_test.exs` | `test/mix/phoenix_test.exs` | 12 | 12 | 12 | 0 | 0 |
+| `phx.digest.clean_test.exs` | `test/mix/tasks/phx.digest.clean_test.exs` | 2 | 2 | 2 | 0 | 0 |
+| `phx.digest_test.exs` | `test/mix/tasks/phx.digest_test.exs` | 4 | 4 | 4 | 0 | 0 |
+| `injector_test.exs` | `test/mix/tasks/phx.gen.auth/injector_test.exs` | 31 | 31 | 31 | 0 | 0 |
+| `phx.gen.cert_test.exs` | `test/mix/tasks/phx.gen.cert_test.exs` | 3 | 3 | 2 | 1 | 0 |
+| `phx.gen.channel_test.exs` | `test/mix/tasks/phx.gen.channel_test.exs` | 9 | 9 | 9 | 0 | 0 |
+| `phx.gen.context_test.exs` | `test/mix/tasks/phx.gen.context_test.exs` | 18 | 18 | 18 | 0 | 0 |
+| `phx.gen.embedded_test.exs` | `test/mix/tasks/phx.gen.embedded_test.exs` | 7 | 7 | 7 | 0 | 0 |
+| `phx.gen.html_test.exs` | `test/mix/tasks/phx.gen.html_test.exs` | 16 | 16 | 16 | 0 | 0 |
+| `phx.gen.json_test.exs` | `test/mix/tasks/phx.gen.json_test.exs` | 15 | 15 | 15 | 0 | 0 |
+| `phx.gen.live_test.exs` | `test/mix/tasks/phx.gen.live_test.exs` | 17 | 17 | 17 | 0 | 0 |
+| `phx.gen.notifier_test.exs` | `test/mix/tasks/phx.gen.notifier_test.exs` | 5 | 5 | 5 | 0 | 0 |
+| `phx.gen.presence_test.exs` | `test/mix/tasks/phx.gen.presence_test.exs` | 3 | 3 | 3 | 0 | 0 |
+| `phx.gen.release_test.exs` | `test/mix/tasks/phx.gen.release_test.exs` | 5 | 5 | 5 | 0 | 0 |
+| `phx.gen.schema_test.exs` | `test/mix/tasks/phx.gen.schema_test.exs` | 36 | 36 | 36 | 0 | 0 |
+| `phx.gen.secret_test.exs` | `test/mix/tasks/phx.gen.secret_test.exs` | 4 | 4 | 4 | 0 | 0 |
+| `phx.gen.socket_test.exs` | `test/mix/tasks/phx.gen.socket_test.exs` | 8 | 8 | 8 | 0 | 0 |
+| `phx.routes_test.exs` | `test/mix/tasks/phx.routes_test.exs` | 7 | 7 | 7 | 0 | 0 |
+| `phx_test.exs` | `test/mix/tasks/phx_test.exs` | 2 | 2 | 2 | 0 | 0 |
+| `channel_test.exs` | `test/phoenix/channel_test.exs` | 6 | 6 | 6 | 0 | 0 |
+| `code_reloader_test.exs` | `test/phoenix/code_reloader_test.exs` | 3 | 3 | 3 | 0 | 0 |
+| `config_test.exs` | `test/phoenix/config_test.exs` | 5 | 5 | 5 | 0 | 0 |
+| `controller_test.exs` | `test/phoenix/controller/controller_test.exs` | 70 | 70 | 70 | 0 | 0 |
+| `flash_test.exs` | `test/phoenix/controller/flash_test.exs` | 15 | 15 | 15 | 0 | 0 |
+| `pipeline_test.exs` | `test/phoenix/controller/pipeline_test.exs` | 15 | 15 | 15 | 0 | 0 |
+| `render_test.exs` | `test/phoenix/controller/render_test.exs` | 22 | 22 | 22 | 0 | 0 |
+| `debug_test.exs` | `test/phoenix/debug_test.exs` | 9 | 9 | 9 | 0 | 0 |
+| `gzip_test.exs` | `test/phoenix/digester/gzip_test.exs` | 1 | 1 | 1 | 0 | 0 |
+| `digester_test.exs` | `test/phoenix/digester_test.exs` | 26 | 26 | 26 | 0 | 0 |
+| `endpoint_test.exs` | `test/phoenix/endpoint/endpoint_test.exs` | 23 | 23 | 23 | 0 | 0 |
+| `render_errors_test.exs` | `test/phoenix/endpoint/render_errors_test.exs` | 23 | 23 | 23 | 0 | 0 |
+| `supervisor_test.exs` | `test/phoenix/endpoint/supervisor_test.exs` | 11 | 11 | 11 | 0 | 0 |
+| `watcher_test.exs` | `test/phoenix/endpoint/watcher_test.exs` | 2 | 2 | 2 | 0 | 0 |
+| `endpoint_test.exs` | `test/phoenix/integration/endpoint_test.exs` | 4 | 4 | 4 | 0 | 0 |
+| `long_poll_channels_test.exs` | `test/phoenix/integration/long_poll_channels_test.exs` | 72 | 72 | 72 | 0 | 0 |
+| `long_poll_socket_test.exs` | `test/phoenix/integration/long_poll_socket_test.exs` | 8 | 8 | 8 | 0 | 0 |
+| `websocket_channels_test.exs` | `test/phoenix/integration/websocket_channels_test.exs` | 8 | 8 | 0 | 8 | 0 |
+| `websocket_socket_test.exs` | `test/phoenix/integration/websocket_socket_test.exs` | 18 | 18 | 18 | 0 | 0 |
+| `logger_test.exs` | `test/phoenix/logger_test.exs` | 11 | 11 | 11 | 0 | 0 |
+| `naming_test.exs` | `test/phoenix/naming_test.exs` | 11 | 11 | 11 | 0 | 0 |
+| `param_test.exs` | `test/phoenix/param_test.exs` | 7 | 7 | 7 | 0 | 0 |
+| `presence_test.exs` | `test/phoenix/presence_test.exs` | 21 | 21 | 21 | 0 | 0 |
+| `console_formatter_test.exs` | `test/phoenix/router/console_formatter_test.exs` | 6 | 6 | 6 | 0 | 0 |
+| `forward_test.exs` | `test/phoenix/router/forward_test.exs` | 9 | 9 | 9 | 0 | 0 |
+| `group_by_test.exs` | `test/phoenix/router/group_by_test.exs` | 3 | 3 | 3 | 0 | 0 |
+| `helpers_test.exs` | `test/phoenix/router/helpers_test.exs` | 39 | 39 | 39 | 0 | 0 |
+| `pipeline_test.exs` | `test/phoenix/router/pipeline_test.exs` | 9 | 9 | 9 | 0 | 0 |
+| `resource_test.exs` | `test/phoenix/router/resource_test.exs` | 10 | 10 | 10 | 0 | 0 |
+| `resources_test.exs` | `test/phoenix/router/resources_test.exs` | 22 | 22 | 22 | 0 | 0 |
+| `route_test.exs` | `test/phoenix/router/route_test.exs` | 5 | 5 | 5 | 0 | 0 |
+| `routing_test.exs` | `test/phoenix/router/routing_test.exs` | 35 | 35 | 35 | 0 | 0 |
+| `scope_test.exs` | `test/phoenix/router/scope_test.exs` | 16 | 16 | 16 | 0 | 0 |
+| `message_test.exs` | `test/phoenix/socket/message_test.exs` | 3 | 3 | 3 | 0 | 0 |
+| `socket_test.exs` | `test/phoenix/socket/socket_test.exs` | 12 | 12 | 12 | 0 | 0 |
+| `transport_test.exs` | `test/phoenix/socket/transport_test.exs` | 23 | 23 | 23 | 0 | 0 |
+| `v1_json_serializer_test.exs` | `test/phoenix/socket/v1_json_serializer_test.exs` | 5 | 5 | 5 | 0 | 0 |
+| `v2_json_serializer_test.exs` | `test/phoenix/socket/v2_json_serializer_test.exs` | 13 | 13 | 13 | 0 | 0 |
+| `channel_test.exs` | `test/phoenix/test/channel_test.exs` | 41 | 41 | 41 | 0 | 0 |
+| `conn_test.exs` | `test/phoenix/test/conn_test.exs` | 47 | 47 | 47 | 0 | 0 |
+| `token_test.exs` | `test/phoenix/token_test.exs` | 21 | 21 | 21 | 0 | 0 |
+| `verified_routes_test.exs` | `test/phoenix/verified_routes_test.exs` | 44 | 44 | 44 | 0 | 0 |
 
 ## Divergences
 

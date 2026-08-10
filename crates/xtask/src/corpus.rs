@@ -1291,20 +1291,23 @@ struct SuiteStatus {
     path: String,
     cases: usize,
     agreeing: usize,
-    /// Cases BOTH engines skipped.
+    /// Cases the ORACLE skipped, so DREAM's behaviour there is unknown.
     ///
-    /// These are not divergences -- DREAM did exactly what C BEAM did -- but
-    /// they are not coverage either, and counting them as agreement is how a
-    /// suite that measured nothing reports as perfect. `lists_property_test_SUITE`
+    /// The upstream engine is the reference. When it skips a case there is no
+    /// reference verdict, so whatever DREAM did cannot be judged right or
+    /// wrong -- not agreement, not divergence, simply unmeasured. Keyed on the
+    /// oracle alone rather than on both engines skipping, because a case the
+    /// oracle skipped is unknowable even when DREAM ran it and produced a
+    /// confident-looking answer.
+    ///
+    /// This exists because folding these into the agreement count let a suite
+    /// that measured nothing report as perfect: `lists_property_test_SUITE`
     /// read "109 cases, 109 agreeing, 0 divergent" while skipping all 109 for
-    /// want of an installed property-testing tool.
-    ///
-    /// The tier's own principle is that a symmetric failure costs nothing to
-    /// carry *only when the symmetry is genuinely environmental*. When it comes
-    /// from setup the harness does not perform, it converts real coverage into
-    /// silence. Separating the two counts is what lets a reader tell which they
-    /// are looking at.
-    symmetric_skips: usize,
+    /// want of an installed property-testing tool. The tier's own principle is
+    /// that a symmetric skip costs nothing *only when the symmetry is
+    /// genuinely environmental*; when it comes from setup the harness does not
+    /// perform, it turns real coverage into silence.
+    unknown: usize,
     divergences: Vec<(String, String, String)>,
 }
 
@@ -1432,12 +1435,17 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
             .unwrap_or_default()
     };
     let (otp_v, dream_v) = (verdicts("otp"), verdicts("dream"));
-    let symmetric_skips = dream_v
-        .iter()
-        .filter(|(case, verdict)| {
-            verdict.as_str() == Some("skipped")
-                && otp_v.get(*case).and_then(toml::Value::as_str) == Some("skipped")
-        })
+    let oracle_skipped =
+        |case: &str| otp_v.get(case).and_then(toml::Value::as_str) == Some("skipped");
+    // Over the UNION of both engines' case names: a case the oracle skipped
+    // and DREAM never listed is still unknown, and one DREAM alone reports is
+    // unknown too when the oracle had nothing to say about it.
+    let unknown = otp_v
+        .keys()
+        .chain(dream_v.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|case| oracle_skipped(case))
         .count();
     let divergences: Vec<(String, String, String)> = entry
         .get("divergence")
@@ -1461,14 +1469,18 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
         name: suite.name().to_owned(),
         path: suite.path.clone(),
         cases,
-        // Agreement is over COMPARED cases only. A symmetric skip is neither
-        // an agreement nor a divergence -- counting it as the former is the
-        // bug this column exists to expose, and leaving it in the subtraction
-        // would have the page claim more agreements than comparisons.
-        agreeing: cases
-            .saturating_sub(symmetric_skips)
-            .saturating_sub(divergences.len()),
-        symmetric_skips,
+        // Agreement is over COMPARED cases only, and so is the divergence
+        // count: a recorded difference on a case the oracle skipped is not a
+        // divergence either, because there was no reference to differ from.
+        // Leaving unknowns in the subtraction would let the page claim more
+        // agreements than comparisons.
+        agreeing: cases.saturating_sub(unknown).saturating_sub(
+            divergences
+                .iter()
+                .filter(|(c, _, _)| !oracle_skipped(c))
+                .count(),
+        ),
+        unknown,
         divergences,
     })
 }
@@ -1482,11 +1494,11 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     };
     let total_cases: usize = suites.iter().map(|s| s.cases).sum();
     let total_agree: usize = suites.iter().map(|s| s.agreeing).sum();
-    let total_skipped: usize = suites.iter().map(|s| s.symmetric_skips).sum();
-    let total_compared = total_cases.saturating_sub(total_skipped);
+    let total_unknown: usize = suites.iter().map(|s| s.unknown).sum();
+    let total_compared = total_cases.saturating_sub(total_unknown);
     let clean = suites
         .iter()
-        .filter(|s| s.divergences.is_empty() && s.symmetric_skips == 0)
+        .filter(|s| s.divergences.is_empty() && s.unknown == 0)
         .count();
 
     let mut out = String::new();
@@ -1507,10 +1519,11 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
          DREAM. A case only appears as a divergence when the two engines *disagree*: anything\n\
          that fails identically on both — a missing host capability, an absent C artifact — is\n\
          not DREAM's and is not listed.\n\n\
-         A case both engines *skip* is counted separately, because agreeing and being\n\
-         compared are not the same thing. DREAM matched C BEAM there, so it is no\n\
-         divergence — but nothing was measured either, and folding those into the\n\
-         agreement count is how a suite that tested nothing reports as perfect.\n\n"
+         A case the upstream engine *skipped* is **Unknown**, not agreement. The oracle\n\
+         is the reference, so when it skips there is nothing to compare against and\n\
+         DREAM's behaviour there cannot be called right or wrong — even if DREAM ran the\n\
+         case and produced a confident-looking answer. Folding those into the agreement\n\
+         count is how a suite that measured nothing reports as perfect.\n\n"
     ));
     out.push_str(&format!(
         "{} suites, {total_cases} cases. **{total_compared} actually compared**, of which \
@@ -1518,13 +1531,13 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
          agreeing.\n\n",
         suites.len()
     ));
-    if total_skipped > 0 {
+    if total_unknown > 0 {
         out.push_str(&format!(
-            "**{total_skipped} case(s) were skipped by BOTH engines and so measured nothing.** \
-             That is not a divergence and not a defect on its own, but it is not coverage: a \
-             symmetric skip is only free when the symmetry is genuinely environmental, and when \
+            "**{total_unknown} case(s) are Unknown: the upstream engine skipped them, so \
+             nothing was measured.** Not a divergence and not a defect on its own — but not \
+             coverage either. A skip is only free when it is genuinely environmental, and when \
              it comes from setup this harness does not perform it turns real coverage into \
-             silence. The `Skipped both` column below says which suites carry it.\n\n"
+             silence. The `Unknown` column says which suites carry it.\n\n"
         ));
     }
     if available > suites.len() {
@@ -1542,7 +1555,7 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
     // table keyed by basename alone would show the same row label twice with
     // no way to tell which suite each one is.
     out.push_str(
-        "| Suite | In corpus | Cases | Skipped both | Compared | Agreeing | Divergent |\n\
+        "| Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |\n\
          |---|---|---:|---:|---:|---:|---:|\n",
     );
     for suite in suites {
@@ -1551,10 +1564,13 @@ fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> Str
             suite.name,
             suite.path,
             suite.cases,
-            suite.symmetric_skips,
-            suite.cases.saturating_sub(suite.symmetric_skips),
+            suite.cases.saturating_sub(suite.unknown),
             suite.agreeing,
-            suite.divergences.len()
+            suite
+                .cases
+                .saturating_sub(suite.unknown)
+                .saturating_sub(suite.agreeing),
+            suite.unknown
         ));
     }
 
