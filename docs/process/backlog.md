@@ -792,6 +792,23 @@ flake means the isolation is incomplete.
 - **Interpreter decomposition.** Extract only coherent ownership seams such as
   a process-execution kernel. Moving match arms between files is not a useful
   split.
+- **Binary accumulators that stay reachable.** `<<Acc/binary, Chunk>>` is
+  linear when the accumulator is the only owner of its allocation, which covers
+  both compiler flavours of an accumulator loop. It is not when the accumulator
+  also stays reachable inside the same process, because writing past the end of
+  an allocation another live value is reading is not expressible in safe Rust,
+  so the append copies where C BEAM keeps growing the same buffer.
+  `binary:referenced_byte_size/1` differs on that shape and the loop stays
+  quadratic. The owner it needs is the one B5 is already building: the
+  [ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
+  separates an owner-local `BinaryLease` identity from its payload inside one
+  `RegionSetOwner` that the running process holds exclusively, which is where
+  OTP's writable flag and its pin at the copy boundary become expressible
+  without inferring either from a reference count. Do not reopen this against
+  the current representation, and do not treat it as authority to add `unsafe`:
+  a safe amortised implementation of the common shape is already landed and
+  beats an unsafe faster one. See the accumulator section of
+  [the `dreamvm-term` scope](../crates/dreamvm-term.md).
 
 ## Triggered work
 

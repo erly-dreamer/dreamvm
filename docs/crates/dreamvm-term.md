@@ -111,11 +111,25 @@ its used bytes, which is what OTP reports on either side of the pin
 The residual difference from C BEAM is an accumulator that stays reachable
 inside its own process. OTP's writable flag survives that, because only a
 cross-heap copy clears it, and OTP keeps growing the same allocation. DREAM
-cannot: writing past the end of an allocation another live value is reading is
-not expressible in safe Rust, so such an append takes OTP's copying branch
-instead. Values stay correct and the reported allocation differs. Closing it
-needs either `unsafe` interior mutability under a governing ADR or a
-representation that does not project a contiguous `&[u8]`.
+cannot: an intra-process alias is another owner of the same `Arc`, and writing
+past the end of an allocation another live value is reading is not expressible
+in safe Rust, so such an append takes OTP's copying branch instead. Values stay
+correct and the reported allocation differs.
+
+Reference counting is the wrong instrument for that last case, and B5 is
+already building the right one. Once an accumulator's identity is an
+owner-local `BinaryLease` inside the process's `RegionSetOwner` rather than a
+bare `Arc`, an intra-process alias is another root naming the same lease, the
+running process holds the owner exclusively, and OTP's writable flag and the
+pin it performs at a copy boundary both become ordinary owner-mediated state.
+Whether the lease payload can then be grown in place is a B5 representation
+question, since the lease currently carries a shared payload; it belongs to the
+[runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md),
+not to a change against the present representation.
+
+The allocation is charged where OTP charges it: `binary_overhead_words` sums
+the reported allocation per refcounted header, so an accumulator's spare room
+counts against the binary virtual heap exactly as OTP's `orig_size` does.
 
 Use `Term::binary_subrange` for a checked byte view or
 `Term::bitstring_subrange` for a checked bit view. Both copy extracted values
