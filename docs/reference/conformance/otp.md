@@ -15,11 +15,11 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-112 suites, 2591 cases. **2508 actually compared**, of which 2210 agree with C BEAM. 53 suites are fully compared and fully agreeing.
+114 suites, 2625 cases. **2515 actually compared**, of which 2215 agree with C BEAM. 53 suites are fully compared and fully agreeing.
 
-**83 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**110 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**Coverage: 112 of 268 suites in the fetched corpus have a baseline; 156 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 114 of 268 suites in the fetched corpus have a baseline; 154 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -29,6 +29,7 @@ count is how a suite that measured nothing reports as perfect.
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
 | `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 7 | 6 | 6 | 0 | 1 |
 | `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
+| `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 1 | 0 | 23 |
 | `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
 | `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 14 | 0 | 0 |
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
@@ -49,6 +50,7 @@ count is how a suite that measured nothing reports as perfect.
 | `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 10 | 7 | 3 | 0 |
 | `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 32 | 23 | 18 | 5 | 9 |
 | `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 45 | 41 | 4 | 0 |
+| `prim_net_SUITE.erl` | `lib/kernel/test/prim_net_SUITE.erl` | 10 | 6 | 4 | 2 | 4 |
 | `ram_file_SUITE.erl` | `lib/kernel/test/ram_file_SUITE.erl` | 11 | 10 | 10 | 0 | 1 |
 | `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 21 | 17 | 8 | 9 | 4 |
 | `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 16 | 10 | 6 | 0 |
@@ -318,6 +320,13 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 - **`make_del_dir`** — UNCLASSIFIED. 
 - **`rename`** — UNCLASSIFIED. 
 
+### `prim_net_SUITE.erl`
+
+`lib/kernel/test/prim_net_SUITE.erl`
+
+- **`if_index2name`** — UNCLASSIFIED. 
+- **`if_name2index`** — UNCLASSIFIED. 
+
 ### `rpc_SUITE.erl`
 
 `lib/kernel/test/rpc_SUITE.erl`
@@ -503,7 +512,7 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 
 `lib/stdlib/test/binary_module_SUITE.erl`
 
-- **`copy`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+- **`copy`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:831). Everything the case tests BEFORE that line
 already agrees with OTP: `binary:copy/1,2` badargs, the `random_copy(3000)`
 comparison against `binref`, the huge-count `system_limit`. The run dies on the
@@ -516,8 +525,10 @@ a process inside one (`kill_copy_loop/1`). DREAM's `binary` BIFs are flat
 `BifReturn::Trap` in `dreamvm-bif-erlang/src/binary_mod.rs`), so there is no
 loop for a limit to bound. Accepting the key and ignoring it would turn the case
 green while testing nothing, which is the mock-that-passes-while-reality-is-
-broken anti-pattern; the honest `undef` is what `erts_debug.rs` already gives
-every other unmodelled key.
+broken anti-pattern; the honest `badarg` is what `erts_debug.rs` already gives
+every other unmodelled key — the same answer C BEAM gives once
+`available_internal_state` is set, so the suite reads it as "this emulator does
+not have that knob" rather than as "enable the gate and retry".
 
 Closing this means the underlying gap first: `binary:copy/2`, `binary:match`,
 and `longest_common_{prefix,suffix}` need size-proportional reduction charging
@@ -552,14 +563,14 @@ resume arm lives in `dreamvm-interp`'s dispatch loop, or a new macro form. OTP
 has it easier: its `replace/4` is pure Erlang over the `binary:matches` NIF, so
 the fun call happens in BEAM code. The same reasoning is recorded at the
 implementation in `dreamvm-bif-erlang/src/binary_mod.rs`.
-- **`longest_common_trap`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+- **`longest_common_trap`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:279), on the case's second line. The case is a pure
 whitebox trap-forcing test (its own comment is "Whitebox test to force special
 trap conditions in longest_common_{prefix,suffix}"), so with no trap loop in
 DREAM's `binary` BIFs there is nothing for it to force. Same root cause and same
 closing condition as `copy`: size-proportional charging and a trap boundary in
 the `binary` BIFs first, the debug knob second.
-- **`random_ref_comp`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+- **`random_ref_comp`** — ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:1022). The case had already logged 6787 successful
 comparisons of `binary:match`/`matches`/`split`/`replace` against the `binref`
 reference implementation by then, so the differential content of the case
