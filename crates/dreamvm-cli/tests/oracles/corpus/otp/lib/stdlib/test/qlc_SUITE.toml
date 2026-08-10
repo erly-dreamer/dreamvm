@@ -196,8 +196,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -227,8 +231,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -258,8 +266,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -289,8 +301,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -368,8 +384,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -415,8 +435,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -462,8 +486,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -493,8 +521,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -524,8 +556,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -587,8 +623,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -618,8 +658,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -649,8 +693,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -680,8 +728,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -711,8 +763,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -758,8 +814,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -805,8 +865,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -868,8 +932,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
@@ -915,8 +983,12 @@ Isolated on both engines. Thirty known pids are spawned, then eight processes
 each report what they can see:
 
     OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1: 27 of 30 known, ~59 total
-                 reporter on scheduler 8:  3 of 30 known,  ~7 total
+    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
+                 reporter on scheduler 8:   3 of 30 known,  ~7 total
+                 reporter on scheduler 12:  0 of 30 known,   2 total
+
+Reproducible across runs, and it disappears when every reporter happens to land
+on scheduler 1, which is what makes it easy to miss.
 
 `is_process_alive/1` answers `true` for all 30 from every reporter, so the
 processes are there and reachable; only the enumeration is partitioned. A
