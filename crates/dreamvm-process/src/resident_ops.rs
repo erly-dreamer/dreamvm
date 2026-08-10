@@ -1482,6 +1482,13 @@ impl<'a> ResidentOps<'a> {
     /// `erlang:system_info(process_count)` reports. Counted from the same
     /// publication shards, so it agrees with the snapshot's length up to
     /// concurrent lifecycle changes between the two calls.
+    ///
+    /// This walks every shard rather than reading a counter, so it is linear
+    /// in the live process count where a per-scheduler `len()` was constant.
+    /// The VM does maintain an exact node-wide count in the `+P` admission
+    /// word, but that word is deliberately not a discovery surface; routing
+    /// this through it is a decision for whoever owns that boundary. Callers
+    /// that poll should sample, not spin.
     #[must_use]
     pub fn vm_live_count(&self) -> usize {
         self.table.live_set_handle().len()
