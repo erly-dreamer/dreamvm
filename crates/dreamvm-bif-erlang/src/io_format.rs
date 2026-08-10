@@ -5119,8 +5119,9 @@ mod pid_device_routing_tests {
     /// Spawn a caller and a separate "device" process. The device stands in for
     /// a `file_io_server`: it has a real ProcessTable mailbox slot, so an
     /// io_request to it lands there.
-    fn make_table_caller_and_device() -> (ProcessTable, Pid, Pid) {
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+    fn make_table_caller_and_device() -> (Arc<AtomTable>, ProcessTable, Pid, Pid) {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
         let caller_key = table.spawn(SpawnOpts::default());
         let caller = table
             .resident_pid(&caller_key)
@@ -5129,18 +5130,23 @@ mod pid_device_routing_tests {
         let device = table
             .resident_pid(&device_key)
             .expect("spawned device belongs to this process table");
-        (table, caller, device)
+        (atoms, table, caller, device)
     }
 
     /// A live registered device owned by ANOTHER scheduler, standing in for the
     /// common case above one scheduler: the pid is in the node-global live set
     /// and in the name registry, but has no `Process` record in this table.
-    fn register_sibling_device(table: &mut ProcessTable, name: &str) -> Pid {
-        let sibling = table
-            .identity_domain()
-            .mint_pid(7777, 0)
-            .expect("valid sibling pid");
-        table.live_set_handle().insert(sibling.clone());
+    fn register_sibling_device(
+        table: &mut ProcessTable,
+        atoms: Arc<AtomTable>,
+        name: &str,
+    ) -> (ProcessTable, Pid) {
+        let mut sibling_owner = ProcessTable::with_pid_directory_in_domain(
+            table.pid_directory_handle(),
+            atoms,
+            table.identity_domain().clone(),
+        );
+        let sibling = sibling_owner.spawn(SpawnOpts::default());
         assert!(
             table.resident_pid(&sibling).is_none(),
             "the device must be non-resident for this test to mean anything"
@@ -5152,7 +5158,7 @@ mod pid_device_routing_tests {
         table
             .register_name(name, sibling.clone())
             .expect("a live sibling-owned pid is registrable");
-        sibling
+        (sibling_owner, sibling)
     }
 
     /// `io:put_chars(standard_error, _)` must reach whatever process holds the
@@ -5166,8 +5172,9 @@ mod pid_device_routing_tests {
     /// scroll past on the real terminal.
     #[test]
     fn put_chars_routes_to_a_sibling_owned_standard_error() {
-        let (mut table, caller, _resident) = make_table_caller_and_device();
-        let sibling = register_sibling_device(&mut table, "standard_error");
+        let (atoms, mut table, caller, _resident) = make_table_caller_and_device();
+        let (_sibling_owner, sibling) =
+            register_sibling_device(&mut table, atoms, "standard_error");
 
         match resolve_put_chars_device(&atom("standard_error"), &caller, &table) {
             Device::IoServer(pid) => assert_eq!(pid, sibling),
@@ -5182,8 +5189,9 @@ mod pid_device_routing_tests {
     /// re-registered device and `format` did not.
     #[test]
     fn format_3_routes_to_a_sibling_owned_standard_error() {
-        let (mut table, caller, _resident) = make_table_caller_and_device();
-        let sibling = register_sibling_device(&mut table, "standard_error");
+        let (atoms, mut table, caller, _resident) = make_table_caller_and_device();
+        let (_sibling_owner, sibling) =
+            register_sibling_device(&mut table, atoms, "standard_error");
 
         assert_eq!(
             registered_format_io_server(&atom("standard_error"), &caller, &table),
@@ -5195,7 +5203,7 @@ mod pid_device_routing_tests {
     /// host-stderr write they have always had.
     #[test]
     fn unregistered_standard_error_still_writes_to_the_host() {
-        let (table, caller, _device) = make_table_caller_and_device();
+        let (_atoms, table, caller, _device) = make_table_caller_and_device();
 
         assert!(matches!(
             resolve_put_chars_device(&atom("standard_error"), &caller, &table),
@@ -5361,7 +5369,7 @@ mod pid_device_routing_tests {
         // {put_chars, unicode, io_lib, format, [Format, Args]} (io.erl:1752).
         // DREAM previously rendered locally and sent {put_chars, unicode, Binary}
         // -- this asserts the function form with the originals intact.
-        let (mut table, caller, device) = make_table_caller_and_device();
+        let (_atoms, mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
         let fmt = estr("~p~n");
@@ -5396,7 +5404,7 @@ mod pid_device_routing_tests {
         // so the BIF must NOT raise and the io_server receives the deep iolist
         // verbatim -- where test_server_gl:io_req strips the "$tc_html" sentinel
         // (test_server_gl.erl:309) and runs io_lib:format itself.
-        let (mut table, caller, device) = make_table_caller_and_device();
+        let (_atoms, mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
         // Deep iolist: ["$tc_html", "x ~p~n"] as a list of two charlists.
@@ -5431,7 +5439,7 @@ mod pid_device_routing_tests {
     #[test]
     fn io_fwrite_3_to_pid_device_sends_fwrite_function_form() {
         // io:fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
-        let (mut table, caller, device) = make_table_caller_and_device();
+        let (_atoms, mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
         let fmt = estr("~w");
@@ -5453,7 +5461,7 @@ mod pid_device_routing_tests {
 
     #[test]
     fn io_put_chars_2_to_pid_device_sends_put_chars_io_request() {
-        let (mut table, caller, device) = make_table_caller_and_device();
+        let (_atoms, mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
         let ret = bif_io_put_chars_2_inner(&caller, device_term, estr("plain\n"), &mut table)
@@ -5476,7 +5484,7 @@ mod pid_device_routing_tests {
         // <<195,169>>, NOT the Latin-1 byte collapse <<233>> that the raw
         // host-stdio path would produce. Without the fix the encoded
         // file_io_server fails to decode <<233>> as UTF-8 and drops the write.
-        let (mut table, caller, device) = make_table_caller_and_device();
+        let (_atoms, mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
         // [16#41, 16#E9, 16#20AC] = "A", "é", "€".
@@ -5565,7 +5573,7 @@ mod pid_device_routing_tests {
         let vm = Arc::new(crate::vm_registries::VmRegistries::new());
         crate::vm_registries::set_current_vm(Arc::clone(&vm));
 
-        let (mut table, caller, _device) = make_table_caller_and_device();
+        let (_atoms, mut table, caller, _device) = make_table_caller_and_device();
         let host_stdout = atom("dreamvm_host_stdout");
 
         // A known ASCII payload: in the default (non-raw) console mode
