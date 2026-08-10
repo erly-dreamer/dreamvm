@@ -2540,13 +2540,29 @@ impl Scheduler {
                     // `module` field is the lazy first-entry snapshot.
                     // Prefer dispatch_module so cross-module calls show their
                     // real current module.
-                    let m = task
+                    let module = task
                         .interp
                         .dispatch_module
                         .as_ref()
-                        .or(task.interp.module.as_ref())
-                        .map(|m| m.name.atom().as_str().to_owned())
-                        .unwrap_or_else(|| "<no-module>".to_string());
+                        .or(task.interp.module.as_ref());
+                    // `module:function/arity` rather than the bare module. A
+                    // module name plus a raw IP offset means grepping a disasm
+                    // to learn which function parked; the IR already knows, and
+                    // a wedge is exactly when that answer is needed.
+                    let m = match module {
+                        Some(module) => {
+                            let name = module.name.atom().as_str();
+                            match module.function_at_ip(task.interp.ip) {
+                                Some(func) => format!(
+                                    "{name}:{}/{}",
+                                    func.name.atom().as_str(),
+                                    func.arity
+                                ),
+                                None => name.to_owned(),
+                            }
+                        }
+                        None => "<no-module>".to_string(),
+                    };
                     (m, task.interp.ip, "task")
                 }
                 None => {
@@ -2569,6 +2585,19 @@ impl Scheduler {
                     pid_id = pid.id()
                 ),
             };
+            // The caller chain, nearest frame first. Which function parked is
+            // rarely the whole answer -- `gen_server:loop/7` is the same park
+            // for every server on the node, and only its callers say which
+            // request it is serving. Capped so a deep recursion cannot bury the
+            // rest of the snapshot.
+            if let Some(callers) = resident_pid
+                .as_ref()
+                .and_then(|pid| self.pool.get_task(pid))
+                .map(Self::render_caller_frames)
+                && !callers.is_empty()
+            {
+                let _ = writeln!(out, "      callers={callers}");
+            }
             // Preview mailbox contents: a parked process with an
             // unmatched message tells us *why* it's parked (selective
             // receive whose mailbox holds a `{'EXIT', ...}` from a
@@ -2598,6 +2627,43 @@ impl Scheduler {
             }
         }
         out
+    }
+
+    /// The caller chain of one parked task, nearest frame first, as
+    /// `module:function/arity` entries separated by ` <- `.
+    ///
+    /// Frames carry a return IP and, for a cross-module call, the module that
+    /// owns it; an intra-module frame inherits the module of the nearest frame
+    /// below it, which is how the dispatch loop itself resolves a `Return`.
+    fn render_caller_frames(task: &crate::task::Task<LatencyPolicy>) -> String {
+        /// Enough frames to identify the request a generic server is serving
+        /// without letting a deep recursion bury the rest of the snapshot.
+        const MAX_FRAMES: usize = 8;
+        let mut module = task
+            .interp
+            .dispatch_module
+            .as_ref()
+            .or(task.interp.module.as_ref());
+        let mut frames = Vec::new();
+        for frame in task.interp.call_stack.iter().rev() {
+            if frames.len() == MAX_FRAMES {
+                frames.push("...".to_owned());
+                break;
+            }
+            if frame.return_module.is_some() {
+                module = frame.return_module.as_ref();
+            }
+            let Some(owner) = module else {
+                frames.push("<no-module>".to_owned());
+                continue;
+            };
+            let name = owner.name.atom().as_str();
+            frames.push(match owner.function_at_ip(frame.return_ip) {
+                Some(func) => format!("{name}:{}/{}", func.name.atom().as_str(), func.arity),
+                None => name.to_owned(),
+            });
+        }
+        frames.join(" <- ")
     }
 
     /// Whether any process is parked on an in-flight blocking-I/O BIF trap (K1).
