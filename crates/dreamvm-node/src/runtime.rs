@@ -656,6 +656,10 @@ impl DistributionRuntime {
                 WorkerDistOp::SpawnLinks(batch) => {
                     crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;
                 }
+                WorkerDistOp::SpawnMonitors(batch) => {
+                    crate::driver::flush_dist_spawn_monitors(&mut self.node, batch, scheduler)
+                        .await;
+                }
                 WorkerDistOp::LinkExits(batch) => {
                     crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
                 }
@@ -723,6 +727,10 @@ impl DistributionRuntime {
                 }
                 WorkerDistOp::SpawnLinks(batch) => {
                     crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;
+                }
+                WorkerDistOp::SpawnMonitors(batch) => {
+                    crate::driver::flush_dist_spawn_monitors(&mut self.node, batch, scheduler)
+                        .await;
                 }
                 WorkerDistOp::LinkExits(batch) => {
                     crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
@@ -943,6 +951,13 @@ fn publish_worker_ops(
         publish!(WorkerDistOp::SpawnLinks(
             crate::driver::detach_dist_spawn_links(spawn_links),
         ));
+    }
+
+    let spawn_monitors = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_monitors();
+    if !spawn_monitors.is_empty() {
+        publish!(WorkerDistOp::SpawnMonitors(spawn_monitors));
     }
 
     let relationship_noprocs = scheduler

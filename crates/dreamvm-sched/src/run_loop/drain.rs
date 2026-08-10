@@ -6398,6 +6398,9 @@ impl Scheduler {
                             DistSpawnReplyAction::Link(entry) => {
                                 self.kernel.table.pending_dist_spawn_links.push(entry);
                             }
+                            DistSpawnReplyAction::Monitor(entry) => {
+                                self.kernel.table.pending_dist_spawn_monitors.push(entry);
+                            }
                         }
                     }
                     if let Some(requester) = reply.delivered_to

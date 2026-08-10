@@ -3234,6 +3234,27 @@ impl DreamNode {
         true
     }
 
+    /// Bind the initiator-side connection half of a monitor confirmed by a
+    /// successful distributed-spawn reply.
+    ///
+    /// Returns `false` when the peer already left the pool, in which case the
+    /// caller owes the watcher an immediate `noconnection` DOWN: the node-down
+    /// fan-out for that connection has already run and cannot include an entry
+    /// recorded after it.
+    pub fn bind_spawn_reply_monitor(
+        &mut self,
+        peer_node: &NodeName,
+        ref_: DreamRef,
+        watcher: DreamPid,
+        child: &DreamPid,
+    ) -> bool {
+        let Some(peer) = self.pool.get_mut(peer_node) else {
+            return false;
+        };
+        peer.conn.bind_spawn_reply_monitor(ref_, watcher, child);
+        true
+    }
+
     /// Send the target-side link cleanup for a successful reply after the
     /// requester abandoned or exited while the request was pending.
     ///

@@ -12,7 +12,8 @@ use std::time::Duration;
 use dreamvm_process::{
     OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
     PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistRelationshipNoproc,
-    PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
+    PendingDistUnlink,
 };
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
@@ -105,6 +106,7 @@ pub(crate) enum WorkerDistOp {
     SpawnRequests(Vec<PendingDistSpawnRequest>),
     SpawnReplies(Vec<PendingDistSpawnReply>),
     SpawnLinks(Vec<DetachedDistSpawnLink>),
+    SpawnMonitors(Vec<PendingDistSpawnMonitor>),
     RelationshipNoprocs(Vec<PendingDistRelationshipNoproc>),
     LinkExits(Vec<PendingDistLinkExit>),
     Unlinks(Vec<PendingDistUnlink>),
@@ -309,6 +311,7 @@ impl DreamNode {
         flush_pending_dist_spawn_requests(self, scheduler).await;
         flush_pending_dist_spawn_req_replies(self, scheduler).await;
         flush_pending_dist_spawn_links(self, scheduler).await;
+        flush_pending_dist_spawn_monitors(self, scheduler).await;
         flush_pending_dist_name_monitor_binds(self, scheduler);
         flush_pending_dist_relationship_noprocs(self, scheduler).await;
         flush_pending_dist_link_exits(self, scheduler).await;
@@ -1407,6 +1410,52 @@ async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Sc
             scheduler,
         )
         .await;
+    }
+}
+
+/// Record successful distributed-spawn monitors on their connection.
+///
+/// The reply already installed the requester-side monitor in the process
+/// table; this adds the connection-level entry that node-down teardown reads,
+/// which the link half has always had and the monitor half did not. A reply
+/// that lands after the peer already left the pool gets the same immediate
+/// `noconnection` DOWN that [`flush_dist_monitors`] delivers for a monitor
+/// whose setup could not be sent.
+async fn flush_pending_dist_spawn_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_monitors();
+    flush_dist_spawn_monitors(node, pending, scheduler).await;
+}
+
+/// Reconcile distributed-spawn monitors collected from a scheduler worker.
+pub(crate) async fn flush_dist_spawn_monitors(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistSpawnMonitor>,
+    scheduler: &mut Scheduler,
+) {
+    for entry in pending {
+        if node.bind_spawn_reply_monitor(
+            &entry.peer_node,
+            entry.ref_.clone(),
+            entry.watcher.clone(),
+            &entry.child,
+        ) {
+            continue;
+        }
+        tracing::trace!(
+            target: "dreamvm_node::dist_spawn_monitor",
+            peer_node = %entry.peer_node,
+            "spawn reply monitor arrived after disconnect; delivering noconnection DOWN"
+        );
+        scheduler.apply_dist_events(vec![DistEvent::MonitorPExit {
+            recipient: DistMonitorRecipient::Process(entry.watcher),
+            ref_: entry.ref_,
+            from: DistMonitorObject::Pid(entry.child),
+            reason: dreamvm_term::OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known(
+                "noconnection",
+            ))),
+        }]);
     }
 }
 

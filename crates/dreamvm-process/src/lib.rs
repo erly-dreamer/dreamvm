@@ -238,7 +238,8 @@ pub use table::{
     NameRegistrationFailure, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
     PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
     PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
-    PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply,
+    PendingDistSpawnRequest, PendingDistUnlink,
     PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
     ProcessTable, RegName, SendError, SpawnLimitError,
 };

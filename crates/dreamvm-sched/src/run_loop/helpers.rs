@@ -887,6 +887,37 @@ pub(super) fn apply_nodedown_to_table(
     // OTP analogue: `erts_do_net_exits` walks the connection's monitor set; this
     // is the DREAM equivalent for monitors that were queued but not yet committed
     // to a wire connection.
+    // 2.4. Stale PendingDistSpawnMonitor entries for the dead node.
+    //
+    // The monitor confirmed by a distributed-spawn reply reaches its
+    // connection through `pending_dist_spawn_monitors` rather than
+    // `pending_dist_monitors`, and it carries the same reconnect hazard: if
+    // the peer dropped AND reconnected between the reply and the drain,
+    // `bind_spawn_reply_monitor` would happily record the monitor on the NEW
+    // connection, where the remote half does not exist and no DOWN can ever
+    // fire. Draining it here resolves it as `noconnection` against the
+    // incarnation it actually belonged to.
+    //
+    // A drain that finds the peer simply gone is already handled where the
+    // queue is flushed; this covers only the reconnect case, which the flush
+    // cannot distinguish from a healthy connection.
+    let (stale_spawn_monitors, keep_spawn_monitors): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut table.pending_dist_spawn_monitors)
+            .into_iter()
+            .partition(|e| e.peer_node.as_str() == node.as_str());
+    table.pending_dist_spawn_monitors = keep_spawn_monitors;
+    for entry in stale_spawn_monitors {
+        let signal = Signal::Down {
+            ref_id: entry.ref_,
+            object: MonitorObject::Pid(entry.child),
+            reason: reason_atom.clone(),
+        };
+        if let Some(proc) = table.get_mut(&entry.watcher) {
+            proc.push_signal(signal);
+            table.pending_wakeups.push(entry.watcher);
+        }
+    }
+
     let (stale_pending, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending_dist_monitors)
         .into_iter()
         .partition(|e| e.target.node_atom().as_str() == node.as_str());

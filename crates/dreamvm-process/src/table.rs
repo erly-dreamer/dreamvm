@@ -1610,6 +1610,51 @@ pub struct PendingDistSpawnLink {
     pub outcome: DistSpawnLinkOutcome,
 }
 
+/// Scheduler-resolved local half of a successful distributed spawn monitor.
+///
+/// The origin-side monitor a `spawn_request/5` installs never puts a
+/// `DOP_MONITOR_P` on the wire -- the target node installed its half before
+/// replying -- so nothing records it in the connection's local-origin monitor
+/// table as a side effect the way [`PendingDistMonitor`] does. This queue is
+/// that record. Without it the node-down fan-out
+/// (`DistLocalMonitorTable::entries_on_nodedown`) cannot see the monitor and
+/// the watcher never receives its `noconnection` DOWN, which is what left
+/// every `erpc:call` to a dying node waiting forever.
+///
+/// The link half of the same reply has always been recorded this way
+/// ([`PendingDistSpawnLink`] with [`DistSpawnLinkOutcome::Bind`]); this is its
+/// missing counterpart.
+#[derive(Debug, Clone)]
+pub struct PendingDistSpawnMonitor {
+    /// Remote peer that owns the spawned child.
+    pub peer_node: NodeName,
+    /// Local process that issued the spawn request and watches the child.
+    pub watcher: Pid,
+    /// Remote child returned by the successful spawn reply.
+    pub child: Pid,
+    /// The request reference, which is also the monitor reference.
+    pub ref_: DreamRef,
+}
+
+impl PendingDistSpawnMonitor {
+    /// No collectable `Term`: this op carries only node-strings, pids, and refs.
+    ///
+    /// Exhaustive destructure anyway, matching the pending-send proof, for the
+    /// rootset safety property.
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            peer_node,
+            watcher,
+            child,
+            ref_,
+        } = self;
+        let _: &NodeName = peer_node;
+        let _: &Pid = watcher;
+        let _: &Pid = child;
+        let _: &DreamRef = ref_;
+    }
+}
+
 /// Connection action for a successful distributed-spawn link reply.
 #[derive(Debug, Clone)]
 pub enum DistSpawnLinkOutcome {
@@ -1642,6 +1687,9 @@ pub enum DistSpawnReplyAction {
     Demonitor(PendingDistDemonitor),
     /// Bind or reject a link confirmed by the reply.
     Link(PendingDistSpawnLink),
+    /// Record a monitor confirmed by the reply on the connection, so the
+    /// node-down fan-out can resolve it with `noconnection`.
+    Monitor(PendingDistSpawnMonitor),
 }
 
 /// One initiator-side distributed-spawn reply to apply to local process state.
@@ -2573,6 +2621,10 @@ pub struct ProcessTable {
     /// abandoned-link cleanup exit.
     pub pending_dist_spawn_links: Vec<PendingDistSpawnLink>,
 
+    /// Successful distributed-spawn monitors awaiting the connection-side
+    /// record that makes them visible to the node-down fan-out.
+    pub pending_dist_spawn_monitors: Vec<PendingDistSpawnMonitor>,
+
     /// VM-shared post-requester cleanup for late distributed-spawn replies.
     dist_spawn_cleanup: Arc<DistSpawnCleanupRegistry>,
 
@@ -3432,6 +3484,7 @@ impl ProcessTable {
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_links: Vec::new(),
+            pending_dist_spawn_monitors: Vec::new(),
             dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: crate::alias_registry::new_shared(identity_domain),
@@ -3716,6 +3769,7 @@ impl ProcessTable {
         self.pending_dist_unlinks.clear();
         self.pending_dist_spawn_requests.clear();
         self.pending_dist_spawn_links.clear();
+        self.pending_dist_spawn_monitors.clear();
         self.dist_spawn_cleanup.clear_incarnation();
         self.pending_dist_spawn_req_replies.clear();
     }
@@ -3763,6 +3817,7 @@ impl ProcessTable {
             pending_dist_unlinks,
             pending_dist_spawn_requests,
             pending_dist_spawn_links,
+            pending_dist_spawn_monitors,
             dist_spawn_cleanup,
             pending_dist_spawn_req_replies,
             alias_table,
@@ -3811,6 +3866,9 @@ impl ProcessTable {
         let _: &Vec<PendingDistUnlink> = pending_dist_unlinks;
         let _: &Vec<PendingDistSpawnRequest> = pending_dist_spawn_requests;
         let _: &Vec<PendingDistSpawnLink> = pending_dist_spawn_links;
+        let _: &Vec<PendingDistSpawnMonitor> = pending_dist_spawn_monitors;
+        let _: fn(&PendingDistSpawnMonitor) =
+            PendingDistSpawnMonitor::assert_detached_root_contract;
         let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
         let _: &Vec<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
         let _: &SharedAliasRegistry = alias_table;
@@ -4188,6 +4246,12 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_dist_spawn_links)
     }
 
+    /// Drain successful distributed-spawn monitors awaiting the daemon-side
+    /// connection record the node-down fan-out reads.
+    pub fn take_pending_dist_spawn_monitors(&mut self) -> Vec<PendingDistSpawnMonitor> {
+        std::mem::take(&mut self.pending_dist_spawn_monitors)
+    }
+
     /// Snapshot resident process links whose remote half belongs to `node`.
     ///
     /// A distributed-spawn reply installs its process-owned link before the
@@ -4486,6 +4550,22 @@ impl ProcessTable {
                 exact_request_ref.clone(),
                 OutgoingMonitorTarget::Pid(exact_child.clone()),
             );
+            // The process-owned half alone is not enough. Node-down teardown
+            // reads the CONNECTION's local-origin monitor table, and this
+            // monitor never sent a `DOP_MONITOR_P` that would have recorded it
+            // there (the peer installed its half before replying), so it has
+            // to be recorded explicitly -- exactly as the link arm above does
+            // through `DistSpawnLinkOutcome::Bind`. Without it the requester
+            // never receives the `noconnection` DOWN and an `erpc:call` to a
+            // node that dies mid-call waits forever.
+            outcome
+                .actions
+                .push(DistSpawnReplyAction::Monitor(PendingDistSpawnMonitor {
+                    peer_node: reply_state.peer_node.clone(),
+                    watcher: exact_requester.clone(),
+                    child: exact_child.clone(),
+                    ref_: exact_request_ref.clone(),
+                }));
         }
         if accepted_child.is_some()
             && monitor_confirmed

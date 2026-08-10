@@ -976,6 +976,12 @@ impl PeerConnection {
                                     )
                                     .await?;
                                 }
+                                DistSpawnReplyAction::Monitor(entry) => self
+                                    .bind_spawn_reply_monitor(
+                                        entry.ref_,
+                                        entry.watcher,
+                                        &entry.child,
+                                    ),
                                 DistSpawnReplyAction::Link(entry) => match entry.outcome {
                                     DistSpawnLinkOutcome::Bind => {
                                         self.bind_spawn_reply_link(&entry.requester, &entry.child)
@@ -1613,6 +1619,23 @@ impl PeerConnection {
     /// so this is connection bookkeeping only: no second `DOP_LINK` is sent.
     pub fn bind_spawn_reply_link(&mut self, local: &DreamPid, remote: &DreamPid) {
         self.dist_links.insert(local.clone(), remote.to_erly());
+    }
+
+    /// Record a monitor confirmed by a successful distributed-spawn reply.
+    ///
+    /// The counterpart of [`Self::bind_spawn_reply_link`], and connection
+    /// bookkeeping for the same reason: the target node installed its half
+    /// before replying, so no `DOP_MONITOR_P` is sent. The entry exists so
+    /// [`DistLocalMonitorTable::entries_on_nodedown`] can resolve the monitor
+    /// with `noconnection` when this connection dies -- the only thing that
+    /// ever ends the watcher's wait, because the child died with its node.
+    pub fn bind_spawn_reply_monitor(
+        &mut self,
+        ref_: DreamRef,
+        watcher: DreamPid,
+        child: &DreamPid,
+    ) {
+        self.local_monitors.insert(ref_, watcher, child.clone());
     }
 
     /// Reject the link created by a successful reply after abandon/requester exit.
