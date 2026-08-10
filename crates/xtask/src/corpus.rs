@@ -3432,11 +3432,9 @@ mod tests {
     fn an_abort_classification_survives_a_second_failed_harvest() {
         let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
         let cases = verdicts(&[("a", Verdict::Ok)]);
-        let classified = format!(
-            "corpus = \"otp\"\nsuite_path = \"lib/stdlib/test/io_SUITE.erl\"\n\
+        let classified = "corpus = \"otp\"\nsuite_path = \"lib/stdlib/test/io_SUITE.erl\"\n\
              [incomplete]\nclassification = \"ADDRESS\"\nnote = \"\"\"\nparks in \
-             `file_io_server`\n\"\"\"\n\n[[suite]]\nname = \"io_SUITE.erl\"\n"
-        );
+             `file_io_server`\n\"\"\"\n\n[[suite]]\nname = \"io_SUITE.erl\"\n";
 
         let again = render_baseline(
             &suite,
@@ -3445,7 +3443,7 @@ mod tests {
             &cases,
             Duration::from_secs(300),
             &[Abort::new(Engine::Dream, AbortReason::Timeout, "killed")],
-            Some(&classified),
+            Some(classified),
         );
 
         let record = incomplete_record(&again).expect("still incomplete");
