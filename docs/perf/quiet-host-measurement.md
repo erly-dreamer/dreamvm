@@ -45,6 +45,16 @@ the results land in one known place (`status.md`).
    described as first-access latency or a cache-eviction experiment.
    Counter baselines from different hosts are never directly comparable;
    re-measure both sides of a ratio on the same host and core class.
+5. **`instructions:u` is blind to a copy-bound defect.** A wide `memcpy` moves
+   many bytes per retired instruction, so a change that removes bulk copying
+   barely moves the instruction count even when it removes most of the run
+   time. Removing two whole-accumulator copies per binary append cut wall time
+   at 131072 appends from 6391 ms to 63 ms while `instructions:u` fell only
+   2.0x; `cache-references:u` over the same pair fell from 2.3e9 above baseline
+   to nothing measurable, which is the observation that actually matched the
+   change. When the suspected work is data movement rather than executed logic,
+   state a memory-traffic counter as the work observation and keep
+   `instructions:u` as the corroborating row.
 
 The harness has three parts. A + B feed the compute-microbench table; C is the
 R6 serving scale-out gate.
