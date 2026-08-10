@@ -345,11 +345,19 @@ The private selected `execution_word/region_set/storage.rs` module now contains
 the first production-shaped B5 precursor. It closes checked fresh-owner layout
 and one-allocation construction, exact initialized-prefix rollback,
 provenance-derived direct and qualified cold-record projection, retained
-deallocation layout, and exactly-once close, exhaustion, and drop terminals.
+deallocation layout, checked spare capacity, and exactly-once close,
+exhaustion, and drop terminals. It also closes consuming stopped growth and
+pre-swap rollback for the admitted tuple and cons direct objects plus resident
+flat-map and native-record children. That transaction validates every admitted
+root and interior reference, rebuilds direct words from replacement
+provenance, preserves the three clocks and descriptor generations, and commits
+with one owner-handle replacement only after complete candidate validation.
+The source owner and original roots remain authoritative on every failure.
 The precursor remains unreachable from `ProcessHeap` and exposes no production
-constructor. Growth, stopped relocation, complete root and interior rewriting,
-collection, complete term-family coverage, and current-main density, allocator,
-and workload evidence remain open.
+constructor. Complete valid-graph admission, collection, remaining term-family
+scanners, all five binary-vheap policy laws, and final density, allocator, and
+workload evidence remain open. The maintained 64-byte policy baseline is a
+layout obligation, not an implementation claim for this precursor.
 
 The policy result rejects an ADR 0009 representation fork because no safe
 physical fallback satisfies the production structural bounds. ADR 0046 now
@@ -991,12 +999,16 @@ contains its audited tagged-pointer kernel.
   handle. Detected descriptor corruption clears the core and quarantines the
   still-live backing without claiming deallocation. ADR 0049 already selects
   B5 as the sole 64-bit production representation. Its private production
-  module now closes the fresh-owner allocation, qualified projection, rollback,
-  and terminal teardown precursor. Growth, stopped relocation, roots and
-  interior rewrite, collection, complete family coverage, current-main density,
+  module now closes fresh-owner allocation, qualified projection, terminal
+  teardown, and the checked stopped-growth transaction for admitted tuple,
+  cons, resident flat-map, and resident native-record graphs. The transaction
+  rewrites roots and interiors from replacement provenance and rolls back
+  before the sole handle swap. Complete valid-graph admission, collection,
+  remaining family scanners, all five binary-vheap policy laws, final density,
   allocator usable-size observation, and representative workloads remain
-  implementation and admission gaps. B4, the feature, and tournament
-  scaffolding are deletion inputs before 5b.
+  implementation and admission gaps. The current 64-byte policy baseline is
+  retained arithmetic only. B4, the feature, and tournament scaffolding are
+  deletion inputs before 5b.
   Attachment publication is independent optional 5c work and is not part of
   the selected B5 production proof.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
@@ -1273,8 +1285,20 @@ MIRIFLAGS=-Zmiri-strict-provenance \
     --features unsafe-region-set-storage-tournament \
     execution_word::region_set::storage_kernel::tests::b4_miri_lifecycle_growth_and_retirement_use_the_live_core \
     -- --exact
-# CI repeats the pinned command for every named B4 Miri group in the
-# experiment document.
+for test_name in \
+  execution_word::region_set::storage::tests::b5_miri_fault_matrix_drops_only_the_initialized_cold_prefix \
+  execution_word::region_set::storage::tests::b5_miri_live_base_projection_and_drop_use_strict_provenance \
+  execution_word::region_set::storage::tests::b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance \
+  execution_word::region_set::storage::tests::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots
+do
+  MIRIFLAGS=-Zmiri-strict-provenance \
+    cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+      --no-default-features \
+      --features term-heap-kernel-migration \
+      "${test_name}" -- --exact
+done
+# CI repeats the pinned command for the named B4 experiment groups and B5
+# production-precursor groups.
 cargo test -p dreamvm-term --doc
 ```
 

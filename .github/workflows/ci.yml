@@ -293,6 +293,18 @@ jobs:
               --features unsafe-region-set-storage-tournament \
               "${test_name}" -- --exact
           done
+          b5_tests=(
+            execution_word::region_set::storage::tests::b5_miri_fault_matrix_drops_only_the_initialized_cold_prefix
+            execution_word::region_set::storage::tests::b5_miri_live_base_projection_and_drop_use_strict_provenance
+            execution_word::region_set::storage::tests::b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance
+            execution_word::region_set::storage::tests::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots
+          )
+          for test_name in "${b5_tests[@]}"; do
+            cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+              --no-default-features \
+              --features term-heap-kernel-migration \
+              "${test_name}" -- --exact
+          done
           MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-ignore-leaks" \
             cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
               --no-default-features \

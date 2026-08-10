@@ -1987,9 +1987,18 @@ work.
   authorized one default-off, production-unreachable B4 and B5 evidence
   feature under the mandatory admission matrix and selected neither candidate.
   ADR 0049 subsequently selected B5 as the sole 64-bit production
-  representation. The ordered work is now the selected B5 durable-owner proof,
-  deletion of B4 and tournament scaffolding, and the atomic heap-only 5b holder
-  conversion. Optional attachment remains separate 5c work.
+  representation. Its private selected precursor now supplies checked fresh
+  and spare-capacity layout plus consuming stopped growth for the admitted
+  tuple, cons, resident flat-map, and resident native-record subset. It scans
+  every root and interior in that subset, derives replacement pointers from
+  live candidate provenance, preserves the three clocks, and leaves source
+  owner projections and original roots unchanged on every pre-swap failure.
+  Full valid-graph and family scanner coverage, collection, all five
+  binary-vheap policy laws, final density, and allocator evidence remain before
+  the durable-owner proof can close. The maintained 64-byte heap-policy model
+  is a layout obligation only. The ordered work then deletes B4 and tournament
+  scaffolding before the atomic heap-only 5b holder conversion. Optional
+  attachment remains separate 5c work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the proof-only owners, the `Term`-based
   `Rootset<'_>`, young and old vectors, old `HeapRegions`, and snapshot

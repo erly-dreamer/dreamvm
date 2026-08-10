@@ -819,6 +819,23 @@ pub(super) struct PublicationTargetMarker {
     reason = "the private RegionSet path is not embedded in production storage"
 )]
 impl PublicationTargetMarker {
+    /// Duplicate only the cold marker ownership needed by a stopped RegionSet
+    /// relocation candidate.
+    ///
+    /// The candidate remains unreachable while both markers exist. A failed
+    /// preparation drops this clone and leaves the original target unchanged;
+    /// a successful one-pointer publication retires the original allocation
+    /// immediately afterward. The owner and scope identities therefore do not
+    /// advance merely because physical storage moved.
+    pub(super) fn clone_for_stopped_relocation(&self) -> Self {
+        Self {
+            domain: self.domain.clone(),
+            generation: self.generation,
+            epoch: self.epoch,
+            _not_sync: PhantomData,
+        }
+    }
+
     pub(super) fn claim(
         &self,
         lease: &SchedulerTermLease,

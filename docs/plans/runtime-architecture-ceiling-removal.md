@@ -288,12 +288,22 @@ RegionSet convergence uses these review boundaries:
   prepublication rollback, three-clock rejection, and exactly-once close,
   exhaustion, and drop terminals. It remains unreachable from `ProcessHeap`
   and grants no production constructor.
-- [ ] Extend B5 through growth, stopped relocation and pre-swap rollback,
-  complete root and interior rewrite, valid-graph and DAG admission, complete
-  term-family coverage, map, atom, HAMT, and all five binary-vheap policy laws.
-  Rerun
-  current-main `ProcessHeap`, `Process`, allocator, 10K, and 100K density;
-  historical 72-byte and 784-byte figures are not admissible.
+- [x] Extend the private B5 precursor through checked spare capacity,
+  consuming stopped growth, and pre-swap rollback for tuple and cons direct
+  objects plus resident flat-map and native-record children. The admitted
+  packet validates every root and interior execution word, rewrites direct
+  aliases and shared DAG edges from candidate provenance, preserves owner,
+  scope, and descriptor generations, and publishes with one handle replacement
+  only after complete validation. Every failure returns the original roots and
+  leaves the source owner byte-for-byte authoritative. It remains private and
+  has no `ProcessHeap` consumer, attachment arm, public facade, B4 peer,
+  quarantine, or leak terminal.
+- [ ] Complete unrestricted valid-graph and DAG admission, collection, the
+  remaining direct and descriptor scanner table, map, atom, HAMT, and all five
+  binary-vheap policy laws. The maintained 112-byte `ProcessHeap`, 824-byte
+  `Process`, and 64-byte heap-policy model are current layout baselines, not a
+  claim that this precursor implements those laws. Rerun allocator, 10K, and
+  100K density after the laws and production owner are complete.
 - [ ] Delete B4 source, feature, selector, candidate report and session, hot
   ledger, observation, quarantine, attachment-initialization, fault, and
   tournament scaffolding before production authorization. Retain only the safe
