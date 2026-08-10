@@ -73,70 +73,144 @@ name = "heart_SUITE.erl"
 case = "callback_api"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`heart` does not restart or kill the node it is watching. `restart` and
+`callback_api` fail with `{test_case_failed, heart_not_started}` and
+`{test_case_failed, node_not_killed}`, and `start` fails on
+`{badmatch,{badrpc,nodedown}}` reaching the node it just started
+(`heart_SUITE.erl:101`).
 
+The three are the supervision loop's two ends: the node is expected to come up
+with a `heart` port running and to be killed when the heartbeat stops, and
+neither is observed. Five of this suite's eight recorded divergences now PASS
+on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
+`heart_no_kill`, so the command surface works and the lifecycle does not.
+
+ADDRESS. `heart` exists to restart a node that has stopped responding, so a
+`heart` that never kills is a silent loss of the property, not a missing API.
 """
 
 [[suite.divergence]]
 case = "get_cmd"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "heart_no_kill"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "kill_pid"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "options_api"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "restart"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`heart` does not restart or kill the node it is watching. `restart` and
+`callback_api` fail with `{test_case_failed, heart_not_started}` and
+`{test_case_failed, node_not_killed}`, and `start` fails on
+`{badmatch,{badrpc,nodedown}}` reaching the node it just started
+(`heart_SUITE.erl:101`).
 
+The three are the supervision loop's two ends: the node is expected to come up
+with a `heart` port running and to be killed when the heartbeat stops, and
+neither is observed. Five of this suite's eight recorded divergences now PASS
+on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
+`heart_no_kill`, so the command surface works and the lifecycle does not.
+
+ADDRESS. `heart` exists to restart a node that has stopped responding, so a
+`heart` that never kills is a silent loss of the property, not a missing API.
 """
 
 [[suite.divergence]]
 case = "set_cmd"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "start"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`heart` does not restart or kill the node it is watching. `restart` and
+`callback_api` fail with `{test_case_failed, heart_not_started}` and
+`{test_case_failed, node_not_killed}`, and `start` fails on
+`{badmatch,{badrpc,nodedown}}` reaching the node it just started
+(`heart_SUITE.erl:101`).
 
+The three are the supervision loop's two ends: the node is expected to come up
+with a `heart` port running and to be killed when the heartbeat stops, and
+neither is observed. Five of this suite's eight recorded divergences now PASS
+on today's main, including `get_cmd`, `set_cmd`, `options_api`, `kill_pid` and
+`heart_no_kill`, so the command surface works and the lifecycle does not.
+
+ADDRESS. `heart` exists to restart a node that has stopped responding, so a
+`heart` that never kills is a silent loss of the property, not a missing API.
 """

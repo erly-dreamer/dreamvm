@@ -125,79 +125,171 @@ name = "inet_SUITE.erl"
 case = "gethostnative_parallell"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+The native host resolver is not there. `t_gethostnative` fails with
+`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
+skips with `"Not running native gethostbyname"`, which is the suite's own gate
+when that server is absent.
 
+`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
+DREAM resolves names in Rust rather than by spawning it. That makes the two
+rows a question about which of these the project owns: the RESOLUTION
+behaviour, which is parity surface, or the port program's existence, which is
+an implementation detail no `.beam` file should depend on.
+
+VERIFY. What is known: DREAM resolves hosts through its own path, and the
+neighbouring resolver cases in this suite pass. What is not known, and what
+settles this, is whether anything observable through `inet`'s documented API
+differs when the native server is absent; if nothing does, these become an
+intentional deviation rather than a gap.
 """
 
 [[suite.divergence]]
 case = "getif"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`prim_inet` has no implementation for the interface enumeration these cases
+need. `getifaddrs` dies on `no function clause matching
+prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
+`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
+that handles a socket-like handle: DREAM is passing something the upstream
+module has no clause for, so the failure is at the boundary between DREAM's
+`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
 
+ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
+is reachable from ordinary code rather than only from the suite.
 """
 
 [[suite.divergence]]
 case = "getif_ifr_name_overflow"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three separate `inet` option and address gaps that share only the module.
 
+`parse_address` gets `{error, einval}` where OTP parses the address
+(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
+`getif_ifr_name_overflow` gets the same `{error, einval}` for the
+oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
+where the case wants the `netns` option echoed back
+(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
+
+ADDRESS, and the first of the three is the one that matters outside the suite:
+`inet:parse_address/1` is ordinary user-facing API.
 """
 
 [[suite.divergence]]
 case = "getifaddrs"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`prim_inet` has no implementation for the interface enumeration these cases
+need. `getifaddrs` dies on `no function clause matching
+prim_inet:getifaddrs(#Ref<...>)` (`prim_inet.erl:1108`) and `getif` on
+`inet:do_getiflist2(inet, #Ref<...>)` (`inet.erl:1990`). Both are the clause
+that handles a socket-like handle: DREAM is passing something the upstream
+module has no clause for, so the failure is at the boundary between DREAM's
+`inet` shim and OTP's own `inet` and `prim_inet` code, not inside either.
 
+ADDRESS. `inet:getifaddrs/0` is how a program finds its own addresses, so this
+is reachable from ordinary code rather than only from the suite.
 """
 
 [[suite.divergence]]
 case = "hosts_file_quirks"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "missing_hosts_reload"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "parse_address"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three separate `inet` option and address gaps that share only the module.
 
+`parse_address` gets `{error, einval}` where OTP parses the address
+(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
+`getif_ifr_name_overflow` gets the same `{error, einval}` for the
+oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
+where the case wants the `netns` option echoed back
+(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
+
+ADDRESS, and the first of the three is the one that matters outside the suite:
+`inet:parse_address/1` is ordinary user-facing API.
 """
 
 [[suite.divergence]]
 case = "simple_netns"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three separate `inet` option and address gaps that share only the module.
 
+`parse_address` gets `{error, einval}` where OTP parses the address
+(`inet_SUITE.erl:936`), so an address literal DREAM rejects is one OTP accepts.
+`getif_ifr_name_overflow` gets the same `{error, einval}` for the
+oversize-interface-name case it is probing. `simple_netns` gets `{ok, []}`
+where the case wants the `netns` option echoed back
+(`inet_SUITE.erl:2319`), so the option is accepted and then not reported.
+
+ADDRESS, and the first of the three is the one that matters outside the suite:
+`inet:parse_address/1` is ordinary user-facing API.
 """
 
 [[suite.divergence]]
 case = "t_gethostnative"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+The native host resolver is not there. `t_gethostnative` fails with
+`{could_not_start_server, inet_gethost_native}` and `gethostnative_parallell`
+skips with `"Not running native gethostbyname"`, which is the suite's own gate
+when that server is absent.
 
+`inet_gethost_native` is C BEAM's external `inet_gethost` port program, and
+DREAM resolves names in Rust rather than by spawning it. That makes the two
+rows a question about which of these the project owns: the RESOLUTION
+behaviour, which is parity surface, or the port program's existence, which is
+an implementation detail no `.beam` file should depend on.
+
+VERIFY. What is known: DREAM resolves hosts through its own path, and the
+neighbouring resolver cases in this suite pass. What is not known, and what
+settles this, is whether anything observable through `inet`'s documented API
+differs when the native server is absent; if nothing does, these become an
+intentional deviation rather than a gap.
 """

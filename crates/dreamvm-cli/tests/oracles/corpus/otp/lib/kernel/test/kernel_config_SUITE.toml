@@ -53,7 +53,14 @@ name = "kernel_config_SUITE.erl"
 case = "start_distribution_false"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`-kernel start_distribution false` does not keep the node non-distributed. The
+case starts a node with that setting and requires `node()` to be `nonode@nohost`;
+DREAM answers `"no_distribution@cidergum\\n"` (`kernel_config_SUITE.erl:122`),
+which is the `-sname` it was given, so distribution started anyway.
 
+ADDRESS. Not cosmetic: the setting exists so an embedded or single-node
+deployment can be sure no distribution port is listening, and here it is
+ignored without an error.
 """

@@ -69,88 +69,208 @@ name = "global_group_SUITE.erl"
 case = "compatible"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "global_disconnect"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
 
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
 """
 
 [[suite.divergence]]
 case = "hidden_groups"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
 
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
 """
 
 [[suite.divergence]]
 case = "no_gg_proc"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
 
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
 """
 
 [[suite.divergence]]
 case = "no_gg_proc_sync"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "one_grp"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "one_grp_x"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "start_gg_proc"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
 
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
 """
 
 [[suite.divergence]]
 case = "test_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "two_grp"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Global groups do not partition the global namespace on DREAM. The clearest of
+the five is `start_gg_proc`: three peers are started with a
+`kernel:global_groups` config and each is asked for its own group's names, and
+DREAM answers `[test_server]` where OTP answers `[]`
+(`global_group_SUITE.erl:114`). `test_server` is the ORIGIN's globally
+registered name, so the peer is seeing across a boundary the configuration was
+supposed to draw. `two_grp` and `hidden_groups` both fail on `undefined` where
+they expect to find a name inside their own group, which is the same boundary
+seen from the other side.
 
+The remaining two are connectivity rather than grouping: `global_disconnect`
+gets `{erpc,noconnection}` from `erpc:call/5`, and `no_gg_proc` exceeds a five
+minute timetrap.
+
+ADDRESS. Five of this suite's ten recorded divergences now PASS on today's
+main, so the feature is moving; what is left is the namespace boundary itself
+plus the peer connectivity these cases share with the other peer rows in this
+batch.
 """

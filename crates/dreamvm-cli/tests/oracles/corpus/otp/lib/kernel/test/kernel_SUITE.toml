@@ -55,7 +55,18 @@ name = "kernel_SUITE.erl"
 case = "refc"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erlang:system_flag(scheduler_wall_time, Bool)` does not report the previous
+state. The case turns the flag on and expects the second `Enable(true)` to
+answer `true` (already on); DREAM answers `false` (`kernel_SUITE.erl:190`).
 
+The case is named for the REFERENCE COUNT: OTP counts enablers so that two
+processes can each enable the flag and the last to disable it wins, and the
+return value is how a caller observes that count. Answering `false` while the
+flag is on means the count is not being kept, so a second enabler cannot tell
+that measurement is already running and a single disable turns it off under
+everyone.
+
+ADDRESS.
 """

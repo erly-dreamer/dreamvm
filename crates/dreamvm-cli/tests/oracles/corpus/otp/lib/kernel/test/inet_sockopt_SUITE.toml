@@ -89,34 +89,78 @@ name = "inet_sockopt_SUITE.erl"
 case = "ipv6_v6only_udp"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Socket option round-tripping disagrees, in three different ways.
 
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
 """
 
 [[suite.divergence]]
 case = "loop_all"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Socket option round-tripping disagrees, in three different ways.
 
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
 """
 
 [[suite.divergence]]
 case = "simple"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Socket option round-tripping disagrees, in three different ways.
 
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
 """
 
 [[suite.divergence]]
 case = "type_errors"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Socket option round-tripping disagrees, in three different ways.
 
+`ipv6_v6only_udp` reads back `{ok,[{ipv6_v6only,false}]}` where the case
+requires the value it set. `simple` reports `{incorrect_success, s2, 1, ...}`
+for a batch including `{nodelay,true}`, `{keepalive,true}` and `{packet,4}`,
+which is the suite's way of saying an option was ACCEPTED that should have been
+refused. `loop_all` fails on `{failed_sockopt,{listen,send_timeout_close}}`, and
+`type_errors` gets `{unexpected, {Ref, Ref}}` where it expects a typed error.
+
+ADDRESS, and the direction is worth keeping: `simple` and `type_errors` are
+both about DREAM being too PERMISSIVE, accepting an option or a type OTP
+rejects, which is silent rather than loud.
 """

@@ -127,70 +127,154 @@ name = "shell_SUITE.erl"
 case = "bs_match_bin_SUITE"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The shell's scanner rejects a line OTP parses:
+`{error,{1,erl_parse,["syntax error before: ","Command"]}}` from
+`shell_SUITE:scan/1` (`shell_SUITE.erl:3460`). The case feeds the shell the
+text of a whole test suite's binary-matching expressions, so the input is
+large and varied; what disagrees is which of it `erl_parse` accepts.
 
+ADDRESS. Distinct from the two `function_clause` rows in this suite: those
+parse and then fail evaluating, this one never parses.
 """
 
 [[suite.divergence]]
 case = "forget"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The shell reports an exception where OTP evaluates the expression. Both cases
+read the shell's printed output and match on it, and DREAM prints
+`"exception error: {function_clause,[{shell,f,1}]}"` (`forget`) and
+`"exception error: {function_clause,"` (`otp_6554`) instead of a result. The
+first names the culprit exactly: `shell:f/1`, the shell's own "forget a
+binding" command, has no matching clause for the call the suite makes.
 
+ADDRESS. Failing inside `shell` itself rather than in the evaluated expression
+is the useful distinction here: this is the shell's command surface, not
+`erl_eval`.
 """
 
 [[suite.divergence]]
 case = "otp_10302"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
 
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
 """
 
 [[suite.divergence]]
 case = "otp_14285"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
 
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
 """
 
 [[suite.divergence]]
 case = "otp_6554"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The shell reports an exception where OTP evaluates the expression. Both cases
+read the shell's printed output and match on it, and DREAM prints
+`"exception error: {function_clause,[{shell,f,1}]}"` (`forget`) and
+`"exception error: {function_clause,"` (`otp_6554`) instead of a result. The
+first names the culprit exactly: `shell:f/1`, the shell's own "forget a
+binding" command, has no matching clause for the call the suite makes.
 
+ADDRESS. Failing inside `shell` itself rather than in the evaluated expression
+is the useful distinction here: this is the shell's command surface, not
+`erl_eval`.
 """
 
 [[suite.divergence]]
 case = "records"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
 
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
 """
 
 [[suite.divergence]]
 case = "start_restricted_from_shell"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Starting a restricted shell from inside a shell reports
+`"exception exit: {{restricted_shell_bad_return,non_conforming_reply},"`.
+The restricted-shell callback is being called and its return value is being
+rejected, so the mechanism is in what DREAM passes to, or accepts back from,
+the `shell:start_restricted/1` callback module rather than in whether the
+feature exists.
 
+ADDRESS.
 """
 
 [[suite.divergence]]
 case = "start_restricted_on_command_line"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own shell driver does not come back. `shell_SUITE:t0/2`
+(`shell_SUITE.erl:3488`) starts a shell process, feeds it an expression and
+waits; these cases exceed a ten minute timetrap there.
 
+A re-run on today's main does not settle them: it ends with
+`erl shim flag: boot script: driver wedged after the run queue drained`, and
+DREAM's own process dump shows `start_restricted_on_command_line` still parked
+in `shell_SUITE:t0/2` with an empty mailbox when the run was cut. So the
+recorded verdicts remain the last complete measurement, and the wedge is a
+second observation about the same area rather than a separate suite problem.
+
+ADDRESS. Two things to separate: whether `t0/2` is slow or stopped (an idle
+mailbox at the dump argues stopped), and whether the wedge and the timeouts are
+the same fault.
 """

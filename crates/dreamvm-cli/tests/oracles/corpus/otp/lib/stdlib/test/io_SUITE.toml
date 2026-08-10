@@ -163,43 +163,80 @@ name = "io_SUITE.erl"
 case = "bad_printable_range"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An invalid `+pc` value is accepted instead of refused. The case runs
+`erl +pcunnnnnicode -run erlang halt` and requires the node to print
+`bad range of printable characters`; DREAM prints its startup banner
+(`DREAM 0.8.0-dev, BEAM-compatible VM (OTP-29.0.5 compatible)`) and carries on,
+so a typo in `+pc` silently leaves the printable range at its default.
 
+ADDRESS. Same family as the launcher rows behind `escript_SUITE` and
+`peer_SUITE`: DREAM's flag handling is stricter than OTP's in one place
+(`-App Key Value`), and looser in another (this one).
 """
 
 [[suite.divergence]]
 case = "error_info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`error_info_lib:eval_bif_error/5` exceeds its 60 s timetrap
+(`error_info_lib.erl:96`), so this case produces no comparison at all. It is
+the shared `error_info` probe that eighteen upstream suites run, and the parity
+register already carries a measured `error_info` row from the suites where it
+completes.
 
+ADDRESS, but for the timeout rather than for the `error_info` maps: what has to
+change first is that this case finishes, and only then does it say anything
+about which BIFs disagree.
 """
 
 [[suite.divergence]]
 case = "io_with_huge_message_queue"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An `io` request against a process holding a very large message queue does not
+finish inside a 60 s timetrap. The case exists to prove that a selective
+receive on a reference does not scan the whole queue, so the timeout is the
+exact symptom it was written to catch.
 
+ADDRESS, with the interpreter and mailbox throughput rows the parity register
+already carries. `gen_server_SUITE:call_with_huge_message_queue` is the same
+measurement through a different API and times out here too.
 """
 
 [[suite.divergence]]
 case = "otp_7084"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A float does not round-trip through `io_lib:format("~g")` at the smallest
+normal magnitudes: the case throws
+`{wrong_float, 5.960464477539062e-8, "5.960464477539062e-8"}`, meaning the
+printed text does not read back as the same float. This is a shortest
+round-trip formatting disagreement on one exponent range, not a wrong value in
+arithmetic.
 
+ADDRESS, and it is the kind of divergence that is silent: every consumer of
+`~g` or `float_to_list/2` sees a slightly different string.
 """
 
 [[suite.divergence]]
 case = "write_record_latin1_encoding"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's `records` helper cannot run: `records:create/4` reaches
+`erlang:nif_error(undefined)` (`records.erl:227`), the placeholder body a
+module leaves behind when its `on_load` NIF was never installed. The record
+writing under test is never exercised.
 
+ADDRESS. What matters here is which loading step did not happen, not record
+formatting: the case has no verdict about `io_lib:write` at all.
 """

@@ -57,16 +57,28 @@ name = "standard_error_SUITE.erl"
 case = "logging"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Output written to `standard_error` never arrives: the case times out waiting
+(`standard_error_SUITE.erl:113`). Its sibling `output` in the same suite fails
+with `standard_error_noproc`, so the likely single cause is that the
+`standard_error` device process is not there to write through.
 
+ADDRESS, and worth taking together with `output` rather than separately.
 """
 
 [[suite.divergence]]
 case = "output"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`standard_error` has no process: the case fails with `standard_error_noproc`
+(`standard_error_SUITE.erl:68`), which the suite raises when
+`whereis(standard_error)` is `undefined` after it restarts the device. So the
+group leader that `io:format(standard_error, ...)` needs is not registered under
+DREAM at the point the case looks for it.
 
+ADDRESS. `logging` in the same suite fails with a plain timeout waiting for
+output that never arrives, which is consistent with the same missing device.
 """

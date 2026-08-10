@@ -109,43 +109,101 @@ name = "logger_SUITE.erl"
 case = "app_config"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "handler_failed"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Adding a deliberately broken handler gives the wrong error. The case expects
+`logger:add_handler/3` to reject the handler with a specific reason and DREAM
+answers `{error,{handler_not_added,{callback_crashed,{error,...}}}}`, so the
+handler's `adding_handler/1` callback CRASHED where OTP returns a clean
+rejection.
 
+ADDRESS. The case is precisely about `logger`'s error taxonomy for a bad
+handler, so a differently-shaped error is the divergence rather than a symptom
+of one.
 """
 
 [[suite.divergence]]
 case = "kernel_config"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The peer node started for this case is not reachable: the case fails on
+`{badrpc, nodedown}` from its first `rpc:call/4` to the peer. `?CT_PEER`
+returns a node name, so the failure falls between "peer reported ready" and
+"peer answers", not at spawn.
 
+ADDRESS, not yet isolated to a layer. One two-engine probe narrows where to
+look. With a NON-distributed origin and `peer:start_link/1` over the
+`standard_io` control channel, OTP 29.0.5 answers
+`peer:call(Peer, erlang, registered, [])` in under a millisecond and reports 30
+registered names on the peer; DREAM returns from `start_link/1` successfully
+and then times out that same first call after 5000 ms. So a DREAM peer
+completes its startup handshake and then does not serve the control channel.
+
+A second probe is suggestive but NOT conclusive and should be repeated before
+it is believed: with an origin distributed at run time by `net_kernel:start/1`
+rather than by a boot flag, the DREAM peer logs `inbound handshake failed: ...
+authentication failed at challenge_reply stage (bad cookie)` even though both
+sides report the same `erlang:get_cookie/0`. That probe was not run in the
+harness's own configuration, which starts the origin with a boot-time node
+name and cookie, so it may be describing a different path.
 """
 
 [[suite.divergence]]
 case = "other_node"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale as recorded: this case PASSES on today's main. A re-run of the whole
+suite on the current build reports it as `recorded failed, observed ok`, so the
+recorded verdict predates fixes that have since landed and the row is waiting
+for a re-record rather than for a fix.
 
+VERIFY rather than a silent deletion, because one green run is not a clean
+two-engine re-record. What settles it is `cargo xtask corpus regen` on this
+suite, which drops the entry if the pass holds.
 """
 
 [[suite.divergence]]
 case = "via_logger_process"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A log event routed through the `logger` process itself never reaches the
+handler: `{test_case_failed,{timeout,no_log,{messages,[]}}}`, with an empty
+mailbox rather than a wrong message. The synchronous path in the same suite
+passes, so this is specific to the indirect route through the `logger` process.
 
+ADDRESS.
 """

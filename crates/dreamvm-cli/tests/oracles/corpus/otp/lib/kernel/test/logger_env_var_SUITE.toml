@@ -121,16 +121,34 @@ name = "logger_env_var_SUITE.erl"
 case = "default"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale, and in the direction that is easy to misread. These two rows record OTP
+`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
+A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
+now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
+from `logger_test_lib`'s peer node.
 
+So neither engine can run this suite's node-based cases under the corpus
+harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
+either direction. VERIFY, and what settles it is a re-record: if DREAM fails
+them too, the rows disappear.
 """
 
 [[suite.divergence]]
 case = "error_logger_tty"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale, and in the direction that is easy to misread. These two rows record OTP
+`failed` against DREAM `ok`, which reads as DREAM outperforming the reference.
+A re-run on today's main reports both as `recorded ok, observed failed`: DREAM
+now fails them the same way OTP does, on `{badmatch,{ok,{badrpc,nodedown},...}}`
+from `logger_test_lib`'s peer node.
 
+So neither engine can run this suite's node-based cases under the corpus
+harness (OTP fails 31 of 38 itself), and the pair proves nothing about DREAM in
+either direction. VERIFY, and what settles it is a re-record: if DREAM fails
+them too, the rows disappear.
 """
