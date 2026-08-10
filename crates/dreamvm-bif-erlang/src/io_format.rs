@@ -719,7 +719,7 @@ enum IoReplyMode {
 fn undelivered_io_request(mode: IoReplyMode) -> Result<NativeOutcome, Exception> {
     match mode {
         IoReplyMode::ORequest(context) => {
-            Err(o_request_exception(&context, &term_atom("terminated")))
+            Err(io_module_exception(&context, &term_atom("terminated")))
         }
         IoReplyMode::Passthrough => Ok(NativeOutcome::Return(Term::tuple(vec![
             term_atom("error"),
@@ -842,20 +842,117 @@ fn conv_reason_exception(reason: &Term) -> Exception {
 /// a device reply resumes this native trap. The io_server's raw reason remains
 /// in EEP-54 `cause`; only the raised reason passes through `conv_reason/1`.
 fn o_request_exception(context: &ORequestContext, device_reason: &Term) -> Exception {
+    io_exception(context, "device", device_reason)
+}
+
+/// The same frame for a failure the `io` module itself decided, before or
+/// instead of a device reply: `arguments` (an atom device that names no
+/// registered process), `calling_self` (the device is the caller), and
+/// `terminated` (the device died without replying).
+///
+/// The wrapper tag is not decoration. `erl_stdlib_errors:format_io_error/4`
+/// branches on it first (OTP 29.0.5, `lib/stdlib/src/erl_stdlib_errors.erl`):
+/// `{io, terminated}` renders `the device has terminated` against the device
+/// ARGUMENT, while `{device, terminated}` falls through to
+/// `format_io_error_cause/4`, finds no POSIX message, and renders the generic
+/// `unknown error: terminated` with no argument attribution at all. Tagging
+/// every reason `device` therefore lost the explanation on exactly the errors
+/// the `io` module is authoritative about.
+///
+/// OTP source: `lib/stdlib/src/io.erl::o_request/2` -- the `{ErrorRef, Reason}`
+/// arm builds `cause => {?MODULE, Reason}` and the `{error, Reason}` arm builds
+/// `cause => {device, Reason}`.
+fn io_module_exception(context: &ORequestContext, reason: &Term) -> Exception {
+    io_exception(context, "io", reason)
+}
+
+fn io_exception(context: &ORequestContext, origin: &str, reason: &Term) -> Exception {
     let error_info = Term::map_from_pairs(vec![
         (
             term_atom("cause"),
-            Term::tuple(vec![term_atom("device"), device_reason.clone()]),
+            Term::tuple(vec![term_atom(origin), reason.clone()]),
         ),
         (term_atom("module"), term_atom("erl_stdlib_errors")),
     ]);
-    conv_reason_exception(device_reason)
+    conv_reason_exception(reason)
         .with_synthetic_top_frame(
             term_atom("io"),
             term_atom(&context.function),
             context.original_args.as_term().clone(),
         )
         .with_top_frame_error_info(error_info)
+}
+
+/// OTP `io.erl::request/3`'s device pre-checks, which run BEFORE any
+/// io_request is built.
+///
+/// Two device arguments never reach an io-server at all:
+///
+/// - An atom that names no registered process. `request(Name, Request,
+///   ErrorTag) when is_atom(Name)` answers `{ErrorTag, arguments}` on
+///   `whereis(Name) =:= undefined`, which `o_request/2` raises as `badarg`
+///   with `cause => {io, arguments}` -- rendered `the device does not exist`.
+///   Without this check DREAM's [`classify_device`] treated an unrecognised
+///   atom as "not one of the special names" and fell through to host stdout,
+///   so `io:put_chars(some_module, "text")` printed the text on the terminal
+///   and answered `ok`. That is the worst failure shape available here: the
+///   caller is told the write reached the device it named, and the bytes went
+///   somewhere else entirely.
+/// - The caller itself. `execute_request(Pid, _, ErrorTag) when Pid =:=
+///   self()` answers `{ErrorTag, calling_self}` rather than sending, because
+///   a process cannot serve its own synchronous request. DREAM sent it and
+///   then waited for a reply only the sender could produce, so the caller
+///   parked forever.
+///
+/// # What the name check deliberately does not cover
+///
+/// `standard_io` and the two DREAM-private host sentinels are device
+/// SELECTORS, not registered-name references, so they never had a `whereis`
+/// answer to check.
+///
+/// `user` and `standard_error` are excluded for a different reason. On a real
+/// OTP node both are always registered, so OTP's `arguments` answer for them
+/// is unreachable in practice -- but DREAM has runtime modes (the embedded
+/// Elixir runtime among them) that bring up a VM without registering
+/// `standard_error`, and there the existing fall-through to the host fd is the
+/// behaviour a caller wants: a compiler warning belongs on stderr, not
+/// converted into a `badarg` that aborts the compile. Reporting "the device
+/// does not exist" for a device DREAM can in fact still write to would trade a
+/// real regression for a divergence nobody can observe on a properly booted
+/// node. Registering those names in every runtime mode is the actual fix and
+/// is tracked separately.
+///
+/// A name registered to a PORT is left alone -- OTP's `request/3` has no port
+/// clause, so it is not this check's business to decide.
+fn io_device_precheck(
+    function: &str,
+    device: &Term,
+    original_args: &[&Term],
+    caller: &Pid,
+    table: &ProcessTable,
+) -> Result<(), Exception> {
+    let context = || ORequestContext {
+        function: function.to_owned(),
+        original_args: dreamvm_term::OffHeapTerm::detach(&argument_list(original_args)),
+    };
+    match device.view() {
+        ReprView::Pid(pid) if pid == caller => {
+            Err(io_module_exception(&context(), &term_atom("calling_self")))
+        }
+        ReprView::Atom(a)
+            if !matches!(
+                a.atom().as_str(),
+                "standard_io"
+                    | "standard_error"
+                    | "user"
+                    | "dreamvm_host_stdout"
+                    | "dreamvm_host_stderr"
+            ) && table.whereis_name(a).is_none() =>
+        {
+            Err(io_module_exception(&context(), &term_atom("arguments")))
+        }
+        _ => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,6 +1397,7 @@ pub fn bif_io_format_3(
     args: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
+    io_device_precheck("format", &device, &[&device, &format, &args], caller, table)?;
     // An explicit Pid device (e.g. a file_io_server returned by a non-raw
     // file:open/2) speaks the io_protocol: forward Format/Args UNEVALUATED as
     // the function-form io_request {io_request, From, ReplyAs, {put_chars,
@@ -1438,6 +1536,7 @@ pub fn bif_io_fwrite_3(
     args: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
+    io_device_precheck("fwrite", &device, &[&device, &format, &args], caller, table)?;
     // Pid device -> function-form io_protocol round-trip (see bif_io_format_3).
     // fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
     if matches!(device.view(), ReprView::Pid(_)) {
@@ -1632,6 +1731,7 @@ pub fn bif_io_put_chars_2(
     chars: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
+    io_device_precheck("put_chars", &device, &[&device, &chars], caller, table)?;
     if matches!(device.view(), ReprView::Pid(_)) {
         return put_chars_to_io_pid(caller, &device, &chars, &[&device, &chars], table);
     }
@@ -4376,8 +4476,15 @@ mod gl_routing_tests {
     /// error) rather than accumulating silently until caller exit.
     ///
     /// Mechanism: the BIF registers a monitor on the GL using the same ref as
-    /// ReplyAs. drain_signals fills the slot with {error, terminated} on the
-    /// Signal::Down arm when ref_id is in io_reply_waiters.
+    /// ReplyAs, and `exit_process` settles that slot with `{error, terminated}`
+    /// as it produces the DOWN (`Process::settle_io_reply_on_down`).
+    ///
+    /// The settle happens where the DOWN is PRODUCED rather than where it is
+    /// consumed, and this test asserts that placement: the caller is parked
+    /// `TrapWaiting`, and a trap-parked process is never woken by an arriving
+    /// signal, so a slot filled only by the signal drain would never be filled
+    /// at all. This test previously simulated the drain by removing the slot
+    /// itself, which passed while the real caller hung.
     ///
     /// OTP source: lib/stdlib/src/io.erl::execute_request/3 --
     ///   `{'DOWN', Mref, _, _, _} -> {ErrorTag, terminated}`.
@@ -4435,41 +4542,29 @@ mod gl_routing_tests {
             "one io_reply_waiters slot must be registered"
         );
 
-        // Kill the GL. exit_process pushes Signal::Down into caller's signal
-        // queue (since we registered a monitor on GL using the same ref).
+        // Kill the GL. `exit_process` both settles the io_reply slot and
+        // pushes the ordinary Signal::Down (the monitor on the GL carries the
+        // same ref as ReplyAs).
         use dreamvm_process::ExitReason;
         table.exit_process(&gl_erl, ExitReason::Normal);
 
-        // Manually drain the Signal::Down (normally done by drain_signals in
-        // the interpreter's LoopRec handler). We simulate it by popping the
-        // signal and exercising the io_reply_waiters hook directly.
-        //
-        // In the real scheduler, drain_signals fills the slot; here we verify
-        // the slot IS filled after exit_process delivers the DOWN signal. We
-        // drive the signal pop ourselves because the interpreter is not running
-        // in this unit test.
-        //
-        // Drain the signal from the caller's queue:
+        // The DOWN still reaches the signal queue: settling the trap slot is
+        // an addition to the monitor bookkeeping, not a replacement for it.
         let signal = table.get_mut(&caller_erl).and_then(|p| p.next_signal());
-
-        // Verify it is Signal::Down carrying our ref.
         let dreamvm_process::Signal::Down { ref_id, .. } = signal.expect("must have Signal::Down")
         else {
             panic!("expected Signal::Down after GL exit");
         };
+        assert!(
+            table
+                .get(&caller_erl)
+                .and_then(|p| p.rare_opt())
+                .is_none_or(|r| !r.io_reply_waiters.contains_key(&ref_id)),
+            "exit_process must have consumed the waiter for the DOWN's own ref"
+        );
 
-        // Replicate the drain_signals hook: fill the slot with {error, terminated}.
-        let waiter_slot = table
-            .get_mut(&caller_erl)
-            .and_then(|p| p.rare_opt_mut())
-            .and_then(|r| r.io_reply_waiters.remove(&ref_id));
-        let slot = waiter_slot.expect("io_reply_waiters slot must exist when DOWN arrives");
-        {
-            let error_term = Term::tuple(vec![atom("error"), atom("terminated")]);
-            *slot.lock().unwrap() = Some(dreamvm_term::OffHeapTerm::detach(&error_term));
-        }
-
-        // Slot is now removed from io_reply_waiters.
+        // Nothing in this test drained a signal on the caller's behalf, so the
+        // slot must already be gone.
         let waiter_count_after = table
             .get(&caller_erl)
             .and_then(|p| p.rare_opt())

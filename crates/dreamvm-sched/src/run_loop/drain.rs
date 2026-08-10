@@ -1672,6 +1672,8 @@ impl Scheduler {
                             return;
                         };
                         if let Some(proc) = self.kernel.table.get_mut(&wkey) {
+                            // See `Process::settle_io_reply_on_down`.
+                            proc.settle_io_reply_on_down(&mref);
                             proc.push_signal(Signal::Down {
                                 ref_id: mref,
                                 object: MonitorObject::Pid(target),
@@ -1703,6 +1705,10 @@ impl Scheduler {
                     return;
                 };
                 if let Some(proc) = self.kernel.table.get_mut(&key) {
+                    // Same trap-slot settle as the resident DOWN path: a
+                    // watcher parked on a synchronous io_request to the dead
+                    // io-server never drains this signal.
+                    proc.settle_io_reply_on_down(&mref);
                     proc.push_signal(Signal::Down {
                         ref_id: mref,
                         object: MonitorObject::Pid(watched),

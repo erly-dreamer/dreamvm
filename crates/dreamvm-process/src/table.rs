@@ -6536,6 +6536,9 @@ impl ProcessTable {
                         continue;
                     }
                     let should_wake = if let Some(process) = self.get_mut(&by) {
+                        // See `Process::settle_io_reply_on_down`: a trap-parked
+                        // io_request caller resolves through its slot.
+                        process.settle_io_reply_on_down(&ref_id);
                         process.push_signal(Signal::Down {
                             ref_id,
                             object: crate::MonitorObject::Pid(dying_pid.clone()),
@@ -10498,6 +10501,11 @@ impl ProcessTable {
                 self.ingest(observer_pid);
             }
             if let Some(observer_proc) = self.get_mut(observer_pid) {
+                // A caller parked on a synchronous io_request to this now-dead
+                // io-server resolves through its trap slot, not its mailbox:
+                // see `Process::settle_io_reply_on_down`. The DOWN is still
+                // queued so the ordinary monitor bookkeeping is unchanged.
+                observer_proc.settle_io_reply_on_down(monitor_ref);
                 observer_proc.push_signal(Signal::Down {
                     ref_id: monitor_ref.clone(),
                     object: crate::MonitorObject::Pid(exit_pid_term.clone()),

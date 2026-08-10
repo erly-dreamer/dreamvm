@@ -4551,6 +4551,47 @@ impl Process {
             || (matches!(self.status, ProcessStatus::TrapWaiting) && self.trap_wants_mailbox)
     }
 
+    /// Settle a pending synchronous io_request whose io-server has just died,
+    /// keyed by the monitor ref the request armed.
+    ///
+    /// Returns `true` when a waiter matched and was filled with
+    /// `{error, terminated}`.
+    ///
+    /// # Why this cannot wait for the signal drain
+    ///
+    /// `send_io_request_to_pid` monitors the io-server with the SAME ref it
+    /// uses as the request's `ReplyAs`, exactly as OTP's
+    /// `io.erl::execute_request/3` does, so that a device which dies before
+    /// replying resolves the caller with `terminated` instead of stranding it.
+    /// OTP collects that DOWN in an ordinary `receive`. DREAM's caller is not
+    /// in a `receive`: it is parked `TrapWaiting` on the reply slot, and a
+    /// trap-parked process is deliberately NOT woken by an arriving signal
+    /// (only its trap completing resumes it). The `Signal::Down` therefore sat
+    /// in a queue nobody would ever drain, and the caller waited forever --
+    /// one io-server crash wedged every later write to that device.
+    ///
+    /// Filling the slot here, at the point the DOWN is produced, is the same
+    /// short-circuit the `{io_reply, Ref, _}` intercept in
+    /// [`crate::table::ProcessTable::send_msg_token_prio`] already performs for
+    /// the success path: the reply rendezvous is the trap slot, not the
+    /// mailbox, so both outcomes have to reach it there.
+    pub fn settle_io_reply_on_down(&mut self, monitor_ref: &DreamRef) -> bool {
+        let Some(slot) = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.io_reply_waiters.remove(monitor_ref))
+        else {
+            return false;
+        };
+        // The same `{error, terminated}` OTP's `execute_request/3` returns from
+        // its `{'DOWN', Mref, _, _, _}` clause; `io.erl::conv_reason/1` maps it
+        // to the `terminated` the caller raises.
+        let terminated = Term::tuple2(static_atom("error"), static_atom("terminated"));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(dreamvm_term::OffHeapTerm::detach(&terminated));
+        }
+        true
+    }
+
     /// Resolve this process's native selective-receive
     /// ([`Self::mailbox_await`]) at slot entry.
     ///

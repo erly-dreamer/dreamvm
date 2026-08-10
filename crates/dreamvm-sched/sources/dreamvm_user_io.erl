@@ -9,7 +9,9 @@
 %% The supported requests are:
 %%
 %%   - Output: `{io_request, From, ReplyAs, {put_chars, Encoding, Chars}}`
-%%             Write Chars to stdout; reply `{io_reply, ReplyAs, ok}`.
+%%             Write Chars to stdout; reply `{io_reply, ReplyAs, ok}`, or
+%%             `{io_reply, ReplyAs, {error, Reason}}` when Chars is not
+%%             character data (see `put_chars_reply/4`).
 %%   - Output: `{io_request, From, ReplyAs, {requests, Reqs}}`
 %%             Walk Reqs in order, applying each, reply ok when done.
 %%   - Opts:   `{io_request, From, ReplyAs, {setopts, Opts}}`
@@ -313,29 +315,48 @@ start_user_drv() ->
 %% informationally redundant -- but the send must not crash.)
 %%
 %% This stub registers a minimal message-sink process under `init` so that
-%% `init ! Msg` succeeds (returns `Msg`) without crashing. It discards every
-%% message without replying. Send-then-receive callers (e.g. a stray
-%% `init ! {self(), get_argument}` followed by `receive {init, _}`) will hang
-%% -- but those paths are intercepted at the dispatch level before they reach
-%% the process-message layer, so the sink does not introduce a new hang risk.
+%% `init ! Msg` succeeds (returns `Msg`) without crashing. Send-then-receive
+%% callers (e.g. a stray `init ! {self(), get_argument}` followed by `receive
+%% {init, _}`) will hang -- but those paths are intercepted at the dispatch
+%% level before they reach the process-message layer.
+%%
+%% The ONE message shape the sink must not discard is `{io_request, ...}`, and
+%% real `init` is emphatic about why. Every `application_master` runs with
+%% `init` as its group leader, and `application_master:relay_to_group_leader/2`
+%% forwards an io_request straight to it, so the group-leader chain of every
+%% started application terminates here. Real `init` answers by relaying to
+%% `whereis(user)` (`erts/preloaded/src/init.erl`, the `X ->` clause: "io_requests
+%% may end up here from various processes that have init as their group_leader.
+%% Most notably all application_master processes have init as their gl").
+%% Discarding it instead left the CALLER waiting for an `{io_reply, ...}` that
+%% nobody would ever send -- `io:format(GL, "...", [])` against an application's
+%% own group leader never returned.
 %%
 %% OTP authority: `erts/preloaded/src/init.erl` (PID assignment, registration,
-%% message shapes). OTP 29.0.1.
+%% message shapes, and the io_request relay). OTP 29.0.5.
 -spec start_init_sink() -> pid().
 start_init_sink() ->
     Pid = spawn(?MODULE, init_sink_loop, []),
     register(init, Pid),
     Pid.
 
-%% Discard every message; never exit. The `init` name stays live so that
-%% fire-and-forget sends (`init ! Msg`) succeed. A `{'EXIT', _, _}` from a
-%% linked process must also be silently discarded (no `trap_exit`, so the
-%% default BEAM behaviour is to ignore normal exits and die on abnormal ones;
-%% we never link from this process so no EXIT will arrive).
+%% Relay io_requests to `user`; discard everything else. Never exit -- the
+%% `init` name stays live so that fire-and-forget sends (`init ! Msg`) succeed.
+%% A `{'EXIT', _, _}` from a linked process is discarded with the rest (no
+%% `trap_exit`, and we never link from this process, so none will arrive).
 -spec init_sink_loop() -> no_return().
 init_sink_loop() ->
     receive
-        _Any -> ok
+        {io_request, _From, _ReplyAs, _Req} = IoReq ->
+            %% `whereis(user)` is re-read per request: `user` may not be
+            %% registered yet when an early boot io_request arrives, and real
+            %% `init` guards the same way rather than caching the pid.
+            case whereis(user) of
+                undefined -> ok;
+                User -> User ! IoReq
+            end;
+        _Any ->
+            ok
     end,
     init_sink_loop().
 
@@ -436,9 +457,10 @@ loop(Opts, Device, Input, Buffer, Eof, Pending) ->
     receive
         %% -- output requests --------------------------------------------------
 
-        {io_request, From, ReplyAs, {put_chars, _Encoding, Chars}} ->
-            write_chars(Device, Chars, effective_encoding(Opts)),
-            reply(From, ReplyAs, ok),
+        {io_request, From, ReplyAs, {put_chars, Encoding, Chars}} ->
+            reply(From, ReplyAs,
+                  put_chars_reply(Device, Chars, effective_encoding(Opts),
+                                  Encoding)),
             loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         {io_request, From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
@@ -458,8 +480,9 @@ loop(Opts, Device, Input, Buffer, Eof, Pending) ->
 
         %% BC with pre-R13: {put_chars, Chars} (latin1 implied)
         {io_request, From, ReplyAs, {put_chars, Chars}} ->
-            write_chars(Device, Chars, effective_encoding(Opts)),
-            reply(From, ReplyAs, ok),
+            reply(From, ReplyAs,
+                  put_chars_reply(Device, Chars, effective_encoding(Opts),
+                                  latin1)),
             loop(Opts, Device, Input, Buffer, Eof, Pending);
 
         %% Batch requests
@@ -647,18 +670,26 @@ to_list(eof) -> eof.
 %% as the From so ACKs from those are discarded; the last one carries the
 %% real From/ReplyAs. We mirror that by handling each inline and only replying
 %% once, at the end. Returns (possibly updated) Opts.
+%% A sub-request that cannot be written stops the batch and its error becomes
+%% the batch's single reply, mirroring `group:putc_requests/4`'s
+%% `putc_requests([_|_], Error, _Drv, _From) -> Error` clause: once one write
+%% has failed the rest are abandoned rather than emitted past the gap.
 handle_requests([], From, ReplyAs, Opts, _Device) ->
     reply(From, ReplyAs, ok),
     Opts;
 handle_requests([{setopts, NewOpts} | Rest], From, ReplyAs, Opts, Device) ->
     Merged = merge_opts(NewOpts, Opts),
     handle_requests(Rest, From, ReplyAs, Merged, Device);
-handle_requests([{put_chars, _Encoding, Chars} | Rest], From, ReplyAs, Opts, Device) ->
-    write_chars(Device, Chars, effective_encoding(Opts)),
-    handle_requests(Rest, From, ReplyAs, Opts, Device);
+handle_requests([{put_chars, Encoding, Chars} | Rest], From, ReplyAs, Opts, Device) ->
+    case put_chars_reply(Device, Chars, effective_encoding(Opts), Encoding) of
+        ok -> handle_requests(Rest, From, ReplyAs, Opts, Device);
+        Error -> reply(From, ReplyAs, Error), Opts
+    end;
 handle_requests([{put_chars, Chars} | Rest], From, ReplyAs, Opts, Device) ->
-    write_chars(Device, Chars, effective_encoding(Opts)),
-    handle_requests(Rest, From, ReplyAs, Opts, Device);
+    case put_chars_reply(Device, Chars, effective_encoding(Opts), latin1) of
+        ok -> handle_requests(Rest, From, ReplyAs, Opts, Device);
+        Error -> reply(From, ReplyAs, Error), Opts
+    end;
 handle_requests([_ | Rest], From, ReplyAs, Opts, Device) ->
     %% Unknown sub-request: skip, continue.
     handle_requests(Rest, From, ReplyAs, Opts, Device).
@@ -680,7 +711,33 @@ reply(From, ReplyAs, Reply) ->
     try From ! {io_reply, ReplyAs, Reply} catch _:_ -> ok end,
     ok.
 
+%% The io_reply for a put_chars request: `ok`, or the `{error, Reason}` this
+%% device's OTP counterpart answers when the payload is not character data.
+%%
+%% An io_server MUST answer such a payload, not die on it. `io:put_chars(user,
+%% a)` is an ordinary user mistake; OTP turns it into `badarg` in the CALLER
+%% (`io.erl::o_request/2` maps the device's `{error, Reason}` through
+%% `conv_reason/1`) and leaves the device running. Raising inside the loop
+%% instead took the server down, and with it `user_sup` and kernel's `user`
+%% child -- after which every later `io:*` call had no device to reply and
+%% blocked forever. That is the resilience contract as much as the parity one:
+%% one bad write must not wedge the VM's output.
+%%
+%% `Reason` mirrors each device's OTP source exactly, because it reaches the
+%% caller's EEP-54 `cause => {device, Reason}`:
+%%   * stdout is `user`, served by `group.erl`, whose `putc_request({put_chars,
+%%     unicode, Chars}, ...)` answers `{error, {put_chars, unicode, Chars}}`.
+%%   * stderr is served by `standard_error.erl`, whose `io_request({put_chars,
+%%     unicode, Chars}, ...)` answers the bare `{error, put_chars}`.
+put_chars_reply(Device, Chars, DeviceEncoding, RequestEncoding) ->
+    case write_chars(Device, Chars, DeviceEncoding) of
+        ok -> ok;
+        error when Device =:= dreamvm_host_stderr -> {error, put_chars};
+        error -> {error, {put_chars, RequestEncoding, Chars}}
+    end.
+
 %% Write IoData (binary, charlist, iolist) to the configured host sink.
+%% Returns `ok`, or `error` when `Chars` is not valid character data.
 %%
 %% This no-TTY server writes through one of the
 %% DREAM-private sentinels `dreamvm_host_stdout` / `dreamvm_host_stderr`, which
@@ -697,9 +754,13 @@ reply(From, ReplyAs, Reply) ->
 %% down-coded to the device encoding by `encode_for_device`, so the raw write is
 %% byte-correct.
 write_chars(Device, Chars, Encoding) ->
-    Bytes = encode_for_device(Chars, Encoding),
-    try io:put_chars(Device, Bytes) catch _:_ -> ok end,
-    ok.
+    case encode_for_device(Chars, Encoding) of
+        {ok, Bytes} ->
+            try io:put_chars(Device, Bytes) catch _:_ -> ok end,
+            ok;
+        error ->
+            error
+    end.
 
 %% Function-form put_chars requests carry the raw result of `io_lib:format/2`.
 %% That formatter can return a deep list containing an invalid Unicode scalar;
@@ -754,8 +815,30 @@ effective_encoding(Opts) ->
 %% and so does NOT apply to the non-tty `-noshell` server. Proven against
 %% OTP 29: `[233]` -> `e9`; `[256]` -> `00`; `[300]` -> `2c`; `[511]` -> `ff`;
 %% `[512]` -> `\x{200}`; `[8364]` -> `\x{20AC}`.
+%%
+%% Returns `{ok, Bytes}`, or `error` when `Chars` is not character data at all.
+%% The validation is `unicode:characters_to_binary(Chars, unicode, utf8)`
+%% returning a binary -- the same predicate OTP's own io_servers apply
+%% (`group:putc_request/3` and `standard_error:io_request/2` both gate on
+%% `unicode:characters_to_binary(Chars, utf8)`), so an atom, a tuple, an
+%% improper list, a codepoint outside the Unicode range, and a bit string that
+%% is not a whole number of bytes all reach the caller as `badarg` on both
+%% engines.
+%%
+%% It is deliberately applied for a latin1 device too. Only valid character
+%% data can be down-coded: `downcode_latin1/2` walks codepoints and UTF-8
+%% binaries, and handing it an atom raised `function_clause` inside the loop.
+%%
+%% There is no "write it anyway" fallback for input that fails the predicate.
+%% A raw high byte (`io:put_chars(user, <<233>>)`) is NOT valid UTF-8 chardata
+%% and OTP rejects it on both a unicode and a latin1 device; emitting the byte
+%% raw was a silent divergence -- the caller believed a transcoded character
+%% had been written and the terminal received mojibake instead.
 encode_for_device(Chars, latin1) ->
-    downcode_latin1(Chars, <<>>);
+    case chardata_utf8(Chars) of
+        {ok, _Utf8} -> {ok, downcode_latin1(Chars, <<>>)};
+        error -> error
+    end;
 encode_for_device(Chars, _Encoding) ->
     %% Unicode device (a valid installed UTF-8 locale): the payload is unicode
     %% codepoints (a charlist / deep iolist of code points, or an already-UTF-8
@@ -763,12 +846,19 @@ encode_for_device(Chars, _Encoding) ->
     %% raw host-fd write in `write_chars/3` emits real UTF-8 (e.g. `[16#E9]` ->
     %% `<<16#C3,16#A9>>`), matching C BEAM's unicode standard_io. Passing the raw
     %% codepoint list through would make `io:put_chars` badarg on any code point
-    %% > 255 (the `catch` then silently drops the write). On malformed input
-    %% `characters_to_binary` returns an error tuple; fall back to the latin1
-    %% down-code so output is never lost.
-    case unicode:characters_to_binary(Chars, unicode, utf8) of
-        Bin when is_binary(Bin) -> Bin;
-        _ -> downcode_latin1(Chars, <<>>)
+    %% > 255 (the `catch` then silently drops the write).
+    chardata_utf8(Chars).
+
+%% `Chars` as a UTF-8 binary, or `error` when it is not character data.
+%% `unicode:characters_to_binary/3` raises rather than returning an error tuple
+%% for an input that is not even iodata-shaped (an atom, a tuple), so both
+%% outcomes have to be folded into the same answer.
+chardata_utf8(Chars) ->
+    try unicode:characters_to_binary(Chars, unicode, utf8) of
+        Bin when is_binary(Bin) -> {ok, Bin};
+        _Error -> error
+    catch
+        _:_ -> error
     end.
 
 %% Walk an iodata payload of unicode codepoints, appending each codepoint's
