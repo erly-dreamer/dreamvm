@@ -29,19 +29,19 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 120
+budget_secs = 128
 
 [[suite]]
 name = "uri_string_property_test_SUITE.erl"
 
 [suite.otp]
-"end_per_suite" = "skipped"
-"init_per_suite" = "skipped"
-"normalize" = "skipped"
-"recompose" = "skipped"
+"end_per_suite" = "ok"
+"init_per_suite" = "ok"
+"normalize" = "ok"
+"recompose" = "ok"
 
 [suite.dream]
-"end_per_suite" = "skipped"
-"init_per_suite" = "skipped"
-"normalize" = "skipped"
-"recompose" = "skipped"
+"end_per_suite" = "ok"
+"init_per_suite" = "ok"
+"normalize" = "ok"
+"recompose" = "ok"

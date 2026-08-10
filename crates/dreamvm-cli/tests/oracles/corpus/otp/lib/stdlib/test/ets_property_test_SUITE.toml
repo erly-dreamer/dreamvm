@@ -29,23 +29,62 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 120
+budget_secs = 168
 
 [[suite]]
 name = "ets_property_test_SUITE.erl"
 
 [suite.otp]
-"end_per_suite" = "skipped"
-"first_case" = "skipped"
-"init_per_suite" = "skipped"
-"last_case" = "skipped"
-"next_case" = "skipped"
-"prev_case" = "skipped"
+"end_per_suite" = "ok"
+"first_case" = "ok"
+"init_per_suite" = "ok"
+"last_case" = "ok"
+"next_case" = "ok"
+"prev_case" = "ok"
 
 [suite.dream]
-"end_per_suite" = "skipped"
-"first_case" = "skipped"
-"init_per_suite" = "skipped"
-"last_case" = "skipped"
-"next_case" = "skipped"
-"prev_case" = "skipped"
+"end_per_suite" = "ok"
+"first_case" = "failed"
+"init_per_suite" = "ok"
+"last_case" = "failed"
+"next_case" = "failed"
+"prev_case" = "failed"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+
+[[suite.divergence]]
+case = "first_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "last_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "next_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "prev_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""

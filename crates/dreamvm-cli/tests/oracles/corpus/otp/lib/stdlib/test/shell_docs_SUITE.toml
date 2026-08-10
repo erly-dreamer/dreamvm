@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 2034
+budget_secs = 2259
 
 [[suite]]
 name = "shell_docs_SUITE.erl"
@@ -49,7 +49,7 @@ name = "shell_docs_SUITE.erl"
 "render_function" = "ok"
 "render_man" = "ok"
 "render_non_native" = "ok"
-"render_prop" = "skipped"
+"render_prop" = "ok"
 "render_type" = "ok"
 
 [suite.dream]
@@ -69,3 +69,15 @@ name = "shell_docs_SUITE.erl"
 "render_non_native" = "ok"
 "render_prop" = "skipped"
 "render_type" = "ok"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+
+[[suite.divergence]]
+case = "render_prop"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""

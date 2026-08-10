@@ -35,51 +35,243 @@ budget_secs = 120
 name = "sets_property_test_SUITE.erl"
 
 [suite.otp]
-"add_element_case" = "skipped"
-"del_element_case" = "skipped"
-"end_per_suite" = "skipped"
-"filter_case" = "skipped"
-"filtermap_case" = "skipped"
-"fold_case" = "skipped"
-"from_list_case" = "skipped"
-"init_per_suite" = "skipped"
-"intersection_1_case" = "skipped"
-"intersection_2_case" = "skipped"
-"is_disjoint_case" = "skipped"
-"is_element_case" = "skipped"
-"is_empty_case" = "skipped"
-"is_equal_case" = "skipped"
-"is_set_case" = "skipped"
-"is_subset_case" = "skipped"
-"map_case" = "skipped"
-"operations_case" = "skipped"
-"size_case" = "skipped"
-"subtract_case" = "skipped"
-"to_list_case" = "skipped"
-"union_1_case" = "skipped"
-"union_2_case" = "skipped"
+"add_element_case" = "ok"
+"del_element_case" = "ok"
+"end_per_suite" = "ok"
+"filter_case" = "ok"
+"filtermap_case" = "ok"
+"fold_case" = "ok"
+"from_list_case" = "ok"
+"init_per_suite" = "ok"
+"intersection_1_case" = "ok"
+"intersection_2_case" = "ok"
+"is_disjoint_case" = "ok"
+"is_element_case" = "ok"
+"is_empty_case" = "ok"
+"is_equal_case" = "ok"
+"is_set_case" = "ok"
+"is_subset_case" = "ok"
+"map_case" = "ok"
+"operations_case" = "ok"
+"size_case" = "ok"
+"subtract_case" = "ok"
+"to_list_case" = "ok"
+"union_1_case" = "ok"
+"union_2_case" = "ok"
 
 [suite.dream]
-"add_element_case" = "skipped"
-"del_element_case" = "skipped"
-"end_per_suite" = "skipped"
-"filter_case" = "skipped"
-"filtermap_case" = "skipped"
-"fold_case" = "skipped"
-"from_list_case" = "skipped"
-"init_per_suite" = "skipped"
-"intersection_1_case" = "skipped"
-"intersection_2_case" = "skipped"
-"is_disjoint_case" = "skipped"
-"is_element_case" = "skipped"
-"is_empty_case" = "skipped"
-"is_equal_case" = "skipped"
-"is_set_case" = "skipped"
-"is_subset_case" = "skipped"
-"map_case" = "skipped"
-"operations_case" = "skipped"
-"size_case" = "skipped"
-"subtract_case" = "skipped"
-"to_list_case" = "skipped"
-"union_1_case" = "skipped"
-"union_2_case" = "skipped"
+"add_element_case" = "failed"
+"del_element_case" = "failed"
+"end_per_suite" = "ok"
+"filter_case" = "failed"
+"filtermap_case" = "failed"
+"fold_case" = "failed"
+"from_list_case" = "failed"
+"init_per_suite" = "ok"
+"intersection_1_case" = "failed"
+"intersection_2_case" = "failed"
+"is_disjoint_case" = "failed"
+"is_element_case" = "failed"
+"is_empty_case" = "failed"
+"is_equal_case" = "failed"
+"is_set_case" = "failed"
+"is_subset_case" = "failed"
+"map_case" = "failed"
+"operations_case" = "failed"
+"size_case" = "failed"
+"subtract_case" = "failed"
+"to_list_case" = "failed"
+"union_1_case" = "failed"
+"union_2_case" = "failed"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+
+[[suite.divergence]]
+case = "add_element_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "del_element_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "filter_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "filtermap_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "fold_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "from_list_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "intersection_1_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "intersection_2_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "is_disjoint_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "is_element_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "is_empty_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "is_equal_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "is_set_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "is_subset_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "map_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "operations_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "size_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "subtract_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "to_list_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "union_1_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "union_2_case"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
