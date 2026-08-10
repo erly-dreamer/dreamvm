@@ -15,7 +15,7 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-114 suites, 2625 cases. **2515 actually compared**, of which 2244 agree with C BEAM. 53 suites are fully compared and fully agreeing.
+114 suites, 2627 cases. **2517 actually compared**, of which 2270 agree with C BEAM. 53 suites are fully compared and fully agreeing.
 
 **110 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -56,7 +56,7 @@ count is how a suite that measured nothing reports as perfect.
 | `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 16 | 10 | 6 | 0 |
 | `socket_sctp_SUITE.erl` | `lib/kernel/test/socket_sctp_SUITE.erl` | 32 | 32 | 0 | 32 | 0 |
 | `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 3 | 3 | 0 | 3 |
-| `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 71 | 71 | 0 | 71 | 0 |
+| `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 73 | 73 | 26 | 47 | 0 |
 | `wrap_log_reader_SUITE.erl` | `lib/kernel/test/wrap_log_reader_SUITE.erl` | 13 | 13 | 13 | 0 | 0 |
 | `zlib_SUITE.erl` | `lib/kernel/test/zlib_SUITE.erl` | 40 | 40 | 37 | 3 | 0 |
 | `zzz_SUITE.erl` | `lib/kernel/test/zzz_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
@@ -1816,1101 +1816,718 @@ classify once a run finishes.
 
 `lib/kernel/test/socket_traffic_SUITE.erl`
 
-- **`end_per_group`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`end_per_suite`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`init_per_group`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`init_per_suite`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_bench_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_bench_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_bench_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_bench_sendv_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_bench_sendv_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_bench_sendv_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_send_and_recv_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_send_and_recv_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_send_and_recv_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_send_and_recv_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_medium_sendto_and_recvfrom_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_send_and_recv_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_send_and_recv_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendto_and_recvfrom_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendto_and_recvfrom_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_ping_pong_small_sendto_and_recvfrom_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_chunks_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_chunks_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_chunks_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_chunks_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_chunks_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_counters_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_counters_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_counters_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_counters_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_send_and_recv_counters_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendmsg_and_recvmsg_counters_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendto_and_recvfrom_counters_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendto_and_recvfrom_counters_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
-- **`traffic_sendto_and_recvfrom_counters_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
-entries record an UNFINISHED run rather than a comparison. Two fresh attempts
-today both ended with `driver wedged after the run queue drained` after Common
-Test had written six lines of `suite.log`, with the boot processes idle and
-`net_kernel` left `Runnable` against no task. The recorded verdicts come from
-an earlier run that ended the same way, which is why `init_per_suite` itself
-carries a verdict no source path in the suite produces.
-
-VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
-either direction, and treating these as gaps would invent 73 findings out of
-one. What settles them is the boot-driver defect underneath, which is owned
-elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
-`pg_SUITE` truncate the same way. Once the run completes, re-record and
-classify what it actually reports; a re-record drops the entries that stop
-diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_send_and_recv_sctp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_send_and_recv_sctp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_send_and_recv_tcp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_send_and_recv_tcp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_send_and_recv_tcpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_send_and_recv_sctp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_send_and_recv_sctp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_send_and_recv_tcp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_send_and_recv_tcp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_send_and_recv_tcpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_send_and_recv_sctp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_send_and_recv_sctp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_send_and_recv_tcp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_send_and_recv_tcp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_send_and_recv_tcpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udp4`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udp6`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udpL`** — ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
+DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
+of these and `testcase_aborted_or_killed` for one; OTP passes all of them.
+
+The counter and benchmark families in the same suite (`traffic_*_counters_*`
+and `traffic_bench_*`, 22 cases across tcp, udp, sctp, and local sockets) all
+pass. So this is not "socket traffic does not work": it is specific to the
+evaluator-driven ping-pong exchange, where client and server evaluators hand a
+message back and forth under a shared `socket_test_evaluator` barrier.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run. What
+made the suite runnable was the boot driver no longer waiting out a poll
+interval for cross-scheduler signals, which is what truncated it after six
+lines of `suite.log`; `dream_cross_scheduler_signal_wake_diff` pins that. These
+verdicts are what the completed run reports, not a carried-over guess.
+- **`traffic_send_and_recv_chunks_sctp4`** — ADDRESS. The peer node never starts: DREAM skips these with `{node_start, exit,
+timeout}` where OTP runs them. The chunk families are the only cases in this
+suite that need a second node, so the finding is about peer startup under this
+harness rather than about chunked send and receive, which still has no result
+in either direction.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run.
+- **`traffic_send_and_recv_chunks_sctp6`** — ADDRESS. The peer node never starts: DREAM skips these with `{node_start, exit,
+timeout}` where OTP runs them. The chunk families are the only cases in this
+suite that need a second node, so the finding is about peer startup under this
+harness rather than about chunked send and receive, which still has no result
+in either direction.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run.
+- **`traffic_send_and_recv_chunks_tcp4`** — ADDRESS. The peer node never starts: DREAM skips these with `{node_start, exit,
+timeout}` where OTP runs them. The chunk families are the only cases in this
+suite that need a second node, so the finding is about peer startup under this
+harness rather than about chunked send and receive, which still has no result
+in either direction.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run.
+- **`traffic_send_and_recv_chunks_tcp6`** — ADDRESS. The peer node never starts: DREAM skips these with `{node_start, exit,
+timeout}` where OTP runs them. The chunk families are the only cases in this
+suite that need a second node, so the finding is about peer startup under this
+harness rather than about chunked send and receive, which still has no result
+in either direction.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run.
+- **`traffic_send_and_recv_chunks_tcpL`** — ADDRESS. The peer node never starts: DREAM skips these with `{node_start, exit,
+timeout}` where OTP runs them. The chunk families are the only cases in this
+suite that need a second node, so the finding is about peer startup under this
+harness rather than about chunked send and receive, which still has no result
+in either direction.
+
+ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
+previous recording this is a comparison rather than an unfinished run.
 
 ### `zlib_SUITE.erl`
 
