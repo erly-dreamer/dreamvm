@@ -117,8 +117,36 @@ pub(crate) struct UdpInner {
     /// than a bare `RawFd`) applies options without locking and without an
     /// fd-reuse race: the fd stays open until every `UdpInner` clone drops.
     pub(crate) sock_handle: Arc<DatagramSocket>,
-    /// Shutdown notification for the active-mode reader task.
+    /// Broadcast wakeup for everything parked on this socket, fired once by
+    /// [`udp_socket_close`].
+    ///
+    /// Every receive path clones an `Arc<DatagramSocket>` out of
+    /// [`Self::socket`] (or reads [`Self::sock_handle`]) and then awaits on the
+    /// clone. That clone keeps the descriptor open on its own, so closing the
+    /// socket does not end a receive already in flight: without an explicit
+    /// wakeup a `gen_udp:recv/2` or `gen_sctp:recv/1` parked in another process
+    /// sits on an fd no BEAM process can reach again, where OTP answers each of
+    /// them `{error, closed}`.
+    ///
+    /// `notify_waiters`, not `notify_one`: a close is a state transition every
+    /// waiter must observe, and the active-mode reader is no longer the only
+    /// one. `notify_waiters` reaches only waiters *already* registered and
+    /// stores no permit for later ones, so it is paired with [`Self::closed`],
+    /// which a waiter consults after arming.
     pub(crate) shutdown: Arc<tokio::sync::Notify>,
+    /// Whether [`udp_socket_close`] has run, for waiters that arrive after
+    /// [`Self::shutdown`] has already fired.
+    ///
+    /// Set before the notification, and read by each waiter *after* it has
+    /// armed its `Notified`. Either the waiter observes the flag, or it was
+    /// already registered when `notify_waiters` ran; a close landing in the gap
+    /// cannot be missed by both.
+    ///
+    /// The listener cells encode the same state as "the cell is empty" instead.
+    /// A datagram socket cannot: [`Self::socket`] is behind an *async* mutex and
+    /// `gen_udp:close/1` is a synchronous BIF, so close has no way to take the
+    /// descriptor out of it.
+    closed: Arc<std::sync::atomic::AtomicBool>,
     /// Local address, captured at bind time.
     ///
     /// Used by tests and the `inet:port/1` / `inet:sockname/1` dispatch paths
@@ -203,7 +231,22 @@ const RECV_CONTROL_TOS: u8 = 1 << 0;
 const RECV_CONTROL_TTL: u8 = 1 << 1;
 const RECV_CONTROL_TCLASS: u8 = 1 << 2;
 
+/// The error a closed socket reports to a receive, in flight or not.
+///
+/// `UnexpectedEof` is what [`io_error_term`] maps to the atom `closed`, which
+/// is what OTP's `gen_udp:recv/2,3` answers on a socket that was closed under
+/// it (`prim_inet:recvfrom` over a dead port).
+fn socket_closed_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "udp socket is closed")
+}
+
 impl UdpInner {
+    /// Whether the socket has been closed. See [`Self::closed`] for why every
+    /// caller must arm its `shutdown.notified()` *before* asking.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn receives_control(&self) -> bool {
         self.receive_control
             .load(std::sync::atomic::Ordering::Acquire)
@@ -340,6 +383,7 @@ impl UdpSocketState {
                 socket: Arc::new(TokioMutex::new(Some(Arc::clone(&socket_arc)))),
                 sock_handle: socket_arc,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 local_addr,
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
                 deliver_term: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1077,9 +1121,13 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
 /// values in one `SocketMessage::Datagram`.
 ///
 /// The task exits when:
-/// - `shutdown` is notified (socket closed or passive transition),
+/// - the socket is closed (`shutdown` fires, or its `closed` flag is already
+///   set when the iteration arms),
 /// - the send end of the channel drops (delivery registry deregistered),
 /// - a recv error occurs.
+///
+/// A transition to passive parks the task instead of ending it; that signal is
+/// `arm_changed`, not `shutdown`.
 fn spawn_udp_reader(
     inner: UdpInner,
     tx: std::sync::mpsc::Sender<socket_delivery::SocketMessage>,
@@ -1103,6 +1151,19 @@ fn spawn_udp_reader(
         'reader: loop {
             use std::sync::atomic::Ordering;
 
+            // One close registration per iteration, armed before the closed
+            // flag is observed and shared by both of the iteration's parks.
+            // `shutdown` is a `notify_waiters` broadcast now that the passive
+            // receive path waits on it too, so it stores no permit for a reader
+            // that was between iterations when the close landed: the flag is
+            // what catches that one. See `UdpInner::closed`.
+            let closed = shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if inner.is_closed() {
+                break;
+            }
+
             // Passive: do not touch the descriptor. The datagrams stay in the
             // kernel receive queue, which is where `gen_udp:recv/2,3` reads
             // them from and where OTP's driver leaves them while the port is
@@ -1110,7 +1171,7 @@ fn spawn_udp_reader(
             if inner.active_budget.load(Ordering::SeqCst) == 0 {
                 tokio::select! {
                     biased;
-                    _ = shutdown.notified() => break,
+                    () = &mut closed => break,
                     _ = inner.arm_changed.notified() => continue,
                 }
             }
@@ -1139,7 +1200,7 @@ fn spawn_udp_reader(
             let receive_control = inner.receives_control();
             let recv_result = tokio::select! {
                 biased;
-                _ = shutdown.notified() => break,
+                () = &mut closed => break,
                 _ = inner.arm_changed.notified() => continue,
                 _ = inner.receive_control_changed.notified() => continue,
                 r = udp_recv_datagram(&socket_arc, receive_control, &mut scratch) => r,
@@ -1683,8 +1744,17 @@ pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
     Ok(Term::atom(atom_ok()))
 }
 
+/// End everything parked on this socket. Idempotent.
+///
+/// Publishes the closed state *before* the notification so a receive that arms
+/// its `Notified` after `notify_waiters` has already run still observes the
+/// close from the flag rather than parking on a descriptor no BEAM process can
+/// reach. See [`UdpInner::shutdown`] for why the wakeup is a broadcast.
 fn udp_socket_close(inner: &UdpInner) {
-    inner.shutdown.notify_one();
+    inner
+        .closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    inner.shutdown.notify_waiters();
     // The socket Arc drops when the last UdpInner clone releases.
 }
 
@@ -2386,6 +2456,13 @@ pub fn bif_udp_recv_3(
     )
 }
 
+/// Receive one datagram for the passive path, ending early if the socket is
+/// closed under the caller.
+///
+/// The close race covers the whole body, not just the receive: a passive caller
+/// that is still queued on [`UdpInner::socket`] behind another receive is just
+/// as parked as one already sitting on the descriptor, and `gen_udp:close/1`
+/// owes both of them `{error, closed}`.
 async fn udp_recv(
     inner: &UdpInner,
     _max_len: Option<usize>,
@@ -2397,25 +2474,42 @@ async fn udp_recv(
     if let Some(datagram) = inner.take_parked() {
         return Ok(datagram);
     }
-    let guard = inner.socket.lock().await;
-    match &*guard {
-        Some(sock) => {
-            // Retain the outer guard across the receive so concurrent passive
-            // callers cannot consume the same socket at once. The active-mode
-            // reader clones the socket before entering its loop and does not
-            // use this mutex while reading.
-            // Taken after the socket guard, which already serializes passive
-            // receivers, so this never actually waits.
-            let mut scratch = inner.recv_scratch.lock().await;
-            let (peer, ancillary, data) =
-                udp_recv_datagram(sock, inner.receives_control(), &mut scratch).await?;
-            inner.stats.record_recv(data.len());
-            Ok((peer, ancillary, data))
+
+    // Arm the close signal before observing the closed flag, so a close landing
+    // between the two is seen by one of them rather than missed by both.
+    let closed = inner.shutdown.notified();
+    tokio::pin!(closed);
+    closed.as_mut().enable();
+    if inner.is_closed() {
+        return Err(socket_closed_error());
+    }
+
+    let receive = async {
+        let guard = inner.socket.lock().await;
+        match &*guard {
+            Some(sock) => {
+                // Retain the outer guard across the receive so concurrent
+                // passive callers cannot consume the same socket at once. The
+                // active-mode reader clones the socket before entering its loop
+                // and does not use this mutex while reading.
+                // Taken after the socket guard, which already serializes passive
+                // receivers, so this never actually waits.
+                let mut scratch = inner.recv_scratch.lock().await;
+                let (peer, ancillary, data) =
+                    udp_recv_datagram(sock, inner.receives_control(), &mut scratch).await?;
+                inner.stats.record_recv(data.len());
+                Ok((peer, ancillary, data))
+            }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "udp socket closed",
+            )),
         }
-        None => Err(std::io::Error::new(
-            std::io::ErrorKind::NotConnected,
-            "udp socket closed",
-        )),
+    };
+
+    tokio::select! {
+        received = receive => received,
+        () = &mut closed => Err(socket_closed_error()),
     }
 }
 
@@ -4997,6 +5091,102 @@ mod tests {
             }
             _ => panic!("expected {{error, Reason}} 2-tuple, got {t:?}"),
         }
+    }
+
+    /// Bind an ephemeral loopback UDP socket and wrap it in a resource state,
+    /// for the tests that drive [`udp_recv`] / [`udp_socket_close`] directly
+    /// rather than through the BIF and registry layers.
+    fn loopback_udp_state() -> UdpSocketState {
+        let socket = rt()
+            .block_on(async {
+                UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
+            })
+            .expect("bind ephemeral udp socket");
+        UdpSocketState::with_mode(
+            DatagramSocket::Inet(socket),
+            None,
+            true,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+    }
+
+    /// Closing a UDP socket must end EVERY `gen_udp:recv/2` already parked on
+    /// it, with `{error, closed}` (oracle: `{error,closed}`).
+    ///
+    /// The close-then-recv order is the easy half, and the registry walk in
+    /// `bif_udp_recv_2` already covered it. The half that matters is
+    /// recv-then-close, because `udp_recv` clones the socket `Arc` out of the
+    /// resource before awaiting: the clone keeps the descriptor alive, so
+    /// without an explicit wakeup the receive parks forever on an fd no BEAM
+    /// process can reach any more, and `gen_udp:close/1` from another process
+    /// never ends it.
+    ///
+    /// TWO parked receives, not one, because that is what pins the wakeup as a
+    /// broadcast. `udp_socket_close` used `notify_one`, which was adequate only
+    /// while the active-mode reader was the sole waiter; with the passive path
+    /// waiting too, a single-waiter wakeup leaves the other receive hung.
+    #[test]
+    fn closing_a_udp_socket_ends_every_recv_already_parked_on_it() {
+        let rt = rt();
+        let state = loopback_udp_state();
+        let inner = state.clone_inner();
+
+        let parked: Vec<_> = (0..2)
+            .map(|_| {
+                let inner = inner.clone();
+                rt.spawn(async move { udp_recv(&inner, None).await.map(|_| ()) })
+            })
+            .collect();
+        // Let both receives reach their park before the close lands.
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        udp_socket_close(&inner);
+
+        for (index, task) in parked.into_iter().enumerate() {
+            let outcome = rt
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), task).await
+                })
+                .unwrap_or_else(|_| {
+                    panic!("parked recv {index} must not survive its socket's close")
+                })
+                .expect("the recv task must not panic");
+            let error = outcome.expect_err("a closed socket cannot yield a datagram");
+            assert_eq!(
+                error_reason_atom(&udp_recv_io_to_term(Err(error), true)),
+                "closed",
+                "recv {index}, ended by its socket's close, reports `closed` as OTP's does"
+            );
+        }
+    }
+
+    /// A receive that arms *after* the close notification has already fired
+    /// must still report `closed` rather than park.
+    ///
+    /// `notify_waiters` reaches only waiters already registered and stores no
+    /// permit for later ones, so the broadcast alone is not enough: the closed
+    /// state has to be durable and read after arming. This is the arm-order
+    /// half of that pair, exercised below the registry so the registry's own
+    /// "the handle is gone" answer cannot stand in for it.
+    #[test]
+    fn a_recv_arriving_after_the_close_reports_closed_rather_than_parking() {
+        let rt = rt();
+        let state = loopback_udp_state();
+        let inner = state.clone_inner();
+
+        udp_socket_close(&inner);
+
+        let outcome = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), udp_recv(&inner, None))
+                    .await
+            })
+            .expect("a recv on an already-closed socket must not park");
+        let error = outcome.expect_err("a closed socket cannot yield a datagram");
+        assert_eq!(
+            error_reason_atom(&udp_recv_io_to_term(Err(error), true)),
+            "closed"
+        );
     }
 
     #[test]

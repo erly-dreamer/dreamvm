@@ -85,6 +85,21 @@ discarded without permitting handle-key reuse after `2^32` allocations.
 - Closing a socket stops its reader task, removes the registry entry, and
   releases the host descriptor. Process exit closes sockets owned by that
   process.
+- Closing a socket also *ends every wait already parked on it*, with
+  `{error, closed}`. This is a separate obligation from releasing the
+  descriptor, because each wait-bearing path clones the socket handle out of
+  the resource before awaiting: the clone keeps the descriptor open on its own,
+  so emptying or removing the resource leaves the wait sitting on an fd no BEAM
+  process can reach again. Every such path therefore races an explicit close
+  signal against its wait. Two rules keep that signal correct. The wakeup is a
+  broadcast (`Notify::notify_waiters`), because a close is a state transition
+  every waiter must observe and more than one can be parked on a socket at
+  once; a single-waiter wakeup leaves the rest hung. And because a broadcast
+  stores no permit for a waiter that arrives after it fires, the closed state
+  is also durable (an emptied cell for the listeners,
+  `udp::UdpInner::closed` for the datagram sockets), and each waiter arms its
+  `Notified` *before* reading that state, so a close landing in the gap is seen
+  by one of the two rather than missed by both.
 - Socket-holder processes remain pinned while they own live classic sockets;
   scheduler migration must not strand registry-local resources.
 - Packet framing state is shared by passive receives and active readers.
@@ -525,6 +540,33 @@ claims that the behavior is permanently out of scope.
 
 ### Classic inet behavior
 
+- **Closing a connected TCP socket does not end a `gen_tcp:recv/2,3` already
+  parked on it.** `resource::socket_recv` holds the read-half guard across its
+  read and never races the socket's `shutdown` signal, so a
+  `gen_tcp:close/1` issued from another process leaves that receive on a
+  descriptor no BEAM process can reach: measured `parked_forever` against
+  `{error, closed}` on the pinned OTP 29.0.5, both engines, same probe. It is
+  the connected-socket sibling of the listener-accept and datagram-receive
+  defects, and the last member of that family still open in this crate.
+  `gen_tcp:shutdown(S, read)` already matches, but only incidentally: the
+  `shutdown(2)` syscall makes the read return EOF at the kernel, so the wakeup
+  never has to work. Closing it means giving `socket_recv` the arm-before-read
+  race described under Invariants, and `SocketInner::shutdown` is still
+  `notify_one`, which will need the same broadcast decision the datagram path
+  made.
+- **Only one passive receive per descriptor is refused, and DREAM refuses
+  none.** OTP's inet driver holds a single outstanding asynchronous operation
+  per descriptor (`INET_MAX_ASYNC 1` in
+  `erts/emulator/drivers/common/inet_drv.c`), so a *second* concurrent
+  `gen_tcp:recv` or `gen_udp:recv` on one socket is refused immediately:
+  `enq_async` fails and the driver answers `{error, ealready}`. DREAM instead
+  serializes concurrent passive receivers on the socket's async mutex, so the
+  second one parks until the first completes. Measured on both engines:
+  `{error, ealready}` against `{error, timeout}` for TCP and UDP alike. The gap
+  belongs to the shared descriptor rather than to any one receive path, which
+  is why it is recorded here rather than closed alongside a single BIF; the
+  `gen_tcp:accept` queue is exempt, because OTP tracks multiple acceptors
+  separately and both engines agree there.
 - OTP classic sockets are ports; DREAM classic sockets are resources. Wrapper
   entry points are intercepted so ordinary `gen_tcp`, `gen_udp`, and `inet`
   use works, but user code that directly tests `is_port(Socket)` observes a

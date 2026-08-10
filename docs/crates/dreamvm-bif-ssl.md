@@ -184,6 +184,28 @@ The following differences are confirmed and remain work:
   extending the tombstone
   (`is_closed_tls_listener`) across the listener query surface, the way
   `dreamvm-bif-inet::tcp::is_closed_handle` already covers `gen_tcp`.
+- **Closing a connected TLS socket does not end an `ssl:recv/2,3` already
+  parked on it.** `tls_socket_recv` holds the read-half guard across its read
+  and selects only on the post-handshake control channel. Its `select!` arms
+  spell this out with `HalfEv::Shutdown => unreachable!("recv does not select
+  on shutdown")`. An `ssl:close/1` from another process therefore leaves the
+  receive parked: measured `parked_forever` against `{error, closed}` on the
+  pinned OTP 29.0.5, both engines, same probe. It is the connected-socket
+  sibling of the `transport_accept` defect fixed on the listener cell, and for
+  an acceptor pool it is the more damaging half: a graceful stop closes the
+  accepted connections, not only the listener.
+
+  It needs its own change rather than a port of the listener fix, for a reason
+  the listener did not have: `tls_socket_close` is itself async and *takes the
+  read-half lock* the parked receive is holding, so it does not merely fail to
+  wake the receive, it blocks behind it. Waking the receive is therefore a
+  precondition for the close completing at all, and the ordering between the
+  signal and the lock acquisition is part of the contract. The wakeup primitive
+  needs deciding rather than copying too: `TlsSocketInner::shutdown` is
+  `notify_one`, whose stored permit is what the current comment relies on, and
+  the datagram path's `notify_waiters`-plus-durable-flag pairing is the
+  alternative. The choice turns on whether a second waiter is reachable once
+  the control channel and the active reader are both in play.
 
 These items must stay visible in the compatibility matrix and user-facing
 limitations until executable parity tests close them. Returning a loud error

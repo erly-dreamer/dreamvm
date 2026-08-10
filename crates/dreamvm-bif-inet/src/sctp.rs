@@ -1046,14 +1046,26 @@ fn recv_impl(socket_term: Term, timeout_ms: Option<u64>) -> Result<NativeOutcome
         // `is_port(S)` guard.
         return Ok(NativeOutcome::Return(error_atom("closed")));
     };
-    let (socket, list_mode) = res
-        .with_value(|us| (us.clone_inner().sock_handle, !us.binary_mode()))
+    let (inner, list_mode) = res
+        .with_value(|us| (us.clone_inner(), !us.binary_mode()))
         .map_err(|_| badarg())?;
 
     trap_io(async move {
-        let Some(descriptor) = as_sctp(&socket) else {
+        let Some(descriptor) = as_sctp(&inner.sock_handle) else {
             return error_atom("einval");
         };
+        // `descriptor` borrows a socket this future cloned out of the resource,
+        // so the association stays open no matter what the registry does:
+        // without racing the close signal, a `gen_sctp:close/1` from another
+        // process would leave this receive parked on an fd no BEAM process can
+        // reach again, where OTP answers `{error, closed}`. Arm before reading
+        // the closed flag so a close landing in the gap is not missed by both.
+        let closed = inner.shutdown.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if inner.is_closed() {
+            return error_atom("closed");
+        }
         let receive = async {
             loop {
                 match recv_one(descriptor).await {
@@ -1063,9 +1075,15 @@ fn recv_impl(socket_term: Term, timeout_ms: Option<u64>) -> Result<NativeOutcome
                 }
             }
         };
+        let raced = async {
+            tokio::select! {
+                term = receive => term,
+                () = &mut closed => error_atom("closed"),
+            }
+        };
         match timeout_ms {
-            None => receive.await,
-            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), receive).await {
+            None => raced.await,
+            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), raced).await {
                 Ok(term) => term,
                 Err(_elapsed) => error_atom("timeout"),
             },
@@ -1088,22 +1106,29 @@ pub(crate) struct PendingConnect {
 
 /// Spawn the task that pumps SCTP messages into the delivery channel.
 fn spawn_sctp_reader(
-    socket: Arc<DatagramSocket>,
-    binary_mode: Arc<std::sync::atomic::AtomicBool>,
-    stats: Arc<crate::resource::SocketStats>,
-    shutdown: Arc<tokio::sync::Notify>,
+    inner: crate::udp::UdpInner,
     tx: std::sync::mpsc::Sender<socket_delivery::SocketMessage>,
     waker: socket_delivery::SocketDeliveryWaker,
     handle: &tokio::runtime::Handle,
 ) {
     handle.spawn(async move {
-        let Some(descriptor) = as_sctp(&socket) else {
+        let Some(descriptor) = as_sctp(&inner.sock_handle) else {
             return;
         };
         loop {
+            // Arm the close signal before observing the closed flag: the
+            // shutdown notification is a `notify_waiters` broadcast now that the
+            // passive receive path waits on it too, so it stores no permit for a
+            // reader that was between iterations when the close landed.
+            let closed = inner.shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if inner.is_closed() {
+                break;
+            }
             let received = tokio::select! {
                 biased;
-                _ = shutdown.notified() => break,
+                () = &mut closed => break,
                 received = recv_one(descriptor) => received,
             };
             let message = match received {
@@ -1126,10 +1151,10 @@ fn spawn_sctp_reader(
             {
                 continue;
             }
-            let list = !binary_mode.load(std::sync::atomic::Ordering::Relaxed);
+            let list = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
             let payload = match message.payload {
                 DecodedPayload::Data(data) => {
-                    stats.record_recv(data.len());
+                    inner.stats.record_recv(data.len());
                     SctpPayload::Data { data, list }
                 }
                 DecodedPayload::Event(event) => SctpPayload::Event(event),
@@ -1171,15 +1196,7 @@ pub(crate) fn arm_active_mode(
     let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Sctp)
         .ok_or_else(badarg)?;
     socket_delivery::arm(id, mode, owner, Some(rx));
-    spawn_sctp_reader(
-        Arc::clone(&inner.sock_handle),
-        Arc::clone(&inner.binary_mode),
-        Arc::clone(&inner.stats),
-        Arc::clone(&inner.shutdown),
-        tx,
-        socket_delivery::waker(),
-        handle,
-    );
+    spawn_sctp_reader(inner, tx, socket_delivery::waker(), handle);
     res.with_value(|us| us.set_delivery_id(id))
         .map_err(|_| badarg())?;
     Ok(())

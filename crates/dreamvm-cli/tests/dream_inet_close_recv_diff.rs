@@ -1,0 +1,357 @@
+//! Differential: what a *closed* datagram socket owes a receive already parked
+//! on it, DREAM vs the pinned OTP 29.
+//!
+//! `gen_udp:close/1` and `gen_sctp:close/1` must end every `gen_udp:recv/2,3`
+//! and `gen_sctp:recv/1,2` parked on the socket. OTP wakes each of them with
+//! `{error, closed}`; DREAM left them parked forever, because both receive
+//! paths clone the socket `Arc` out of the resource before awaiting. That clone
+//! keeps the descriptor open on its own, so closing the socket does not end the
+//! receive: it sits on an fd no BEAM process can reach again.
+//!
+//! It is the same defect `gen_tcp:accept/1,2` and `ssl:transport_accept/1,2`
+//! carried on their listen sockets, on the other side of the same seam. A
+//! datagram socket has no listener cell to empty, so the durable "this is
+//! closed" state a late waiter reads is an explicit flag on the socket's shared
+//! state (`UdpInner::closed`) rather than an emptied cell.
+//!
+//! Shapes, because the interesting one is easy to miss:
+//!
+//! 1. **close-then-recv** -- the easy half, which already matched.
+//! 2. **recv-then-close, infinite** -- the receive is ALREADY parked when the
+//!    close lands. The one that hung. Uses the infinite-timeout arity, so a
+//!    hang is a real hang rather than a masked timeout.
+//! 3. **recv-then-close, finite timeout** -- the same race with a timeout
+//!    longer than the close. This one does not hang, which is why it matters:
+//!    it turns the defect into a wrong *value* (`{error, timeout}` for
+//!    `{error, closed}`) that a caller distinguishing the two acts on.
+//! 4. **owner closes** vs **a third process closes** -- OTP wakes the acceptor
+//!    either way, and DREAM's close plumbing runs from both.
+//! 5. **`inet:close/1`** rather than `gen_udp:close/1` -- the same wake through
+//!    the other public entry point.
+//!
+//! A sixth shape, two receives parked on one socket, is asserted rather than
+//! compared: see [`TWO_RECVS_TAG`].
+//!
+//! A wall bound is mandatory: the regression is a hang, so an unbounded test
+//! would trade a fast failure for a stuck CI job.
+
+mod support;
+
+use support::{executable_tempfile, otp_root};
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Generous next to the ~15s the probe needs on either engine, and far under
+/// nextest's slow-timeout, so a parked receive reports as a test failure naming
+/// the shape rather than as an aborted run.
+const WALL: Duration = Duration::from_secs(120);
+
+/// The verdict tags compared between the two engines, in order. Output is
+/// compared on these lines alone so incidental banner or logging differences
+/// cannot fail the comparison.
+const TAGS: [&str; 9] = [
+    "udp_close_wakes_recv",
+    "udp_close_wakes_recv_timeout",
+    "udp_recv_after_close",
+    "udp_owner_close_wakes_recv",
+    "udp_inet_close_wakes_recv",
+    "sctp_close_wakes_recv",
+    "sctp_close_wakes_recv_timeout",
+    "sctp_recv_after_close",
+    "sctp_owner_close_wakes_recv",
+];
+
+/// Two receives parked on ONE socket, then closed.
+///
+/// Pinned rather than compared, because it straddles a second and unrelated
+/// divergence. OTP's inet driver holds one async operation per descriptor
+/// (`INET_MAX_ASYNC 1` in `erts/emulator/drivers/common/inet_drv.c`), so the
+/// second concurrent passive receive never parks at all: `enq_async` refuses it
+/// and `packet_inet_ctl` answers `{error, ealready}` immediately. DREAM instead
+/// serializes concurrent passive receivers on the socket's async mutex, so both
+/// park and both are woken by the close.
+///
+/// That gap is a property of the shared descriptor, not of this close path:
+/// `gen_tcp:recv/2,3` diverges identically, so closing it belongs with the
+/// descriptor's async-operation model rather than here. Recorded in
+/// `docs/reference/otp-parity-gaps.md`.
+///
+/// The shape stays in the probe because it is what proves the close wakeup is a
+/// broadcast: with a single-waiter wakeup one of the two receives would still
+/// hang. This assertion fails loudly when the `ealready` gap is closed, which
+/// is the point -- the deviation is pinned, not hidden.
+const TWO_RECVS_TAG: &str = "udp_close_wakes_two_recvs";
+
+/// The probe. Each shape prints exactly one `tag -> verdict` line.
+///
+/// `safe/1` normalises every outcome -- value, error tuple, or raised exception
+/// -- into a comparable term, so "DREAM raised where OTP returned" shows up as a
+/// verdict difference rather than as a crashed run.
+const PROBE_SRC: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    udp_close_wakes_recv(),
+    udp_close_wakes_recv_timeout(),
+    udp_recv_after_close(),
+    udp_owner_close_wakes_recv(),
+    udp_inet_close_wakes_recv(),
+    udp_close_wakes_two_recvs(),
+    sctp_close_wakes_recv(),
+    sctp_close_wakes_recv_timeout(),
+    sctp_recv_after_close(),
+    sctp_owner_close_wakes_recv(),
+    halt(0).
+
+safe(F) ->
+    try F() of
+        Other -> Other
+    catch
+        C:E -> {raised, C, E}
+    end.
+
+udp() ->
+    {ok, S} = gen_udp:open(0, [binary, {active, false}]),
+    S.
+
+sctp() ->
+    {ok, S} = gen_sctp:open(0, [binary, {active, false}]),
+    ok = gen_sctp:listen(S, true),
+    S.
+
+%% 1. A recv ALREADY parked, closed by a third process. Infinite timeout, so a
+%%    hang is a hang.
+udp_close_wakes_recv() ->
+    S = udp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {r, safe(fun() -> gen_udp:recv(S, 0) end)} end),
+    timer:sleep(500),
+    _ = spawn(fun() -> safe(fun() -> gen_udp:close(S) end) end),
+    R = receive {r, X} -> X after 5000 -> parked_forever end,
+    io:format("udp_close_wakes_recv -> ~p~n", [R]).
+
+%% 2. The same race under a timeout longer than the close: a wrong answer here
+%%    is a wrong VALUE rather than a hang.
+udp_close_wakes_recv_timeout() ->
+    S = udp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {r, safe(fun() -> gen_udp:recv(S, 0, 3000) end)} end),
+    timer:sleep(500),
+    _ = spawn(fun() -> safe(fun() -> gen_udp:close(S) end) end),
+    R = receive {r, X} -> X after 8000 -> parked_forever end,
+    io:format("udp_close_wakes_recv_timeout -> ~p~n", [R]).
+
+%% 3. recv on an ALREADY-closed socket: the easy half.
+udp_recv_after_close() ->
+    S = udp(),
+    _ = gen_udp:close(S),
+    R = safe(fun() -> gen_udp:recv(S, 0, 2000) end),
+    io:format("udp_recv_after_close -> ~p~n", [R]).
+
+%% 4. Parked recv, closed by the socket's OWNER rather than a third process.
+udp_owner_close_wakes_recv() ->
+    S = udp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {r, safe(fun() -> gen_udp:recv(S, 0) end)} end),
+    timer:sleep(500),
+    _ = gen_udp:close(S),
+    R = receive {r, X} -> X after 5000 -> parked_forever end,
+    io:format("udp_owner_close_wakes_recv -> ~p~n", [R]).
+
+%% 5. The same wake requested through inet:close/1.
+udp_inet_close_wakes_recv() ->
+    S = udp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {r, safe(fun() -> gen_udp:recv(S, 0) end)} end),
+    timer:sleep(500),
+    _ = spawn(fun() -> safe(fun() -> inet:close(S) end) end),
+    R = receive {r, X} -> X after 5000 -> parked_forever end,
+    io:format("udp_inet_close_wakes_recv -> ~p~n", [R]).
+
+%% 6. TWO receives on ONE socket. Pinned, not compared -- see TWO_RECVS_TAG.
+udp_close_wakes_two_recvs() ->
+    S = udp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {ra, safe(fun() -> gen_udp:recv(S, 0) end)} end),
+    _ = spawn(fun() -> Self ! {rb, safe(fun() -> gen_udp:recv(S, 0) end)} end),
+    timer:sleep(500),
+    _ = spawn(fun() -> safe(fun() -> gen_udp:close(S) end) end),
+    A = receive {ra, X1} -> X1 after 5000 -> parked_forever end,
+    B = receive {rb, X2} -> X2 after 5000 -> parked_forever end,
+    io:format("udp_close_wakes_two_recvs -> ~p~n", [{A, B}]).
+
+sctp_close_wakes_recv() ->
+    S = sctp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {r, safe(fun() -> gen_sctp:recv(S) end)} end),
+    timer:sleep(500),
+    _ = spawn(fun() -> safe(fun() -> gen_sctp:close(S) end) end),
+    R = receive {r, X} -> X after 5000 -> parked_forever end,
+    io:format("sctp_close_wakes_recv -> ~p~n", [R]).
+
+sctp_close_wakes_recv_timeout() ->
+    S = sctp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {r, safe(fun() -> gen_sctp:recv(S, 3000) end)} end),
+    timer:sleep(500),
+    _ = spawn(fun() -> safe(fun() -> gen_sctp:close(S) end) end),
+    R = receive {r, X} -> X after 8000 -> parked_forever end,
+    io:format("sctp_close_wakes_recv_timeout -> ~p~n", [R]).
+
+sctp_recv_after_close() ->
+    S = sctp(),
+    _ = gen_sctp:close(S),
+    R = safe(fun() -> gen_sctp:recv(S, 2000) end),
+    io:format("sctp_recv_after_close -> ~p~n", [R]).
+
+sctp_owner_close_wakes_recv() ->
+    S = sctp(),
+    Self = self(),
+    _ = spawn(fun() -> Self ! {r, safe(fun() -> gen_sctp:recv(S) end)} end),
+    timer:sleep(500),
+    _ = gen_sctp:close(S),
+    R = receive {r, X} -> X after 5000 -> parked_forever end,
+    io:format("sctp_owner_close_wakes_recv -> ~p~n", [R]).
+"#;
+
+struct Run {
+    text: String,
+    timed_out: bool,
+    elapsed: Duration,
+}
+
+fn run_bounded(mut command: Command) -> Run {
+    let started = Instant::now();
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn probe");
+    let mut timed_out = false;
+    loop {
+        match child.try_wait().expect("poll probe") {
+            Some(_) => break,
+            None if started.elapsed() >= WALL => {
+                let _ = child.kill();
+                timed_out = true;
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let out = child.wait_with_output().expect("collect probe");
+    Run {
+        text: format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        timed_out,
+        elapsed: started.elapsed(),
+    }
+}
+
+/// Keep only the compared verdict lines, matched by leading tag so no compiler
+/// or logging line can be mistaken for one.
+fn verdicts(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            TAGS.iter()
+                .any(|tag| line.starts_with(&format!("{tag} ->")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The single verdict line for one tag, for a shape asserted rather than
+/// compared.
+fn verdict(text: &str, tag: &str) -> String {
+    let prefix = format!("{tag} -> ");
+    text.lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+        .unwrap_or_else(|| panic!("probe printed no `{tag}` verdict:\n{text}"))
+}
+
+fn escript_command(script: &Path, dream: bool, otp_root: &Path) -> Command {
+    let mut command = if dream {
+        let mut c = Command::new(support::dream_bin());
+        c.arg("escript");
+        c
+    } else {
+        Command::new(otp_root.join("bin").join("escript"))
+    };
+    command
+        .arg(script)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    command
+}
+
+#[test]
+fn closing_a_datagram_socket_ends_its_receives_like_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    // Bound to a local: a `TempFile` deletes its path when it drops.
+    let script = executable_tempfile("udp-sctp-close-recv-probe", ".escript", PROBE_SRC);
+
+    let oracle = run_bounded(escript_command(&script, false, &otp_root));
+    assert!(
+        !oracle.timed_out,
+        "the OTP oracle must not hang (took {:?}):\n{}",
+        oracle.elapsed, oracle.text
+    );
+
+    // State the oracle's claim explicitly. Without this, a future OTP that
+    // stopped answering `closed` would leave the comparison below passing while
+    // silently testing something else. A host without SCTP would also land
+    // here, naming itself rather than quietly comparing two failures.
+    let oracle_verdicts = verdicts(&oracle.text);
+    for tag in TAGS {
+        let expected = format!("{tag} -> {{error,closed}}");
+        assert!(
+            oracle_verdicts.contains(&expected),
+            "OTP oracle drifted: expected {expected:?}\nOTP said:\n{oracle_verdicts}\n\
+             (an SCTP tag missing here means this host has no SCTP stack)"
+        );
+    }
+
+    let dream = run_bounded(escript_command(&script, true, &otp_root));
+    assert!(
+        !dream.timed_out,
+        "DREAM hung closing a datagram socket (ran {:?} before the {WALL:?} bound). \
+         Output so far:\n{}",
+        dream.elapsed, dream.text
+    );
+    assert_eq!(
+        verdicts(&dream.text),
+        oracle_verdicts,
+        "a closed datagram socket must answer a parked receive exactly as OTP's does\n\
+         === DREAM ===\n{}\n=== ORACLE ===\n{}",
+        dream.text,
+        oracle.text
+    );
+
+    // The two-waiter shape, pinned rather than compared. Both halves matter:
+    // DREAM must wake BOTH receives (the close wakeup is a broadcast), and the
+    // one place it still differs from OTP is the `ealready` gap, which belongs
+    // to the shared descriptor rather than to this close path.
+    assert_eq!(
+        verdict(&oracle.text, TWO_RECVS_TAG),
+        "{{error,closed},{error,ealready}}",
+        "OTP oracle drifted: the inet driver holds one async op per descriptor, \
+         so the SECOND concurrent passive recv must be refused outright"
+    );
+    assert_eq!(
+        verdict(&dream.text, TWO_RECVS_TAG),
+        "{{error,closed},{error,closed}}",
+        "closing a socket must wake EVERY receive parked on it, not just one; \
+         DREAM serializes concurrent passive receivers instead of refusing the \
+         second with `ealready` (see docs/reference/otp-parity-gaps.md), so both \
+         park and both must be woken"
+    );
+}
