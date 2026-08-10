@@ -114,8 +114,8 @@ use dreamvm_native_code::{
 };
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_process::{
-    DebugFuture, ExitDelivery, LocalPidKey, OutgoingMonitorTarget, ProcessTable, Signal,
-    SignalDispatch, SystemTaskKind,
+    DebugFuture, ExitDelivery, LocalPidKey, OutgoingMonitorTarget, ProcessServices, ProcessTable,
+    Signal, SignalDispatch, SystemTaskKind,
 };
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
@@ -930,15 +930,50 @@ impl Wake {
     }
 }
 
+/// Borrowed production or owned test binding for narrow process services.
+#[doc(hidden)]
+pub enum ProcessServicesCtx<'a> {
+    /// Production slot borrowing the handle rooted by runtime assembly.
+    Borrowed(&'a ProcessServices),
+    /// Unit-test context that owns its narrow service handle.
+    #[cfg(test)]
+    Owned(ProcessServices),
+}
+
+impl std::ops::Deref for ProcessServicesCtx<'_> {
+    type Target = ProcessServices;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(services) => services,
+            #[cfg(test)]
+            Self::Owned(services) => services,
+        }
+    }
+}
+
+impl<'a> From<&'a ProcessServices> for ProcessServicesCtx<'a> {
+    fn from(services: &'a ProcessServices) -> Self {
+        Self::Borrowed(services)
+    }
+}
+
 /// Scheduler-owned context threaded into process-aware BIF dispatch.
 ///
-/// Carries a mutable reference to the `ProcessTable` and the calling process's
-/// slot services. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>`
-/// so callers that do not need process BIFs (e.g. unit tests,
+/// Carries resident-process authority and the calling process's narrower slot
+/// services. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>` so
+/// callers that do not need process BIFs (for example unit tests and
 /// `call_function`) can pass `None` and pay no overhead.
 pub struct ProcessBifCtx<'a> {
     /// The `ProcessTable` for the current scheduler.
     pub table: &'a mut ProcessTable,
+    /// VM identity and registered-name authority for this slot.
+    ///
+    /// Production contexts borrow the handle rooted by the scheduler kernel,
+    /// so building a context performs no shared-handle clones. This capability
+    /// cannot inspect resident state, liveness, routing, or wake queues.
+    #[doc(hidden)]
+    pub services: ProcessServicesCtx<'a>,
     /// Identity of the process running this interpreter slot (pid + packed
     /// local key). `None` in constructed / non-scheduler contexts (unit tests,
     /// direct `call_function`), where the hot ops fall back to the interpreter
@@ -1220,7 +1255,7 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for ProcessBifCtx<'_> {
             safe,
             self.atom_table,
             self.table.export_lookup().map(|lookup| lookup.as_ref()),
-            self.table.identity_domain(),
+            self.services.identity_domain(),
         )
     }
 }
@@ -1721,8 +1756,10 @@ impl<'a> ProcessBifCtx<'a> {
         process_bif_table: &'a ProcessBifTable,
         atom_table: &'a AtomTable,
     ) -> Self {
+        let services = table.process_services();
         ProcessBifCtx {
             table,
+            services: ProcessServicesCtx::Owned(services),
             current_process: None,
             running_slot: None,
             process_bif_table,
@@ -4144,19 +4181,42 @@ impl Default for InitStartedGate {
 ///
 /// The halt is armed only after this, and `init:stop/0` is asynchronous in OTP
 /// too, so heart runs during the halt drain like any other runnable process.
+fn registered_process(
+    services: &ProcessServices,
+    atom_table: &AtomTable,
+    name: &str,
+) -> Option<Pid> {
+    match atom_table
+        .intern(name)
+        .ok()
+        .and_then(|atom| services.whereis_name(&atom))
+    {
+        Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+        _ => None,
+    }
+}
+
+fn deliver_heart_shutdown(
+    table: &mut ProcessTable,
+    wakeups: &mut Vec<Wake>,
+    heart: Pid,
+    parents: Vec<Term>,
+) {
+    let exit_atom = Term::atom(erly_symbols::Atom::from_utf8(b"EXIT").expect("static atom"));
+    let shutdown_atom =
+        Term::atom(erly_symbols::Atom::from_utf8(b"shutdown").expect("static atom"));
+    let mut delivered = false;
+    for parent in parents {
+        let message = Term::tuple(vec![exit_atom.clone(), parent, shutdown_atom.clone()]);
+        delivered |= table.send(&heart, message);
+    }
+    if delivered {
+        wakeups.push(Wake::plain(heart));
+    }
+}
+
 fn stop_heart(ctx: &mut ProcessBifCtx<'_>) {
-    let registered_pid = |ctx: &mut ProcessBifCtx<'_>, name: &str| -> Option<Pid> {
-        match ctx
-            .atom_table
-            .intern(name)
-            .ok()
-            .and_then(|atom| ctx.table.whereis_name(&atom))
-        {
-            Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
-            _ => None,
-        }
-    };
-    let Some(heart) = registered_pid(ctx, "heart") else {
+    let Some(heart) = registered_process(&ctx.services, ctx.atom_table, "heart") else {
         return;
     };
 
@@ -4168,23 +4228,13 @@ fn stop_heart(ctx: &mut ProcessBifCtx<'_>) {
     // order. `heart.erl`'s loop ends with a catch-all that drops any message it
     // does not recognise, so the one that does not match is discarded, and the
     // one that does reaches `no_reboot_shutdown/1`.
-    let exit_atom = Term::atom(erly_symbols::Atom::from_utf8(b"EXIT").expect("static atom"));
-    let shutdown_atom =
-        Term::atom(erly_symbols::Atom::from_utf8(b"shutdown").expect("static atom"));
     let mut parents = vec![Term::atom(
         erly_symbols::Atom::from_utf8(b"undefined").expect("static atom"),
     )];
-    if let Some(init) = registered_pid(ctx, "init") {
+    if let Some(init) = registered_process(&ctx.services, ctx.atom_table, "init") {
         parents.push(Term::pid(init));
     }
-    let mut delivered = false;
-    for parent in parents {
-        let message = Term::tuple(vec![exit_atom.clone(), parent, shutdown_atom.clone()]);
-        delivered |= ctx.table.send(&heart, message);
-    }
-    if delivered {
-        ctx.wakeups.push(Wake::plain(heart));
-    }
+    deliver_heart_shutdown(ctx.table, &mut ctx.wakeups, heart, parents);
 }
 
 fn dispatch_init<P: SchedulingPolicy>(
@@ -4235,7 +4285,7 @@ fn dispatch_init<P: SchedulingPolicy>(
                 ConfigDescriptor::Artifact(config) => dreamvm_etf::etf_to_dream_in_domain(
                     &config,
                     ctx.atom_table,
-                    ctx.table.identity_domain(),
+                    ctx.services.identity_domain(),
                     None,
                 )
                 .map_err(|_| Exception::badarg_no_interner()),
@@ -4376,7 +4426,7 @@ fn dispatch_init<P: SchedulingPolicy>(
             let started_atom =
                 || Term::atom(erly_symbols::Atom::from_utf8(b"started").expect("started atom"));
             let notify_now = match args[0].view() {
-                ReprView::Pid(pid) if pid.local_parts(ctx.table.identity_domain()).is_some() => {
+                ReprView::Pid(pid) if pid.local_parts(ctx.services.identity_domain()).is_some() => {
                     ctx.init_started_gate.notify_when_started(pid.clone())
                 }
                 _ => false,
@@ -9871,18 +9921,18 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn make_ref(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_term::Ref {
-        ctx.table.mint_ref()
+        ctx.services.mint_ref()
     }
 
     fn make_magic_ref(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_term::Ref {
-        ctx.table.mint_magic_ref()
+        ctx.services.mint_magic_ref()
     }
 
     fn local_pid_domain(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
     ) -> dreamvm_bif_traits::LocalPidDomain {
-        ctx.table.local_pid_domain()
+        ctx.services.local_pid_domain()
     }
 
     fn nif_send(
@@ -9891,7 +9941,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         target: &dreamvm_term::Pid,
         msg: Term,
     ) -> bool {
-        if target.local_parts(ctx.table.identity_domain()).is_none() {
+        if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
         dreamvm_bif_erlang::trace::execute_nif_send(ctx.table, &self.pid, target, msg)
@@ -9906,7 +9956,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // dests up front exactly as the `!` operator's site does -- the
         // known-issues register's env.send silent-Ok divergence.
         match to.view() {
-            ReprView::Atom(name_idx) if ctx.table.whereis_name(name_idx).is_none() => {
+            ReprView::Atom(name_idx) if ctx.services.whereis_name(name_idx).is_none() => {
                 return Err(Exception::badarg_no_interner());
             }
             ReprView::Tuple(fields) if fields.len() == 2 => {
@@ -9916,9 +9966,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
                     // Only the LOCAL {Name, Node} form is resolvable here; a
                     // remote target's registry lives on the peer (BEAM raises
                     // there, not at the sender).
-                    let local_node_idx = ctx.atom_table.by_name(ctx.table.local_node().as_str());
+                    let local_node_idx = ctx.atom_table.by_name(ctx.services.local_node().as_str());
                     if Some(node_idx) == local_node_idx.as_ref()
-                        && ctx.table.whereis_name(name_idx).is_none()
+                        && ctx.services.whereis_name(name_idx).is_none()
                     {
                         return Err(Exception::badarg_no_interner());
                     }
@@ -9965,22 +10015,22 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn link(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> bool {
-        if target.local_parts(ctx.table.identity_domain()).is_none() {
+        if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
         ctx.table.link(&self.pid, target)
     }
 
     fn unlink(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> bool {
-        if target.local_parts(ctx.table.identity_domain()).is_none() {
+        if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
         ctx.table.unlink(&self.pid, target)
     }
 
     fn monitor(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> Option<dreamvm_term::Ref> {
-        target.local_parts(ctx.table.identity_domain())?;
-        let mref = ctx.table.mint_ref();
+        target.local_parts(ctx.services.identity_domain())?;
+        let mref = ctx.services.mint_ref();
         ctx.table
             .monitor(&self.pid, target, mref)
             .map(|dreamvm_process::MonitorRef(r)| r)
@@ -10007,14 +10057,14 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // A local-node target is badarg here: the native remote-name verb is for
         // cross-node monitoring; a local registered name resolves to a pid the
         // caller monitors via `monitor` after `whereis`.
-        let local_node_str = ctx.table.local_node().as_str().to_owned();
+        let local_node_str = ctx.services.local_node().as_str().to_owned();
         let node_str = node_idx.atom().as_str();
         if node_str == local_node_str || node_str == "nonode@nohost" {
             return Err(Exception::badarg_no_interner());
         }
         // Mint the correlation ref from the exact VM identity domain, then route
         // to the shared `monitor/2` remote-arm setup.
-        let mref = ctx.table.mint_ref();
+        let mref = ctx.services.mint_ref();
         dreamvm_bif_erlang::process::setup_remote_name_monitor(
             ctx.table, &self.pid, name_idx, node_idx, &mref,
         )?;
@@ -10028,7 +10078,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         mref: &dreamvm_term::Ref,
         flush: bool,
     ) -> bool {
-        if target.local_parts(ctx.table.identity_domain()).is_none() {
+        if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
         ctx.table.demonitor(
@@ -10139,7 +10189,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn canonical_local_pid(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &Pid) -> Option<Pid> {
-        ctx.table.canonical_local_pid(pid)
+        ctx.services.canonical_local_pid(pid)
     }
 
     fn is_process_alive(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &Pid) -> bool {
@@ -10162,7 +10212,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .atom_table
             .intern(name.as_str())
             .map_err(|_| dreamvm_bif_traits::RegisterError::AtomLimit)?;
-        if pid.local_parts(ctx.table.identity_domain()).is_none() {
+        if pid.local_parts(ctx.services.identity_domain()).is_none() {
             return Err(dreamvm_bif_traits::RegisterError::NotAlive);
         }
         ctx.table
@@ -10188,7 +10238,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         let name_idx = ctx.atom_table.existing(name.as_str())?;
         // A port registration reports `None`: the native registry surface
         // addresses processes (BEAM-side `whereis` still returns the port).
-        match ctx.table.whereis_name(&name_idx) {
+        match ctx.services.whereis_name(&name_idx) {
             Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
             Some(dreamvm_process::RegName::Port(_)) | None => None,
         }
@@ -10197,7 +10247,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn unregister_name(&mut self, ctx: &mut ProcessBifCtx<'_>, name: &erly_symbols::Atom) -> bool {
         ctx.atom_table
             .existing(name.as_str())
-            .is_some_and(|name_idx| ctx.table.unregister_name(&name_idx))
+            .is_some_and(|name_idx| ctx.services.unregister_name(&name_idx))
     }
 
     fn set_trap_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, on: bool) -> bool {
@@ -10244,7 +10294,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn registered(&mut self, ctx: &mut ProcessBifCtx<'_>) -> Vec<erly_symbols::Atom> {
-        ctx.table.registered_atoms()
+        ctx.services.registered_atoms()
     }
 
     fn native_spawner(
@@ -10270,7 +10320,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx: &mut ProcessBifCtx<'_>,
         pid: &Pid,
     ) -> Option<dreamvm_bif_traits::ProcessSummary> {
-        pid.local_parts(ctx.table.identity_domain())?;
+        pid.local_parts(ctx.services.identity_domain())?;
         ctx.table.process_summary(pid)
     }
 
@@ -12361,7 +12411,7 @@ fn exact_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception =
         linked_resource_call_owner(process_bif_table, idx, target.name.atom().as_str())?;
-    let identity_domain = ctx.table.identity_domain().clone();
+    let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -12386,7 +12436,7 @@ fn exact_static_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception =
         linked_static_resource_call_owner(bif_table, bif, target.name.atom().as_str())?;
-    let identity_domain = ctx.table.identity_domain().clone();
+    let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -12414,7 +12464,7 @@ fn current_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception = linked_resource_call_owner(process_bif_table, idx, module)?;
     let module_atom = ctx.atom_table.by_name(interception.module)?;
-    let identity_domain = ctx.table.identity_domain().clone();
+    let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -12440,7 +12490,7 @@ fn current_static_loaded_resource_call_route(
 ) -> Option<LoadedResourceCallRoute> {
     let interception = linked_static_resource_call_owner(bif_table, bif, module)?;
     let module_atom = ctx.atom_table.by_name(interception.module)?;
-    let identity_domain = ctx.table.identity_domain().clone();
+    let identity_domain = ctx.services.identity_domain().clone();
     let resources = {
         let code_server = ctx.code_server.as_ref()?;
         let code_server = code_server
@@ -18284,7 +18334,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut replies: Vec<(dreamvm_term::Pid, IntrospectReply)> = Vec::new();
         for pid in candidate_pids {
             let reply = IntrospectReply::new();
-            let req_ref = ctx.table.mint_ref();
+            let req_ref = ctx.services.mint_ref();
             if queue_check_process_code_request(
                 ctx,
                 &requester,
@@ -18712,7 +18762,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let already_pid =
             self.proc_ctx
                 .as_deref_mut()
-                .and_then(|ctx| match ctx.table.whereis_name(&nk_idx) {
+                .and_then(|ctx| match ctx.services.whereis_name(&nk_idx) {
                     Some(dreamvm_process::RegName::Pid(pid)) => ctx.table.resident_pid(&pid),
                     _ => None,
                 });
@@ -19724,7 +19774,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .atom_table
                 .intern("heart")
                 .ok()
-                .and_then(|name| ctx.table.whereis_name(&name))
+                .and_then(|name| ctx.services.whereis_name(&name))
                 .is_some()
         {
             return None;
@@ -20111,7 +20161,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_deref_mut()
             .expect("a dispatched ETS BIF has a process context");
-        let request_ref = Term::reference(ctx.table.mint_ref());
+        let request_ref = Term::reference(ctx.services.mint_ref());
         let scheduler_count = ctx
             .scheduler_info
             .map(|info| info.scheduler_count)
@@ -20222,7 +20272,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             ReprView::Atom(name) => {
                 let ctx = self.proc_ctx.as_ref()?;
-                match ctx.table.whereis_name(name) {
+                match ctx.services.whereis_name(name) {
                     Some(dreamvm_process::RegName::Port(port)) => port,
                     // Registered pid / unregistered name: not a port send.
                     _ => return None,
@@ -20345,7 +20395,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     (Some(p.clone()), None)
                 }
                 ReprView::Atom(name) => {
-                    let port = match ctx.table.whereis_name(name) {
+                    let port = match ctx.services.whereis_name(name) {
                         Some(dreamvm_process::RegName::Port(port)) => Some(port),
                         _ => None,
                     };
@@ -20355,8 +20405,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
 
         // Mint the monitor ref (same counter as `make_ref/0` / `bif_monitor_2`).
-        let mref = ctx.table.mint_ref();
-        let node_atom = ctx.table.local_node().clone();
+        let mref = ctx.services.mint_ref();
+        let node_atom = ctx.services.local_node();
         let ref_term = Term::reference(mref.clone());
 
         // The DOWN object: the port handle (by-handle) or `{Name, node()}`
@@ -20616,7 +20666,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let returned_ok = matches!(ret.view(), ReprView::Atom(a) if a.atom().as_str() == "ok");
         if returned_ok && let ReprView::Pid(new_owner) = new_owner_term.view() {
             let ctx = self.proc_ctx.as_ref().expect("ctx checked above");
-            new_owner.local_parts(ctx.table.identity_domain())?;
+            new_owner.local_parts(ctx.services.identity_domain())?;
             let new_owner = new_owner.clone();
             let caller = self.process.pid.clone();
             // Forward this socket's queued active-mode messages to the new
@@ -20838,20 +20888,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(first) = args.first_mut()
             && let ReprView::Atom(name) = first.view()
             && let Some(dreamvm_process::RegName::Port(port)) =
-                self.proc_ctx.as_ref()?.table.whereis_name(name)
+                self.proc_ctx.as_ref()?.services.whereis_name(name)
         {
             *first = Term::port(port);
         }
 
-        // The node-global name registry lives with the process table, while
-        // the port-info values live with the port table. Capture the reverse
+        // The node-global name registry is exposed through process services,
+        // while the port-info values live with the port table. Capture the reverse
         // lookup before borrowing the latter so the info arms can expose a
         // registered port's real name.
         let registered_port_name = match args.first().map(Term::view) {
             Some(ReprView::Port(port)) => {
                 let ctx = self.proc_ctx.as_ref()?;
-                port.local_parts(ctx.table.identity_domain())
-                    .and_then(|_| ctx.table.name_of_port(port))
+                port.local_parts(ctx.services.identity_domain())
+                    .and_then(|_| ctx.services.name_of_port(port))
                     .map(Term::atom_indexed)
             }
             _ => None,
@@ -21127,7 +21177,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // re-installed the OWNER's own token (owner-as-sender), which wrongly
         // preserved/bumped the token instead of resetting it.
         if let Some((closed_port, owner)) = port_close_link_exit {
-            ctx.table.unregister_port(&closed_port);
+            let _ = ctx.services.unregister_port(&closed_port);
             let owner_key = owner.clone();
             let trapping = ctx
                 .table
@@ -22259,7 +22309,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let caller = self.process.pid.clone();
         let target_pid_term = self.process.x_regs[0].clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
-        target.local_parts(ctx.table.identity_domain())?;
+        target.local_parts(ctx.services.identity_domain())?;
 
         // Locality decides the transport. A local target's record
         // is in THIS table, so layer-6 keys are read here and the request parks
@@ -22326,7 +22376,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 (None, None) => return None,
             };
 
-            let req_ref = ctx.table.mint_ref();
+            let req_ref = ctx.services.mint_ref();
             let reply = dreamvm_resources::cross_sched::IntrospectReply::new();
             let requester = self.process.pid.clone();
             if ctx.table.push_pending_introspect(
@@ -22381,7 +22431,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         };
 
-        let req_ref = ctx.table.mint_ref();
+        let req_ref = ctx.services.mint_ref();
         let requester = self.process.pid.clone();
 
         // Register the requester-side reply slot (the io_reply mechanism), keyed by
@@ -22558,7 +22608,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         let ctx = self.proc_ctx.as_deref_mut()?;
-        target.local_parts(ctx.table.identity_domain())?;
+        target.local_parts(ctx.services.identity_domain())?;
         let Some(server_arc) = ctx.code_server.clone() else {
             // No code server wired -> no old generation observable -> false.
             self.process
@@ -22598,7 +22648,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // owning scheduler, then trap until that owner self-reports. This is the
         // same single-candidate primitive used by purge's VM-wide fan-out.
         use dreamvm_resources::cross_sched::IntrospectReply;
-        let req_ref = ctx.table.mint_ref();
+        let req_ref = ctx.services.mint_ref();
         let reply = IntrospectReply::new();
         let requester = self.process.pid.clone();
         if !queue_check_process_code_request(
@@ -22956,7 +23006,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ]);
 
         let ctx = self.proc_ctx.as_mut()?;
-        debugger_pid.local_parts(ctx.table.identity_domain())?;
+        debugger_pid.local_parts(ctx.services.identity_domain())?;
         if !ctx.table.send(&debugger_pid, envelope) {
             // Debugger vanished between the gate and delivery: fall through.
             return None;
@@ -27465,7 +27515,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Self::PORT_CONNECT_REDUCTIONS
             }
             BangOpResult::PortClosed { port, owner } => {
-                ctx.table.unregister_port(&port);
+                let _ = ctx.services.unregister_port(&port);
                 // OTP: `{Port, closed}` delivered to owner on bang-op close.
                 let closed_msg = dreamvm_port::ops::port_closed_message(&port);
                 let owner_term = Term::pid(owner);
@@ -29208,7 +29258,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ReprView::Pid(p) => Some(p.clone()),
                 _ => None,
             }) && let Some(ctx) = self.proc_ctx.as_mut()
-                && worker.local_parts(ctx.table.identity_domain()).is_some()
+                && worker.local_parts(ctx.services.identity_domain()).is_some()
             {
                 ctx.wakeups.push(Wake::plain(worker));
             }
@@ -33437,10 +33487,10 @@ fn queue_check_process_code_request(
     reply: &dreamvm_resources::cross_sched::IntrospectReply,
 ) -> bool {
     use dreamvm_resources::cross_sched::{CrossSchedSignal, IntrospectItems};
-    let Some(_) = requester.local_parts(ctx.table.identity_domain()) else {
+    let Some(_) = requester.local_parts(ctx.services.identity_domain()) else {
         return false;
     };
-    let Some(_) = target.local_parts(ctx.table.identity_domain()) else {
+    let Some(_) = target.local_parts(ctx.services.identity_domain()) else {
         return false;
     };
     let make_local_request = || dreamvm_process::PendingIntrospect {
@@ -36746,7 +36796,7 @@ mod tests {
         // code may synchronously enter another DREAM VM on the same thread.
         // VM 1's exact capability must neither activate VM 2 nor become VM 2's
         // resource route merely because the BEAM module name matches.
-        let identity_domain = ctx.table.identity_domain().clone();
+        let identity_domain = ctx.services.identity_domain().clone();
         let foreign_unready = dreamvm_resources::with_loaded_resource_call(
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
@@ -37209,7 +37259,7 @@ mod tests {
             Some(dreamvm_resources::LoadedResourceCallCapability::new(
                 __DREAM_RUSTLER_MODULE,
                 Arc::clone(&current_resources),
-                ctx.table.identity_domain().clone(),
+                ctx.services.identity_domain().clone(),
             )),
             || process.apply_fun_inner(&same_target_fun, &[Term::int(1)], Some(&mut ctx)),
         );

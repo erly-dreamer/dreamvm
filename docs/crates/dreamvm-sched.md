@@ -30,9 +30,9 @@ feature graph before running the tests, so a future dev-dependency cannot
 silently restore `unsafe-arena` or `legacy-owning-term-abi`.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
-tables, host ingress, native hosts, timers, resource-owner capabilities, and
-VM-scoped reply identity. It adds the interpreter pool and BEAM runtime services
-around that kernel.
+tables, the first narrow `ProcessServices` handle, host ingress, native hosts,
+timers, resource-owner capabilities, and VM-scoped reply identity. It adds the
+interpreter pool and BEAM runtime services around that kernel.
 
 Application authors should normally enter through `dreamvm-native::Vm`. The types
 in this crate are useful to runtime maintainers, tests, and custom low-level
@@ -104,11 +104,19 @@ pin movement without owning another process lifecycle. A non-cloneable,
 thread-bound `RunLease` is the only mutable resident authority.
 
 Before that storage flip, composition extracts `ProcessServices` from the
-current table, kernel, and scheduler aggregates. It exposes narrow registry,
-timer, resource, distribution, host, code, and topology operations while
-remaining incapable of resident lookup, arrival admission, queue membership,
-close, or transfer. Whole-table access cannot survive as an alternate lease
-mint.
+current table, kernel, and scheduler aggregates. The first production packet is
+integrated. `ProcessKernel::from_table` captures the table's canonical VM
+identity and node-global name registry once and roots the resulting handle
+beside the table. Each production `ProcessBifCtx` borrows that handle, while
+scheduler, interpreter, native-host, and port paths use it for reference
+minting, node identity, local-PID canonicalization, and registered-name reads or
+removals. The handle cannot perform resident lookup, liveness, arrival
+admission, routing, wake, queue membership, close, or transfer.
+
+The broader service boundary still has to absorb narrow timer, resource,
+distribution, host, code, and topology operations before the resident storage
+flip. Whole-table access remains current only for operations that still require
+resident or lifecycle authority and cannot survive as an alternate lease mint.
 
 The host child boundary also loses whole-scheduler authority. The current
 `SpawnChildFactory` and its BEAM and native drains are migration bridges. The

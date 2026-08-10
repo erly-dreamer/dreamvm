@@ -156,6 +156,7 @@ mod pid_route;
 mod process;
 pub mod process_bif;
 mod process_limit;
+mod process_services;
 pub mod signal_queue;
 mod signals;
 mod table;
@@ -213,6 +214,7 @@ pub use process::{
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
+pub use process_services::ProcessServices;
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};
 /// Rustler `enif_send` prepare/trace/commit compatibility token.

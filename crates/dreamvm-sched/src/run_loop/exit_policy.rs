@@ -71,7 +71,7 @@ impl Scheduler {
                     .close_ports_for_owner(&term_pid, &handle, reason)
             {
                 for (port, _) in closed_ports {
-                    self.kernel.table.unregister_port(&port);
+                    let _ = self.kernel.services.unregister_port(&port);
                 }
             }
             // The port DOWNs this queues for processes watching the dying
@@ -304,7 +304,8 @@ impl Scheduler {
         // state and waits for each master before the next. The parent pid
         // remains a valid identity after that process has exited.
         if let Some(parent) = self.boot_parent_pid.clone()
-            && let Some(RegName::Pid(controller)) = self.kernel.table.whereis_name(&controller_name)
+            && let Some(RegName::Pid(controller)) =
+                self.kernel.services.whereis_name(&controller_name)
         {
             if let Some(controller_process) = self.kernel.table.get_mut(&controller) {
                 controller_process.push_signal(dreamvm_process::Signal::Exit {
@@ -326,14 +327,14 @@ impl Scheduler {
         if masters.is_empty() {
             return;
         }
-        let controller = match self.kernel.table.whereis_name(&controller_name) {
+        let controller = match self.kernel.services.whereis_name(&controller_name) {
             Some(RegName::Pid(pid)) => pid,
             _ => self.runtime_helper_pid.clone(),
         };
         let from = controller;
         for master in masters {
             if master
-                .local_parts(self.kernel.table.identity_domain())
+                .local_parts(self.kernel.services.identity_domain())
                 .is_none()
             {
                 continue;

@@ -1846,7 +1846,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // no pool-store analogue -- the same faithful-subset posture as `procs`
         // and the `d` break-menu renderer. See [`build_dist_binary`].
         "dist" => Some(Term::binary(build_dist_binary(
-            ctx.table.local_node().as_str(),
+            ctx.services.local_node().as_str(),
         ))),
 
         // `info` -- the diagnostic text assembled by `break.c::info` in OTP.

@@ -28,7 +28,8 @@ use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef,
-    ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    ProcessServices, ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore,
+    SpawnOpts,
 };
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -313,6 +314,8 @@ struct TasklessGcOwnerParts<'owner> {
 /// implementation crates.
 pub struct ProcessKernel {
     pub(crate) table: ProcessTable,
+    /// Narrow VM identity and registered-name authority borrowed by each slot.
+    pub(crate) services: ProcessServices,
     atom_table: Arc<AtomTable>,
     host_op_tx: std::sync::mpsc::Sender<HostOp>,
     host_op_rx: std::sync::mpsc::Receiver<HostOp>,
@@ -390,6 +393,7 @@ impl ProcessKernel {
     ) -> Result<(&mut ProcessTable, NativeOwnerAbsence<'_>), TasklessGcBlock> {
         let Self {
             table,
+            services: _services,
             atom_table: _atom_table,
             host_op_tx: _host_op_tx,
             host_op_rx: _host_op_rx,
@@ -515,6 +519,7 @@ impl ProcessKernel {
     }
 
     pub(crate) fn from_table(atom_table: Arc<AtomTable>, table: ProcessTable) -> Self {
+        let services = table.process_services();
         let identity_domain = table.identity_domain().clone();
         let live_node = LiveNodeIdentity::from_domain(identity_domain.clone());
         let reply_scope = ReplyScope::from_domain(identity_domain.clone());
@@ -524,6 +529,7 @@ impl ProcessKernel {
         let (spawn_child_tx, spawn_child_rx) = std::sync::mpsc::channel();
         Self {
             table,
+            services,
             atom_table,
             host_op_tx,
             host_op_rx,
@@ -1621,7 +1627,7 @@ impl ProcessKernel {
                 }
             }
             HostOp::Unregister { name } => {
-                self.table.unregister_name(&AtomIndex::pack(name, 0, 0));
+                let _ = self.services.unregister_name(&AtomIndex::pack(name, 0, 0));
             }
             HostOp::TerminateLocal { pid, reason } => {
                 if pid.local_parts(self.table.identity_domain()).is_none() {
@@ -2219,23 +2225,23 @@ impl ProcessKernel {
                 }
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
                     let alive = pid
-                        .local_parts(self.table.identity_domain())
+                        .local_parts(self.services.identity_domain())
                         .is_some_and(|_| self.table.is_alive(&pid));
                     let _ = reply.send(alive);
                 }
                 SubstrateQuery::CanonicalLocalPid { pid, reply } => {
-                    let canonical = pid.local_parts(self.table.identity_domain()).map(|_| pid);
+                    let canonical = self.services.canonical_local_pid(&pid);
                     let _ = reply.send(canonical);
                 }
                 SubstrateQuery::Whereis { name, reply } => {
-                    let pid = match self.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
+                    let pid = match self.services.whereis_name(&AtomIndex::pack(name, 0, 0)) {
                         Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
                         _ => None,
                     };
                     let _ = reply.send(pid);
                 }
                 SubstrateQuery::Registered { reply } => {
-                    let _ = reply.send(self.table.registered_atoms());
+                    let _ = reply.send(self.services.registered_atoms());
                 }
                 SubstrateQuery::Nodes { reply } => {
                     let _ = reply.send(Vec::new());
@@ -3342,7 +3348,10 @@ impl ProcessKernel {
             let server = server.clone();
             let index = input_servers.len();
             input_servers.push(server.clone());
-            if server.local_parts(self.table.identity_domain()).is_none() {
+            if server
+                .local_parts(self.services.identity_domain())
+                .is_none()
+            {
                 unroutable.push(index);
                 continue;
             }
@@ -3374,12 +3383,12 @@ impl ProcessKernel {
 
     fn resolve_fiber_dest(&self, destination: &Term) -> Option<DreamPid> {
         match destination.view() {
-            ReprView::Pid(pid) if pid.local_parts(self.table.identity_domain()).is_some() => {
+            ReprView::Pid(pid) if pid.local_parts(self.services.identity_domain()).is_some() => {
                 Some(pid.clone())
             }
             ReprView::Atom(atom) => {
                 match self
-                    .table
+                    .services
                     .whereis_name(&AtomIndex::pack(atom.atom().clone(), 0, 0))?
                 {
                     RegName::Pid(pid) => Some(pid),
@@ -3392,10 +3401,10 @@ impl ProcessKernel {
                 else {
                     return None;
                 };
-                if !self.table.is_local_node(node.atom()) {
+                if !self.services.is_local_node(node.atom()) {
                     return None;
                 }
-                match self.table.whereis_name(name)? {
+                match self.services.whereis_name(name)? {
                     RegName::Pid(pid) => Some(pid),
                     _ => None,
                 }
@@ -3406,9 +3415,9 @@ impl ProcessKernel {
 
     fn fiber_dest_is_remote(&self, destination: &Term) -> bool {
         match destination.view() {
-            ReprView::Pid(pid) => pid.local_parts(self.table.identity_domain()).is_none(),
+            ReprView::Pid(pid) => pid.local_parts(self.services.identity_domain()).is_none(),
             ReprView::Tuple(fields) if fields.len() == 2 => {
-                matches!(fields[1].view(), ReprView::Atom(node) if !self.table.is_local_node(node.atom()))
+                matches!(fields[1].view(), ReprView::Atom(node) if !self.services.is_local_node(node.atom()))
             }
             _ => false,
         }
@@ -3420,15 +3429,9 @@ impl ProcessKernel {
         server: &DreamPid,
         request: Term,
     ) -> Option<DreamRef> {
-        caller.local_parts(self.table.identity_domain())?;
+        caller.local_parts(self.services.identity_domain())?;
         let server_key = self.local_pid_key(server)?;
-        let counter = dreamvm_term::next_ref_counter();
-        let words = dreamvm_term::ref_counter_words(counter);
-        let reply_ref = self
-            .table
-            .identity_domain()
-            .mint_ref(words)
-            .expect("fresh monitor ref uses valid words");
+        let reply_ref = self.services.mint_ref();
         self.table.monitor(caller, server, reply_ref.clone())?;
         let from = Term::tuple2(
             Term::pid(caller.clone()),
@@ -3887,7 +3890,7 @@ mod tests {
         // receiver's own half exactly as `link/2` and `monitor/3` do.
         assert!(kernel.table.link(&host, &peer));
         kernel.table.mark_link_priority(&host, &peer);
-        let mref = kernel.table.mint_ref();
+        let mref = kernel.services.mint_ref();
         kernel
             .table
             .monitor(&host, &peer, mref.clone())

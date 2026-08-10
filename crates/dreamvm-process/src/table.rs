@@ -144,6 +144,7 @@ use crate::process::{
     SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
     process_status_atom_name,
 };
+use crate::process_services::{self, ProcessServices};
 use crate::signal_queue::{Signal, SystemTaskKind};
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
@@ -3322,6 +3323,21 @@ impl ProcessTable {
         &self.identity_domain
     }
 
+    /// Capture the narrow identity and name-registry services for this VM.
+    ///
+    /// Runtime assembly calls this once after sibling tables have joined the
+    /// canonical node-global registry, then roots the returned handle beside
+    /// the process table. Per-slot contexts borrow that rooted handle rather
+    /// than cloning shared handles on every dispatch.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn process_services(&self) -> ProcessServices {
+        ProcessServices::new(
+            self.identity_domain.clone(),
+            Arc::clone(&self.name_registry),
+        )
+    }
+
     /// Return the provenance-bearing PID stored for a resident process.
     ///
     /// Source-erased visible fields are not accepted as lookup authority. The
@@ -3345,19 +3361,13 @@ impl ProcessTable {
     /// Mint an ordinary reference in this table's VM identity domain.
     #[doc(hidden)]
     pub fn mint_ref(&self) -> DreamRef {
-        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-        self.identity_domain
-            .mint_ref(words)
-            .expect("reference counter words satisfy OTP bounds")
+        process_services::mint_ref(&self.identity_domain)
     }
 
     /// Mint a magic-marked reference in this table's VM identity domain.
     #[doc(hidden)]
     pub fn mint_magic_ref(&self) -> DreamRef {
-        let words = dreamvm_term::magic_ref_counter_words(dreamvm_term::next_ref_counter());
-        self.identity_domain
-            .mint_magic_ref(words)
-            .expect("magic-reference counter words satisfy OTP bounds")
+        process_services::mint_magic_ref(&self.identity_domain)
     }
 
     /// Return the VM identity retained by Rustler local-pid handles.
@@ -3367,7 +3377,7 @@ impl ProcessTable {
     #[doc(hidden)]
     #[must_use]
     pub fn local_pid_domain(&self) -> LocalPidDomain {
-        LocalPidDomain::from_vm_domain(self.identity_domain().clone())
+        process_services::local_pid_domain(&self.identity_domain)
     }
 
     /// Install the per-Scheduler export-lookup hook. Called by
@@ -4510,16 +4520,7 @@ impl ProcessTable {
     /// (the `exit_to` family at `DREAM_LOG=dreamvm_*::exit_to=trace`)
     /// that want to surface a human-readable label for a target process.
     pub fn registered_name(&self, pid: &Pid) -> Option<erly_symbols::Atom> {
-        pid.local_parts(&self.identity_domain)?;
-        // The stored `AtomIndex` carries the canonical `erly_symbols::Atom`
-        // (ADR 0004); read it directly. A `by_index` table lookup would miss
-        // post the immediate-atom flip -- a registered name atom carries a
-        // process-global registry index, not this table's index (task #40).
-        self.name_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .name_of(&RegisteredId::Pid(pid.clone()))
-            .map(|idx| idx.atom().clone())
+        process_services::registered_name(&self.identity_domain, &self.name_registry, pid)
     }
 
     /// The shared `AtomTable` this table was constructed with.
@@ -5544,12 +5545,12 @@ impl ProcessTable {
 
     /// The VM domain's current wire-visible node atom.
     pub fn local_node(&self) -> erly_symbols::Atom {
-        self.identity_domain.wire_identity().atom().clone()
+        process_services::local_node(&self.identity_domain)
     }
 
     /// Whether `node` is the VM domain's current wire-visible identity.
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
-        node == &self.local_node()
+        process_services::is_local_node(&self.identity_domain, node)
     }
 
     /// Resolve a fiber timer destination against this VM's live node identity.
@@ -5584,8 +5585,7 @@ impl ProcessTable {
     /// Distribution ingress classifies source-erased wire values before this
     /// seam. Matching visible node/id/serial fields never recover authority.
     pub fn canonical_local_pid(&self, pid: &Pid) -> Option<Pid> {
-        pid.local_parts(&self.identity_domain)?;
-        Some(pid.clone())
+        process_services::canonical_local_pid(&self.identity_domain, pid)
     }
 
     fn project_local_pid(&self, pid: &Pid) -> Option<Pid> {
@@ -10549,23 +10549,7 @@ impl ProcessTable {
     /// [`NameRegError::PidAlreadyNamed`] when `port` already holds a
     /// different name.
     pub fn register_port(&mut self, name: AtomIndex, port: DreamPort) -> Result<(), NameRegError> {
-        if port.local_parts(&self.identity_domain).is_none() {
-            return Err(NameRegError::ProcessNotAlive);
-        }
-        self.register_id(name, RegisteredId::Port(port))
-    }
-
-    /// Shared registration body for pid-or-port targets.
-    ///
-    /// Enforces the two BEAM invariants common to both: a name is held by at
-    /// most one target, and a target holds at most one name. The check-then-
-    /// insert runs under one write lock on the shared node-global registry, so
-    /// it is atomic across scheduler threads.
-    fn register_id(&mut self, name: AtomIndex, id: RegisteredId) -> Result<(), NameRegError> {
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(name, id)
+        process_services::register_port(&self.identity_domain, &self.name_registry, name, port)
     }
 
     /// Unregister a name from the node-global name registry.
@@ -10577,10 +10561,7 @@ impl ProcessTable {
     /// registered (the BIF layer, not this method, is responsible for converting
     /// `false` to `badarg`).
     pub fn unregister_name(&mut self, name: &AtomIndex) -> bool {
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister(name)
+        process_services::unregister_name(&self.name_registry, name)
     }
 
     /// Look up the target (pid or port) registered under `name`.
@@ -10592,15 +10573,7 @@ impl ProcessTable {
     /// `am_undefined` when the name is not in the hash table. The BIF layer
     /// (`whereis_1`) converts `None` to the atom `undefined`.
     pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
-        let id = self
-            .name_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .whereis(name)?;
-        match id {
-            RegisteredId::Pid(pid) => Some(RegName::Pid(pid)),
-            RegisteredId::Port(port) => Some(RegName::Port(port)),
-        }
+        process_services::whereis_name(&self.name_registry, name)
     }
 
     /// Look up the name registered by `pid`, if any.
@@ -10608,11 +10581,7 @@ impl ProcessTable {
     /// Used by `process_info/2` with key `registered_name` and by the
     /// exit cleanup path to avoid a scan of the forward map.
     pub fn name_of_pid(&self, pid: &Pid) -> Option<AtomIndex> {
-        pid.local_parts(&self.identity_domain)?;
-        self.name_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .name_of(&RegisteredId::Pid(pid.clone()))
+        process_services::name_of_pid(&self.identity_domain, &self.name_registry, pid)
     }
 
     /// Look up the name registered by `port`, if any.
@@ -10623,11 +10592,7 @@ impl ProcessTable {
     /// OTP citation: `register.c::erts_whereis_name_to_id` stores processes
     /// and ports in the same node-global registry.
     pub fn name_of_port(&self, port: &DreamPort) -> Option<AtomIndex> {
-        port.local_parts(&self.identity_domain)?;
-        self.name_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .name_of(&RegisteredId::Port(port.clone()))
+        process_services::name_of_port(&self.identity_domain, &self.name_registry, port)
     }
 
     /// Remove the name held by `port`, returning it when one was registered.
@@ -10638,11 +10603,7 @@ impl ProcessTable {
     /// OTP citation: `register.c::erts_unregister_name` is called from port
     /// termination cleanup when `prt->common.u.alive.reg` is set.
     pub fn unregister_port(&mut self, port: &DreamPort) -> Option<AtomIndex> {
-        port.local_parts(&self.identity_domain)?;
-        self.name_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister_id(&RegisteredId::Port(port.clone()))
+        process_services::unregister_port(&self.identity_domain, &self.name_registry, port)
     }
 
     /// All currently-registered names, order unspecified.
@@ -10650,10 +10611,7 @@ impl ProcessTable {
     /// OTP citation: `register.c::registered_0` -- walks the hash table
     /// and builds a list of all registered atom names.
     pub fn registered_names(&self) -> Vec<AtomIndex> {
-        self.name_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .names()
+        process_services::registered_names(&self.name_registry)
     }
 
     /// Clone the shared node-global name-registry handle.
@@ -10999,10 +10957,7 @@ impl ProcessTable {
     /// The typed-read companion of [`Self::registered_names`], which returns the
     /// in-VM packed indices.
     pub fn registered_atoms(&self) -> Vec<erly_symbols::Atom> {
-        self.registered_names()
-            .iter()
-            .map(|idx| idx.atom().clone())
-            .collect()
+        process_services::registered_atoms(&self.name_registry)
     }
 
     /// A typed [`ProcessSummary`](dreamvm_bif_traits::ProcessSummary) of `pid`,

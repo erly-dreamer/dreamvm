@@ -515,9 +515,9 @@ impl Scheduler {
     /// reading the dump can tell `pid=Pid(3)` is `logger_server` without
     /// grepping dispatch lines for the `register_name` call.
     fn fmt_pid(&self, pid: &DreamPid) -> String {
-        pid.local_parts(self.kernel.table.identity_domain())
+        pid.local_parts(self.kernel.services.identity_domain())
             .expect("formatted scheduler pid must belong to this VM");
-        match self.kernel.table.name_of_pid(pid) {
+        match self.kernel.services.name_of_pid(pid) {
             Some(name) => format!("{pid:?}:{}", name.atom().as_str()),
             None => format!("{pid:?}"),
         }
@@ -2107,6 +2107,7 @@ impl Scheduler {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let mut proc_ctx = ProcessBifCtx {
                     table: &mut self.kernel.table,
+                    services: (&self.kernel.services).into(),
                     // Install the running process's stable identity (OTP `c_p`
                     // analog) once per slot: the pid (borrowed -- the scheduler
                     // owns it for the slot) plus its packed local key, which the

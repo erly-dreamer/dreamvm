@@ -3128,22 +3128,21 @@ impl Scheduler {
             }
             SubstrateQuery::IsProcessAlive { pid, reply } => {
                 let alive = pid
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.services.identity_domain())
                     .is_none_or(|_| self.kernel.table.is_alive(&pid));
                 // A dropped receiver means the host stopped waiting; ignore.
                 let _ = reply.send(alive);
             }
             SubstrateQuery::CanonicalLocalPid { pid, reply } => {
-                let canonical = pid
-                    .local_parts(self.kernel.table.identity_domain())
-                    .map(|_| pid);
+                let canonical = self.kernel.services.canonical_local_pid(&pid);
                 let _ = reply.send(canonical);
             }
             SubstrateQuery::Whereis { name, reply } => {
-                let resolved = match self.kernel.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
-                    Some(dreamvm_process::RegName::Pid(p)) => Some(p),
-                    _ => None,
-                };
+                let resolved =
+                    match self.kernel.services.whereis_name(&AtomIndex::pack(name, 0, 0)) {
+                        Some(dreamvm_process::RegName::Pid(p)) => Some(p),
+                        _ => None,
+                    };
                 let _ = reply.send(resolved);
             }
             SubstrateQuery::BreakInfo {
@@ -3249,7 +3248,7 @@ impl Scheduler {
             // read of the same name (`dreamvm_bif_traits::Env`), reading the
             // same table and node-pool sources as their on-scheduler counterparts.
             SubstrateQuery::Registered { reply } => {
-                let _ = reply.send(self.kernel.table.registered_atoms());
+                let _ = reply.send(self.kernel.services.registered_atoms());
             }
             SubstrateQuery::Nodes { reply } => {
                 // The same connected-node snapshot `erlang:nodes/0` and the
@@ -5319,7 +5318,7 @@ impl Scheduler {
                         continue;
                     };
                     let Some(dreamvm_process::RegName::Pid(target)) =
-                        self.kernel.table.whereis_name(&name_idx)
+                        self.kernel.services.whereis_name(&name_idx)
                     else {
                         continue;
                     };
@@ -5630,7 +5629,7 @@ impl Scheduler {
                         self.io.pending_dist_replies.push(noproc_reply());
                         continue;
                     };
-                    let target_pid_opt = match self.kernel.table.whereis_name(&name_idx) {
+                    let target_pid_opt = match self.kernel.services.whereis_name(&name_idx) {
                         Some(dreamvm_process::RegName::Pid(p)) => Some(p),
                         _ => None,
                     };
@@ -5700,7 +5699,7 @@ impl Scheduler {
                         continue; // name never interned: drop
                     };
                     let Some(dreamvm_process::RegName::Pid(target)) =
-                        self.kernel.table.whereis_name(&name_idx)
+                        self.kernel.services.whereis_name(&name_idx)
                     else {
                         continue; // unregistered name or port target: drop
                     };
@@ -6476,18 +6475,19 @@ impl Scheduler {
         // `enif_send` to a system process. The modern socket host uses the
         // exact OTP registry protocol (`{'$socket', add|del, Socket}`).
         let table = &self.kernel.table;
+        let services = &self.kernel.services;
         let registered = self
             .env
             .native_message_inbox
             .drain_registered_where(|name| {
                 matches!(
-                    table.whereis_name(&AtomIndex::pack(name.clone(), 0, 0)),
+                    services.whereis_name(&AtomIndex::pack(name.clone(), 0, 0)),
                     Some(RegName::Pid(pid)) if table.contains(&pid)
                 )
             });
         for message in registered {
             let name = AtomIndex::pack(message.to, 0, 0);
-            let Some(RegName::Pid(owner)) = self.kernel.table.whereis_name(&name) else {
+            let Some(RegName::Pid(owner)) = self.kernel.services.whereis_name(&name) else {
                 continue;
             };
             if self.kernel.table.get(&owner).is_some() {
@@ -6500,7 +6500,7 @@ impl Scheduler {
             let port_msgs = self.io.port_table.drain_port_messages();
             for (port, owner_pid, msg) in port_msgs {
                 if owner_pid
-                    .local_parts(self.kernel.table.identity_domain())
+                    .local_parts(self.kernel.services.identity_domain())
                     .is_none()
                 {
                     continue;
@@ -6514,7 +6514,7 @@ impl Scheduler {
                     // ports that were still open then, but an EOF event can arrive
                     // a slot later.)
                     if matches!(msg, PortMessage::Exit) {
-                        self.kernel.table.unregister_port(&port);
+                        let _ = self.kernel.services.unregister_port(&port);
                         let _ = self.io.port_table.remove_port(&port);
                     }
                     continue;
@@ -6527,7 +6527,7 @@ impl Scheduler {
                     PortMessage::Exit => {
                         self.deliver_port_exit_signal(&port, &owner, ExitReason::Normal);
                         // The terminated port leaves the table (OTP `terminate_port`).
-                        self.kernel.table.unregister_port(&port);
+                        let _ = self.kernel.services.unregister_port(&port);
                         let _ = self.io.port_table.remove_port(&port);
                     }
                     other => {
@@ -6616,7 +6616,7 @@ impl Scheduler {
                     .server_delivery_enabled(&event.signal_name)
                     && let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server")
                     && let Some(dreamvm_process::RegName::Pid(server_pid)) =
-                        self.kernel.table.whereis_name(&server_name_idx)
+                        self.kernel.services.whereis_name(&server_name_idx)
                 {
                     let msg = Term::tuple(vec![
                         self.intern_atom("notify"),
@@ -7882,7 +7882,7 @@ impl Scheduler {
             ReprView::Pid(p) => Ok(FiberCallTarget::Pid(p.clone())),
             ReprView::Atom(a) => {
                 let idx = AtomIndex::pack(a.atom().clone(), 0, 0);
-                match self.kernel.table.whereis_name(&idx) {
+                match self.kernel.services.whereis_name(&idx) {
                     Some(RegName::Pid(p)) => Ok(FiberCallTarget::Pid(p)),
                     _ => Err(FiberDeliver::CallNoProc),
                 }
@@ -7893,13 +7893,13 @@ impl Scheduler {
                 else {
                     return Err(FiberDeliver::CallNoProc);
                 };
-                if !self.kernel.table.is_local_node(node.atom()) {
+                if !self.kernel.services.is_local_node(node.atom()) {
                     return Ok(FiberCallTarget::RemoteName {
                         name: name.clone(),
                         node: node.clone(),
                     });
                 }
-                match self.kernel.table.whereis_name(name) {
+                match self.kernel.services.whereis_name(name) {
                     Some(RegName::Pid(pid)) => Ok(FiberCallTarget::Pid(pid)),
                     _ => Err(FiberDeliver::CallNoProc),
                 }

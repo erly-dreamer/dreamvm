@@ -260,7 +260,7 @@ pub(crate) fn dispatch_erts_internal_bif(
         //   `erts/preloaded/src/erts_internal.erl` `breakpoint/4` (the caller).
         ("notify_breakpoint_hit", 3) => {
             let caller_identity = caller_pid
-                .local_parts(ctx.table.identity_domain())
+                .local_parts(ctx.services.identity_domain())
                 .map(|_| caller_pid.clone());
             match dreamvm_bif_erlang::debugger::registered() {
                 Some((debugger_pid, _))
@@ -284,7 +284,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                         Term::int(session as i64),
                         event,
                     ]);
-                    let Some(_) = debugger_pid.local_parts(ctx.table.identity_domain()) else {
+                    let Some(_) = debugger_pid.local_parts(ctx.services.identity_domain()) else {
                         return Some(Ok(atom("noproc")));
                     };
                     if ctx.table.send(&debugger_pid, envelope) {

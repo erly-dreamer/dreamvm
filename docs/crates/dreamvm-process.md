@@ -137,6 +137,17 @@ Sibling tables in one VM share the state that must have node-wide meaning:
 Those values are supplied when the scheduler set is assembled. Separate VMs
 receive separate instances, so a pid, name, or alias from one VM does not become
 local state in another merely because both VMs live in the same host process.
+The first production `ProcessServices` extraction captures the canonical
+`VmIdentityDomain` and node-global registered-name registry once from each
+assembled table. `ProcessKernel` roots that handle beside its table, and
+interpreter slots borrow it without cloning either shared owner. Reference
+minting, node identity, local-PID canonicalization, and registered-name reads
+and removals can therefore proceed without receiving resident lookup,
+liveness, route, wake, queue, close, or movement authority. Existing
+`ProcessTable` methods delegate the same operations to the shared implementation
+while callers migrate. Timer, resource, distribution, host, code, and topology
+services remain later extraction work; this packet does not complete C3 or
+create an alternate lifecycle owner.
 `ProcessTable` exposes both a borrowed atom table and a cloned `Arc` for work
 that can outlive one scheduler slot. Async completion paths must retain that VM
 handle rather than capturing a slot-local reference or consulting global state.

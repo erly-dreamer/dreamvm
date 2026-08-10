@@ -345,12 +345,12 @@ pub(crate) fn dispatch(
 fn native_info_1(arg: &Term, ctx: &ProcessBifCtx<'_>) -> NativeInfoDispatch {
     match arg.view() {
         ReprView::Pid(pid) => {
-            let (term, extra_reductions) = if pid.local_parts(ctx.table.identity_domain()).is_some()
-            {
-                pid_lens(ctx, pid)
-            } else {
-                (atom("undefined"), 0)
-            };
+            let (term, extra_reductions) =
+                if pid.local_parts(ctx.services.identity_domain()).is_some() {
+                    pid_lens(ctx, pid)
+                } else {
+                    (atom("undefined"), 0)
+                };
             NativeInfoDispatch {
                 result: Ok(term),
                 extra_reductions,

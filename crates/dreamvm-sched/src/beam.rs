@@ -1423,7 +1423,7 @@ impl Scheduler {
         let slot_context_cache = SlotContextCache::new(&env);
         let native_resource_domain = env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).native_resource_domain();
         native_resource_domain.bind_process_liveness(
-            kernel.table.local_pid_domain(),
+            kernel.services.local_pid_domain(),
             kernel.table.live_set_handle(),
         );
         let native_resource_scheduler =
@@ -2522,7 +2522,7 @@ impl Scheduler {
                 .unwrap_or_else(|| "<gone>".to_string());
             let name = resident_pid
                 .as_ref()
-                .and_then(|pid| self.kernel.table.name_of_pid(pid))
+                .and_then(|pid| self.kernel.services.name_of_pid(pid))
                 .map(|n| n.atom().as_str().to_owned());
             let mailbox_len = self
                 .kernel
@@ -3631,7 +3631,10 @@ impl Scheduler {
         let Ok(name) = self.env.atom_table.intern("application_controller") else {
             return false;
         };
-        matches!(self.kernel.table.whereis_name(&name), Some(RegName::Pid(_)))
+        matches!(
+            self.kernel.services.whereis_name(&name),
+            Some(RegName::Pid(_))
+        )
     }
 
     /// Whether graceful shutdown still owns a live application process.

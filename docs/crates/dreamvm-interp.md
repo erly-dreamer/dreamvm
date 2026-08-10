@@ -69,7 +69,15 @@ wait. The mailbox-await regression tests pin this for cross-module calls.
 `ProcessBifCtx` is the interpreter's view of scheduler-owned VM state. It
 carries the process table, code server and code path, ETS and persistent-term
 registries, ports, timers, tracing state, application environment, distribution
-queues, and the per-VM registries needed by process-aware BIFs.
+queues, and the per-VM registries needed by process-aware BIFs. Its first C3
+service split is now in production: the mutable table remains the resident,
+liveness, delivery, and lifecycle authority, while a separate
+`ProcessServicesCtx` supplies the exact VM identity and node-global
+registered-name registry. Production slots borrow the `ProcessServices` handle
+rooted by `ProcessKernel`, so constructing a BIF context clones no shared
+handle. Isolated unit-test contexts may own their handle. Reference minting,
+node identity, local-PID canonicalization, and name lookup use this narrow
+capability; they cannot inspect or mutate resident state.
 
 Scheduler information combines fixed slot metadata with live registry reads.
 In particular, `system_info(dirty_cpu_schedulers_online)` reads the mutable

@@ -31,7 +31,7 @@ struct RuntimeNifLoadProcess<'env, 'ctx> {
 
 impl dreamvm_bif_traits::NifReferenceMint for RuntimeNifLoadProcess<'_, '_> {
     fn make_ref(&mut self) -> Ref {
-        self.ctx.table.mint_ref()
+        self.ctx.services.mint_ref()
     }
 }
 
@@ -47,7 +47,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
     }
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
-        self.ctx.table.local_pid_domain()
+        self.ctx.services.local_pid_domain()
     }
 
     fn intern_atom(&mut self, name: &str) -> Result<Term, Exception> {
@@ -74,7 +74,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
     }
 
     fn canonical_local_pid(&mut self, pid: &Pid) -> Option<Pid> {
-        self.ctx.table.canonical_local_pid(pid)
+        self.ctx.services.canonical_local_pid(pid)
     }
 
     fn is_process_alive(&mut self, pid: &Pid) -> bool {
@@ -83,12 +83,12 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
 
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<Pid> {
         let name = self.ctx.atom_table.existing(name.as_str())?;
-        registered_nif_load_pid(self.ctx.table, &name)
+        registered_nif_load_pid(&self.ctx.services, &name)
     }
 
     fn nif_send(&mut self, target: &Pid, msg: Term) -> bool {
         if target
-            .local_parts(self.ctx.table.identity_domain())
+            .local_parts(self.ctx.services.identity_domain())
             .is_none()
         {
             return false;
@@ -104,11 +104,11 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
 /// resident in the *calling scheduler's* table would make `whereis_pid`
 /// spuriously fail whenever the registered process is homed on a sibling.
 fn registered_nif_load_pid(
-    table: &dreamvm_process::ProcessTable,
+    services: &dreamvm_process::ProcessServices,
     name: &dreamvm_term::AtomIndex,
 ) -> Option<Pid> {
-    match table.whereis_name(name) {
-        Some(dreamvm_process::RegName::Pid(pid)) => table.canonical_local_pid(&pid),
+    match services.whereis_name(name) {
+        Some(dreamvm_process::RegName::Pid(pid)) => services.canonical_local_pid(&pid),
         Some(dreamvm_process::RegName::Port(_)) | None => None,
     }
 }
@@ -692,7 +692,7 @@ pub(crate) fn dispatch_code_loading_bif(
                                         Some(timeslice) => {
                                             if caller
                                                 .pid
-                                                .local_parts(ctx.table.identity_domain())
+                                                .local_parts(ctx.services.identity_domain())
                                                 .is_none()
                                             {
                                                 return false;
@@ -1163,10 +1163,11 @@ mod tests {
         let table = dreamvm_process::ProcessTable::new(std::sync::Arc::new(
             dreamvm_atom_table::AtomTable::default(),
         ));
-        let first = table.mint_ref();
-        let second = table.mint_ref();
+        let services = table.process_services();
+        let first = services.mint_ref();
+        let second = services.mint_ref();
 
-        assert!(first.local_parts(table.identity_domain()).is_some());
+        assert!(first.local_parts(services.identity_domain()).is_some());
         assert_eq!(first.ids().len(), 3);
         assert_ne!(first, second);
     }
@@ -1194,8 +1195,9 @@ mod tests {
             caller.resident_pid(&registered).is_none(),
             "the registered process is intentionally absent from the load caller's scheduler"
         );
+        let services = caller.process_services();
         assert_eq!(
-            registered_nif_load_pid(&caller, &name),
+            registered_nif_load_pid(&services, &name),
             Some(registered),
             "initialization whereis must read the VM-wide registry rather than one scheduler table"
         );
