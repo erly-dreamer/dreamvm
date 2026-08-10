@@ -51,9 +51,32 @@ budget_secs = 564
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The VM PANICS, and the panic is DREAM's own rather than anything the suite
+asserts. One case runs, then a scheduler thread dies with:
 
+    Rust panic: A Tokio 1.x context was found, but it is being shutdown.
+    tokio-1.52.3/src/runtime/time/entry.rs:602
+      tokio::runtime::time::entry::TimerEntry::poll_elapsed
+      <tokio::time::sleep::Sleep as Future>::poll
+      dreamvm_sched::run_loop::Scheduler::do_park_for_io
+      tokio::runtime::scheduler::multi_thread::worker::block_in_place
+
+so a scheduler parking for I/O arms a `tokio::time::sleep` against a runtime
+that is already shutting down, and tokio panics rather than returning. DREAM
+then writes a CBOR crashdump recording `0 processes, 25 ETS tables`, which is
+itself the shutdown ordering in a nutshell: the process table is already gone
+while a scheduler thread is still parking.
+
+ADDRESS, and by the resilience stewardship it outranks the parity rows around
+it: a crashing VM is worse than a typed error, and this is an unhandled Rust
+panic on a shutdown path rather than a BEAM-visible divergence. The race is in
+the ORDER of teardown, not in the suite: `do_park_for_io` needs to treat a
+shutting-down runtime as a normal wakeup instead of parking on it.
+
+The suite's own subject, scheduler counts and bindings, is not measured at all
+here; only one case ran.
 """
 
 [[incomplete.abort]]

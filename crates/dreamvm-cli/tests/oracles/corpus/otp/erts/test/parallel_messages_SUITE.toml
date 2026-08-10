@@ -51,9 +51,24 @@ budget_secs = 2253
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The benchmark's own processes are all parked waiting for each other. The
+recovered dump shows three of them stopped inside `throughput_benchmark/1`'s
+closures, `-lc$^21/1-10-/4`, `-DataHolderFun/1-7-/1` and `-fun-18-/2` under
+`lists:foldl_1/3`, each `Waiting` with an empty mailbox, plus a live timetrap
+and a `test_server:run_test_case_msgloop/1` that never gets its result. The
+boot driver then reports the run queue drained.
 
+Everything parked with empty mailboxes and a drained run queue is consistent
+with a message that was sent and never delivered, which would be the interesting
+finding. It is NOT proof of one: this suite exists to hammer parallel message
+throughput, and a benchmark that is merely slow reaches its budget in the same
+posture once the timetrap has already fired.
+
+ADDRESS, and the next step is the cheap one that separates the two: re-run it
+and read thread state from `/proc/<pid>/task/*/stat`. Threads in `R` at 100% CPU
+mean throughput, and cannot mean a missing wakeup.
 """
 
 [[incomplete.abort]]

@@ -73,115 +73,290 @@ name = "trace_port_SUITE.erl"
 case = "call_trace"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "default_tracer"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "end_per_group"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
 
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
 
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "gc"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "init_per_group"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
 
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter -- SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
 """
 
 [[suite.divergence]]
 case = "process_events"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "receive_trace"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "receive_trace_non_scheduler"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "return_trace"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "schedule"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "send"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
 case = "tracer_port_crash"
 otp = "failed"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
 
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """

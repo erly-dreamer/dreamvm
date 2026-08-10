@@ -31,6 +31,40 @@ corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
 budget_secs = 232
 
+# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one
+# structural reason, so its divergences are not reviewed case by case.
+suite_classification = "OUT-OF-DOMAIN"
+suite_classification_note = """
+Every case in this suite stands or falls on loading a C linked-in driver, which
+ADR 0025 puts permanently out of scope. `driver_SUITE` drives `erl_ddll:start/0`
+and `load_driver/2` on drivers built from `driver_SUITE_data`, and the parity
+register already lists `erl_ddll` and arbitrary `.so` loading as durable
+boundaries: DREAM's native spine is Rust and there is no version of it that
+loads these drivers.
+
+The recorded verdicts say the same thing from the other side. Of 50 recorded
+divergences, 47 are `otp = "failed"` against `dream = "skipped"`: C BEAM cannot
+run them either, because this harness copies `_data` but does not build it, so
+the driver is missing on both engines. That symmetry is a harness limitation
+rather than evidence about DREAM, which is exactly why the boundary is recorded
+here instead of being inferred from the verdict column.
+
+Three cases DO pass on OTP and are named here rather than swept up silently,
+because a suite-level classification takes them out of per-case review too:
+`a_test` reads the emulator's internal `check_io` debug state, `poll_pipe`
+probes the emulator's `kqueue`/`poll` EOF behaviour on a pipe, and `otp_6602`
+steals a UDP file descriptor across a peer node to trip C BEAM's port lock
+checker. The first two are C BEAM internal observability, also an
+OUT-OF-DOMAIN row in the register. `otp_6602` is the one with an on-target
+core, `gen_udp:open/2` with `{fd, Fd}`, and it is worth re-testing on its own
+if the fd path ever needs coverage; it is not worth keeping this whole suite in
+per-case review for.
+
+Same shape as `mtx_SUITE`, and if the harness ever builds the `_data`
+directories the two will change together: C BEAM will pass and DREAM will still
+decline, for the reason above.
+"""
+
 [[suite]]
 name = "driver_SUITE.erl"
 

@@ -89,160 +89,394 @@ name = "trace_session_SUITE.erl"
 case = "basic"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "call"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
 
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
 """
 
 [[suite.divergence]]
 case = "destroy"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
 
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
 """
 
 [[suite.divergence]]
 case = "error_info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
 
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
 """
 
 [[suite.divergence]]
 case = "meta"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "ms_enable_flags"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "negative"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
 
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
 """
 
 [[suite.divergence]]
 case = "on_load"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "procs"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "return_to"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "system_monitor_info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erts_internal:system_monitor/3` raises `badarg`, so the per-session system
+monitor cannot be installed. Both cases fail there before asserting anything
+about monitoring.
 
+ADDRESS. `trace:system_monitor/2,3` is the session-scoped form of
+`erlang:system_monitor/2`, and this is its private entry point; the suite
+reaches it through the documented wrapper.
 """
 
 [[suite.divergence]]
 case = "system_monitor_long_msgq"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erts_internal:system_monitor/3` raises `badarg`, so the per-session system
+monitor cannot be installed. Both cases fail there before asserting anything
+about monitoring.
 
+ADDRESS. `trace:system_monitor/2,3` is the session-scoped form of
+`erlang:system_monitor/2`, and this is its private entry point; the suite
+reaches it through the documented wrapper.
 """
 
 [[suite.divergence]]
 case = "test_set_on_first_link"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "test_set_on_first_spawn"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "test_set_on_link"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "test_set_on_spawn"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
 
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
 """
 
 [[suite.divergence]]
 case = "timem_basic"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
 
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
 """
 
 [[suite.divergence]]
 case = "trace_info_on_load"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
 
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
 """

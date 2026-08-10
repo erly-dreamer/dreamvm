@@ -51,9 +51,17 @@ budget_secs = 1082
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The run is killed for memory before the suite ends, and the recovered output
+names the case boundary rather than a single allocation. Before the kill, the log repeats `{badarg,[{erlang,node,[1],...},{erlang,node,1,[]}]}` from a series of processes, which is `erlang:node/1` called on the INTEGER 1 and correctly refusing it, and `process_SUITE:bump_reductions` fails separately on `{test_case_failed,{small_diff,4}}`. Neither is the abort; both are cases doing their job while the run runs out of memory around them.
 
+ADDRESS. The 15 to 16 cases recovered above are real measurements and are kept;
+the abort is not attributed to any one of them, because the harness records
+out-of-memory against the RUN. What is not yet established is whether one case
+allocates without bound or the node's footprint grows across cases, and those
+need different fixes, so the next step is a re-run watching RSS per case rather
+than a reading of this record.
 """
 
 [[incomplete.abort]]

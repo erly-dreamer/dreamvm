@@ -51,9 +51,23 @@ budget_secs = 198
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Common Test is waiting for a case that never answers, and the case is not in
+the process table. The recovered dump shows `test_server:run_test_case_msgloop/1`
+parked in its receive with an empty mailbox, its `test_server_sup:timetrap/4`
+alive alongside it, and every other process in the node correctly waiting; no
+process is running a test case body.
 
+That combination is what makes this a run-level abort rather than one failed
+case: with the case gone and no result sent, `run_test_case_msgloop/1` waits
+forever and the suite cannot advance.
+
+ADDRESS, and deliberately NOT diagnosed further here. An absence in a dump is
+evidence only against a known-healthy shape, and this one has a timetrap still
+alive, which a case killed with its process would normally have taken with it.
+What removed the case process, and why no exit reached `run_test_case_msgloop`,
+needs a re-run under observation rather than a reading of this snapshot.
 """
 
 [[incomplete.abort]]

@@ -51,9 +51,32 @@ budget_secs = 222
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three processes are `Runnable` with NO TASK while the boot driver reports the
+run queue DRAINED, and those two statements cannot both be true. The recovered
+dump ends:
 
+    pid=106 name=disksup kind=task status=Runnable module=<no-task> ip=0 mbox=0
+    pid=107 name=memsup  kind=task status=Runnable module=<no-task> ip=0 mbox=0
+    pid=108 name=cpu_sup kind=task status=Runnable module=<no-task> ip=0 mbox=0
+
+above `error: erl shim flag: boot script: driver wedged after the run queue
+drained`. `<no-task>` is not the same as the scheduler's own placeholder, which
+the dump labels `[internal-placeholder]` on pid 1 and which is shown correctly
+here: these are three real, named `os_mon` workers whose task is gone while the
+table still calls them runnable. Everything else in the node, including
+`os_mon_sup` above them, is parked and correct.
+
+ADDRESS. The finding is scheduler and process-table bookkeeping rather than
+anything this suite tests, and it is worth ranking by where it can be seen: the
+same three names in the same state end `zip_SUITE`'s partial record too, so it
+is reproducible and tied to `os_mon` starting rather than to the suite.
+
+What this record does NOT establish is whether the lost task is the CAUSE of
+the wedge or a symptom of the same teardown. Both suites die after their real
+work, so the cases recovered above are real measurements and the abort is not
+attributed to them.
 """
 
 [[incomplete.abort]]

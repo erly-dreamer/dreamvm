@@ -51,9 +51,17 @@ budget_secs = 120
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The run is killed for memory before the suite ends, and the recovered output
+names the case boundary rather than a single allocation. Three cases fail on the way: `os:cmd/1` raises `badarg`, `background_command` exceeds a 5 s timetrap, and `close_stdin` matches against a `/bin/sh: line 1:` diagnostic it did not expect. The `os:cmd/1` badarg is worth re-checking first rather than assuming: the deep-list refusal that used to fail this family has since been fixed, so a badarg surviving that fix is either a different argument shape or a stale recording.
 
+ADDRESS. The 15 to 16 cases recovered above are real measurements and are kept;
+the abort is not attributed to any one of them, because the harness records
+out-of-memory against the RUN. What is not yet established is whether one case
+allocates without bound or the node's footprint grows across cases, and those
+need different fixes, so the next step is a re-run watching RSS per case rather
+than a reading of this record.
 """
 
 [[incomplete.abort]]

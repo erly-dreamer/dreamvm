@@ -73,70 +73,238 @@ name = "sensitive_SUITE.erl"
 case = "meta_trace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
 
 [[suite.divergence]]
 case = "proc_trace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
 
 [[suite.divergence]]
 case = "running_trace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
 
 [[suite.divergence]]
 case = "save_calls"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
 
 [[suite.divergence]]
 case = "send_trace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
 
 [[suite.divergence]]
 case = "seq_trace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
 
 [[suite.divergence]]
 case = "t_process_display"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
 
 [[suite.divergence]]
 case = "t_process_info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
 
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 """
