@@ -203,7 +203,7 @@ fn max_heap_size_kill_terminates_process() {
     let bif_table = BifTable::new();
     let mut sched = Scheduler::new(atom_table, bif_table);
 
-    // Spawn a blank process.
+    // Spawn the full 500-step GC workload.
     let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse gc_stress");
     let module: DreamModule =
@@ -216,7 +216,7 @@ fn max_heap_size_kill_terminates_process() {
         module,
         EntryPoint {
             function: run_fn,
-            args: vec![],
+            args: vec![Term::int(500), Term::int(0)],
         },
         SpawnOpts::default(),
     );
@@ -299,7 +299,7 @@ fn max_heap_size_log_only_does_not_kill_process() {
         module,
         EntryPoint {
             function: run_fn,
-            args: vec![],
+            args: vec![Term::int(500), Term::int(0)],
         },
         SpawnOpts::default(),
     );
@@ -322,7 +322,7 @@ fn max_heap_size_log_only_does_not_kill_process() {
     for _ in 0..5_000 {
         match sched.run_one() {
             RunResult::Exited(exited_pid, reason, _) if exited_pid == pid => {
-                // Normal exit (gc_stress returns `pass` at the end).
+                // Normal exit (gc_stress:run(500, 0) returns 377250).
                 let _ = reason;
                 normal_exit = true;
                 break;
