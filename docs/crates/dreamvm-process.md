@@ -893,7 +893,12 @@ node identity only at that outward boundary.
 `LiveSet` is the read-heavy liveness facade used when a caller needs to
 distinguish a live local pid from a stale or remote one without borrowing every
 sibling table. It is not a second owner of a process. Its snapshot operation
-supports VM-wide fan-out such as code purge. The shared publication shards are
+supports VM-wide fan-out such as code purge, and it is the source every
+enumeration BIF answers from: a question phrased about the node
+(`erlang:processes/0`, the `processes_iterator/0` batch,
+`erlang:system_info(process_count)`) must not be answered from one scheduler's
+resident records, which would return a plausible list that silently omits
+every process homed on a sibling. The shared publication shards are
 read sequentially: a process alive for the whole walk is included, while
 lifecycle races are resolved again when the owning scheduler admits the per-
 process request. Hard purge also uses per-pid membership as its terminal
