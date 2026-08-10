@@ -96,439 +96,2203 @@ name = "application_SUITE.erl"
 case = "config_change"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "config_relative_paths"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "configfd_bash"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "configfd_port_program"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "distr_changed_tc1"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "distr_changed_tc2"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "end_per_group"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "ensure_all_started"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "ensure_started"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "failover"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "failover_comp"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "format_log_1"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "format_log_2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "get_env"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "get_key"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "get_supervisor"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "handle_many_config_files"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "init_per_group"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "invalid_app_file"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "load"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "load_use_cache"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "nodedown_start"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "optional_applications"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_1586"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_16504"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_2012"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_2078"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_2718"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_2973"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_3002"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_3184"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_4066"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_4227"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_5363"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "otp_5606"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "permissions"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "permit_false_start_dist"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "permit_false_start_local"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "persistent_env"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "script_start"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "set_env"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "set_env_errors"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "set_env_persistent"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "shutdown_application_call"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "shutdown_deadlock"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "shutdown_func"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "shutdown_timeout"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
 
 [[suite.divergence]]
 case = "start_phases"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
 
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 """
