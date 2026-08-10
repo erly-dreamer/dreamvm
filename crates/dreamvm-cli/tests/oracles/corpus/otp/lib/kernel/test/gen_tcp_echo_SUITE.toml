@@ -71,61 +71,138 @@ name = "gen_tcp_echo_SUITE.erl"
 case = "active_echo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
 case = "active_once_echo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
 case = "large_limit_active_echo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
 case = "limit_active_echo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
 case = "passive_echo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
 case = "slow_active_echo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
 case = "slow_passive_echo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """

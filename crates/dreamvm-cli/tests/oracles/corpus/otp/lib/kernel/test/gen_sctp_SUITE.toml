@@ -123,223 +123,498 @@ name = "gen_sctp_SUITE.erl"
 case = "active_n"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "api_connect_init"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "api_connectx_init"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "api_listen"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "def_sndrcvinfo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "implicit_inet6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "names_multihoming_ipv4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "names_multihoming_ipv6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "names_unihoming_ipv4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "names_unihoming_ipv6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "non_block_send"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "open_multihoming_ipv4_and_ipv6_socket"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "open_multihoming_ipv4_socket"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "open_multihoming_ipv6_socket"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "peeloff_active_n"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "peeloff_active_once_ipv4"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "peeloff_active_once_ipv6"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "peeloff_active_true"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "recv_close"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "t_simple_link_local_sockaddr_in6_send_recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "t_simple_local_sockaddr_in6_send_recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "t_simple_local_sockaddr_in_connectx_init"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "t_simple_local_sockaddr_in_send_recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "xfer_min"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
 case = "xfer_stream_min"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """

@@ -75,97 +75,185 @@ name = "gen_tcp_socket_SUITE.erl"
 case = "active_1"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "active_20"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "active_5"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "active_false"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "active_once"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "active_raw"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "active_true"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "socket_packet"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "socket_packet_buf"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "socket_packet_cheat"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
 
 [[suite.divergence]]
 case = "socket_raw"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
 
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 """
