@@ -1,12 +1,12 @@
 # Term RegionSet contract and layout proof
 
-Status: selected C1 contract and private Slice 4 proof implemented; historical
-B4 and B5 evidence retained; B5 selected by ADR 0049; no process storage change
+Status: selected C1 contract and private Slice 4 proof implemented; B5 selected
+by ADR 0049; no process storage change
 
 ADR 0049 now selects coallocated B5 as the sole production RegionSet. This
-packet retains the historical safe semantic and candidate evidence while its
-current-process rows are remeasured against current main. Its nonselection,
-later-ADR, and B4-retention claims no longer govern production. The B5
+packet retains the historical safe semantic and placement evidence while its
+current-process rows are remeasured against current main. Its nonselection and
+later-ADR claims no longer govern production. The B5
 implementation must rerun density again before the direct heap-only 5b switch,
 and 5c may select attachment separately.
 Production 5b uses owner generation, scope epoch, and neutral nonwrapping
@@ -95,19 +95,13 @@ totals.
 
 The 72-byte `ProcessHeap` and 784-byte inline process target therefore requires
 one thin eight-byte handle whose placement requests at most 40 empty bytes.
-The follow-on
-[compact storage-kernel tournament](term-region-set-storage-kernel.md) retains
-the current full exact-domain marker through its higher-ranked owner callback.
-It narrowed backing to B4, a 32-byte core plus separate unified backing
-control, and B5, a 32-byte header coallocated with all sections as the leading
-hypothesis. Both requested 40 empty bytes including the handle, but both
-required a custom audited allocation kernel. ADR 0046 authorized only a
-default-off, production-unreachable B4 and B5 evidence tournament in one
-audited module. It did not select B5, create a production owner, or authorize
-Slice 5b. ADR 0049 subsequently selected B5. Slice 4 proved semantics and
-accounting; the safe tournament proved checked layouts and a
-failure-conserving relocation oracle, but selected neither owner placement,
-direct-index encoding, page geometry, nor a production constructor.
+The follow-on storage comparison retained the full exact-domain marker through
+its higher-ranked owner callback and established the 32-byte coallocated B5
+header as the only organization satisfying the selected structural contract.
+ADR 0049 selects B5. The rejected implementation, evidence feature, and
+tournament scaffolding are deleted; repository history retains the comparison.
+Slice 4 still proves semantics and accounting, while the selected private B5
+module owns current layout, provenance, relocation, and lifecycle evidence.
 
 The owner report is a structural ledger of requested live owner backing. An
 empty owner reports zero direct or cold backing bytes and zero live backing
@@ -181,9 +175,7 @@ zero empty backing bytes for 10,000 owners. At 100,000 owners it records
 totals are evidence about the present prototype, not a placement selection.
 
 The expanded placement tournament rejected every safe composition, including
-a fixed-backing shape that passed the numeric envelope. At that point the
-joined tournament retained B4 and B5 but wrote no unsafe code, so physical
-selection was stopped pending the evidence below. ADR 0049 subsequently
+a fixed-backing shape that passed the numeric envelope. ADR 0049 subsequently
 selected coallocated B5 as the sole 64-bit production representation. The
 selected B5 production kernel must now prove all of these:
 

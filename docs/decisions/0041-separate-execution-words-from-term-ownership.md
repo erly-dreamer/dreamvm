@@ -24,9 +24,9 @@ Design homes:
 
 ADR 0049 supersedes ADR 0046's nonselected tournament posture and selects
 coallocated B5 as the sole physical `RegionSetOwner` representation. The safe
-semantic oracle and B4 evidence remain decision inputs, but the B4 source,
-tournament feature, candidate selector, and production-ineligible scaffolding
-must be deleted before the atomic Slice 5b production switch.
+semantic and placement evidence remain decision inputs, while the rejected
+source, tournament feature, candidate selector, and production-ineligible
+scaffolding are deleted.
 
 Slice 5b converts every reachable running, stopped, detached, public, literal,
 metadata, and durable subsystem holder together. That cut includes spawn,
@@ -56,22 +56,14 @@ and statepoint contract pass. Its first native call consumes that lease.
 
 ## ADR 0046 amendment
 
-ADR 0046 classifies eventual RegionSet physical backing as a canonical
-foundation representation separate from the tagged word and authorizes the
-smallest reversible evidence step needed to choose it. One default-off direct
-`dreamvm-term/unsafe-region-set-storage-tournament` feature may implement B4
-and B5 in one audited raw module under the existing safe semantic oracle. The
-feature has no facade forwarding, production constructor, runtime consumer,
-or public SDK promise and is ineligible for release or default enablement.
-
-This is an evidence-only packet between the safe storage tournament and Slice
-5b. B4 remains the control and B5 the nonselected leader. Selection requires a
-later ADR and the full provenance, Miri, property, fault, allocator, density,
-counter, benchmark, and pinned-OTP integration matrix. The existing
-`unsafe-arena`, legacy owning ABI, production holder conversion, attachment,
-retirement, reuse, and default flip remain blocked. A failed or inconclusive
-tournament deletes the raw module and feature while production stays
-unchanged.
+ADR 0046 classified eventual RegionSet physical backing as a canonical
+foundation representation separate from the tagged word and authorized the
+smallest reversible evidence step needed to choose it. That evidence-only
+packet had no facade forwarding, production constructor, runtime consumer, or
+public SDK promise. ADR 0049 supersedes it, selects B5, and deletes its raw
+module, feature, and tournament surface. The existing `unsafe-arena`, legacy
+owning ABI, production holder conversion, attachment, retirement, reuse, and
+default flip remain blocked.
 
 ## Context
 

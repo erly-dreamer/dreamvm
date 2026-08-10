@@ -1,8 +1,0 @@
-error: lifetime may not live long enough
- --> tests/ui/region_set_storage/scope_cannot_escape.rs:6:5
-  |
-4 |     scope: RegionSetB4ObservationScope<'_>,
-  |     ----- has type `dreamvm_term::RegionSetB4ObservationScope<'1>`
-5 | ) -> RegionSetB4ObservationScope<'static> {
-6 |     scope
-  |     ^^^^^ returning this value requires that `'1` must outlive `'static`

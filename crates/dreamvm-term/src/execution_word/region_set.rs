@@ -49,24 +49,6 @@ use super::{
     reason = "ADR 0049 confines the canonical B5 storage kernel to this private module"
 )]
 mod storage;
-mod storage_kernel;
-
-pub use storage_kernel::{
-    RegionSetAllocationLayout, RegionSetAuthorityCandidate, RegionSetAuthorityCandidateReport,
-    RegionSetKernelDisposition, RegionSetKernelEvidence, RegionSetLayoutSection,
-    RegionSetObservedStartShape, RegionSetStartIndexObservation, RegionSetStorageCandidate,
-    RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
-    RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
-};
-#[cfg(feature = "unsafe-region-set-storage-tournament")]
-pub use storage_kernel::{
-    RegionSetB4EvidenceInput, RegionSetB4EvidenceRun, RegionSetB4ObservationScope,
-    RegionSetStorageEvidenceAllocation, RegionSetStorageEvidenceAllocationFailure,
-    RegionSetStorageEvidenceAllocatorSnapshot, RegionSetStorageEvidenceAuthority,
-    RegionSetStorageEvidenceFailure, RegionSetStorageEvidenceFaultPoint,
-    RegionSetStorageEvidenceInputKind, RegionSetStorageEvidenceRejection,
-    RegionSetStorageGrowthReport,
-};
 
 /// Non-authoritative identity of one RegionSet root-scan admission.
 ///

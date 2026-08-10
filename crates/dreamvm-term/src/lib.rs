@@ -74,18 +74,11 @@
 //!   checks. That callback cannot return the owner. Its weak-only scan identity
 //!   retains no VM, term-domain, RegionSet, or backing ownership and grants
 //!   only shallow exact-locus validation, never field projection or mutation.
-//!   The feature also exposes inactive compact storage-kernel reports, checked
-//!   B4 and B5 layouts, and paired dense and packed exact-start observations.
-//!   Those surfaces allocate no raw backing and select no production
-//!   representation.
+//!   The feature also compiles the selected private B5 storage precursor and
+//!   its lifecycle proofs without granting a production constructor.
 //!   The core is not embedded in `ProcessHeap`; that atomic replacement remains
 //!   slice 5b. The seam changes no production term path and grants no
 //!   attachment or production RegionSet authority.
-//! - `unsafe-region-set-storage-tournament` implies the migration feature and
-//!   exposes only ADR 0046's direct-crate evidence harness. It currently
-//!   implements the B4 falsification control behind one audited raw module.
-//!   No facade, runtime composition, production constructor, or public SDK
-//!   forwards this feature.
 //!
 //! # BEAM term ordering
 //!
@@ -97,38 +90,17 @@
 //!
 //! Resources rank with refs.
 
-#[cfg(all(
-    feature = "term-heap-kernel-migration",
-    feature = "unsafe-arena",
-    not(feature = "unsafe-region-set-storage-tournament")
-))]
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "unsafe-arena"))]
 compile_error!(
     "`term-heap-kernel-migration` and the legacy `unsafe-arena` heap authority cannot coexist"
 );
 
 #[cfg(all(
-    feature = "unsafe-region-set-storage-tournament",
-    feature = "unsafe-arena"
-))]
-compile_error!(
-    "`unsafe-region-set-storage-tournament` cannot coexist with the production `unsafe-arena` heap authority"
-);
-
-#[cfg(all(
     feature = "term-heap-kernel-migration",
-    feature = "legacy-owning-term-abi",
-    not(feature = "unsafe-region-set-storage-tournament")
-))]
-compile_error!(
-    "`term-heap-kernel-migration` cannot coexist with the legacy owning `Term` ABI required by generated-native entry"
-);
-
-#[cfg(all(
-    feature = "unsafe-region-set-storage-tournament",
     feature = "legacy-owning-term-abi"
 ))]
 compile_error!(
-    "`unsafe-region-set-storage-tournament` cannot coexist with the production legacy owning `Term` ABI"
+    "`term-heap-kernel-migration` cannot coexist with the legacy owning `Term` ABI required by generated-native entry"
 );
 
 #[cfg(all(
@@ -259,15 +231,10 @@ pub use execution_word::{
     MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind, ObjectStorageControl,
     ObjectStorageWord, PersistentRoot, PersistentRootPublicationRejection, PortableImmediate,
     PortableImmediateRejection, RegionOwnerGeneration, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetAllocationLayout, RegionSetAuthorityCandidate,
-    RegionSetAuthorityCandidateReport, RegionSetKernelDisposition, RegionSetKernelEvidence,
-    RegionSetLayoutSection, RegionSetObservedStartShape, RegionSetOwner,
-    RegionSetPlacementCandidate, RegionSetPlacementCandidateReport,
-    RegionSetPlacementSemanticStatus, RegionSetStartIndexObservation, RegionSetStorageCandidate,
-    RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
-    RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
-    RootGroup, RootId, SchedulerTermLease, SchedulerTermLeaseRejection, SealedUniqueFragment,
-    SegmentId, SharedFragmentRoot, SharedFragmentRootGroup, SharedImmutableFragment,
+    RegionRootValidationRejection, RegionSetOwner, RegionSetPlacementCandidate,
+    RegionSetPlacementCandidateReport, RegionSetPlacementSemanticStatus, RootGroup, RootId,
+    SchedulerTermLease, SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId,
+    SharedFragmentRoot, SharedFragmentRootGroup, SharedImmutableFragment,
     SharedRootPublicationRejection, StorageCoordinateError, StructuralFragmentSealError,
     StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSealSuccess,
     StructuralFragmentSegment, TermDomainClockRejection, TermDomainLifecycleSnapshot,
@@ -276,16 +243,6 @@ pub use execution_word::{
     TupleConsFragmentManifest, UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection,
     UniqueFragmentIdentity, UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
     ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
-};
-#[cfg(feature = "unsafe-region-set-storage-tournament")]
-#[doc(hidden)]
-pub use execution_word::{
-    RegionSetB4EvidenceInput, RegionSetB4EvidenceRun, RegionSetB4ObservationScope,
-    RegionSetStorageEvidenceAllocation, RegionSetStorageEvidenceAllocationFailure,
-    RegionSetStorageEvidenceAllocatorSnapshot, RegionSetStorageEvidenceAuthority,
-    RegionSetStorageEvidenceFailure, RegionSetStorageEvidenceFaultPoint,
-    RegionSetStorageEvidenceInputKind, RegionSetStorageEvidenceRejection,
-    RegionSetStorageGrowthReport,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{

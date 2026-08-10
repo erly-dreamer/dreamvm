@@ -4,8 +4,8 @@ Status: Selected by the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
 
 ADR 0049 amends this inventory's physical and mailbox dispositions. B5 is the
-sole production RegionSet; B4 and tournament scaffolding are deleted before
-5b. Slice 5b uses only `Heap(ExecutionWord)` and no dormant attachment arm;
+sole production RegionSet; the rejected B4 and tournament scaffolding are
+deleted. Slice 5b uses only `Heap(ExecutionWord)` and no dormant attachment arm;
 5c may later select and atomically introduce a heap-or-attached schema. A
 valid BEAM graph cannot be rejected at a migrated or durable boundary. Slice
 5b converts this inventory's entire reachable cut, including spawn,
@@ -333,13 +333,12 @@ spills, and side exits can carry any family.
    `Heap(ExecutionWord)` in the resident mailbox. It carries no dormant
    attached arm. The historical
    [layout evidence](../../perf/experiments/term-resident-mailbox-layout.md)
-   supplies a 5c candidate measurement only; it selects no schema. The
-   separate
-   [storage-kernel evidence](../../perf/experiments/term-region-set-storage-kernel.md)
-   records the B4 control and B5 candidate that ADR 0049 adjudicates. B5 is the
-   sole production representation, and B4 plus tournament scaffolding are
-   deleted before 5b authorization. Slice 5b supplies the complete major or
-   explicit full trace needed for descriptor retirement and reuse. If 5c
+   supplies a 5c candidate measurement only; it selects no schema. ADR 0049
+   adjudicates the historical storage comparison and selects B5 as the sole
+   production representation. Its rejected implementation and tournament
+   scaffolding are deleted; repository history retains the comparison. Slice
+   5b supplies the complete major or explicit full trace needed for descriptor
+   retirement and reuse. If 5c
    selects attachment, it extends that trace with typed quiescence,
    receiver-exit cleanup, attachment retirement and reuse, current-main layout,
    and density evidence before opening public and inbox zero-copy attachment.

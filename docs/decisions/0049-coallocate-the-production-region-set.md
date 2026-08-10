@@ -10,10 +10,8 @@ kernel), ADR 0024 (default-on legacy JIT), and ADR 0041 (execution words and
 separate storage ownership).
 
 Relates to: ADR 0008 (differential testing), ADR 0028 (allocator posture), ADR
-0048 (direct runtime authority cutovers), the
-[term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md),
-and the
-[compact RegionSet storage-kernel tournament](../perf/experiments/term-region-set-storage-kernel.md).
+0048 (direct runtime authority cutovers), and the
+[term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
 
 ## Context
 
@@ -307,13 +305,13 @@ under the same B5 owner if attachment wins.
 ### The tournament is deleted before production
 
 The B4 raw control, candidate enum, candidate selector, tournament feature,
-benchmark-only constructors, and any facade forwarding are deleted before the
-Slice 5b production switch. The same deletion removes candidate report and
-session types, the B4 hot-ledger and observation surface, corruption quarantine,
-attachment-initialization evidence scaffolding, and production-ineligible
-fault controls. The safe semantic oracle and committed evidence document remain
-as tests and rationale where they still describe B5, but no tournament runtime
-surface remains.
+benchmark-only constructors, and any facade forwarding are deleted. The same
+deletion removes candidate report and session types, the B4 hot-ledger and
+observation surface, corruption quarantine, attachment-initialization evidence
+scaffolding, and production-ineligible fault controls. Current selected-B5
+property, fault, release, and Miri tests remain. Repository history retains the
+comparison rationale, but no tournament runtime or documentation surface
+remains.
 
 Rollback returns to the coherent pre-5b revision. It does not keep B4 or the
 legacy owner available in a production build.

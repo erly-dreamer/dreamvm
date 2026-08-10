@@ -43,22 +43,8 @@ pub use persistent_map::{
 };
 pub use region_set::{
     AttachedProjection, AttachedUnique, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetAllocationLayout, RegionSetAuthorityCandidate,
-    RegionSetAuthorityCandidateReport, RegionSetKernelDisposition, RegionSetKernelEvidence,
-    RegionSetLayoutSection, RegionSetObservedStartShape, RegionSetOwner,
-    RegionSetPlacementCandidate, RegionSetPlacementCandidateReport,
-    RegionSetPlacementSemanticStatus, RegionSetStartIndexObservation, RegionSetStorageCandidate,
-    RegionSetStorageCandidateReport, RegionSetStorageExtent, RegionSetStorageGeometry,
-    RegionSetStorageKernelRejection, RegionSetStorageLayoutPlan, RegionSetStorageSection,
-};
-#[cfg(feature = "unsafe-region-set-storage-tournament")]
-pub use region_set::{
-    RegionSetB4EvidenceInput, RegionSetB4EvidenceRun, RegionSetB4ObservationScope,
-    RegionSetStorageEvidenceAllocation, RegionSetStorageEvidenceAllocationFailure,
-    RegionSetStorageEvidenceAllocatorSnapshot, RegionSetStorageEvidenceAuthority,
-    RegionSetStorageEvidenceFailure, RegionSetStorageEvidenceFaultPoint,
-    RegionSetStorageEvidenceInputKind, RegionSetStorageEvidenceRejection,
-    RegionSetStorageGrowthReport,
+    RegionRootValidationRejection, RegionSetOwner, RegionSetPlacementCandidate,
+    RegionSetPlacementCandidateReport, RegionSetPlacementSemanticStatus,
 };
 pub use structural_fragment::{
     CompactTupleConsBackingRejection, CompactTupleConsBackingV1, FragmentObjectShape,

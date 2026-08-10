@@ -4,7 +4,7 @@ Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ADR 0049 amends this scope's future RegionSet disposition. Coallocated B5 is
 the sole selected 64-bit physical owner; B4 and the evidence tournament are
-deleted before production 5b. Slice 5b is heap-only with no dormant attachment
+deleted. Slice 5b is heap-only with no dormant attachment
 arm, and 5c may separately select zero-copy attachment after fresh evidence.
 Slice 5b uses owner generation, scope epoch, and nonwrapping
 `DescriptorSlotGeneration` to qualify every cold descriptor payload and
@@ -349,27 +349,16 @@ Fragment path is universal BEAM-semantic storage and adds no language-specific
 queue or ownership distinction, preserving the one-PID, one-ordered-mailbox
 model for later runtime integration.
 
-The historical expanded physical-placement tournament selected nothing. Boxing the
-128-byte semantic prototype exceeds the empty-byte bound; lazily boxing its
-components exceeds placement allocations and path depth. A safe 40-byte core
-with a 16-byte generation-and-epoch marker layout and three fixed backing boxes
-passes every numeric bound, but its fixed capacity cannot represent arbitrary
-BEAM objects. Boxed chains lose bounded depth and O(1) owner lookup.
-
-The joined
-[compact storage-kernel tournament](../perf/experiments/term-region-set-storage-kernel.md)
-retains the full 24-byte exact-domain marker through the existing higher-ranked
-owner callback. It records a separate 32-byte core plus unified backing as B4,
-the falsification control, and a 32-byte header coallocated with all sections
-as B5, the candidate ADR 0049 selects. Safe checked layout, dense-versus-packed
-exact-start equivalence, and stopped-relocation transaction observations are
-implemented. The direct ADR 0046 evidence feature additionally implements only
-B4's first real allocation lifetime in one audited raw module. It proves
-checked construction, higher-ranked copied projection, stopped growth through
-the live core, descriptor-based deallocation reconstruction, fail-closed
-corruption quarantine, deterministic fault conservation, and pinned Miri
-teardown for that control. Those historical results do not reopen selection;
-B5's production lifecycle and current-main evidence remain open.
+The historical expanded physical-placement tournament selected nothing.
+Boxing the 128-byte semantic prototype exceeds the empty-byte bound; lazily
+boxing its components exceeds placement allocations and path depth. A safe
+40-byte core with a 16-byte generation-and-epoch marker layout and three fixed
+backing boxes passes every numeric bound, but its fixed capacity cannot
+represent arbitrary BEAM objects. Boxed chains lose bounded depth and O(1)
+owner lookup. ADR 0049 used the completed comparison to select B5. The rejected
+B4 implementation, selector and report vocabulary, raw tournament, and
+evidence feature are deleted. Repository history retains that comparison; the
+maintained proof surface is now the selected B5 module below.
 
 The private selected `execution_word/region_set/storage.rs` module now contains
 the first production-shaped B5 precursor. It closes checked fresh-owner layout
@@ -413,15 +402,12 @@ obligation; the reusable policy kernel and private B5 scan do not yet close the
 five-word policy on the production holder.
 
 The policy result rejects an ADR 0009 representation fork because no safe
-physical fallback satisfies the production structural bounds. ADR 0046 now
-authorizes exactly one evidence-only direct-crate feature for an audited B4
-and B5 raw tournament. It is default off, has no facade forwarding, runtime
-consumer, production constructor, or public SDK promise. ADR 0049 supersedes
-that evidence authorization, selects B5, and requires B4, the feature, and
-tournament scaffolding to be deleted before 5b production authorization. B5's
-mandatory Miri, property, fault, allocator, density, relocation, projection,
-and workload matrix must still close. ADR 0009 remains unchanged for
-swappable algorithms over the accepted canonical representation.
+physical fallback satisfies the production structural bounds. ADR 0049
+supersedes ADR 0046's temporary evidence authorization, selects B5, and removes
+the rejected B4 implementation and tournament surface. B5's mandatory Miri,
+property, fault, allocator, density, relocation, projection, and workload
+matrix must still close. ADR 0009 remains unchanged for swappable algorithms
+over the accepted canonical representation.
 
 A deferred family stores resident children only in `ResidentChildren`, whose
 boxed inert execution-word slice exposes every mutable slot exactly once from
@@ -562,7 +548,7 @@ The owner replaces the safe young and old vectors and old `HeapRegions` in C1
 slice 5b. It is never an additive sidecar, `ProcessRareState` field, scheduler
 table, or PID table. Fixed direct process-space authority is hot; descriptor
 storage is lazy and cold. Coallocated B5 is the sole production organization;
-B4 and its selector are deleted before 5b. A later inline owner after C3
+B4 and its selector are deleted. A later inline owner after C3
 remains a private placement question. Owner generation, scope epoch, and
 per-slot `DescriptorSlotGeneration` are the three distinct nonzero,
 nonwrapping 5b clocks.
@@ -1058,38 +1044,6 @@ contains its audited tagged-pointer kernel.
   immediate tuple-and-cons scan remain private and thread-bound. `ProcessHeap`
   receives the owner only through the atomic 5b replacement, never through an
   optional or parallel sidecar.
-- `unsafe-region-set-storage-tournament` is the historical direct, default-off
-  ADR 0046 evidence feature. It implies `term-heap-kernel-migration`, is not
-  forwarded by another crate, and rejects both `unsafe-arena` and
-  `legacy-owning-term-abi`. Its B4 owner core and unified backing remain
-  private, doc-hidden, and unreachable from production constructors, process
-  storage, collectors, mailboxes, facades, and the public SDK. All raw
-  allocation, provenance, projection, growth, and deallocation operations live
-  in `execution_word/region_set/storage_kernel_raw.rs`; a higher-ranked safe
-  callback lends the private one-word owner and returns copied values and
-  reports without exposing an address, raw layout, backing reference, or owned
-  handle. Detected descriptor corruption clears the core and quarantines the
-  still-live backing without claiming deallocation. ADR 0049 already selects
-  B5 as the sole 64-bit production representation. Its private production
-  module now closes fresh-owner allocation, qualified projection, terminal
-  teardown, and checked stopped growth for tuple and cons plus exact typed
-  big-int, float, ref, port, pid, flat-map, and native-record descriptors. It
-  also has exact ordinary and native-resource `BinaryLease` sources, inline and
-  leased binary-window records, and typed match contexts. Qualified lease
-  slots, rather than shared payload or allocation addresses, define accounting
-  and relocation identity. The exhaustive family table retains typed
-  dependency rejection for fun, magic-ref, resource, and HAMT families. The
-  transaction rewrites roots and interiors, including mixed cycles and shared
-  DAG aliases, from replacement provenance and rolls back before the sole
-  handle swap. Unrestricted valid-graph admission, collection, the remaining
-  deferred family joins, cross-owner binary-lease minting and transfer,
-  production five-word binary-vheap accounting, final density, allocator
-  usable-size observation, and representative workloads remain implementation
-  and admission gaps. The current 64-byte policy baseline is retained
-  arithmetic only. B4, the feature, and tournament scaffolding are deletion
-  inputs before 5b.
-  Attachment publication is independent optional 5c work and is not part of
-  the selected B5 production proof.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
@@ -1350,20 +1304,12 @@ cargo test -p dreamvm-term --no-default-features \
 cargo test -p dreamvm-term --no-default-features \
   --features term-heap-kernel-migration \
   --test term_domain_ui
-cargo test -p dreamvm-term --lib --no-default-features \
-  --features unsafe-region-set-storage-tournament storage_kernel
+cargo test -p dreamvm-term --lib --release --no-default-features \
+  --features term-heap-kernel-migration \
+  execution_word::region_set::storage::tests
 cargo test -p dreamvm-term --no-default-features \
-  --features unsafe-region-set-storage-tournament \
-  --test region_set_storage_allocations
-cargo test -p dreamvm-term --no-default-features \
-  --features unsafe-region-set-storage-tournament \
-  --test region_set_storage_ui
-MIRIFLAGS=-Zmiri-strict-provenance \
-  cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
-    --no-default-features \
-    --features unsafe-region-set-storage-tournament \
-    execution_word::region_set::storage_kernel::tests::b4_miri_lifecycle_growth_and_retirement_use_the_live_core \
-    -- --exact
+  --features term-heap-kernel-migration \
+  --test persistent_root_ui
 for test_name in \
   execution_word::region_set::storage::tests::b5_miri_fault_matrix_drops_only_the_initialized_cold_prefix \
   execution_word::region_set::storage::tests::b5_miri_live_base_projection_and_drop_use_strict_provenance \
@@ -1372,8 +1318,14 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases \
   execution_word::region_set::storage::tests::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes \
   execution_word::region_set::storage::tests::b5_miri_expanded_build_faults_drop_only_initialized_typed_records \
+  execution_word::region_set::storage::tests::b5_miri_binary_lease_scan_distinguishes_aliases_from_shared_payload \
+  execution_word::region_set::storage::tests::b5_miri_binary_match_context_only_root_retains_exact_lease \
+  execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \
+  execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact \
   execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \
-  execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch
+  execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch \
+  execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once \
+  execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
     cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
@@ -1381,8 +1333,8 @@ do
       --features term-heap-kernel-migration \
       "${test_name}" -- --exact
 done
-# CI repeats the pinned command for the named B4 experiment groups and B5
-# production-precursor groups.
+# CI repeats the pinned command for the selected B5, Fragment, and
+# PersistentRoot production-precursor groups.
 cargo test -p dreamvm-term --doc
 ```
 
@@ -1392,13 +1344,9 @@ migration-only feature graph. It asserts that both reusable test facades retain
 their ordinary arena defaults while their scheduler dev-dependency edges keep
 those defaults disabled for this composition.
 
-The RegionSet evidence Miri lane is pinned to `nightly-2026-01-19`; changing
-that pin is an explicit CI and documentation update. The allocator integration
-cross-checks only calls and requested `Layout::size()` bytes. It makes no claim
-about allocator headers, usable size, reserved virtual memory, PSS, or RSS.
-The detected-corruption Miri group alone uses `-Zmiri-ignore-leaks` because its
-specified fail-closed result quarantines the untrusted backing. Every ordinary
-lifecycle group retains Miri leak checking.
+The selected RegionSet evidence Miri lane is pinned to
+`nightly-2026-01-19`; changing that pin is an explicit CI and documentation
+update. Every lifecycle group retains Miri leak checking.
 
 The ordering differential lives in `tests/term_ordering_differential.rs`; the
 representation oracle lives in `tests/golden_vectors.rs`; property tests cover

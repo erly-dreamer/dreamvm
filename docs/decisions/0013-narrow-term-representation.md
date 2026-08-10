@@ -24,12 +24,11 @@ representation only. It does not transitively authorize the separately owned
 RegionSet allocation, projection, growth, relocation, or drop kernel selected
 as a semantic boundary by ADR 0041.
 
-ADR 0046 extends the same foundation-representation policy class to RegionSet
-physical storage in two explicit stages. It currently authorizes only a
-default-off, production-unreachable B4 and B5 evidence kernel. A later ADR must
-select one exact candidate before canonical production authority exists. The
-word and owner remain separate audited boundaries even if the later owner
-becomes canonical.
+ADR 0046 extended the same foundation-representation policy class to RegionSet
+physical storage through a temporary evidence kernel. ADR 0049 supersedes that
+authorization, selects B5, and deletes the rejected implementation, feature,
+and tournament scaffolding. The word and owner remain separate audited
+boundaries.
 
 ## ADR 0041 amendment
 

@@ -19,17 +19,13 @@ term-address-tournament = []
 # On 64-bit targets it adds the private ExecutionWord, FragmentStorageWord,
 # storage-coordinate, and object-header-v1 proofs plus private authority, the
 # term-only RegionSet owner, guarded append and projection core, and
-# family-transition scaffolding. It also exposes inactive compact
-# storage-kernel reports, checked layouts, and exact-start observations. Those
-# surfaces select no raw backing. The owner does not enter ProcessHeap until
-# the atomic slice 5b replacement.
+# family-transition scaffolding. It also compiles the selected private B5
+# storage precursor and its lifecycle proofs without granting a production
+# constructor. The owner does not enter ProcessHeap until the atomic slice 5b
+# replacement.
 # Constructors remain on the legacy representation until the atomic V1a
 # vertical crosses them.
 term-heap-kernel-migration = []
-# ADR 0046 evidence-only raw RegionSet storage tournament. This direct-crate
-# feature is intentionally not forwarded by any facade or runtime composition.
-# Its B4 and later B5 candidates remain non-production evidence.
-unsafe-region-set-storage-tournament = ["term-heap-kernel-migration"]
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification
 # convergence point, so it rejects this witness when the temporary migration
@@ -122,13 +118,6 @@ harness = false
 name = "term_address_tournament"
 harness = false
 required-features = ["term-address-tournament"]
-
-# Safe dense-byte and packed-two-bit exact-start lookup comparison for the
-# inactive compact RegionSet storage-kernel tournament.
-[[bench]]
-name = "region_set_storage_kernel"
-harness = false
-required-features = ["term-heap-kernel-migration"]
 
 [[example]]
 name = "term_address_packet"

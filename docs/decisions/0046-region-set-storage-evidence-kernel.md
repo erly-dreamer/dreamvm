@@ -6,15 +6,13 @@ Date: 2026-08-09
 Superseded 2026-08-09 by ADR 0049: the evidence and safe semantic oracle in
 this decision remain historical inputs, but B5 is now the sole selected C1
 physical representation. The B4 source, tournament feature, candidate
-selector, and production-ineligible scaffolding must be deleted in the B5
-production cutover train before Slice 5b opens.
+selector, and production-ineligible scaffolding are now deleted. Repository
+history retains the implementation and comparison evidence.
 
 Amends: ADR 0009 (unsafe performance paths), ADR 0013 (canonical tagged-word
 kernel), and ADR 0041 (execution words and separate storage ownership).
 
-Relates to: ADR 0008 (differential testing), ADR 0028 (allocator posture),
-and the
-[compact RegionSet storage-kernel tournament](../perf/experiments/term-region-set-storage-kernel.md).
+Relates to: ADR 0008 (differential testing) and ADR 0028 (allocator posture).
 
 ## Context
 
@@ -100,13 +98,13 @@ The only feature authorized by this decision is the direct
 implies `term-heap-kernel-migration`, and is not forwarded by `dreamvm`, the
 CLI, SDK crates, examples, or release feature sets.
 
-The existing `storage_kernel.rs` packet keeps the safe layout planner, oracle,
-and test or benchmark wrappers. The feature may add exactly one private audited
-raw module at `storage_kernel_raw.rs`. That raw module contains allocation,
-initialization, projection, growth, relocation, and drop machinery with an
-internal B4 or B5 candidate choice. B4 and B5 do not receive separate Cargo
-features, public constructors, or durable APIs. Feature unification must not
-turn the tournament into an operator-selectable runtime representation.
+At the time, the `storage_kernel.rs` packet kept the safe layout planner,
+oracle, and test or benchmark wrappers. The feature could add one private
+audited raw module at `storage_kernel_raw.rs`. That raw module contained
+allocation, initialization, projection, growth, relocation, and drop machinery
+with an internal B4 or B5 candidate choice. B4 and B5 do not receive separate
+Cargo features, public constructors, or durable APIs. Feature unification must
+not turn the tournament into an operator-selectable runtime representation.
 
 The feature must reject combination with:
 

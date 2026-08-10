@@ -18,7 +18,7 @@ literal, public, metadata, and durable subsystem holder under `ExecutionWord`,
 canonical Fragment, or an exact named owner. No generic `OffHeapTerm`,
 owning-`Term` carrier, conversion authority, or holder correctness migration
 survives for C2; C2 is Fragment and heap policy optimization only. Any section
-below that calls B5 nonselected, preserves B4 or tournament scaffolding, uses
+below that calls B5 nonselected, resurrects B4 or tournament scaffolding, uses
 the old 72-byte `ProcessHeap` or 784-byte `Process` density figures, defers a
 durable holder to C2, permits a valid graph to be rejected at a migrated or
 durable boundary, or places `AttachedFragment` in the 5b schema is superseded
@@ -1966,7 +1966,7 @@ real `.beam` fixtures.
 | Area | Required cases | Proof |
 | --- | --- | --- |
 | Word encoding | Every process immediate, direct address, external slot, header, forwarding state, maximum offset, stale safe process-block generation, stale surrogate table generation, stale surrogate global replacement epoch, malformed word, and every Fragment immediate, local edge, forbidden process or control state, and malformed segment | V0 layout assertions; `Copy`, no-drop, inert-word `Send + Sync`, movable proof-owner `Send + !Sync`, and proof scope `!Send + !Sync` checks; property round trips; invalid-word rejection; cross-type compile rejection; and Miri where applicable |
-| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; B5 replacement; empty, single-root, and tiny tuple or cons backing; descriptor pages; independently stale owner generation, scope epoch, and `DescriptorSlotGeneration`; independent owner, scope, and slot exhaustion | ADR 0049 selects coallocated B5 and deletes B4 plus tournament scaffolding before 5b. The production proof covers checked layout, zero empty backing, direct-path isolation, qualified descriptor payload and reference publication, stale three-clock rejection, relocation, rollback, and 10K and 100K density. Slice 4 attachment clocks, receipts, and layouts are historical 5c candidate evidence only. The old mailbox packet likewise selects no current schema or bound. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed. |
+| RegionSet layout and clocks | Default and `unsafe-arena` current layouts; B5 replacement; empty, single-root, and tiny tuple or cons backing; descriptor pages; independently stale owner generation, scope epoch, and `DescriptorSlotGeneration`; independent owner, scope, and slot exhaustion | ADR 0049 selects coallocated B5; the rejected implementation and tournament scaffolding are deleted. The production proof covers checked layout, zero empty backing, direct-path isolation, qualified descriptor payload and reference publication, stale three-clock rejection, relocation, rollback, and 10K and 100K density. Slice 4 attachment clocks, receipts, and layouts are historical 5c candidate evidence only. The old mailbox packet likewise selects no current schema or bound. No additive sidecar or rare-state, scheduler, or PID-table owner is allowed. |
 | List and tuple behavior | Empty, proper, improper, deep, wide, nested, shared subterms, aliases, and cycles where a supported external type permits them | OTP differential for equality, exact equality, ordering, hashing, formatting, matching, and ETF round trips |
 | Deferred descriptors | Separate resident and immutable child owners; Fragment and literal ranges; fun environment, flat-map pairs, and native-record fields; malformed bounds and owner generations | Exact slot-count and one-visit tests, immutable-range seal and owner-co-location validation, auto-trait compile tests, registry and child capacity accounting, and compile or repository proof that no descriptor contains `Term`, `OffHeapTerm`, `Any`, or a direct process pointer |
 | Persistent HAMT store | Immediate and compound roots, numeric type and signed-zero keys, lexical atom keys, invalid nonfinite floats, nested maps and DAGs, malformed cycles, routing collisions, every duplicate policy, immutable updates, repeated replacement of large values under a retained key, same-domain reuse, returned compound values, and cross-VM key collapse | Exact map-key equality, map comparison, routing and public hashes, unspecified default iteration with a bounded cursor, ordered materialization, node/root/backing/cache/cursor bytes, `Arc` operations, structural sharing, existing-key root retention, independent old-value backing and manifest retirement, destination rebuilding, atomic failure, and no-whole-map-rebuild counters |
@@ -2071,14 +2071,10 @@ work.
   append-only installer, nonowning capability, borrowed projection, and
   immediate tuple-and-cons scan are complete. It has no public projection or
   `ProcessHeap` embedding. The representation-neutral full-scan seal is
-  complete, as is its owner-bound `ExecutionWord` adapter. The joined compact
-  storage tournament retained the full-marker higher-ranked authority, a
-  separate unified-backing control, and a coallocated leading hypothesis. Its
-  safe planner and semantic oracle did not prove the raw B5 kernel. ADR 0046
-  authorized one default-off, production-unreachable B4 and B5 evidence
-  feature under the mandatory admission matrix and selected neither candidate.
-  ADR 0049 subsequently selected B5 as the sole 64-bit production
-  representation. Its private selected precursor now supplies checked fresh
+  complete, as is its owner-bound `ExecutionWord` adapter. ADR 0049 adjudicates
+  the historical storage comparison, selects B5 as the sole 64-bit production
+  representation, and deletes the rejected implementation and tournament
+  surface. Its private selected precursor now supplies checked fresh
   and spare-capacity layout plus consuming stopped growth for tuple and cons
   direct storage and exact big-int, float, ref, port, pid, flat-map, and
   native-record descriptors. Its exhaustive table gives each deferred family
@@ -2089,9 +2085,9 @@ work.
   pre-swap failure. Unrestricted valid-graph and deferred family coverage,
   collection, all five binary-vheap policy laws, final density, and allocator
   evidence remain before the durable-owner proof can close. The maintained
-  64-byte heap-policy model is a layout obligation only. The ordered work then
-  deletes B4 and tournament scaffolding before the atomic heap-only 5b holder
-  conversion. Optional attachment remains separate 5c work.
+  64-byte heap-policy model is a layout obligation only. The atomic heap-only
+  5b holder conversion remains next; optional attachment remains separate later
+  5c work.
 - `region-set-v1`, `root-inventory-adapter-v1`, and the safe process-block
   backend have not yet replaced the proof-only owners, the `Term`-based
   `Rootset<'_>`, young and old vectors, old `HeapRegions`, and snapshot

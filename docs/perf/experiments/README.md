@@ -72,6 +72,5 @@ standing are in [`../README.md`](../README.md) and
 - [Term-heap kernel build authority](term-heap-kernel-build-authority.md)
 - [Term heap word representation proof](term-heap-word-proof.md)
 - [Term RegionSet contract and layout proof](term-region-set-layout.md)
-- [Compact RegionSet storage-kernel tournament](term-region-set-storage-kernel.md)
 - [Term resident mailbox layout tournament](term-resident-mailbox-layout.md)
 - [Major collection and density envelope](term-major-density-envelope.md)

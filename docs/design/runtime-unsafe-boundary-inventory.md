@@ -6,13 +6,11 @@ with the C0 inventory closed. Exact native product and static catalog
 classification are active, while the replacement unsafe owners in this ledger
 are not implemented.
 
-ADR 0049 supersedes this inventory's RegionSet tournament disposition. The B4
-evidence row remains historical input only. Coallocated B5 is the sole selected
-64-bit foundation representation in
+ADR 0049 supersedes this inventory's RegionSet tournament disposition.
+Coallocated B5 is the sole selected 64-bit foundation representation in
 `execution_word/region_set/storage.rs`; there is no production feature, safe
-physical peer, selector, or shadow owner. The B4 source, feature, candidate,
-session, report, hot-ledger, quarantine, attachment-initialization, and fault
-scaffolding are deleted before 5b. Ordinary algorithmic unsafe work remains
+physical peer, selector, or shadow owner. The rejected source, feature, and
+tournament scaffolding are deleted. Ordinary algorithmic unsafe work remains
 fully governed by ADR 0009.
 
 ADR 0050 fixes the native rows below. The code server owns generation
@@ -315,53 +313,42 @@ Flags: `GATED`, `PLANNED`, `FEATURE-OPEN`.
   `crates/dreamvm-term/Cargo.toml`, and the
   [term address tournament](../perf/experiments/term-address-tournament.md).
 
-### U05B: RegionSet storage evidence kernel
+### U05B: selected RegionSet storage kernel
 
-Flags: `GATED`, `ACTIVE`, `EVIDENCE-ONLY`.
+Flags: `GATED`, `PLANNED`.
 
-- Current operation and invariant: the historical B4 evidence packet performs
-  real checked owner-core and unified-backing allocation, initialization,
-  higher-ranked copied projection, stopped growth through the actual core,
-  descriptor-based layout reconstruction, exact retirement, and fail-closed
-  corruption quarantine. Raw allocation and provenance operations are
-  confined to `storage_kernel_raw.rs`; safe wrappers expose no pointer,
-  address integer, raw layout, backing reference, or owned handle. This is
-  retained decision evidence, not a production candidate.
-- Current gate and default: ADR 0046 reserved the default-off direct
-  `dreamvm-term/unsafe-region-set-storage-tournament` evidence feature. It
-  implies `term-heap-kernel-migration`, is not forwarded by a facade or release
-  composition, and rejects legacy `unsafe-arena` and
-  `legacy-owning-term-abi` combinations. ADR 0049 supersedes its selection
-  authority and requires the feature and tournament scaffolding to be deleted
-  before 5b.
-- Present owner and evidence: `dreamvm-term` owns the safe planner and semantic
-  oracle. B4 exists only as the separate unified-backing historical control
-  behind the direct evidence feature. Its lifecycle, deterministic preparation
-  faults, requested-byte ledger, safe-oracle properties, and pinned Miri
-  teardown subset are implemented.
-- Selected owner or capability: ADR 0049 selects B5 as the sole 64-bit
-  production RegionSet representation in
-  `execution_word/region_set/storage.rs`. It admits no B4 selector, safe
-  physical peer, shadow owner, or tournament feature to production.
-- Fresh evidence required: the selected B5 production kernel still must prove
-  checked allocation and teardown, provenance, cross-domain projection, root
-  and interior rewrite, collection, current-main density, allocator usable
-  size, representative workloads, pinned-OTP differentials, and the complete
-  heap-only Slice 5b gate. Attachment reuse and attachment-generation behavior
-  are independent optional 5c evidence and are not joined B5 admission gates.
-- Deletion or recertification condition: delete B4, the raw tournament module,
-  feature, selectors, and temporary evidence scaffolding before authorizing
-  B5 production. The historical B4 results remain decision inputs only.
+- Current operation and invariant: the selected B5 precursor performs checked
+  coallocated layout, partial initialization, projection from allocation
+  provenance, stopped relocation, root and interior rewriting, rollback, and
+  exact retirement inside one private module. Qualified descriptor slots own
+  typed family and binary leases under three nonwrapping clocks. No raw pointer,
+  address integer, layout handle, or owner escapes the module.
+- Current gate and default: `term-heap-kernel-migration` compiles the inactive
+  precursor. It rejects the legacy `unsafe-arena` and owning native ABI and has
+  no `ProcessHeap`, collector, mailbox, facade, or public SDK constructor.
+- Present owner and evidence: `dreamvm-term` owns the B5 module. Focused debug
+  and release properties, fault matrices, exact layout checks, strict-provenance
+  Miri, canonical Fragment sharing, and persistent-root cohort tests exercise
+  the selected representation directly.
+- Selected owner or capability: ADR 0049 makes this B5 organization the sole
+  64-bit production `RegionSetOwner`. It admits no representation feature,
+  selector, safe physical peer, or shadow owner.
+- Fresh evidence required: production still needs unrestricted valid-graph and
+  deferred-family closure, collection, cross-owner transfer, complete
+  binary-vheap policy, current-main density, allocator usable size,
+  representative workloads, pinned-OTP differentials, and the complete
+  heap-only Slice 5b cut. Attachment remains independent optional 5c work.
+- Deletion or recertification condition: Slice 5b embeds the same selected
+  owner directly, removes the migration-only dead-code posture, and proves the
+  complete holder and collector boundary. It does not preserve a precursor or
+  alternate representation beside production.
 - Trust, multi-VM, and density risk: a structurally valid address is not live
-  provenance. Partial initialization, stale owner or scope clocks, foreign
-  domains, stopped relocation, allocation rounding, and simultaneous old and
-  new backing are first-class evidence rows.
-- Exact source evidence: ADR 0046, the
-  [compact RegionSet storage-kernel tournament](../perf/experiments/term-region-set-storage-kernel.md),
-  the existing safe
-  `crates/dreamvm-term/src/execution_word/region_set/storage_kernel.rs`, the raw
-  `crates/dreamvm-term/src/execution_word/region_set/storage_kernel_raw.rs`, and
-  `crates/dreamvm-term/Cargo.toml` for the direct feature declaration.
+  provenance. Partial initialization, stale owner, scope, or slot clocks,
+  foreign domains, stopped relocation, allocation rounding, and simultaneous
+  old and candidate allocations remain first-class evidence rows.
+- Exact source evidence: ADR 0049,
+  `crates/dreamvm-term/src/execution_word/region_set/storage.rs`, and the B5,
+  Fragment, and PersistentRoot jobs in `.github/workflows/ci.yml`.
 
 ## Collection, process residency, and execution handoff
 

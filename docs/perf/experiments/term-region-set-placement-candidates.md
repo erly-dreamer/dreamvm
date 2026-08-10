@@ -4,9 +4,9 @@ Status: historical candidate evidence complete; B5 selected by ADR 0049; no
 process storage change
 
 ADR 0049 closes the selection this experiment informed. Coallocated B5 is the
-sole 64-bit production representation. B4 and all candidate-selection
-scaffolding are deleted before 5b; the measured candidate comparisons remain
-historical evidence only. The 72-byte `ProcessHeap` and 784-byte `Process`
+sole 64-bit production representation. The rejected raw implementation and all
+candidate-selection scaffolding are deleted; the measured safe comparisons
+remain historical evidence only. The 72-byte `ProcessHeap` and 784-byte `Process`
 controls predate the binary-vheap fields. The current-main remeasurement below
 records 112 and 824 bytes for the safe build. Production B5 authorization still
 requires its own fresh density packet after all five binary-vheap laws land.
@@ -19,16 +19,13 @@ and references. Attachment occupancy and receipts remain a 5c selection.
 ## Outcome
 
 At the time of this tournament, no physical `RegionSetOwner` placement was
-selected. ADR 0049 subsequently selects B5. The first tournament found an exact
-40-byte compact-marker envelope, but no safe composition met the layout,
+selected. ADR 0049 subsequently selects B5. The first tournament found an
+exact 40-byte compact-marker envelope, but no safe composition met the layout,
 fallibility, address-stability, growth, and authority laws together. The
-follow-on
-[compact storage-kernel tournament](term-region-set-storage-kernel.md) now
-closes the joined authority and backing search. It keeps the existing 24-byte
-exact-domain marker and narrows backing to a 32-byte full-marker core plus one
-separate unified backing as the B4 control, or a 32-byte full-marker header
-coallocated with all backing sections as what was then the B5 leading
-hypothesis.
+follow-on storage comparison closed the joined authority and backing search
+and selected a 32-byte full-marker header coallocated with all backing
+sections. The rejected implementation and comparison scaffold are deleted;
+repository history retains their evidence.
 
 Both retained organizations required a new audited allocation kernel. The
 packet therefore stopped before unsafe code and production selection. It added
@@ -219,7 +216,7 @@ Using either dependency would outsource an unsafe allocation kernel without
 meeting typed failure, direct relocation, or backing-shape requirements. The
 candidate is rejected before dependency policy or throughput can decide it.
 
-## Joined tournament result and next dependency
+## Selected physical dependency
 
 The tournament retained the full 24-byte marker through the existing
 higher-ranked owner callback. A lifetime-branded RAII scope remained its
@@ -227,29 +224,12 @@ ergonomic control. Compact generation-plus-epoch markers are rejected because
 they cannot durably reject a foreign term domain in safe Rust. Exact domain
 identity does not come from coincident clocks or construction convention.
 
-The tournament retained two purpose-built organizations. B4 places the full
-marker and one pointer in a 32-byte boxed core, followed by a separate unified
-backing allocation. B5 starts one coallocation with the same 32-byte marker and header,
-then stores the descriptor and all backing sections. Both request one 32-byte
-empty owner and zero empty backing. For the focused eight-young, four-old,
-two-cold geometry, both request 240 out-of-line bytes. B4 uses two live
-allocations and direct depth two; B5 uses one allocation and direct depth one.
-Their byte equality kept B4 a real falsification control rather than an
-artificially weaker shape.
-
-The safe paired-index observation reports a fourfold byte reduction for the
-two-bit index but about 2.60 times slower sequential lookup across 16,384 words
-in the short development-host run. That negative result keeps dense versus
-packed metadata open for representative point-projection and collection
-measurements.
-
-ADR 0046 authorized an audited raw allocation tournament that tested B4 and B5
-through the same mandatory Miri, property, injected-failure, allocator,
-density, relocation, projection, and workload matrix. The direct-crate feature
-was default off and production unreachable. ADR 0049 later selected B5 as the
-sole 64-bit production representation and made B4, the feature, and selection
-scaffolding deletion inputs before 5b. The linked storage-kernel packet retains
-the historical table and records the remaining B5 production admission gates.
+ADR 0049 selects B5: one coallocation starts with the 32-byte exact-domain
+marker and header, then stores the descriptor and every direct and cold backing
+section. The rejected raw implementation and temporary comparison surface are
+deleted; repository history retains their evidence. The current private B5
+module and its focused CI lane record the remaining production admission
+gates.
 
 DREAM-local incubation remains appropriate because DREAM is the only current
 consumer and the representation is tied to `ExecutionWord`, RegionSet clocks,
@@ -267,15 +247,13 @@ same behavior would compare different process layouts and invalidate a common
 production density and projection evidence set.
 
 The retained direction was one canonical foundation representation. ADR 0046
-explicitly extended ADR 0013's policy class to the separate RegionSet owner but
-granted only evidence authority: one audited module could implement both
-candidates behind the default-off direct
-`dreamvm-term/unsafe-region-set-storage-tournament` feature. It granted no
-production constructor, runtime consumer, release composition, or public SDK
-surface. ADR 0049 used that evidence to select B5 and requires the B4 and
-tournament surfaces to be deleted before production 5b. ADR 0009 continues to
-govern swappable unsafe algorithms operating over the selected representation;
-it does not authorize a structurally different safe RegionSet fallback.
+temporarily extended ADR 0013's policy class to collect evidence for the
+separate RegionSet owner without granting a production constructor, runtime
+consumer, release composition, or public SDK surface. ADR 0049 uses that
+evidence to select B5. The rejected implementation and temporary evidence
+surface are now deleted. ADR 0009 continues to govern swappable unsafe
+algorithms operating over the selected representation; it does not authorize a
+structurally different safe RegionSet fallback.
 
 The selected B5 production proof must include:
 
@@ -298,13 +276,13 @@ The selected B5 production proof must include:
   operations at every supported density.
 
 ADR 0049 supplies the selection: B5 is the sole 64-bit production
-representation. Before production authorization, delete B4 and the temporary
-tournament feature. At atomic 5b cutover, delete these rejected composition
+representation, and the rejected implementation and temporary tournament
+feature are deleted. At atomic 5b cutover, delete these rejected composition
 models, the semantic prototype placement, and any superseded descriptor
 bridges in the same functional series. If the selected B5 implementation
 cannot clear its production evidence, keep production unchanged and revise the
-accepted design explicitly. Do not revive B4 or infer a different selection
-from this historical packet.
+accepted design explicitly. Do not revive the rejected representation or infer
+a different selection from this historical packet.
 
 ## Reproduction
 

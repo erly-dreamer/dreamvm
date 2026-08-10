@@ -3,12 +3,12 @@
 Status: in-flight design checkpoint, production authority unchanged
 
 ADR 0049 selects coallocated B5 and amends this inventory. The detailed holder
-names remain the 5b cut set, but B4, the tournament feature, candidate and
-report surfaces, hot ledger, quarantine, and attachment-initialization evidence
-are deletion inputs, not production choices. The 5b resident mailbox value is
-heap-only with no dormant attachment arm. A valid BEAM graph cannot be rejected
-at a migrated or durable boundary; an exact owner descriptor must exist before
-that boundary switches. The cut includes every reachable running, stopped,
+names remain the 5b cut set. The rejected B4 implementation and tournament
+surface are deleted rather than retained as production choices. The 5b
+resident mailbox value is heap-only with no dormant attachment arm. A valid
+BEAM graph cannot be rejected at a migrated or durable boundary; an exact owner
+descriptor must exist before that boundary switches. The cut includes every
+reachable running, stopped,
 detached, public, literal, metadata, and durable subsystem holder, including
 spawn, distribution, ETF, timers, scheduler I/O, ETS, persistent terms, ports,
 sockets, native inboxes, resources, configuration, tracing, registries, host
@@ -35,8 +35,8 @@ authorize a sidecar, a mixed holder process, or an attached mailbox path.
 
 No representation selection remains open. ADR 0049 selects the coallocated B5
 organization with one eight-byte `ProcessHeap` handle and one 32-byte header as
-the sole production owner and requires B4 plus tournament scaffolding to be
-deleted before authorization. The resident-mailbox packet is historical 5c
+the sole production owner. The rejected B4 and tournament scaffolding are
+deleted. The resident-mailbox packet is historical 5c
 evidence only. Its measured two-arm layout does not select a production schema,
 and Slice 5b carries exactly `Heap(ExecutionWord)` with no attached tag,
 constructor, branch, or size cost. Before Slice 5c may select attachment, it

@@ -166,21 +166,21 @@ coallocated B5 as the sole C1 physical owner on the explicit 64-bit target
 contract. The production module will have one eight-byte `ProcessHeap` handle,
 one 32-byte header allocation when empty, and one audited private unsafe
 module. It has no candidate discriminant, safe physical peer, feature,
-selector, or shadow owner. The current B4 lifecycle code remains only as
-production-unreachable decision evidence. The private selected
+selector, or shadow owner. The rejected B4 lifecycle code and all tournament
+scaffolding are deleted; repository history retains the decision evidence. The
+private selected
 `execution_word/region_set/storage.rs` module now contains an inactive B5
 precursor for checked fresh-owner layout and construction, initialized-prefix
 rollback, provenance-derived direct and qualified cold-record projection,
-retained deallocation layout, and exactly-once terminal teardown. It remains
-unreachable from `ProcessHeap` and grants no production constructor.
+stopped relocation, typed family and binary leases, retained deallocation
+layout, and exactly-once terminal teardown. Canonical shared Fragment roots and
+the first persistent-map root cohort prerequisite are also implemented. These
+remain unreachable from `ProcessHeap` and grant no production constructor.
 
-The next C1 train extends that fresh-owner precursor through growth, stopped
-relocation and rollback, complete roots and interiors, valid graphs, DAG
-sharing, complete term families, map and HAMT behavior, five binary-vheap policy
-words, and current-main density. It then deletes the B4 source,
-tournament feature, selector vocabulary, report and session types, hot ledger,
-quarantine, attachment-initialization, and fault scaffolding before the direct
-5b switch. Slice 5b is heap-only and carries no dormant attachment arm. Slice
+The next C1 train closes unrestricted valid graphs, the remaining deferred
+families, persistent HAMT behavior, cross-owner binary transfer, collection,
+five binary-vheap policy words, and current-main density before the direct 5b
+switch. Slice 5b is heap-only and carries no dormant attachment arm. Slice
 5c may separately open a heap-or-attached schema only after tracing,
 quiescence, cleanup, retirement, reuse, current-main layout, and density pass.
 The historical two-arm mailbox packet is 5c evidence, not a selected schema.
