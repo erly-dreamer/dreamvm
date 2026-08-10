@@ -15,11 +15,11 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-113 suites, 2611 cases. **2136 actually compared**, of which 1841 agree with C BEAM. 43 suites are fully compared and fully agreeing.
+114 suites, 2625 cases. **2515 actually compared**, of which 2216 agree with C BEAM. 53 suites are fully compared and fully agreeing.
 
-**475 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**110 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**Coverage: 113 of 268 suites in the fetched corpus have a baseline; 155 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 114 of 268 suites in the fetched corpus have a baseline; 154 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -27,7 +27,7 @@ count is how a suite that measured nothing reports as perfect.
 | `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 10 | 5 | 5 | 0 |
 | `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 20 | 16 | 4 | 0 |
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
-| `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
+| `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 7 | 6 | 6 | 0 | 1 |
 | `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
 | `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 1 | 0 | 23 |
 | `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
@@ -50,6 +50,7 @@ count is how a suite that measured nothing reports as perfect.
 | `pdict_SUITE.erl` | `lib/kernel/test/pdict_SUITE.erl` | 10 | 10 | 7 | 3 | 0 |
 | `pg_SUITE.erl` | `lib/kernel/test/pg_SUITE.erl` | 32 | 23 | 18 | 5 | 9 |
 | `prim_file_SUITE.erl` | `lib/kernel/test/prim_file_SUITE.erl` | 45 | 45 | 41 | 4 | 0 |
+| `prim_net_SUITE.erl` | `lib/kernel/test/prim_net_SUITE.erl` | 10 | 6 | 4 | 2 | 4 |
 | `ram_file_SUITE.erl` | `lib/kernel/test/ram_file_SUITE.erl` | 11 | 10 | 10 | 0 | 1 |
 | `rpc_SUITE.erl` | `lib/kernel/test/rpc_SUITE.erl` | 21 | 17 | 8 | 9 | 4 |
 | `sendfile_SUITE.erl` | `lib/kernel/test/sendfile_SUITE.erl` | 16 | 16 | 10 | 6 | 0 |
@@ -60,15 +61,15 @@ count is how a suite that measured nothing reports as perfect.
 | `zlib_SUITE.erl` | `lib/kernel/test/zlib_SUITE.erl` | 40 | 40 | 19 | 21 | 0 |
 | `zzz_SUITE.erl` | `lib/kernel/test/zzz_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 35 | 0 | 0 |
-| `array_SUITE.erl` | `lib/stdlib/test/array_SUITE.erl` | 56 | 29 | 29 | 0 | 27 |
+| `array_SUITE.erl` | `lib/stdlib/test/array_SUITE.erl` | 56 | 56 | 56 | 0 | 0 |
 | `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
-| `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 0 | 0 | 0 | 26 |
+| `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 26 | 0 | 0 |
 | `beam_lib_SUITE.erl` | `lib/stdlib/test/beam_lib_SUITE.erl` | 16 | 16 | 14 | 2 | 0 |
 | `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 21 | 16 | 5 | 0 |
-| `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 57 | 0 | 0 | 0 | 57 |
+| `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 59 | 59 | 58 | 1 | 0 |
 | `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 19 | 0 | 0 |
-| `calendar_prop_SUITE.erl` | `lib/stdlib/test/calendar_prop_SUITE.erl` | 11 | 0 | 0 | 0 | 11 |
+| `calendar_prop_SUITE.erl` | `lib/stdlib/test/calendar_prop_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
 | `dict_SUITE.erl` | `lib/stdlib/test/dict_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
 | `digraph_SUITE.erl` | `lib/stdlib/test/digraph_SUITE.erl` | 15 | 15 | 15 | 0 | 0 |
 | `digraph_utils_SUITE.erl` | `lib/stdlib/test/digraph_utils_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
@@ -82,23 +83,23 @@ count is how a suite that measured nothing reports as perfect.
 | `erl_pp_SUITE.erl` | `lib/stdlib/test/erl_pp_SUITE.erl` | 51 | 51 | 50 | 1 | 0 |
 | `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
 | `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 2 | 4 | 0 |
-| `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 0 | 0 | 0 | 6 |
+| `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 21 | 21 | 21 | 0 | 0 |
 | `filelib_SUITE.erl` | `lib/stdlib/test/filelib_SUITE.erl` | 24 | 24 | 21 | 3 | 0 |
 | `filename_SUITE.erl` | `lib/stdlib/test/filename_SUITE.erl` | 29 | 29 | 29 | 0 | 0 |
 | `fixtable_SUITE.erl` | `lib/stdlib/test/fixtable_SUITE.erl` | 9 | 9 | 9 | 0 | 0 |
 | `format_SUITE.erl` | `lib/stdlib/test/format_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
-| `gb_sets_property_test_SUITE.erl` | `lib/stdlib/test/gb_sets_property_test_SUITE.erl` | 20 | 0 | 0 | 0 | 20 |
+| `gb_sets_property_test_SUITE.erl` | `lib/stdlib/test/gb_sets_property_test_SUITE.erl` | 20 | 20 | 20 | 0 | 0 |
 | `gen_event_SUITE.erl` | `lib/stdlib/test/gen_event_SUITE.erl` | 35 | 35 | 32 | 3 | 0 |
 | `gen_fsm_SUITE.erl` | `lib/stdlib/test/gen_fsm_SUITE.erl` | 41 | 41 | 40 | 1 | 0 |
 | `graph_SUITE.erl` | `lib/stdlib/test/graph_SUITE.erl` | 24 | 24 | 24 | 0 | 0 |
 | `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 1 | 1 | 0 | 7 |
 | `io_proto_SUITE.erl` | `lib/stdlib/test/io_proto_SUITE.erl` | 30 | 1 | 1 | 0 | 29 |
-| `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 25 | 25 | 0 | 7 |
+| `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 32 | 32 | 0 | 0 |
 | `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 82 | 80 | 2 | 0 |
-| `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 0 | 0 | 0 | 109 |
+| `lists_property_test_SUITE.erl` | `lib/stdlib/test/lists_property_test_SUITE.erl` | 109 | 109 | 109 | 0 | 0 |
 | `log_mf_h_SUITE.erl` | `lib/stdlib/test/log_mf_h_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `maps_SUITE.erl` | `lib/stdlib/test/maps_SUITE.erl` | 34 | 34 | 30 | 4 | 0 |
 | `math_SUITE.erl` | `lib/stdlib/test/math_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
@@ -106,15 +107,15 @@ count is how a suite that measured nothing reports as perfect.
 | `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 9 | 0 | 0 |
-| `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 0 | 0 | 0 | 74 |
+| `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 74 | 0 | 0 |
 | `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 15 | 18 | 0 |
 | `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
 | `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 13 | 25 | 1 |
 | `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
 | `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
-| `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 0 | 0 | 0 | 23 |
-| `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 15 | 15 | 0 | 1 |
+| `sets_property_test_SUITE.erl` | `lib/stdlib/test/sets_property_test_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
+| `shell_docs_SUITE.erl` | `lib/stdlib/test/shell_docs_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
 | `shell_docs_markdown_SUITE.erl` | `lib/stdlib/test/shell_docs_markdown_SUITE.erl` | 103 | 103 | 103 | 0 | 0 |
 | `sigils_SUITE.erl` | `lib/stdlib/test/sigils_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
 | `slave_SUITE.erl` | `lib/stdlib/test/slave_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
@@ -131,7 +132,7 @@ count is how a suite that measured nothing reports as perfect.
 | `unicode_SUITE.erl` | `lib/stdlib/test/unicode_SUITE.erl` | 23 | 23 | 15 | 8 | 0 |
 | `unicode_util_SUITE.erl` | `lib/stdlib/test/unicode_util_SUITE.erl` | 19 | 19 | 19 | 0 | 0 |
 | `uri_string_SUITE.erl` | `lib/stdlib/test/uri_string_SUITE.erl` | 74 | 74 | 74 | 0 | 0 |
-| `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 0 | 0 | 0 | 4 |
+| `uri_string_property_test_SUITE.erl` | `lib/stdlib/test/uri_string_property_test_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `win32reg_SUITE.erl` | `lib/stdlib/test/win32reg_SUITE.erl` | 8 | 0 | 0 | 0 | 8 |
 | `y2k_SUITE.erl` | `lib/stdlib/test/y2k_SUITE.erl` | 10 | 10 | 10 | 0 | 0 |
 | `zstd_SUITE.erl` | `lib/stdlib/test/zstd_SUITE.erl` | 14 | 14 | 11 | 3 | 0 |
@@ -789,6 +790,13 @@ the API boundary silently creates a directory here. One shape, two call sites:
 the filename argument is coerced instead of type-checked. OTP's rule is in
 `prim_file.erl` itself, which guards on `is_list`/`is_binary` before reaching
 the NIF.
+
+### `prim_net_SUITE.erl`
+
+`lib/kernel/test/prim_net_SUITE.erl`
+
+- **`if_index2name`** — UNCLASSIFIED. 
+- **`if_name2index`** — UNCLASSIFIED. 
 
 ### `rpc_SUITE.erl`
 
@@ -3222,6 +3230,20 @@ reference implementation by then, so the differential content of the case
 passes; what fails is re-running it under a lowered trap limit. Same root cause and same
 closing condition as `copy` and `longest_common_trap`.
 
+### `binary_property_test_SUITE.erl`
+
+`lib/stdlib/test/binary_property_test_SUITE.erl`
+
+- **`replace_case`** — ADDRESS. The parity register's "`binary:replace/3,4` refuses a fun replacement" row,
+reached by a generator instead of by hand. PropEr shrank it to the smallest
+witness there is:
+
+    binary:replace(<<>>, <<0>>, Fun, [])  ->  error:badarg
+
+Nothing new about the gap; what is new is that the property suite reproduces
+it independently and will keep failing until the register row closes, which
+makes this case that row's standing regression test.
+
 ### `digraph_utils_SUITE.erl`
 
 `lib/stdlib/test/digraph_utils_SUITE.erl`
@@ -4293,6 +4315,37 @@ does not reproduce is a user-visible wrong answer with a published expected
 value beside it, which makes these unusually cheap to isolate. Not yet reduced
 to individual calls; `ct_doctest` prints each failing example in the case's own
 log, so the next step is reading them rather than instrumenting anything.
+
+### `shell_docs_SUITE.erl`
+
+`lib/stdlib/test/shell_docs_SUITE.erl`
+
+- **`render_prop`** — ADDRESS. DREAM hands Common Test a RELATIVE `data_dir`, so the property group cannot
+find its sources. `ct_property_test:init_per_suite/1` derives the property
+directory from `data_dir`'s parent; CT has already changed cwd to the log
+directory by then, so a relative path resolves against the wrong place:
+
+    file:set_cwd("./property_test") returned {error,enoent}.
+    Cwd = ".../logs/ct_run.nonode@nohost..."
+
+`init_per_group` then fails with "Property test compilation failed in
+./property_test" and every case in the group auto-skips. Measured side by
+side, same work directory, same suite:
+
+    C BEAM  {data_dir, ".../shell-docs-SUITE-erl-cbeam/shell_docs_SUITE_data/"}
+    DREAM   {data_dir, "./shell_docs_SUITE_data/"}
+
+`test_server_ctrl` builds `data_dir` as `filename:dirname(code:which(Suite))`
+plus `_data`, so DREAM's code server is reporting a bare `shell_docs_SUITE.beam`
+for this suite where OTP reports the absolute path. Not universal: the same
+harness gives DREAM an absolute `data_dir` for `lists_property_test_SUITE`, and
+a standalone probe of `code:which/1` over a module loaded from an added path
+agrees on both engines. So the trigger is narrower than "code:which is
+relative" and is not yet isolated.
+
+Anything reading `data_dir` or `priv_dir` as a path is exposed, which is most
+suites with a `_data` directory — this one is simply where it became
+visible.
 
 ### `sofs_SUITE.erl`
 
