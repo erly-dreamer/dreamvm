@@ -24040,17 +24040,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // so a module missing from `module_may_intercept` fails loudly in the
         // test suite instead of silently losing its intercept in release.
         let intercepts_admitted = Self::module_may_intercept(module_name);
-        if intercepts_admitted || cfg!(debug_assertions) {
-            if let Some(outcome) =
+        if (intercepts_admitted || cfg!(debug_assertions))
+            && let Some(outcome) =
                 self.run_intercept_chain(module_name, func_name, dest_arity, arity, is_tail)
-            {
-                debug_assert!(
-                    intercepts_admitted,
-                    "intercept chain claimed {module_name}:{func_name}/{arity}, \
+        {
+            debug_assert!(
+                intercepts_admitted,
+                "intercept chain claimed {module_name}:{func_name}/{arity}, \
                      which module_may_intercept excludes"
-                );
-                return outcome;
-            }
+            );
+            return outcome;
         }
 
         // --- Static BIF table ---
