@@ -80,7 +80,7 @@ name = "re_SUITE.erl"
 "combined_options" = "failed"
 "compile_options" = "failed"
 "end_per_suite" = "ok"
-"error_handling" = "failed"
+"error_handling" = "ok"
 "error_info" = "failed"
 "global_capture" = "ok"
 "global_unicode_validation" = "ok"
@@ -92,7 +92,7 @@ name = "re_SUITE.erl"
 "match_limit" = "failed"
 "old_pcre1" = "failed"
 "opt_all_names" = "ok"
-"opt_dupnames" = "failed"
+"opt_dupnames" = "ok"
 "opt_never_utf" = "failed"
 "opt_no_start_optimize" = "failed"
 "opt_ucp" = "ok"
@@ -108,7 +108,7 @@ name = "re_SUITE.erl"
 "replace_input_types" = "ok"
 "replace_return" = "failed"
 "replace_with_fun" = "failed"
-"run_options" = "failed"
+"run_options" = "ok"
 "split_autogen" = "failed"
 "split_options" = "failed"
 "split_specials" = "ok"
@@ -125,16 +125,27 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`re:compile/2` ACCEPTS a pattern OTP refuses. The suite's `ctest`/`crtest`
-helpers assert that `"(?<FOO>ABC)|(?<FOO>DEF)"` fails to compile without the
-`dupnames` option (`re_SUITE.erl:119` and `:321`); DREAM compiles it and the
-helper returns its `error` sentinel.
+The `{newline, cr}` and `{newline, any}` conventions have no backend
+equivalent, so DREAM refuses them rather than silently using `lf` semantics:
+`re:compile("abcd.*D", [{newline,cr}])` is `{ok, MP}` on OTP 29.0.5 and
+`{error, {"{newline, cr|any} is not supported by the DREAM regex engine; use
+{newline, lf|crlf|anycrlf}", 0}}` here, and each of these cases dies on the
+first line that asks for one.
 
-ADDRESS. Duplicate subpattern names are a real ambiguity, which is why PCRE
-makes the caller opt in with `dupnames` before it will resolve them, and
-accepting the pattern silently means a later `{capture, ['FOO'], _}` resolves
-to whichever branch the engine happens to prefer. The `dupnames` option itself
-already works, so this is the missing refusal rather than a missing feature.
+The engine has exactly two line-terminator settings: `\\n` (the OTP default,
+which is `lf`) and a CRLF mode covering `\\r\\n`, `\\r` and `\\n` (exact for
+`anycrlf`, an approximation for strict `crlf`). `cr` needs a terminator set of
+`\\r` ALONE -- so `.` must skip `\\r` but match `\\n`, the opposite of the
+engine's only other mode -- and `any` needs the full Unicode set (VT, FF, NEL,
+LS, PS as well). Both are reachable by rewriting `.`, `^` and `$` in the
+pattern the way DREAM already rewrites `$` and `\\R`; neither is expressible by
+a builder flag.
+
+ADDRESS. `{newline, Type}` is a documented compile option and refusing two of
+its five values is a real gap, not a backend-capability boundary of the kind
+ADR 0027 covers: the refusal is loud (an `{error, _}` naming the option), so
+nothing silently mismatches, but a caller with CR-terminated input cannot
+express it at all.
 """
 
 [[suite.divergence]]
@@ -143,39 +154,27 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`re:compile/2` ACCEPTS a pattern OTP refuses. The suite's `ctest`/`crtest`
-helpers assert that `"(?<FOO>ABC)|(?<FOO>DEF)"` fails to compile without the
-`dupnames` option (`re_SUITE.erl:119` and `:321`); DREAM compiles it and the
-helper returns its `error` sentinel.
+The `{newline, cr}` and `{newline, any}` conventions have no backend
+equivalent, so DREAM refuses them rather than silently using `lf` semantics:
+`re:compile("abcd.*D", [{newline,cr}])` is `{ok, MP}` on OTP 29.0.5 and
+`{error, {"{newline, cr|any} is not supported by the DREAM regex engine; use
+{newline, lf|crlf|anycrlf}", 0}}` here, and each of these cases dies on the
+first line that asks for one.
 
-ADDRESS. Duplicate subpattern names are a real ambiguity, which is why PCRE
-makes the caller opt in with `dupnames` before it will resolve them, and
-accepting the pattern silently means a later `{capture, ['FOO'], _}` resolves
-to whichever branch the engine happens to prefer. The `dupnames` option itself
-already works, so this is the missing refusal rather than a missing feature.
-"""
+The engine has exactly two line-terminator settings: `\\n` (the OTP default,
+which is `lf`) and a CRLF mode covering `\\r\\n`, `\\r` and `\\n` (exact for
+`anycrlf`, an approximation for strict `crlf`). `cr` needs a terminator set of
+`\\r` ALONE -- so `.` must skip `\\r` but match `\\n`, the opposite of the
+engine's only other mode -- and `any` needs the full Unicode set (VT, FF, NEL,
+LS, PS as well). Both are reachable by rewriting `.`, `^` and `$` in the
+pattern the way DREAM already rewrites `$` and `\\R`; neither is expressible by
+a builder flag.
 
-[[suite.divergence]]
-case = "error_handling"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-A capture specification DREAM accepts where OTP refuses it, and a named-capture
-list DREAM ignores.
-
-`error_handling` asserts that an invalid capture list element raises `badarg`:
-`re:run("apa", "p", [{capture,[1,{a}]},global])` is
-`{'EXIT',{badarg,[{re,run,...}|_]}}` on OTP 29.0.5 and `{match,[[{-1,0}]]}`
-here, so a typo in a capture list becomes a phantom "match at offset -1"
-instead of an error.
-
-`opt_dupnames` asks for twenty named captures under `dupnames`
-(`{capture, ['S','u','b',...], binary}`) and DREAM answers a bare `match` where
-OTP answers `{match, [<<"S">>, <<"u">>, ...]}`, so the requested captures are
-dropped rather than returned.
-
-ADDRESS, both silent: one invents a result, the other loses one.
+ADDRESS. `{newline, Type}` is a documented compile option and refusing two of
+its five values is a real gap, not a backend-capability boundary of the kind
+ADR 0027 covers: the refusal is loud (an `{error, _}` naming the option), so
+nothing silently mismatches, but a caller with CR-terminated input cannot
+express it at all.
 """
 
 [[suite.divergence]]
@@ -304,29 +303,6 @@ wrong match.
 """
 
 [[suite.divergence]]
-case = "opt_dupnames"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-A capture specification DREAM accepts where OTP refuses it, and a named-capture
-list DREAM ignores.
-
-`error_handling` asserts that an invalid capture list element raises `badarg`:
-`re:run("apa", "p", [{capture,[1,{a}]},global])` is
-`{'EXIT',{badarg,[{re,run,...}|_]}}` on OTP 29.0.5 and `{match,[[{-1,0}]]}`
-here, so a typo in a capture list becomes a phantom "match at offset -1"
-instead of an error.
-
-`opt_dupnames` asks for twenty named captures under `dupnames`
-(`{capture, ['S','u','b',...], binary}`) and DREAM answers a bare `match` where
-OTP answers `{match, [<<"S">>, <<"u">>, ...]}`, so the requested captures are
-dropped rather than returned.
-
-ADDRESS, both silent: one invents a result, the other loses one.
-"""
-
-[[suite.divergence]]
 case = "opt_never_utf"
 otp = "ok"
 dream = "failed"
@@ -416,23 +392,27 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Run-time options are DROPPED when the pattern is already compiled. Measured on
-both engines from the same two expressions:
+The `{newline, cr}` and `{newline, any}` conventions have no backend
+equivalent, so DREAM refuses them rather than silently using `lf` semantics:
+`re:compile("abcd.*D", [{newline,cr}])` is `{ok, MP}` on OTP 29.0.5 and
+`{error, {"{newline, cr|any} is not supported by the DREAM regex engine; use
+{newline, lf|crlf|anycrlf}", 0}}` here, and each of these cases dies on the
+first line that asks for one.
 
-    {ok, RE} = re:compile("abc", []),
-    re:run("ABCabcdABC", RE,    [anchored])   % OTP nomatch, DREAM {match,[{3,3}]}
-    re:run("ABCabcdABC", "abc", [anchored])   % nomatch on both
+The engine has exactly two line-terminator settings: `\\n` (the OTP default,
+which is `lf`) and a CRLF mode covering `\\r\\n`, `\\r` and `\\n` (exact for
+`anycrlf`, an approximation for strict `crlf`). `cr` needs a terminator set of
+`\\r` ALONE -- so `.` must skip `\\r` but match `\\n`, the opposite of the
+engine's only other mode -- and `any` needs the full Unicode set (VT, FF, NEL,
+LS, PS as well). Both are reachable by rewriting `.`, `^` and `$` in the
+pattern the way DREAM already rewrites `$` and `\\R`; neither is expressible by
+a builder flag.
 
-so the inline form honours `anchored` and the pre-compiled form ignores it.
-`pcre2_incompat` is the same defect on the refusal side: OTP raises `badarg`
-when `re:run/3` is handed a `{newline, _}` that contradicts the pattern's
-compile-time setting, and DREAM accepts it silently.
-
-ADDRESS, and silent, which makes it the more dangerous half of this suite:
-pre-compiling a pattern is the documented way to make repeated matching cheap,
-and doing so currently changes the ANSWER rather than only the cost. The
-options reach `re:run/3` in both forms, so the fix is on the compiled-pattern
-path rather than in option parsing.
+ADDRESS. `{newline, Type}` is a documented compile option and refusing two of
+its five values is a real gap, not a backend-capability boundary of the kind
+ADR 0027 covers: the refusal is loud (an `{error, _}` naming the option), so
+nothing silently mismatches, but a caller with CR-terminated input cannot
+express it at all.
 """
 
 [[suite.divergence]]
@@ -604,31 +584,6 @@ accepts it against a unicode-compiled pattern.
 
 ADDRESS. The first is a missing capability, the second is a wrong answer, and
 the third is an over-strict argument check.
-"""
-
-[[suite.divergence]]
-case = "run_options"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Run-time options are DROPPED when the pattern is already compiled. Measured on
-both engines from the same two expressions:
-
-    {ok, RE} = re:compile("abc", []),
-    re:run("ABCabcdABC", RE,    [anchored])   % OTP nomatch, DREAM {match,[{3,3}]}
-    re:run("ABCabcdABC", "abc", [anchored])   % nomatch on both
-
-so the inline form honours `anchored` and the pre-compiled form ignores it.
-`pcre2_incompat` is the same defect on the refusal side: OTP raises `badarg`
-when `re:run/3` is handed a `{newline, _}` that contradicts the pattern's
-compile-time setting, and DREAM accepts it silently.
-
-ADDRESS, and silent, which makes it the more dangerous half of this suite:
-pre-compiling a pattern is the documented way to make repeated matching cheap,
-and doing so currently changes the ANSWER rather than only the cost. The
-options reach `re:run/3` in both forms, so the fix is on the compiled-pattern
-path rather than in option parsing.
 """
 
 [[suite.divergence]]

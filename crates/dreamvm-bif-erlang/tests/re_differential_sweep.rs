@@ -1457,17 +1457,348 @@ fn inspect_namelist_is_sorted() {
 }
 
 // ===========================================================================
+// Run options against a PRE-COMPILED pattern
+// ===========================================================================
+
+/// `{ok, MP}` -> `MP`.
+fn mp(t: &BifTable, pattern: &str, opts: Vec<Term>) -> Term {
+    let compiled = compile(t, bin(pattern), list(opts));
+    match compiled.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "ok") => es[1].clone(),
+        _ => panic!("expected {{ok, MP}} for {pattern:?}, got {compiled:?}"),
+    }
+}
+
+/// Run-time options were parsed, accepted, and then DROPPED whenever the
+/// pattern was already compiled, so pre-compiling a pattern -- the documented
+/// way to make repeated matching cheap -- changed the ANSWER rather than only
+/// the cost. Every value below was probed against OTP 29.0.5 with the same
+/// two-step `{ok, MP} = re:compile(...)`, `re:run(Subject, MP, Options)`.
+#[test]
+fn run_options_apply_to_a_precompiled_pattern() {
+    let t = BifTable::new();
+
+    // re:run("ABCabcdABC", MP("abc"), [anchored]) -> nomatch  (the inline form
+    // already answered nomatch, so the two forms disagreed with each other).
+    let abc = mp(&t, "abc", vec![]);
+    assert_nomatch(
+        run(
+            &t,
+            bin("ABCabcdABC"),
+            abc.clone(),
+            list(vec![atom("anchored")]),
+        ),
+        "anchored_mp_miss",
+    );
+    // re:run("abcdABC", MP("abc"), [anchored]) -> {match,[{0,3}]}
+    assert_spans(
+        run(&t, bin("abcdABC"), abc, list(vec![atom("anchored")])),
+        "anchored_mp_hit",
+        &[(0, 3)],
+    );
+
+    // re:run("", MP("a?b?"), [notempty]) -> nomatch (plain -> {match,[{0,0}]})
+    let opt = mp(&t, "a?b?", vec![]);
+    assert_spans(
+        run(&t, bin(""), opt.clone(), list(vec![])),
+        "notempty_mp_absent",
+        &[(0, 0)],
+    );
+    assert_nomatch(
+        run(&t, bin(""), opt, list(vec![atom("notempty")])),
+        "notempty_mp",
+    );
+
+    // notbol: re:run("abc", MP("^a"), [notbol]) -> nomatch (plain {match,[{0,1}]})
+    let bol = mp(&t, "^a", vec![]);
+    assert_spans(
+        run(&t, bin("abc"), bol.clone(), list(vec![])),
+        "notbol_absent",
+        &[(0, 1)],
+    );
+    assert_nomatch(
+        run(&t, bin("abc"), bol, list(vec![atom("notbol")])),
+        "notbol",
+    );
+    // Under multiline `^` still anchors after an interior newline, so notbol
+    // suppresses only the subject's own start:
+    //   re:run("ab\nc", MP("^a",[multiline]), [notbol]) -> nomatch
+    //   re:run("ab\nc", MP("^c",[multiline]), [notbol]) -> {match,[{3,1}]}
+    assert_nomatch(
+        run(
+            &t,
+            bin("ab\nc"),
+            mp(&t, "^a", vec![atom("multiline")]),
+            list(vec![atom("notbol")]),
+        ),
+        "notbol_multiline_start",
+    );
+    assert_spans(
+        run(
+            &t,
+            bin("ab\nc"),
+            mp(&t, "^c", vec![atom("multiline")]),
+            list(vec![atom("notbol")]),
+        ),
+        "notbol_multiline_interior",
+        &[(3, 1)],
+    );
+
+    // noteol: without multiline `$` never matches; with it, `$` still matches
+    // before an interior newline but not at the subject's end.
+    //   re:run("abc", MP("c$"), [noteol])            -> nomatch
+    //   re:run("ab\nc", MP("b$",[multiline]),[noteol]) -> {match,[{1,1}]}
+    //   re:run("ab\nc", MP("c$",[multiline]),[noteol]) -> nomatch
+    let eol = mp(&t, "c$", vec![]);
+    assert_spans(
+        run(&t, bin("abc"), eol.clone(), list(vec![])),
+        "noteol_absent",
+        &[(2, 1)],
+    );
+    assert_nomatch(
+        run(&t, bin("abc"), eol, list(vec![atom("noteol")])),
+        "noteol",
+    );
+    assert_spans(
+        run(
+            &t,
+            bin("ab\nc"),
+            mp(&t, "b$", vec![atom("multiline")]),
+            list(vec![atom("noteol")]),
+        ),
+        "noteol_multiline_interior",
+        &[(1, 1)],
+    );
+    assert_nomatch(
+        run(
+            &t,
+            bin("ab\nc"),
+            mp(&t, "c$", vec![atom("multiline")]),
+            list(vec![atom("noteol")]),
+        ),
+        "noteol_multiline_end",
+    );
+
+    // The inline form honours the same two options.
+    // re:run("abc", "^a", [notbol]) -> nomatch; re:run("abc","c$",[noteol]) -> nomatch
+    assert_nomatch(
+        run(&t, bin("abc"), bin("^a"), list(vec![atom("notbol")])),
+        "notbol_inline",
+    );
+    assert_nomatch(
+        run(&t, bin("abc"), bin("c$"), list(vec![atom("noteol")])),
+        "noteol_inline",
+    );
+}
+
+/// PCRE2 fixes most options at COMPILE time, so OTP refuses them rather than
+/// ignoring them when `re:run/3` is handed an already-compiled pattern
+/// (`erl_bif_re.c`: `PARSE_FLAG_UNIQUE_COMPILE_OPT` -> `BIF_ERROR(BADARG)`,
+/// and a `{newline, _}` / `bsr_*` that contradicts the compiled setting).
+/// DREAM accepted all of them silently. Probed against OTP 29.0.5.
+#[test]
+fn compile_only_run_options_are_refused_on_a_precompiled_pattern() {
+    let t = BifTable::new();
+    let abc = mp(&t, "abc", vec![]);
+    for opt in [
+        "caseless",
+        "multiline",
+        "dotall",
+        "extended",
+        "ungreedy",
+        "ucp",
+        "unicode",
+        "dupnames",
+        "firstline",
+        "dollar_endonly",
+        "no_auto_capture",
+        "no_start_optimize",
+        "never_utf",
+    ] {
+        assert_badarg(run(&t, bin("ABC"), abc.clone(), list(vec![atom(opt)])), opt);
+    }
+
+    // A changed newline or BSR convention is badarg; an UNCHANGED one is
+    // accepted. re:run("abcdABCabcd\r\n", MP("abcd$"), [{newline,lf}]) -> nomatch
+    // (accepted, and correctly does not match before the CRLF).
+    let dollar = mp(&t, "abcd$", vec![]);
+    assert_nomatch(
+        run(
+            &t,
+            bin("abcdABCabcd\r\n"),
+            dollar.clone(),
+            list(vec![tup(vec![atom("newline"), atom("lf")])]),
+        ),
+        "newline_unchanged_is_accepted",
+    );
+    assert_badarg(
+        run(
+            &t,
+            bin("abcdABCabcd\r\n"),
+            dollar.clone(),
+            list(vec![tup(vec![atom("newline"), atom("crlf")])]),
+        ),
+        "newline_changed_is_badarg",
+    );
+    assert_badarg(
+        run(
+            &t,
+            bin("abcdABCabcd\r\n"),
+            dollar,
+            list(vec![atom("bsr_anycrlf")]),
+        ),
+        "bsr_changed_is_badarg",
+    );
+
+    // `export` is rejected for `re:run/3` outright, whatever the pattern is:
+    // re:run("abc","abc",[export]) -> badarg (re:compile/2 accepts it).
+    assert_badarg(
+        run(&t, bin("abc"), bin("abc"), list(vec![atom("export")])),
+        "export_is_not_a_run_option",
+    );
+}
+
+/// `build_capture`'s list arm takes an integer as a group INDEX and an atom,
+/// bitstring, or (io)list as a group NAME, and raises `badarg` on anything
+/// else or on an improper tail. DREAM used to SKIP what it did not recognise,
+/// so `{capture, [1, {a}]}` answered a phantom `{-1, 0}` where OTP raises, and
+/// a `"Name"` charlist was dropped entirely. Probed against OTP 29.0.5.
+#[test]
+fn capture_list_elements_are_validated() {
+    let t = BifTable::new();
+    // re:run("apa","p",[{capture,[1,{a}]},global]) -> badarg
+    assert_badarg(
+        run(
+            &t,
+            bin("apa"),
+            bin("p"),
+            list(vec![
+                tup(vec![
+                    atom("capture"),
+                    list(vec![int(1), tup(vec![atom("a")])]),
+                ]),
+                atom("global"),
+            ]),
+        ),
+        "capture_list_bad_element",
+    );
+    // A charlist names a group exactly as an atom does:
+    // re:run("ABCabcdABC", MP(".*(?<FOO>abcd).*"), [{capture,["FOO"],list}])
+    //   -> {match,["abcd"]}
+    let named = mp(&t, ".*(?<FOO>abcd).*", vec![]);
+    let charlist_foo = list(vec![
+        int(i64::from(b'F')),
+        int(i64::from(b'O')),
+        int(i64::from(b'O')),
+    ]);
+    assert_lists(
+        run(
+            &t,
+            bin("ABCabcdABC"),
+            named.clone(),
+            list(vec![capture(list(vec![charlist_foo]), "list")]),
+        ),
+        "capture_charlist_name",
+        &["abcd"],
+    );
+    // An out-of-range index still reports the absent-group span.
+    // re:run("ABCabcdABC", MP, [{capture,[200]}]) -> {match,[{-1,0}]}
+    assert_spans(
+        run(
+            &t,
+            bin("ABCabcdABC"),
+            named,
+            list(vec![tup(vec![atom("capture"), list(vec![int(200)])])]),
+        ),
+        "capture_index_out_of_range",
+        &[(-1, 0)],
+    );
+}
+
+/// Duplicate subpattern names are an ambiguity PCRE2 refuses unless `dupnames`
+/// is set; DREAM compiled them and let a later by-name capture resolve to
+/// whichever branch the engine preferred. OTP 29.0.5:
+///   re:compile("(?<FOO>ABC)|(?<FOO>DEF)", [])          -> {error, {_, _}}
+///   re:compile("(?<FOO>ABC)|(?<FOO>DEF)", [dupnames])  -> {ok, _}
+///   re:run("", "(?<FOO>ABC)|(?<FOO>DEF)", [])          -> badarg
+/// The message text is PCRE2's own diagnostic and is not reproduced verbatim;
+/// the `{error, {Charlist, Position}}` SHAPE is (see `compile_error_shapes`).
+#[test]
+fn duplicate_group_names_need_dupnames() {
+    let t = BifTable::new();
+    let dup = "(?<FOO>ABC)|(?<FOO>DEF)";
+    let refused = compile(&t, bin(dup), list(vec![]));
+    match refused.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error") => {}
+        _ => panic!("expected {{error, _}} without dupnames, got {refused:?}"),
+    }
+    let accepted = compile(&t, bin(dup), list(vec![atom("dupnames")]));
+    match accepted.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "ok") => {}
+        _ => panic!("expected {{ok, _}} with dupnames, got {accepted:?}"),
+    }
+    assert_badarg(
+        run(&t, bin(""), bin(dup), list(vec![])),
+        "duplicate_names_inline_is_badarg",
+    );
+}
+
+/// `report_errors` turns a pattern that does not compile into a VALUE rather
+/// than a raise. OTP 29.0.5:
+///   re:run("apa","(p",[])               -> badarg
+///   re:run("apa","(p",[report_errors])  -> {error,{compile,{"missing closing parenthesis",2}}}
+/// The message text is the engine's own compile diagnostic and is not
+/// reproduced verbatim; the `{error, {compile, {Charlist, Position}}}` shape is.
+#[test]
+fn report_errors_returns_a_compile_error_term() {
+    let t = BifTable::new();
+    assert_badarg(
+        run(&t, bin("apa"), bin("(p"), list(vec![])),
+        "bad_pattern_without_report_errors",
+    );
+    let term = term_of(
+        run(&t, bin("apa"), bin("(p"), list(vec![atom("report_errors")])),
+        "bad_pattern_with_report_errors",
+    );
+    match term.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error") => match es[1].view() {
+            ReprView::Tuple(inner) if inner.len() == 2 && is_atom(&inner[0], "compile") => {
+                match inner[1].view() {
+                    ReprView::Tuple(pair) if pair.len() == 2 => {
+                        assert!(
+                            !decode_charlist(&pair[0]).is_empty(),
+                            "compile error message must not be empty"
+                        );
+                        assert!(
+                            matches!(pair[1].view(), ReprView::Int(_)),
+                            "compile error position must be an integer, got {:?}",
+                            pair[1]
+                        );
+                    }
+                    _ => panic!("expected {{Message, Position}}, got {term:?}"),
+                }
+            }
+            _ => panic!("expected {{compile, _}}, got {term:?}"),
+        },
+        _ => panic!("expected {{error, {{compile, _}}}}, got {term:?}"),
+    }
+}
+
+// ===========================================================================
 // Bounded known divergences (documented in re.rs) -- asserted at the
 // DREAM-defined value with the OTP ground truth in the comment.
 // ===========================================================================
 
-/// BOUNDED GAP: `anchored` + `global`. OTP re-anchors at each continuation:
+/// `anchored` + `global` re-anchors at EACH continuation, as `re.erl`'s `grun`
+/// loop does when it re-enters `internal_run/4` with the next `{offset, X}`
+/// and PCRE2's match-time anchor still set:
 ///   re:run("aaa","a",[anchored,global,{capture,first,index}]) -> [[{0,1}],[{1,1}],[{2,1}]]
-/// DREAM bakes `\A` (absolute start) into the pattern, so only the first match
-/// is found. The single-match anchored path is correct; this combo is a
-/// documented bounded gap (the MP resource stores no flags to re-anchor on).
+/// This was a bounded gap while `anchored` was compiled into the pattern as a
+/// `\A` prefix (an absolute-start anchor cannot move with the continuation).
+/// `anchored` is now a start-position test in the match loop, on both the
+/// inline and the pre-compiled path, so the two agree.
 #[test]
-fn anchored_global_is_bounded() {
+fn anchored_global_re_anchors_each_continuation() {
     let t = BifTable::new();
     assert_global_spans(
         run(
@@ -1480,8 +1811,8 @@ fn anchored_global_is_bounded() {
                 capture(atom("first"), "index"),
             ]),
         ),
-        "anchored_global_bounded",
-        &[vec![(0, 1)]],
+        "anchored_global_re_anchors",
+        &[vec![(0, 1)], vec![(1, 1)], vec![(2, 1)]],
     );
 }
 

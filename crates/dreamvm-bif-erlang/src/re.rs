@@ -270,15 +270,71 @@ fn compile_engine(pattern_str: &str, flags: &CompileFlags) -> Result<Engine, Reg
     }
 }
 
+/// One `(notbol, noteol)` variant program, or the record that this pattern's
+/// rewrite does not compile -- so a refused variant is not retried per call.
+type VariantProgram = Result<Arc<Engine>, ()>;
+
 /// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
 /// `re:compile/2`'s `{re_pattern, ...}` output.
 struct CompiledRegex {
     engine: Engine,
+    /// The pattern source and the options it was compiled under.
+    ///
+    /// `re:run/3` may carry match-time options the pattern was not compiled
+    /// with. PCRE2 hands `PCRE2_NOTBOL` / `PCRE2_NOTEOL` to `pcre2_match`, so a
+    /// compiled pattern honours them without recompiling; DREAM's backend has
+    /// no per-match flag and expresses them in the pattern, so the source is
+    /// kept here and a variant program is derived on demand
+    /// ([`CompiledRegex::variant`]). The compile-time `newline` / `bsr`
+    /// conventions are read back from `flags` to reproduce OTP's refusal when
+    /// `re:run/3` is handed one that contradicts them.
+    source: String,
+    flags: CompileFlags,
+    /// Programs derived from `source` for a `(notbol, noteol)` pair, built once
+    /// and reused. The `(false, false)` pair is `engine` itself and is never
+    /// stored. `Err` records a variant that would not compile, so a pattern
+    /// whose rewrite the backend rejects is not recompiled on every call.
+    variants: Mutex<HashMap<(bool, bool), VariantProgram>>,
 }
 
 impl CompiledRegex {
-    fn new(engine: Engine) -> Arc<Self> {
-        Arc::new(Self { engine })
+    fn new(engine: Engine, source: String, flags: CompileFlags) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            source,
+            flags,
+            variants: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Run `f` against the program for this `(notbol, noteol)` pair, building
+    /// and caching it on first use. `None` if the variant does not compile,
+    /// which the caller turns into `badarg` -- the same honest refusal an
+    /// inline pattern outside the backend's subset gets.
+    fn with_variant<R>(
+        &self,
+        notbol: bool,
+        noteol: bool,
+        f: impl FnOnce(&Engine) -> R,
+    ) -> Option<R> {
+        if !notbol && !noteol {
+            return Some(f(&self.engine));
+        }
+        let cached = {
+            let mut table = self.variants.lock().expect("re variant table poisoned");
+            table
+                .entry((notbol, noteol))
+                .or_insert_with(|| {
+                    let mut flags = self.flags.clone();
+                    flags.notbol = notbol;
+                    flags.noteol = noteol;
+                    compile_engine(&self.source, &flags)
+                        .map(Arc::new)
+                        .map_err(|_| ())
+                })
+                .clone()
+        };
+        cached.ok().map(|engine| f(&engine))
     }
 }
 
@@ -356,9 +412,9 @@ fn lookup_regex(r: &dreamvm_term::Ref) -> Option<Arc<CompiledRegex>> {
 /// the fast path misses; it is re-attached to its still-live program through the
 /// node-local [`regex_registry`]. A dropped program yields `None`, which the
 /// caller turns into `badarg` -- matching OTP's live-magic-binary re-attach.
-fn with_engine<F, R>(term: &Term, f: F) -> Option<R>
+fn with_program<F, R>(term: &Term, f: F) -> Option<R>
 where
-    F: FnOnce(&Engine) -> R,
+    F: FnOnce(&CompiledRegex) -> R,
 {
     let ReprView::Tuple(elems) = term.view() else {
         return None;
@@ -375,14 +431,24 @@ where
         .magic_payload()
         .and_then(|p| p.downcast_ref::<CompiledRegex>())
     {
-        return Some(f(&cr.engine));
+        return Some(f(cr));
     }
     // Rehydrated MP: re-attach the payload-less ref to its live program.
     let ReprView::Ref(r) = elems[4].view() else {
         return None;
     };
     let cr = lookup_regex(r)?;
-    Some(f(&cr.engine))
+    Some(f(&cr))
+}
+
+/// [`with_program`] for the callers that only need the compiled engine as it
+/// was built -- `re:replace`, `re:split`, and `re:inspect`, none of which take
+/// the match-time options that select a variant program.
+fn with_engine<F, R>(term: &Term, f: F) -> Option<R>
+where
+    F: FnOnce(&Engine) -> R,
+{
+    with_program(term, |cr| f(&cr.engine))
 }
 
 /// Flatten an `re:run`/`re:replace`/`re:split` SUBJECT term to its raw bytes.
@@ -745,7 +811,7 @@ enum BsrMode {
 /// Flags derived from `re:compile/2` options.  Builder-level flags map
 /// directly onto `RegexBuilder` setters; pattern-prefix flags require a
 /// source rewrite before building.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct CompileFlags {
     // RegexBuilder setters
     case_insensitive: bool,
@@ -792,6 +858,18 @@ struct CompileFlags {
     /// at AST-escape time on OTP 28.1+, then re-materialises the pattern via
     /// `:re.import/1` at run time. See [`compile_inner`] for the export path.
     export: bool,
+    /// `notbol` -- the subject's first character does not begin a line, so `^`
+    /// must not match there. PCRE2 applies this at MATCH time
+    /// (`PCRE2_NOTBOL`); DREAM's backend has no per-match flag, so it is a
+    /// pattern rewrite ([`translate_bol_eol`]) and the compiled-pattern run
+    /// path derives a variant program for it ([`CompiledRegex::variant`]).
+    /// PCRE2 documents that it affects `^` only, never `\A`.
+    notbol: bool,
+    /// `noteol` -- the subject's end is not the end of a line, so `$` must not
+    /// match there. Without `multiline` PCRE2 makes `$` never match at all;
+    /// with it, `$` still matches before every newline (including a final
+    /// one), just not at the very end. Affects `$` only, never `\Z` / `\z`.
+    noteol: bool,
 }
 
 /// Parse `re:compile/2` options into [`CompileFlags`].
@@ -1672,6 +1750,82 @@ fn translate_dollar_anchors(pat: &str, rewrite_dollar: bool, rewrite_bigz: bool)
     out
 }
 
+/// Rewrite `^` / `$` for the match-time `notbol` / `noteol` options.
+///
+/// PCRE2 applies both at match time; DREAM's backend has no per-match flag, so
+/// they become pattern rewrites and the compiled-pattern path builds a variant
+/// program (see [`CompiledRegex::variant`]).
+///
+/// - `notbol` (`erl_bif_re.c` maps it to `PCRE2_NOTBOL`): `^` must not match at
+///   the subject's start. `^` becomes `(?:^(?<=[\s\S]))` -- still the engine's
+///   own start-of-line assertion, now additionally requiring a preceding
+///   character. That is correct under every newline convention and under
+///   `multiline` or not: without `multiline` the engine's `^` matches only at
+///   position 0, where the lookbehind fails, which is PCRE2's documented
+///   "causes circumflex never to match".
+/// - `noteol` (`PCRE2_NOTEOL`): without `multiline`, `$` never matches, so it
+///   becomes the never-matching class `[^\s\S]`. With `multiline`, `$` still
+///   matches before every newline including a final one, so it becomes
+///   `(?:$(?=[\s\S]))` -- the engine's end-of-line assertion plus a required
+///   following character, which rules out the subject's end alone.
+///
+/// PCRE2 documents that `notbol` affects only `^` (never `\A`) and `noteol`
+/// only `$` (never `\Z` or `\z`), so escaped anchors and the `\Z` rewrite in
+/// [`translate_dollar_anchors`] are untouched. `^` / `$` inside a character
+/// class or backslash-escaped are literal and left alone.
+fn translate_bol_eol(pat: &str, notbol: bool, noteol: bool, multiline: bool) -> String {
+    const BOL: &str = r"(?:^(?<=[\s\S]))";
+    const EOL_MULTILINE: &str = r"(?:$(?=[\s\S]))";
+    const NEVER: &str = r"[^\s\S]";
+    let bytes = pat.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 16);
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            out.push('\\');
+            i += 1;
+            let ch = pat[i..].chars().next().expect("char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        } else if !in_class && b == b'^' && notbol {
+            // A leading `^` inside a character class is negation rather than
+            // an anchor; `in_class` already excludes that case.
+            out.push_str(BOL);
+            i += 1;
+            continue;
+        } else if !in_class && b == b'$' && noteol {
+            out.push_str(if multiline { EOL_MULTILINE } else { NEVER });
+            i += 1;
+            continue;
+        }
+        let ch = pat[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Whether two capturing groups in `pattern` carry the SAME name -- the
+/// condition PCRE2 rejects unless `dupnames` is set.
+fn has_duplicate_group_name(pattern: &str) -> bool {
+    let mut seen: Vec<String> = Vec::new();
+    for name in pattern_group_names(pattern).into_iter().flatten() {
+        if seen.contains(&name) {
+            return true;
+        }
+        seen.push(name);
+    }
+    false
+}
+
 fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Regex, RegexError> {
     // `\Q...\E` quotation blocks are expanded first so later passes never
     // misread the quoted literal text as metaconstructs. OTP/PCRE support
@@ -1698,6 +1852,19 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     // quoted literal `\Q(?R)\E` (which OTP matches as the text `(?R)`) is not
     // falsely rejected -- it is now escaped literals, not a real group.
     reject_unsupported_pcre(pattern_str)?;
+    // Duplicate subpattern names are a real ambiguity, which is why PCRE2 makes
+    // the caller opt in with `dupnames` before it will resolve them
+    // (`PCRE2_DUPNAMES`; without it the compile fails with "two named
+    // subpatterns have the same name"). Accepting the pattern silently would
+    // leave a later `{capture, ['FOO'], _}` resolving to whichever branch the
+    // engine happens to prefer, so refuse it here as OTP does. `dupnames`
+    // itself is already honoured, so this is only the missing refusal.
+    if !flags.dupnames && has_duplicate_group_name(pattern_str) {
+        return Err(RegexError::Unsupported(
+            "two named subpatterns have the same name (dupnames not set)",
+            0,
+        ));
+    }
     // Pattern rewrites are applied in order: no_auto_capture first (on the
     // original source), then anchoring prefixes, then ungreedy, then
     // PCRE-quirks translation last -- matching `compile_inner`'s ordering so
@@ -1707,6 +1874,17 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     } else {
         pattern_str.to_string()
     };
+    // Match-time `notbol` / `noteol` (PCRE2 applies these per match; DREAM
+    // expresses them in the pattern). Before the anchoring prefixes so the
+    // `\A` / firstline lookbehind they add is never rewritten.
+    if flags.notbol || flags.noteol {
+        pat = translate_bol_eol(
+            &pat,
+            flags.notbol,
+            flags.noteol,
+            flags.multi_line || has_inline_multiline_toggle(&pat),
+        );
+    }
     if flags.anchored {
         pat = format!("\\A{pat}");
     } else if flags.firstline {
@@ -1934,7 +2112,7 @@ fn compile_inner_with_minter(
             // engine; OTP holds the PCRE2 magic binary there.
             let nsub = engine.nsub();
             let unicode = i64::from(flags.unicode);
-            let program = CompiledRegex::new(engine);
+            let program = CompiledRegex::new(engine, pattern_str.clone(), flags);
             let magic = mint_magic(MagicPayload::new(Arc::clone(&program)));
             // Register the program so a `binary_to_term`-rehydrated MP can
             // re-attach to it while it stays alive (OTP-faithful; see
@@ -2189,7 +2367,10 @@ fn run_option_accepted(item: &Term) -> bool {
                 | "dollar_endonly"
                 | "dotall"
                 | "dupnames"
-                | "export"
+                // `export` is deliberately absent: `re_run` rejects it up
+                // front (`parse_options(arg3) || (opts.flags &
+                // PARSE_FLAG_EXPORT)`), so `re:run(S, RE, [export])` is a
+                // `badopt` `badarg` even though `re:compile/2` accepts it.
                 | "extended"
                 | "firstline"
                 | "global"
@@ -2270,9 +2451,10 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // Path A: `re` is a compiled MP (the `{re_pattern, ...}` 5-tuple whose
     // element 5 is a magic ref). Use the regex by borrow -- no Arc/Regex clone
     // needed. This is the hot path (a pre-compiled MP invoked once per log call).
-    if let Some(result) = with_engine(re, |eng| run_with_engine(eng, &subject_bytes, &subj, &opts))
-    {
-        return Ok(result);
+    if let Some(result) = with_compiled(re, &opts, |eng| {
+        run_with_engine(eng, &subject_bytes, &subj, &opts)
+    }) {
+        return result;
     }
 
     // Path B: `re` is a raw pattern. OTP accepts `iodata()` here (re.erl:283),
@@ -2300,15 +2482,74 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     };
     // OTP compiles the string pattern with the compile options present in the
     // run options list (`caseless`, `multiline`, ...), so honour them here.
-    let flags = extract_compile_flags(options);
+    let mut flags = extract_compile_flags(options);
+    // `notbol` / `noteol` are match-time in PCRE2; on the inline path the
+    // pattern is compiled here anyway, so they fold straight into the flags.
+    flags.notbol = opts.notbol;
+    flags.noteol = opts.noteol;
+    // `anchored` is owned by the match loop on BOTH paths (`RunOptions::
+    // anchored`), so the inline path must not also bake `\A` into the pattern:
+    // an absolute-start anchor cannot re-anchor at each continuation of a
+    // `global` run, which is what OTP does.
+    flags.anchored = false;
     let engine = match compile_engine(&pattern_str, &flags) {
         Ok(e) => e,
-        Err(RegexError::Unsupported(_, _)) => return Err(Exception::badarg_no_interner()),
-        Err(RegexError::Fancy(_)) => return Err(Exception::badarg_no_interner()),
-        #[cfg(feature = "c-pcre2")]
-        Err(RegexError::Pcre2(_, _)) => return Err(Exception::badarg_no_interner()),
+        // With `report_errors` the compile failure is a VALUE, not a raise:
+        // `{error, {compile, {Message, Position}}}` (probed OTP 29.0.5:
+        // `re:run("apa", "(p", [report_errors])` ->
+        // `{error,{compile,{"missing closing parenthesis",2}}}`, where the same
+        // call without the option raises `badarg`). A caller that asks to be
+        // told what went wrong should not have to catch to find out.
+        Err(e) if opts.report_errors => {
+            return Ok(error_tuple(Term::tuple(vec![
+                atom_named("compile"),
+                compile_error_reason(&e),
+            ])));
+        }
+        Err(_) => return Err(Exception::badarg_no_interner()),
     };
     Ok(run_with_engine(&engine, &subject_bytes, &subj, &opts))
+}
+
+/// Run a `re:run` against an already-compiled `mp()`.
+///
+/// OTP applies the run-time option list to a precompiled pattern differently
+/// from an inline one, because PCRE2 fixes most options at compile time
+/// (`erl_bif_re.c`, the precompiled branch of `re_run`):
+///
+/// - an option PCRE2 can only honour at compile time raises `badarg` rather
+///   than being ignored;
+/// - a `{newline, _}` or `bsr_*` that CONTRADICTS the pattern's compile-time
+///   setting raises `badarg`, while an unchanged one is accepted;
+/// - `anchored`, `notbol`, `noteol` and the `notempty` family are match-time
+///   and DO apply.
+///
+/// Before this, every one of those options was parsed, accepted, and then
+/// dropped on this path, so `re:run(S, MP, [anchored])` answered a match OTP
+/// answers `nomatch` for: pre-compiling a pattern changed the ANSWER, not just
+/// the cost.
+fn with_compiled<R>(
+    re: &Term,
+    opts: &RunOptions,
+    f: impl FnOnce(&Engine) -> R,
+) -> Option<Result<R, Exception>> {
+    with_program(re, |cr| {
+        if opts.compile_only_opt {
+            return Err(Exception::badarg_no_interner());
+        }
+        if let Some(newline) = opts.newline
+            && newline != cr.flags.newline
+        {
+            return Err(Exception::badarg_no_interner());
+        }
+        if let Some(bsr) = opts.bsr
+            && bsr != cr.flags.bsr
+        {
+            return Err(Exception::badarg_no_interner());
+        }
+        cr.with_variant(opts.notbol, opts.noteol, f)
+            .ok_or_else(Exception::badarg_no_interner)
+    })
 }
 
 /// Dispatch a `re:run` to the compiled engine. The `Fancy` arm is the unchanged
@@ -2381,12 +2622,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
     let resolved_spec = resolve_capture_spec(&opts_in.capture_spec, regex);
     let opts = &RunOptions {
         capture_spec: resolved_spec,
-        capture_type: opts_in.capture_type,
-        global: opts_in.global,
-        offset: opts_in.offset,
-        bad_offset: opts_in.bad_offset,
-        bad_capture_spec: opts_in.bad_capture_spec,
-        notempty: opts_in.notempty,
+        ..opts_in.clone()
     };
     // Parsed from the pattern rather than taken from the engine: see
     // `pattern_group_names`. Computed once per run, not per match.
@@ -2410,7 +2646,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
             Term::tuple(vec![atom_named("match"), list])
         }
     } else {
-        match find_match(regex, &subj.text, opts.notempty) {
+        match find_match(regex, &subj.text, opts.notempty, opts.anchored) {
             Some(caps) => {
                 if captures_nothing(&opts.capture_spec) {
                     atom_named("match")
@@ -2469,6 +2705,12 @@ fn global_matches(
     while let Ok(Some(caps)) = regex.captures_from_pos(text, pos) {
         let Some(m) = caps.get(0) else { break };
         let (start, end) = (m.start(), m.end());
+        // `anchored` anchors EACH iteration at the position the search resumed
+        // from, exactly as `re.erl`'s `grun` loop re-enters `internal_run/4`
+        // with the new `{offset, X}` and PCRE2's match-time anchor still set.
+        if opts.anchored && start != pos {
+            break;
+        }
         let empty = start == end;
         if !(empty && opts.notempty) {
             matches.push(build_captures_term(group_names, &caps, subj, opts));
@@ -2496,7 +2738,27 @@ fn global_matches(
 ///
 /// An engine error (e.g. backtrack-limit) degrades to `None` (`nomatch`),
 /// consistent with the rest of the run path.
-fn find_match<'t>(regex: &Regex, text: &'t str, notempty: bool) -> Option<Captures<'t>> {
+///
+/// `anchored` (`PCRE2_ANCHORED` at match time) requires the match to BEGIN at
+/// the search position. The leftmost match is the only candidate that can
+/// satisfy it -- if the leftmost match starts later, no match begins at the
+/// search position at all -- so testing its start is exact rather than an
+/// approximation. `text` already starts at the run's `{offset, N}`, so position
+/// zero is that search position.
+fn find_match<'t>(
+    regex: &Regex,
+    text: &'t str,
+    notempty: bool,
+    anchored: bool,
+) -> Option<Captures<'t>> {
+    if anchored {
+        let caps = regex.captures(text).ok().flatten()?;
+        let m = caps.get(0)?;
+        if m.start() != 0 || (notempty && m.start() == m.end()) {
+            return None;
+        }
+        return Some(caps);
+    }
     if !notempty {
         return regex.captures(text).ok().flatten();
     }
@@ -2525,7 +2787,7 @@ fn find_match<'t>(regex: &Regex, text: &'t str, notempty: bool) -> Option<Captur
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct RunOptions {
     capture_spec: CaptureSpec,
     capture_type: CaptureType,
@@ -2556,6 +2818,42 @@ struct RunOptions {
     /// the empty match at offset 0), `re:run("abc","x*",[notempty])` ->
     /// `nomatch` (no non-empty match exists).
     notempty: bool,
+    /// `anchored` -- the match must begin exactly where the search starts.
+    ///
+    /// OTP sets both the compile-time and the match-time PCRE2 bit
+    /// (`erl_bif_re.c` `parse_options`, `am_anchored`), and on a PRECOMPILED
+    /// pattern only the match-time bit can apply -- which is why `anchored` is
+    /// the one anchoring option that is not a "unique compile option" and does
+    /// not make `re:run/3` refuse a compiled pattern. Applied here as a
+    /// start-position test rather than as an `\A` prefix, so it holds for each
+    /// iteration of a `global` run exactly as `re.erl`'s `grun` loop does.
+    anchored: bool,
+    /// `notbol` / `noteol` -- match-time line-anchor suppression. Threaded to
+    /// [`CompiledRegex::with_variant`] on the compiled-pattern path and folded
+    /// into the compile flags on the inline-pattern path.
+    notbol: bool,
+    noteol: bool,
+    /// A `{newline, Type}` or `bsr_*` option in the run list.
+    ///
+    /// PCRE2 supports both only at compile time, so OTP compares them against
+    /// the compiled pattern's settings and raises `badarg` when they differ,
+    /// accepting an unchanged one (`erl_bif_re.c`, the `opts.newline |
+    /// opts.bsr` block of the precompiled branch).
+    newline: Option<NewlineConvention>,
+    bsr: Option<BsrMode>,
+    /// A run option that PCRE2 can only honour at COMPILE time was present.
+    ///
+    /// OTP's `PARSE_FLAG_UNIQUE_COMPILE_OPT`. On a precompiled pattern the
+    /// option cannot be applied, and OTP refuses with `badarg` rather than
+    /// ignoring it (`erl_bif_re.c`, first test of the precompiled branch).
+    compile_only_opt: bool,
+    /// `report_errors` -- answer with an `{error, _}` TERM where the run would
+    /// otherwise raise or degrade to `nomatch`. OTP returns
+    /// `{error, {compile, {Message, Position}}}` for a pattern that does not
+    /// compile, instead of the `badarg` the same call raises without the
+    /// option (`erl_bif_re.c`, `PARSE_FLAG_REPORT_ERRORS` in the inline-pattern
+    /// branch).
+    report_errors: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2600,7 +2898,27 @@ fn parse_run_options(options: &Term) -> RunOptions {
                 match head.view() {
                     ReprView::Atom(a) => match a.atom().as_str() {
                         "global" => out.global = true,
-                        "notempty" => out.notempty = true,
+                        // `notempty_atstart` forbids an empty match only at the
+                        // START position; DREAM's scan already advances past a
+                        // zero-width match, so the two coincide for the
+                        // single-match path and differ only in that
+                        // `notempty_atstart` still reports a later empty match.
+                        // Treated as `notempty` here rather than ignored: OTP's
+                        // `PCRE2_NOTEMPTY_ATSTART` at minimum refuses the empty
+                        // match at the start, which is what silently differed.
+                        "notempty" | "notempty_atstart" => out.notempty = true,
+                        "anchored" => out.anchored = true,
+                        "report_errors" => out.report_errors = true,
+                        "notbol" => out.notbol = true,
+                        "noteol" => out.noteol = true,
+                        "bsr_anycrlf" => out.bsr = Some(BsrMode::AnyCrLf),
+                        "bsr_unicode" => out.bsr = Some(BsrMode::Unicode),
+                        // OTP's `PARSE_FLAG_UNIQUE_COMPILE_OPT` set.
+                        "caseless" | "dollar_endonly" | "dotall" | "dupnames" | "extended"
+                        | "firstline" | "multiline" | "never_utf" | "no_auto_capture"
+                        | "no_start_optimize" | "ucp" | "ungreedy" | "unicode" => {
+                            out.compile_only_opt = true;
+                        }
                         _ => {}
                     },
                     ReprView::Tuple(elems) => match elems {
@@ -2622,6 +2940,12 @@ fn parse_run_options(options: &Term) -> RunOptions {
                                         ReprView::Int(n) if n >= 0 => out.offset = n as usize,
                                         _ => out.bad_offset = true,
                                     },
+                                    "newline" => {
+                                        if let ReprView::Atom(na) = v.view() {
+                                            out.newline =
+                                                NewlineConvention::from_atom(na.atom().as_str());
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2634,7 +2958,10 @@ fn parse_run_options(options: &Term) -> RunOptions {
                                     Ok(spec) => out.capture_spec = spec,
                                     Err(()) => out.bad_capture_spec = true,
                                 }
-                                out.capture_type = parse_capture_type(t);
+                                match parse_capture_type(t) {
+                                    Some(ty) => out.capture_type = ty,
+                                    None => out.bad_capture_spec = true,
+                                }
                             }
                         }
                         _ => {}
@@ -2667,35 +2994,72 @@ fn parse_capture_spec(term: &Term) -> Result<CaptureSpec, ()> {
         ReprView::Nil | ReprView::Cons(_, _) => {
             let mut keys = Vec::new();
             let mut cur = term.clone();
-            while let ReprOwned::Cons(cell_h, cell_t) = cur.into_repr_owned() {
-                let (head, tail) = (cell_h, cell_t);
-                match head.view() {
-                    ReprView::Atom(a) => keys.push(CaptureKey::Name(a.atom().as_str().to_owned())),
-                    ReprView::Int(n) if n >= 0 => keys.push(CaptureKey::Index(n as usize)),
-                    ReprView::Binary(b) => {
-                        if let Ok(s) = std::str::from_utf8(b) {
-                            keys.push(CaptureKey::Name(s.to_owned()));
+            loop {
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(head, tail) => {
+                        // `build_capture`'s list arm: an integer is a group
+                        // INDEX, and an atom, a bitstring, or a (io)list is a
+                        // group NAME. Anything else -- and an improper tail --
+                        // is `badarg`. DREAM used to SKIP what it did not
+                        // recognise, which turned `{capture, [1, {a}]}` into a
+                        // phantom `{-1, 0}` where OTP raises, and dropped a
+                        // `"Name"` charlist entirely.
+                        match head.view() {
+                            ReprView::Atom(a) => {
+                                keys.push(CaptureKey::Name(a.atom().as_str().to_owned()));
+                            }
+                            // A negative index names no group, so it can never
+                            // participate; `usize::MAX` reports it as absent,
+                            // which is what OTP's out-of-range index does.
+                            ReprView::Int(n) => keys
+                                .push(CaptureKey::Index(usize::try_from(n).unwrap_or(usize::MAX))),
+                            _ => match capture_name_bytes(&head) {
+                                Some(name) => keys.push(CaptureKey::Name(name)),
+                                None => return Err(()),
+                            },
                         }
+                        cur = tail;
                     }
-                    _ => {}
+                    // Improper tail: `if (l != NIL) goto error`.
+                    _ => return Err(()),
                 }
-                cur = tail;
             }
             Ok(CaptureSpec::Named(keys))
         }
-        _ => Ok(CaptureSpec::All),
+        // `build_capture`'s default arm requires a list; a tuple or any other
+        // term is `badarg` (`re:run(<<"apa">>, MP, [{capture,{1,2},binary}])`).
+        _ => Err(()),
     }
 }
 
-fn parse_capture_type(term: &Term) -> CaptureType {
-    if let ReprView::Atom(a) = term.view() {
-        match a.atom().as_str() {
-            "binary" => CaptureType::Binary,
-            "list" => CaptureType::List,
-            _ => CaptureType::Index,
+/// A capture-list element that names a group: a bitstring or an `iodata()`
+/// charlist, flattened to its bytes (`build_capture` uses `erts_iolist_size` +
+/// `erts_iolist_to_buf`). `None` for anything that is not one of those.
+fn capture_name_bytes(term: &Term) -> Option<String> {
+    match term.view() {
+        ReprView::Binary(_) | ReprView::Nil | ReprView::Cons(_, _) => {
+            let bytes = term_to_bytes(term, false)?;
+            String::from_utf8(bytes).ok()
         }
-    } else {
-        CaptureType::Index
+        _ => None,
+    }
+}
+
+/// The `{capture, _, Type}` position. `build_capture` accepts exactly `index`,
+/// `list`, and `binary`, and raises `badarg` on anything else -- so an
+/// unrecognised type must NOT fall back to `index` (probed OTP 29.0.5:
+/// `re:run(<<"apa">>, MP, [{capture, [1,2], bunary}])` -> `badarg`, where
+/// DREAM answered `{match, [{1,1},{-1,0}]}` as if `index` had been asked for).
+fn parse_capture_type(term: &Term) -> Option<CaptureType> {
+    match term.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "index" => Some(CaptureType::Index),
+            "binary" => Some(CaptureType::Binary),
+            "list" => Some(CaptureType::List),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -2980,11 +3344,17 @@ fn parse_replace_options(options: &Term) -> Option<ReplaceOptions> {
                 match head.view() {
                     ReprView::Atom(a) => match a.atom().as_str() {
                         "global" => out.global = true,
-                        // compile-time options forwarded to on-the-fly compile; ignore here.
+                        // Compile-time options forwarded to the on-the-fly
+                        // compile, and match-time options handled by the run
+                        // path (`anchored`, `notbol`, `noteol`, the `notempty`
+                        // family). `get_opts_replace` hands everything it does
+                        // not recognise on to `re:run`, so the set accepted
+                        // here must be the run set.
                         "unicode" | "caseless" | "multiline" | "dotall" | "extended"
                         | "ungreedy" | "anchored" | "no_auto_capture" | "firstline"
-                        | "dupnames" | "dollar_endonly" | "bsr_anycrlf" | "bsr_unicode" | "ucp" => {
-                        }
+                        | "dupnames" | "dollar_endonly" | "bsr_anycrlf" | "bsr_unicode" | "ucp"
+                        | "notbol" | "noteol" | "notempty" | "notempty_atstart" | "never_utf"
+                        | "no_start_optimize" => {}
                         _ => return None,
                     },
                     ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -3156,6 +3526,10 @@ fn replace_inner(
     // Offsets are byte offsets into `subj.text`; slicing `text` by them is
     // valid (they fall on char boundaries from fancy-regex). Returns `None`
     // when there is no match (the caller emits the subject unchanged).
+    // `anchored` is a MATCH-time option here too, so it holds for a
+    // pre-compiled pattern (which carries no `\A` prefix) as well as an inline
+    // one, and re-anchors at each continuation of a `global` replace.
+    let anchored = parse_run_options(options).anchored;
     let do_replace = |regex: &Regex| -> Option<ReplaceSegments> {
         let mut segs = ReplaceSegments::default();
         if opts.global {
@@ -3177,6 +3551,11 @@ fn replace_inner(
             while let Ok(Some(caps)) = regex.captures_from_pos(&subj.text, pos) {
                 let full = caps.get(0).expect("group 0 always present");
                 let (mstart, mend) = (full.start(), full.end());
+                // `anchored` re-anchors at each continuation, as in
+                // `global_matches`.
+                if anchored && mstart != pos {
+                    break;
+                }
                 matched = true;
                 segs.prefixes.push(text[seg_start..mstart].to_vec());
                 segs.replacements
@@ -3201,6 +3580,7 @@ fn replace_inner(
         } else {
             match regex.captures(&subj.text) {
                 Ok(None) | Err(_) => None,
+                Ok(Some(caps)) if anchored && caps.get(0).map(|m| m.start()) != Some(0) => None,
                 Ok(Some(caps)) => {
                     let full = caps.get(0).unwrap();
                     segs.prefixes.push(text[..full.start()].to_vec());
@@ -3224,24 +3604,32 @@ fn replace_inner(
         }
     };
 
-    let segments: Option<ReplaceSegments> = if let Some(opt) = with_engine(re, do_engine) {
-        opt
-    } else {
-        // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
-        // flatten + latin1-decode like the subject path.
-        let pattern_str = match term_to_pattern_string(re, unicode) {
-            Some(s) => s,
-            None => return Err(Exception::badarg_no_interner()),
+    // `re:replace/4` and `re:split/3` are Erlang wrappers over the same C entry
+    // point as `re:run/3`, so a pre-compiled pattern gets the same treatment:
+    // a compile-only option is refused, a contradicting `{newline, _}` / `bsr_*`
+    // is refused, and `notbol` / `noteol` select a variant program (probed OTP
+    // 29.0.5: `re:replace("apa", MP, "X", [unicode])` -> `badarg`;
+    // `re:replace("apa", MP("^a"), "X", [notbol, {return,list}])` -> `"apa"`).
+    let run_opts = parse_run_options(options);
+    let segments: Option<ReplaceSegments> =
+        if let Some(opt) = with_compiled(re, &run_opts, do_engine).transpose()? {
+            opt
+        } else {
+            // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
+            // flatten + latin1-decode like the subject path.
+            let pattern_str = match term_to_pattern_string(re, unicode) {
+                Some(s) => s,
+                None => return Err(Exception::badarg_no_interner()),
+            };
+            // OTP compiles the string pattern with the compile options in the
+            // options list (`caseless`, `multiline`, ...); honour them here.
+            let flags = extract_compile_flags(options);
+            let engine = match compile_engine(&pattern_str, &flags) {
+                Ok(e) => e,
+                Err(_) => return Err(Exception::badarg_no_interner()),
+            };
+            do_engine(&engine)
         };
-        // OTP compiles the string pattern with the compile options in the
-        // options list (`caseless`, `multiline`, ...); honour them here.
-        let flags = extract_compile_flags(options);
-        let engine = match compile_engine(&pattern_str, &flags) {
-            Ok(e) => e,
-            Err(_) => return Err(Exception::badarg_no_interner()),
-        };
-        do_engine(&engine)
-    };
 
     Ok(match segments {
         // No match: OTP `do_replace` returns the original `Subject` term
@@ -3392,11 +3780,14 @@ fn parse_split_options(options: &Term) -> Option<SplitOptions> {
                     ReprView::Atom(a) => match a.atom().as_str() {
                         "trim" => out.trim = true,
                         "group" => out.group = true,
-                        // Compile-time options are forwarded to on-the-fly compile; skip.
+                        // Compile-time options are forwarded to the on-the-fly
+                        // compile and match-time ones to the run path; see the
+                        // same list in `parse_replace_options`.
                         "unicode" | "caseless" | "multiline" | "dotall" | "extended"
                         | "ungreedy" | "anchored" | "no_auto_capture" | "firstline"
-                        | "dupnames" | "dollar_endonly" | "bsr_anycrlf" | "bsr_unicode" | "ucp" => {
-                        }
+                        | "dupnames" | "dollar_endonly" | "bsr_anycrlf" | "bsr_unicode" | "ucp"
+                        | "notbol" | "noteol" | "notempty" | "notempty_atstart" | "never_utf"
+                        | "no_start_optimize" => {}
                         _ => return None,
                     },
                     ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -3473,6 +3864,8 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
     let subj = Subject::decode(&subject_bytes);
     let text = subj.text.as_bytes();
 
+    // See the `anchored` note in `replace_inner`.
+    let anchored = parse_run_options(options).anchored;
     let do_split = |regex: &Regex| -> Vec<SplitPart> {
         // OTP `do_split` (stdlib/src/re.erl:1208-1241) walks the matches from
         // `re:run(..., [global])` with the DEFAULT `{capture, all}`, so each
@@ -3520,6 +3913,10 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
             };
             let full = caps.get(0).expect("group 0 always present in a match");
             let (mstart, mend) = (full.start(), full.end());
+            // `anchored` re-anchors at each continuation, as in `do_replace`.
+            if anchored && mstart != pos {
+                break;
+            }
             let kept = &text[seg_start..mstart];
 
             // Gather group 1..N contents (or empty for an unmatched group).
@@ -3591,24 +3988,27 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         }
     };
 
-    let parts: Vec<SplitPart> = if let Some(p) = with_engine(re, do_engine) {
-        p
-    } else {
-        // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
-        // flatten + latin1-decode like the subject path.
-        let pattern_str = match term_to_pattern_string(re, options_have_unicode(options)) {
-            Some(s) => s,
-            None => return Err(Exception::badarg_no_interner()),
+    // Same precompiled-pattern option rules as `re:run/3`; see `replace_inner`.
+    let run_opts = parse_run_options(options);
+    let parts: Vec<SplitPart> =
+        if let Some(p) = with_compiled(re, &run_opts, do_engine).transpose()? {
+            p
+        } else {
+            // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
+            // flatten + latin1-decode like the subject path.
+            let pattern_str = match term_to_pattern_string(re, options_have_unicode(options)) {
+                Some(s) => s,
+                None => return Err(Exception::badarg_no_interner()),
+            };
+            // OTP compiles the string pattern with the compile options in the
+            // options list (`caseless`, `multiline`, ...); honour them here.
+            let flags = extract_compile_flags(options);
+            let engine = match compile_engine(&pattern_str, &flags) {
+                Ok(e) => e,
+                Err(_) => return Err(Exception::badarg_no_interner()),
+            };
+            do_engine(&engine)
         };
-        // OTP compiles the string pattern with the compile options in the
-        // options list (`caseless`, `multiline`, ...); honour them here.
-        let flags = extract_compile_flags(options);
-        let engine = match compile_engine(&pattern_str, &flags) {
-            Ok(e) => e,
-            Err(_) => return Err(Exception::badarg_no_interner()),
-        };
-        do_engine(&engine)
-    };
 
     // Assemble the result. `group` wraps each part (keep + its sub-captures)
     // into a sublist; the flat form splices keep + groups into one list.
