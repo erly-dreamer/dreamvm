@@ -109,6 +109,7 @@ mod diagnostics;
 mod helper;
 mod live_code_index;
 mod manifest;
+mod native_code_service;
 mod product;
 mod registration;
 mod runtime_observability;
@@ -161,6 +162,10 @@ pub use manifest::{
     ArtifactMaterialKind, ArtifactObjectIdentity, ArtifactRelocation, ArtifactRelocationEncoding,
     ArtifactRelocationKind,
 };
+pub use native_code_service::{
+    NativeCodeServiceBackendFactory, NativeCodeServiceFactory, NativeCodeServiceLifecycle,
+    NativeCodeServiceOwner,
+};
 pub use product::NativeExecutionProduct;
 pub use registration::{
     ArtifactEntryOrdinal, ArtifactMaterialOrdinal, ArtifactProviderCompatibilityError,
@@ -196,5 +201,5 @@ pub use vm_text_plan::{
     VmNativeTextCapacityLimits, VmNativeTextLimitError, VmNativeTextLimits,
     VmNativeTextMemoryLimits, VmNativeTextPlan, VmNativeTextPlanError, VmNativeTextPlanExpectation,
     VmNativeTextPlanInput, VmNativeTextPrebuildDeclaration, VmNativeTextReservation,
-    VmNativeTextReservationError,
+    VmNativeTextReservationError, VmNativeTextRetainedActual,
 };

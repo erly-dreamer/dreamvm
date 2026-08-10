@@ -10,7 +10,7 @@
 //! Any acquisition that inverts this order is a deadlock.
 
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Condvar, Mutex, RwLock,
     atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
@@ -300,18 +300,137 @@ impl BifDispatch {
 // Environment
 // ---------------------------------------------------------------------------
 
+enum NativeCodeServiceShutdownState {
+    Open(Option<dreamvm_native_code::NativeCodeServiceOwner>),
+    Closing,
+    Closed,
+}
+
+/// Serializes the one-way native-code lifetime transition for one VM.
+///
+/// The concrete owner is moved out exactly once. Concurrent shutdown callers
+/// wait on the condition variable rather than observing an empty slot as proof
+/// that physical close has completed.
+struct NativeCodeServiceShutdown {
+    state: Mutex<NativeCodeServiceShutdownState>,
+    completed: Condvar,
+}
+
+impl NativeCodeServiceShutdown {
+    fn new(owner: Option<dreamvm_native_code::NativeCodeServiceOwner>) -> Self {
+        Self {
+            state: Mutex::new(NativeCodeServiceShutdownState::Open(owner)),
+            completed: Condvar::new(),
+        }
+    }
+
+    fn plan(&self) -> Option<Arc<dreamvm_native_code::VmNativeTextPlan>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            NativeCodeServiceShutdownState::Open(Some(owner)) => {
+                Some(Arc::clone(owner.plan()))
+            }
+            NativeCodeServiceShutdownState::Open(None)
+            | NativeCodeServiceShutdownState::Closing
+            | NativeCodeServiceShutdownState::Closed => None,
+        }
+    }
+
+    fn close(&self) -> std::thread::Result<()> {
+        let owner = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match &*state {
+                    NativeCodeServiceShutdownState::Open(_) => {
+                        let previous = std::mem::replace(
+                            &mut *state,
+                            NativeCodeServiceShutdownState::Closing,
+                        );
+                        break match previous {
+                            NativeCodeServiceShutdownState::Open(owner) => owner,
+                            NativeCodeServiceShutdownState::Closing
+                            | NativeCodeServiceShutdownState::Closed => {
+                                unreachable!("matched the open native-code state")
+                            }
+                        };
+                    }
+                    NativeCodeServiceShutdownState::Closing => {
+                        state = self
+                            .completed
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    NativeCodeServiceShutdownState::Closed => return Ok(()),
+                }
+            }
+        };
+
+        let mut completion = NativeCodeServiceCloseCompletion {
+            shutdown: self,
+            completed: false,
+        };
+        let result = owner.map_or(Ok(()), |owner| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.close()))
+        });
+        completion.complete();
+        result
+    }
+
+    fn finish_close(&self) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Completion is deliberately total after the owner has moved out.
+            // In particular, never strand condition-variable waiters while
+            // propagating an unwind from the backend close.
+            *state = NativeCodeServiceShutdownState::Closed;
+        }
+        self.completed.notify_all();
+    }
+}
+
+struct NativeCodeServiceCloseCompletion<'a> {
+    shutdown: &'a NativeCodeServiceShutdown,
+    completed: bool,
+}
+
+impl NativeCodeServiceCloseCompletion<'_> {
+    fn complete(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        self.shutdown.finish_close();
+    }
+}
+
+impl Drop for NativeCodeServiceCloseCompletion<'_> {
+    fn drop(&mut self) {
+        self.complete();
+    }
+}
+
 /// State owned by one VM and shared by all of its scheduler threads.
 ///
 /// Mutable fields provide their own synchronization. Immutable dispatch tables
 /// and registries use `Arc` so scheduler slots can cheaply capture owned
 /// handles without borrowing the environment for the duration of a slot.
 pub struct Environment {
-    /// Exact dormant native-text plan owned by this VM.
+    /// Sole opaque native-code service owner for this VM.
     ///
-    /// No store or execution path consumes it yet. Keeping the plan here makes
-    /// VM ownership and scheduler-sibling sharing explicit before P3 adds the
-    /// lower-layer opaque owner.
-    native_text_plan: Option<Arc<dreamvm_native_code::VmNativeTextPlan>>,
+    /// The shutdown coordinator moves the owner out exactly once and makes
+    /// concurrent shutdown callers wait for that close to complete. It is
+    /// never touched by scheduler dispatch. Native worker and product teardown
+    /// therefore completes before any caller may begin closing the term domain.
+    native_code_service: NativeCodeServiceShutdown,
 
     // -----------------------------------------------------------------------
     // Atom table
@@ -623,11 +742,11 @@ pub struct Environment {
 }
 
 impl Environment {
-    /// Borrow this VM's exact dormant native-text plan, when composition could
-    /// prove one.
+    /// Clone this VM's immutable finalized native-text plan facts, when exact
+    /// composition constructed the sole service owner.
     #[doc(hidden)]
-    pub fn native_text_plan(&self) -> Option<&Arc<dreamvm_native_code::VmNativeTextPlan>> {
-        self.native_text_plan.as_ref()
+    pub fn native_text_plan(&self) -> Option<Arc<dreamvm_native_code::VmNativeTextPlan>> {
+        self.native_code_service.plan()
     }
 
     /// Borrow the atom table shared between the Scheduler and ProcessTable.
@@ -648,8 +767,12 @@ impl Environment {
     /// idempotently seals new term publication and scheduler-lease admission;
     /// existing scheduler leases drain without blocking this call.
     pub(crate) fn begin_vm_shutdown(&self) {
+        let native_close = self.native_code_service.close();
         #[cfg(feature = "term-heap-kernel-migration")]
         self.term_domain_owner.begin_close();
+        if let Err(payload) = native_close {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// Publish one VM-global halt through the shutdown authority.
@@ -698,7 +821,7 @@ impl Environment {
     // would only obscure their ownership and add another assembly type.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        native_text_plan: Option<Arc<dreamvm_native_code::VmNativeTextPlan>>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         dispatch_table: Arc<
@@ -742,7 +865,7 @@ impl Environment {
             .unwrap_or_else(|_| panic!("logging backend installed twice during VM construction"));
 
         Self {
-            native_text_plan,
+            native_code_service: NativeCodeServiceShutdown::new(native_code_service),
             atom_table,
             bifs,
             ets_registry: Arc::new(RwLock::new(ets_registry)),
@@ -791,6 +914,17 @@ impl Environment {
             // profiler; stays 0 whenever no profiler is attached.
             active_scheduler_count: AtomicU32::new(0),
         }
+    }
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        // Fail-safe teardown preserves the same order as explicit shutdown.
+        // Consume the opaque service so its worker joins and text retires
+        // before the term-domain owner begins its terminal transition.
+        let _ = self.native_code_service.close();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.term_domain_owner.begin_close();
     }
 }
 

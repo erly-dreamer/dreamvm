@@ -6,8 +6,10 @@ authoritative for the crate's contract.
 The selected
 [native execution contract](../design/native/native-execution-contract.md)
 defines the executable-product and generation-binding join. This crate now
-implements its closed product, persistent key, and catalog-classification
-vocabulary; later VM-local binding authorities remain outside this slice.
+implements its closed product, persistent key, catalog-classification, and
+opaque VM-local service-lifetime vocabulary. Concrete storage and compilation
+remain backend concerns, while later VM-local binding authorities remain
+outside this slice.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) selects the
 safe value-only descriptor joined to the private `TextArtifact` seal while
 leaving executable mapping ownership in the Cranelift adapter. This crate now
@@ -15,11 +17,12 @@ implements the P2 pointer-free declared schema and closed-graph validator. The
 descriptor is not physical authority; the private adapter owns the concrete
 map-bearing artifact. The checked P3 composition input, exact finalized
 runtime identity, evidence-backed fixed pre-build declarations, selected
-VM-local limits, and checked aggregate reservation arithmetic are present as
-inert values. They allocate nothing. The private Cranelift diagnostic supplies
-the pointer-free selection evidence but adds no runtime behavior to this
-crate. P3 store and P4 binding packets remain absent. Public AOT status is
-unchanged.
+VM-local limits, and checked aggregate reservation arithmetic feed an opaque
+move-only service owner. The concrete Cranelift P3 store remains private to
+its backend. This crate exposes only stateless per-VM construction, immutable
+finalized plan facts, and one-way close. It exposes no store, key, artifact,
+address, binding, publication, invocation, or backend query. P4 remains absent
+and public AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -59,7 +62,15 @@ native code.
   waiter counts are conservative admission policy rather than measured facts.
   Per-artifact object, map, metadata, retained, and transient declarations are
   checked against distinct aggregate ceilings. `VmNativeTextReservation`
-  proves count and byte additions without allocating or becoming store state.
+  proves count and byte admission before a build, replacement of conservative
+  declarations with retained actuals, and exact terminal release without
+  allocating or becoming store state.
+- `NativeCodeServiceFactory` and move-only `NativeCodeServiceOwner` form the
+  lower-layer composition and lifetime boundary. The cloneable factory carries
+  stateless construction policy only. Each build creates one independent
+  backend lifetime, while the owner retains only immutable plan facts and a
+  one-way close capability. Its fail-safe drop closes once and reveals no
+  concrete backend surface.
 - `ArtifactManifest`, its exact versioned canonical encoding, bounded strict
   decoder, finished-object identity, runtime ABI requirements, complete closed
   definition graph, dense catalog ordinals, rejected BEAM entries, typed
@@ -135,8 +146,9 @@ native code.
 ADR 0042 assigns this crate the backend-neutral vocabulary for the closed
 `NativeExecutionProduct` and artifact-key-v2. That vocabulary, its typed
 catalog classification, and the VM-neutral P2 descriptor schema are
-implemented here. VM-local storage, binding-open, and production text
-ownership remain continuation work.
+implemented here. The lower-layer opaque P3 lifetime boundary is implemented,
+and the Cranelift backend privately owns the concrete store. Binding-open and
+production text reachability remain continuation work.
 
 - `LegacyOwningAbi12` is the only executable product. Native ABI major 2 and
   `ExecutionWordV1` are reservations without an exact minor, provider-layout,
@@ -170,12 +182,13 @@ These are value and validation types only. They contain no mapping base,
 integer address, raw pointer, function pointer, executable slice, object
 parser, mapping handle, registration guard, or invocation operation.
 
-The safe closed-object loader, unpublished artifact draft, and concrete
-by-value text and material map owner remain private to
-`dreamvm-jit-cranelift`. The VM-local store does not exist yet. The scheduler's
-shared `Environment` retains only this crate's inert exact plan today and will
-retain the later store through a lower-layer opaque owner, so this crate does
-not acquire a scheduler, Cranelift, object-parser, or mapping dependency.
+The safe closed-object loader, unpublished artifact draft, concrete by-value
+text and material map owner, and map-bearing P3 store remain private to
+`dreamvm-jit-cranelift`. The scheduler's shared `Environment` retains exactly
+one lower-layer opaque owner, not a separate plan and backend handle. It may
+clone only that owner's immutable finalized plan facts for diagnostics. This
+crate therefore acquires no scheduler, Cranelift, object-parser, mapping, or
+dispatch dependency.
 
 The declared ledger validates local definitions by checked offsets. The
 initial `LegacyOwningAbi12` loader accepts only exact same-artifact text

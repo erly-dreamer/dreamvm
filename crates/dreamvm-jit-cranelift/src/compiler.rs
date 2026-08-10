@@ -6149,6 +6149,40 @@ pub fn emit_static_module_artifact(
         .map(Some)
 }
 
+/// Emit one store-bound artifact with the admitted object-output ceiling.
+///
+/// This is the private P3 worker seam. It follows the same one-shot prepared
+/// build as ordinary static emission, but passes the already-reserved object
+/// extent into the diagnostic output buffer's hard allocation gate. It grants
+/// no store insertion, address, binding, publication, or invocation authority.
+pub(super) fn emit_static_module_artifact_for_store(
+    module: &DreamModule,
+    key: &PersistentArtifactKey,
+    bif_table: &BifTable,
+    max_object_bytes: usize,
+) -> Result<Option<StaticModuleArtifact>, StaticArtifactEmissionError> {
+    validate_current_static_artifact_key(key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
+    let graph = ArtifactModulePlan::new(module, key, bif_table)
+        .map_err(StaticArtifactEmissionErrorInner::from)?;
+    if graph.definitions.is_empty() {
+        return Ok(None);
+    }
+    let plan =
+        ArtifactConsumerPlan::from_plan(&graph).map_err(StaticArtifactEmissionErrorInner::from)?;
+    let prepared =
+        PreparedTextArtifactBuild::try_new(plan).map_err(StaticArtifactEmissionErrorInner::from)?;
+    emit_prepared_artifact_module_product_for_budget(
+        prepared,
+        module,
+        bif_table,
+        Some(max_object_bytes),
+    )
+    .map(|emission| Some(emission.artifact))
+    .map_err(StaticArtifactEmissionErrorInner::from)
+    .map_err(StaticArtifactEmissionError::from)
+}
+
 /// Emit one static module artifact while collecting an opt-in diagnostic for
 /// one exact admitted definition.
 ///

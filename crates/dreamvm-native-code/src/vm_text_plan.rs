@@ -55,12 +55,12 @@ impl PartialRuntimeIdentity {
     }
 }
 
-/// Nonzero fixed-capacity limits for a future VM-local text owner.
+/// Nonzero fixed-capacity limits for one VM-local text owner.
 ///
 /// The field types make a missing or zero limit unrepresentable. The
-/// constructor checks relationships between capacities. The separate inert
-/// reservation witness performs the aggregate arithmetic that a later store
-/// must preserve when it combines counts with byte dimensions.
+/// constructor checks relationships between capacities. The separate
+/// reservation witness performs the aggregate arithmetic that the concrete
+/// store preserves when it combines counts with byte dimensions.
 ///
 /// No default exists because a silent generic budget would become policy
 /// without workload evidence.
@@ -74,7 +74,7 @@ pub struct VmNativeTextCapacityLimits {
 }
 
 impl VmNativeTextCapacityLimits {
-    /// Validate the future store's fixed-capacity relationships.
+    /// Validate the store's fixed-capacity relationships.
     ///
     /// # Errors
     ///
@@ -149,10 +149,10 @@ impl VmNativeTextCapacityLimits {
 
 /// Conservative per-artifact declarations available before object emission.
 ///
-/// These are reservation bounds, not predictions. A later store reserves the
-/// declared bytes before starting a build, rejects an actual that exceeds any
-/// declaration, and releases unused reservation after the exact P2 ledger is
-/// known. The declaration allocates nothing by itself.
+/// These are reservation bounds, not predictions. The concrete store reserves
+/// the declared bytes before starting a build, rejects an actual that exceeds
+/// any declaration, and releases unused reservation after the exact P2 ledger
+/// is known. The declaration allocates nothing by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmNativeTextArtifactLimits {
     max_object_bytes: NonZeroU64,
@@ -294,10 +294,10 @@ impl VmNativeTextPrebuildDeclaration {
     }
 }
 
-/// Nonzero aggregate memory ceilings for a future VM-local text owner.
+/// Nonzero aggregate memory ceilings for one VM-local text owner.
 ///
 /// Every dimension mirrors a physically distinct P2 ledger category. Keeping
-/// them separate prevents a later store from hiding mapped or transient bytes
+/// them separate prevents the store from hiding mapped or transient bytes
 /// inside a single undifferentiated cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmNativeTextMemoryLimits {
@@ -370,7 +370,7 @@ impl VmNativeTextMemoryLimits {
     }
 }
 
-/// Complete checked limits for a future VM-local native-text owner.
+/// Complete checked limits for one VM-local native-text owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmNativeTextLimits {
     capacity: VmNativeTextCapacityLimits,
@@ -448,10 +448,11 @@ impl VmNativeTextLimits {
         self.memory
     }
 
-    /// Evidence-backed, deliberately inactive production envelope.
+    /// Evidence-backed production envelope.
     ///
-    /// The limits reserve no memory and grant no store, compiler, mapping,
-    /// binding, publication, or invocation authority.
+    /// The values reserve no memory by themselves. The concrete P3 service
+    /// applies them without gaining binding, publication, or invocation
+    /// authority.
     ///
     /// # Panics
     ///
@@ -498,10 +499,10 @@ impl VmNativeTextLimits {
     }
 }
 
-/// Exact runtime identity plus the dormant budget posture for one VM.
+/// Exact runtime identity plus the selected budget posture for one VM.
 ///
 /// This value owns no store, compiler, map, publication hook, or callable
-/// entry. It is only the checked input a later P3 owner may consume.
+/// entry. It is the checked input retained by one opaque P3 owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmNativeTextPlan {
     runtime: RuntimeIdentity,
@@ -514,7 +515,7 @@ impl VmNativeTextPlan {
         &self.runtime
     }
 
-    /// Deliberately selected inert production limits.
+    /// Deliberately selected production limits.
     pub const fn limits(&self) -> VmNativeTextLimits {
         self.limits
     }
@@ -569,7 +570,7 @@ pub struct VmNativeTextPlanInput {
 impl VmNativeTextPlanInput {
     /// Complete and verify the identity after the actual BIF table exists.
     ///
-    /// The returned plan carries the selected inert production envelope. A
+    /// The returned plan carries the selected production envelope. A
     /// mismatch fails closed, leaving the caller without a native-text plan.
     ///
     /// # Errors
@@ -620,7 +621,7 @@ pub enum VmNativeTextBudgetDimension {
     TransientBuildBytes,
 }
 
-/// Checked aggregate reservations for a future VM-local owner.
+/// Checked aggregate reservations for one VM-local owner.
 ///
 /// This is an arithmetic witness only. It has no allocator, map, store entry,
 /// waiter, compiler, or runtime hook.
@@ -635,6 +636,65 @@ pub struct VmNativeTextReservation {
     metadata_bytes: u64,
     retained_requested_bytes: u64,
     transient_build_bytes: u64,
+}
+
+/// Exact retained physical dimensions after one admitted build seals.
+///
+/// The text store uses this value to replace conservative pre-build map and
+/// metadata reservations with the P2 ledger's actual retained extents. It
+/// contains no artifact, map, address, or publication authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmNativeTextRetainedActual {
+    text_mapped_bytes: u64,
+    material_mapped_bytes: u64,
+    metadata_bytes: u64,
+    retained_requested_bytes: u64,
+}
+
+impl VmNativeTextRetainedActual {
+    /// Join exact retained components with checked arithmetic.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed arithmetic error when the retained sum overflows.
+    pub fn new(
+        text_mapped_bytes: u64,
+        material_mapped_bytes: u64,
+        metadata_bytes: u64,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        let retained_requested_bytes = text_mapped_bytes
+            .checked_add(material_mapped_bytes)
+            .and_then(|value| value.checked_add(metadata_bytes))
+            .ok_or(VmNativeTextReservationError::ArithmeticOverflow {
+                dimension: VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            })?;
+        Ok(Self {
+            text_mapped_bytes,
+            material_mapped_bytes,
+            metadata_bytes,
+            retained_requested_bytes,
+        })
+    }
+
+    /// Exact executable-text mapped bytes.
+    pub const fn text_mapped_bytes(self) -> u64 {
+        self.text_mapped_bytes
+    }
+
+    /// Exact read-only material mapped bytes.
+    pub const fn material_mapped_bytes(self) -> u64 {
+        self.material_mapped_bytes
+    }
+
+    /// Exact retained metadata bytes.
+    pub const fn metadata_bytes(self) -> u64 {
+        self.metadata_bytes
+    }
+
+    /// Exact complete retained requested bytes.
+    pub const fn retained_requested_bytes(self) -> u64 {
+        self.retained_requested_bytes
+    }
 }
 
 impl VmNativeTextReservation {
@@ -786,6 +846,187 @@ impl VmNativeTextReservation {
         })
     }
 
+    /// Replace one conservative in-flight reservation with exact retained
+    /// physical extents after the artifact has sealed.
+    ///
+    /// Entry, terminal-outcome, and waiter reservations remain live. The
+    /// build slot and complete transient reservation are released.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when an actual exceeds its declaration or the
+    /// transition would underflow internal reservation state.
+    pub fn retain_completed_prebuild(
+        self,
+        declaration: VmNativeTextPrebuildDeclaration,
+        actual: VmNativeTextRetainedActual,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        check_actual_against_declaration(declaration, actual)?;
+        Ok(Self {
+            inflight_builds: checked_sub_usize(
+                self.inflight_builds,
+                1,
+                VmNativeTextBudgetDimension::InflightBuilds,
+            )?,
+            text_mapped_bytes: replace_declared_with_actual(
+                self.text_mapped_bytes,
+                declaration.text_mapped_bytes.get(),
+                actual.text_mapped_bytes,
+                VmNativeTextBudgetDimension::TextMappedBytes,
+            )?,
+            material_mapped_bytes: replace_declared_with_actual(
+                self.material_mapped_bytes,
+                declaration.material_mapped_bytes.get(),
+                actual.material_mapped_bytes,
+                VmNativeTextBudgetDimension::MaterialMappedBytes,
+            )?,
+            metadata_bytes: replace_declared_with_actual(
+                self.metadata_bytes,
+                declaration.metadata_bytes.get(),
+                actual.metadata_bytes,
+                VmNativeTextBudgetDimension::MetadataBytes,
+            )?,
+            retained_requested_bytes: replace_declared_with_actual(
+                self.retained_requested_bytes,
+                declaration.retained_requested_bytes.get(),
+                actual.retained_requested_bytes,
+                VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            )?,
+            transient_build_bytes: checked_sub_u64(
+                self.transient_build_bytes,
+                declaration.transient_build_bytes.get(),
+                VmNativeTextBudgetDimension::TransientBuildBytes,
+            )?,
+            ..self
+        })
+    }
+
+    /// Release one failed or cancelled pre-build reservation.
+    ///
+    /// Waiter and terminal-outcome reservations remain until their fixed
+    /// outcome slot has been observed or abandoned.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed underflow error if the caller does not own the declared
+    /// in-flight reservation.
+    pub fn terminalize_prebuild(
+        self,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        Ok(Self {
+            entries: checked_sub_usize(self.entries, 1, VmNativeTextBudgetDimension::Entries)?,
+            inflight_builds: checked_sub_usize(
+                self.inflight_builds,
+                1,
+                VmNativeTextBudgetDimension::InflightBuilds,
+            )?,
+            text_mapped_bytes: checked_sub_u64(
+                self.text_mapped_bytes,
+                declaration.text_mapped_bytes.get(),
+                VmNativeTextBudgetDimension::TextMappedBytes,
+            )?,
+            material_mapped_bytes: checked_sub_u64(
+                self.material_mapped_bytes,
+                declaration.material_mapped_bytes.get(),
+                VmNativeTextBudgetDimension::MaterialMappedBytes,
+            )?,
+            metadata_bytes: checked_sub_u64(
+                self.metadata_bytes,
+                declaration.metadata_bytes.get(),
+                VmNativeTextBudgetDimension::MetadataBytes,
+            )?,
+            retained_requested_bytes: checked_sub_u64(
+                self.retained_requested_bytes,
+                declaration.retained_requested_bytes.get(),
+                VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            )?,
+            transient_build_bytes: checked_sub_u64(
+                self.transient_build_bytes,
+                declaration.transient_build_bytes.get(),
+                VmNativeTextBudgetDimension::TransientBuildBytes,
+            )?,
+            ..self
+        })
+    }
+
+    /// Release one retained artifact entry and its exact physical extents.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed underflow error if the retained entry is not reserved.
+    pub fn release_retained(
+        self,
+        actual: VmNativeTextRetainedActual,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        Ok(Self {
+            entries: checked_sub_usize(self.entries, 1, VmNativeTextBudgetDimension::Entries)?,
+            text_mapped_bytes: checked_sub_u64(
+                self.text_mapped_bytes,
+                actual.text_mapped_bytes,
+                VmNativeTextBudgetDimension::TextMappedBytes,
+            )?,
+            material_mapped_bytes: checked_sub_u64(
+                self.material_mapped_bytes,
+                actual.material_mapped_bytes,
+                VmNativeTextBudgetDimension::MaterialMappedBytes,
+            )?,
+            metadata_bytes: checked_sub_u64(
+                self.metadata_bytes,
+                actual.metadata_bytes,
+                VmNativeTextBudgetDimension::MetadataBytes,
+            )?,
+            retained_requested_bytes: checked_sub_u64(
+                self.retained_requested_bytes,
+                actual.retained_requested_bytes,
+                VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            )?,
+            ..self
+        })
+    }
+
+    /// Release one waiter reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed underflow error when no waiter is reserved.
+    pub fn release_joiner(self) -> Result<Self, VmNativeTextReservationError> {
+        self.release_joiners(1)
+    }
+
+    /// Release a known set of waiter reservations during service close.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed underflow error when the service does not own every
+    /// waiter reservation being detached into inert terminal receipts.
+    pub fn release_joiners(self, count: usize) -> Result<Self, VmNativeTextReservationError> {
+        Ok(Self {
+            total_joiners: checked_sub_usize(
+                self.total_joiners,
+                count,
+                VmNativeTextBudgetDimension::TotalJoiners,
+            )?,
+            ..self
+        })
+    }
+
+    /// Release one terminal-outcome slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed underflow error when no outcome slot is reserved.
+    pub fn release_terminal_outcome(self) -> Result<Self, VmNativeTextReservationError> {
+        Ok(Self {
+            terminal_outcomes: checked_sub_usize(
+                self.terminal_outcomes,
+                1,
+                VmNativeTextBudgetDimension::TerminalOutcomes,
+            )?,
+            ..self
+        })
+    }
+
     /// Reserved entry slots.
     pub const fn entries(self) -> usize {
         self.entries
@@ -832,7 +1073,7 @@ impl VmNativeTextReservation {
     }
 }
 
-/// Invalid relationship between future native-text capacity limits.
+/// Invalid relationship between native-text capacity limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum VmNativeTextLimitError {
     /// More builds could run than the store can ever retain.
@@ -905,13 +1146,19 @@ pub enum VmNativeTextLimitError {
     },
 }
 
-/// Why an inert aggregate reservation was refused.
+/// Why an aggregate reservation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum VmNativeTextReservationError {
     /// Checked reservation arithmetic overflowed.
     #[error("native-text reservation arithmetic overflows at {dimension:?}")]
     ArithmeticOverflow {
         /// Dimension whose addition overflowed.
+        dimension: VmNativeTextBudgetDimension,
+    },
+    /// A store transition tried to release capacity it did not own.
+    #[error("native-text reservation arithmetic underflows at {dimension:?}")]
+    ArithmeticUnderflow {
+        /// Dimension whose subtraction underflowed.
         dimension: VmNativeTextBudgetDimension,
     },
     /// One declaration exceeded its per-artifact limit.
@@ -952,6 +1199,73 @@ fn checked_add_u64(
 ) -> Result<u64, VmNativeTextReservationError> {
     left.checked_add(right)
         .ok_or(VmNativeTextReservationError::ArithmeticOverflow { dimension })
+}
+
+fn checked_sub_usize(
+    left: usize,
+    right: usize,
+    dimension: VmNativeTextBudgetDimension,
+) -> Result<usize, VmNativeTextReservationError> {
+    left.checked_sub(right)
+        .ok_or(VmNativeTextReservationError::ArithmeticUnderflow { dimension })
+}
+
+fn checked_sub_u64(
+    left: u64,
+    right: u64,
+    dimension: VmNativeTextBudgetDimension,
+) -> Result<u64, VmNativeTextReservationError> {
+    left.checked_sub(right)
+        .ok_or(VmNativeTextReservationError::ArithmeticUnderflow { dimension })
+}
+
+fn replace_declared_with_actual(
+    total: u64,
+    declared: u64,
+    actual: u64,
+    dimension: VmNativeTextBudgetDimension,
+) -> Result<u64, VmNativeTextReservationError> {
+    checked_sub_u64(total, declared, dimension)?
+        .checked_add(actual)
+        .ok_or(VmNativeTextReservationError::ArithmeticOverflow { dimension })
+}
+
+fn check_actual_against_declaration(
+    declaration: VmNativeTextPrebuildDeclaration,
+    actual: VmNativeTextRetainedActual,
+) -> Result<(), VmNativeTextReservationError> {
+    let dimensions = [
+        (
+            VmNativeTextBudgetDimension::TextMappedBytes,
+            actual.text_mapped_bytes,
+            declaration.text_mapped_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::MaterialMappedBytes,
+            actual.material_mapped_bytes,
+            declaration.material_mapped_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::MetadataBytes,
+            actual.metadata_bytes,
+            declaration.metadata_bytes.get(),
+        ),
+        (
+            VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            actual.retained_requested_bytes,
+            declaration.retained_requested_bytes.get(),
+        ),
+    ];
+    for (dimension, requested, limit) in dimensions {
+        if requested > limit {
+            return Err(VmNativeTextReservationError::ArtifactLimitExceeded {
+                dimension,
+                requested,
+                limit,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn usize_as_u64(

@@ -2562,7 +2562,10 @@ fn cmd_run(
     // 5. Load and run.
     let mut vm = dreamvm::Vm::new();
     if let Some(input) = native_text_plan_input {
-        vm.configure_native_text_plan(input);
+        vm.configure_native_code_service(
+            input,
+            dreamvm_jit_cranelift::native_code_service_factory(),
+        );
     }
     if let Some(threshold) = dreamvm_logging::Threshold::from_atom_name(&vm_config.logging.level) {
         vm.configure_logging(vm_config.logging.ring_capacity, threshold);

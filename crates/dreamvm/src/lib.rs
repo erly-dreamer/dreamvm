@@ -469,7 +469,10 @@ pub struct SchedulerSeed {
     dream_extensions: bool,
     /// Exact pre-scheduler native-text facts and generated expectation.
     /// Absent for generic and low-level VM construction.
-    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
+    native_code_service: Option<(
+        dreamvm_native_code::VmNativeTextPlanInput,
+        dreamvm_native_code::NativeCodeServiceFactory,
+    )>,
 }
 
 impl SchedulerSeed {
@@ -483,7 +486,7 @@ impl SchedulerSeed {
             logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
             test_capabilities: Vec::new(),
             dream_extensions: false,
-            native_text_plan_input: None,
+            native_code_service: None,
         }
     }
 
@@ -518,11 +521,12 @@ impl SchedulerSeed {
     /// An inexact expectation leaves the scheduler without a retained P3 plan
     /// and does not change existing execution behavior.
     #[doc(hidden)]
-    pub fn configure_native_text_plan(
+    pub fn configure_native_code_service(
         &mut self,
         input: dreamvm_native_code::VmNativeTextPlanInput,
+        factory: dreamvm_native_code::NativeCodeServiceFactory,
     ) {
-        self.native_text_plan_input = Some(input);
+        self.native_code_service = Some((input, factory));
     }
 
     /// The full construction-time capability set that builds this seed's BIF
@@ -566,36 +570,40 @@ impl SchedulerSeed {
         // `dream_extensions` tag to this same set when enabled.
         let capability_tags = self.capability_tags();
         let bif_table = build_bif_table_with_capabilities(&capability_tags);
-        let native_text_plan = self.native_text_plan_input.as_ref().and_then(|input| {
-            let capabilities = capability_tags
-                .iter()
-                .map(|tag| (*tag).to_owned())
-                .collect();
-            let bif_abi = bif_table.abi_fingerprint().ok()?;
-            input
-                .finalize(
-                    capabilities,
-                    dreamvm_native_code::helper_abi_fingerprint(),
-                    dreamvm_native_code::Fingerprint::new(*bif_abi.as_bytes()),
-                )
-                .ok()
-        });
+        let native_code_service = self
+            .native_code_service
+            .as_ref()
+            .and_then(|(input, factory)| {
+                let capabilities = capability_tags
+                    .iter()
+                    .map(|tag| (*tag).to_owned())
+                    .collect();
+                let bif_abi = bif_table.abi_fingerprint().ok()?;
+                let plan = input
+                    .finalize(
+                        capabilities,
+                        dreamvm_native_code::helper_abi_fingerprint(),
+                        dreamvm_native_code::Fingerprint::new(*bif_abi.as_bytes()),
+                    )
+                    .ok()?;
+                Some(factory.build(plan))
+            });
         let mut sched = match environment {
             Some(environment) => {
-                dreamvm_sched::Scheduler::with_shared_atom_table_logging_environment_and_native_text_plan(
+                dreamvm_sched::Scheduler::with_shared_atom_table_logging_environment_and_native_code_service(
                     std::sync::Arc::clone(&self.atom_table),
                     bif_table,
                     std::sync::Arc::clone(&self.logging_backend),
                     environment,
-                    native_text_plan,
+                    native_code_service,
                 )
             }
             None => {
-                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_native_text_plan(
+                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_native_code_service(
                     std::sync::Arc::clone(&self.atom_table),
                     bif_table,
                     std::sync::Arc::clone(&self.logging_backend),
-                    native_text_plan,
+                    native_code_service,
                 )
             }
         };
@@ -716,11 +724,12 @@ impl Vm {
     /// Carry exact generated native-text identity input into persistent
     /// scheduler construction.
     #[doc(hidden)]
-    pub fn configure_native_text_plan(
+    pub fn configure_native_code_service(
         &mut self,
         input: dreamvm_native_code::VmNativeTextPlanInput,
+        factory: dreamvm_native_code::NativeCodeServiceFactory,
     ) {
-        self.seed.configure_native_text_plan(input);
+        self.seed.configure_native_code_service(input, factory);
     }
 
     /// Grant a construction-time test capability to persistent schedulers
@@ -1047,7 +1056,137 @@ inventory::submit! {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    #[derive(Clone)]
+    struct RecordingNativeServiceFactory {
+        builds: std::sync::Arc<AtomicUsize>,
+        closes: std::sync::Arc<AtomicUsize>,
+    }
+
+    struct RecordingNativeService {
+        closes: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl dreamvm_native_code::NativeCodeServiceBackendFactory for RecordingNativeServiceFactory {
+        fn build(
+            &self,
+            _plan: std::sync::Arc<dreamvm_native_code::VmNativeTextPlan>,
+        ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            Box::new(RecordingNativeService {
+                closes: std::sync::Arc::clone(&self.closes),
+            })
+        }
+    }
+
+    impl dreamvm_native_code::NativeCodeServiceLifecycle for RecordingNativeService {
+        fn begin_close(&self) {
+            self.closes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[derive(Clone)]
+    struct CloseOrderNativeServiceFactory {
+        environment:
+            std::sync::Arc<std::sync::Mutex<Option<std::sync::Weak<dreamvm_sched::Environment>>>>,
+        observed_phase:
+            std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::TermPublicationPhase>>>,
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    struct CloseOrderNativeService {
+        environment:
+            std::sync::Arc<std::sync::Mutex<Option<std::sync::Weak<dreamvm_sched::Environment>>>>,
+        observed_phase:
+            std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::TermPublicationPhase>>>,
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl dreamvm_native_code::NativeCodeServiceBackendFactory for CloseOrderNativeServiceFactory {
+        fn build(
+            &self,
+            _plan: std::sync::Arc<dreamvm_native_code::VmNativeTextPlan>,
+        ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
+            Box::new(CloseOrderNativeService {
+                environment: std::sync::Arc::clone(&self.environment),
+                observed_phase: std::sync::Arc::clone(&self.observed_phase),
+            })
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl dreamvm_native_code::NativeCodeServiceLifecycle for CloseOrderNativeService {
+        fn begin_close(&self) {
+            let environment = self
+                .environment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .expect("the scheduler retains its environment during explicit close");
+            let phase = environment.term_domain_lifecycle_snapshot().phase;
+            *self
+                .observed_phase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(phase);
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[derive(Clone)]
+    struct BlockingNativeServiceFactory {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        closes: std::sync::Arc<AtomicUsize>,
+        panic_after_release: bool,
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    struct BlockingNativeService {
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        closes: std::sync::Arc<AtomicUsize>,
+        panic_after_release: bool,
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl dreamvm_native_code::NativeCodeServiceBackendFactory for BlockingNativeServiceFactory {
+        fn build(
+            &self,
+            _plan: std::sync::Arc<dreamvm_native_code::VmNativeTextPlan>,
+        ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
+            Box::new(BlockingNativeService {
+                entered: self.entered.clone(),
+                release: std::sync::Arc::clone(&self.release),
+                closes: std::sync::Arc::clone(&self.closes),
+                panic_after_release: self.panic_after_release,
+            })
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl dreamvm_native_code::NativeCodeServiceLifecycle for BlockingNativeService {
+        fn begin_close(&self) {
+            self.closes.fetch_add(1, Ordering::Relaxed);
+            self.entered
+                .send(())
+                .expect("shutdown test observes native close entry");
+            let (released, wake) = &*self.release;
+            let mut released = released
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*released {
+                released = wake
+                    .wait(released)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            assert!(!self.panic_after_release, "injected native close unwind");
+        }
+    }
 
     fn native_text_plan_input(
         capability_tags: &[&str],
@@ -1128,9 +1267,12 @@ mod tests {
     }
 
     #[test]
-    fn exact_native_text_plan_is_vm_local_and_shared_by_scheduler_siblings() {
+    fn exact_native_code_service_is_vm_local_and_shared_by_scheduler_siblings() {
         let mut first_seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
-        first_seed.configure_native_text_plan(native_text_plan_input(&[]));
+        first_seed.configure_native_code_service(
+            native_text_plan_input(&[]),
+            dreamvm_jit_cranelift::native_code_service_factory(),
+        );
         let first = first_seed.build_persistent_scheduler_with_environment(std::sync::Arc::new(
             dreamvm_resources::env_store::EnvStore::from_pairs(std::iter::empty::<(&str, &str)>()),
         ));
@@ -1153,7 +1295,10 @@ mod tests {
         );
 
         let mut second_seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
-        second_seed.configure_native_text_plan(native_text_plan_input(&[]));
+        second_seed.configure_native_code_service(
+            native_text_plan_input(&[]),
+            dreamvm_jit_cranelift::native_code_service_factory(),
+        );
         let second = second_seed.build_persistent_scheduler();
         let second_plan = second
             .arc_environment()
@@ -1163,12 +1308,258 @@ mod tests {
 
         assert_eq!(first_plan.as_ref(), second_plan.as_ref());
         assert!(!std::sync::Arc::ptr_eq(&first_plan, &second_plan));
+
+        first.begin_vm_shutdown();
+        assert!(first.arc_environment().native_text_plan().is_none());
+        assert!(sibling.arc_environment().native_text_plan().is_none());
+    }
+
+    #[test]
+    fn vm_shutdown_consumes_native_service_once_before_term_close() {
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let closes = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        seed.configure_native_code_service(
+            native_text_plan_input(&[]),
+            dreamvm_native_code::NativeCodeServiceFactory::new(RecordingNativeServiceFactory {
+                builds: std::sync::Arc::clone(&builds),
+                closes: std::sync::Arc::clone(&closes),
+            }),
+        );
+        let scheduler = seed.build_persistent_scheduler();
+        let sibling = scheduler.new_sibling(dreamvm_sched::SchedulerId(2));
+
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(scheduler.arc_environment().native_text_plan().is_some());
+        assert!(std::sync::Arc::ptr_eq(
+            &scheduler.arc_environment(),
+            &sibling.arc_environment()
+        ));
+        scheduler.begin_vm_shutdown();
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+        assert!(scheduler.arc_environment().native_text_plan().is_none());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_ne!(
+            scheduler
+                .arc_environment()
+                .term_domain_lifecycle_snapshot()
+                .phase,
+            dreamvm_term::TermPublicationPhase::Open
+        );
+
+        scheduler.begin_vm_shutdown();
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn native_service_observes_open_term_domain_during_close() {
+        let environment = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_phase = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        seed.configure_native_code_service(
+            native_text_plan_input(&[]),
+            dreamvm_native_code::NativeCodeServiceFactory::new(CloseOrderNativeServiceFactory {
+                environment: std::sync::Arc::clone(&environment),
+                observed_phase: std::sync::Arc::clone(&observed_phase),
+            }),
+        );
+        let scheduler = seed.build_persistent_scheduler();
+        *environment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::downgrade(&scheduler.arc_environment()));
+
+        scheduler.begin_vm_shutdown();
+
+        assert_eq!(
+            *observed_phase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(dreamvm_term::TermPublicationPhase::Open)
+        );
+        assert_ne!(
+            scheduler
+                .arc_environment()
+                .term_domain_lifecycle_snapshot()
+                .phase,
+            dreamvm_term::TermPublicationPhase::Open
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn concurrent_shutdown_waits_for_native_close_before_term_close() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let release =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let closes = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        seed.configure_native_code_service(
+            native_text_plan_input(&[]),
+            dreamvm_native_code::NativeCodeServiceFactory::new(BlockingNativeServiceFactory {
+                entered: entered_tx,
+                release: std::sync::Arc::clone(&release),
+                closes: std::sync::Arc::clone(&closes),
+                panic_after_release: false,
+            }),
+        );
+        let first = seed.build_persistent_scheduler();
+        let second = first.new_sibling(dreamvm_sched::SchedulerId(2));
+        let environment = first.arc_environment();
+
+        let first_close = std::thread::spawn(move || first.begin_vm_shutdown());
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first shutdown reaches blocking native close");
+        let (second_started_tx, second_started_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::sync_channel(1);
+        let second_close = std::thread::spawn(move || {
+            second_started_tx
+                .send(())
+                .expect("test observes second shutdown start");
+            second.begin_vm_shutdown();
+            second_done_tx
+                .send(())
+                .expect("test observes second shutdown completion");
+        });
+        second_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second shutdown caller starts");
+
+        assert_eq!(
+            environment.term_domain_lifecycle_snapshot().phase,
+            dreamvm_term::TermPublicationPhase::Open
+        );
+        assert!(
+            second_done_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "second shutdown cannot pass a native close still in progress"
+        );
+
+        let (released, wake) = &*release;
+        *released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+        first_close.join().expect("first shutdown completes");
+        second_close.join().expect("second shutdown completes");
+        second_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second shutdown returns after native close");
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+        assert_ne!(
+            environment.term_domain_lifecycle_snapshot().phase,
+            dreamvm_term::TermPublicationPhase::Open
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn native_close_unwind_releases_shutdown_waiters_before_resuming() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let release =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let closes = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        seed.configure_native_code_service(
+            native_text_plan_input(&[]),
+            dreamvm_native_code::NativeCodeServiceFactory::new(BlockingNativeServiceFactory {
+                entered: entered_tx,
+                release: std::sync::Arc::clone(&release),
+                closes: std::sync::Arc::clone(&closes),
+                panic_after_release: true,
+            }),
+        );
+        let first = seed.build_persistent_scheduler();
+        let second = first.new_sibling(dreamvm_sched::SchedulerId(2));
+        let environment = first.arc_environment();
+
+        let first_close = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                first.begin_vm_shutdown();
+            }))
+            .is_err()
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first shutdown reaches blocking native close");
+        let (second_started_tx, second_started_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::sync_channel(1);
+        let second_close = std::thread::spawn(move || {
+            second_started_tx
+                .send(())
+                .expect("test observes second shutdown start");
+            second.begin_vm_shutdown();
+            second_done_tx
+                .send(())
+                .expect("test observes second shutdown completion");
+        });
+        second_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second shutdown caller starts");
+        assert_eq!(
+            environment.term_domain_lifecycle_snapshot().phase,
+            dreamvm_term::TermPublicationPhase::Open
+        );
+        assert!(
+            second_done_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "second shutdown cannot pass a native close that will unwind"
+        );
+
+        let (released, wake) = &*release;
+        *released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+        assert!(
+            first_close.join().expect("first shutdown reports unwind"),
+            "the initiating caller resumes the backend unwind"
+        );
+        second_close
+            .join()
+            .expect("waiting shutdown completes after unwind cleanup");
+        second_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second shutdown returns after unwind cleanup");
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+        assert_ne!(
+            environment.term_domain_lifecycle_snapshot().phase,
+            dreamvm_term::TermPublicationPhase::Open
+        );
+    }
+
+    #[test]
+    fn environment_drop_is_a_fail_safe_native_service_close() {
+        let builds = std::sync::Arc::new(AtomicUsize::new(0));
+        let closes = std::sync::Arc::new(AtomicUsize::new(0));
+        {
+            let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+            seed.configure_native_code_service(
+                native_text_plan_input(&[]),
+                dreamvm_native_code::NativeCodeServiceFactory::new(RecordingNativeServiceFactory {
+                    builds: std::sync::Arc::clone(&builds),
+                    closes: std::sync::Arc::clone(&closes),
+                }),
+            );
+            let scheduler = seed.build_persistent_scheduler();
+            assert!(scheduler.arc_environment().native_text_plan().is_some());
+        }
+
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn inexact_native_text_expectation_leaves_no_vm_plan() {
         let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
-        seed.configure_native_text_plan(native_text_plan_input(&["clock"]));
+        seed.configure_native_code_service(
+            native_text_plan_input(&["clock"]),
+            dreamvm_jit_cranelift::native_code_service_factory(),
+        );
         let scheduler = seed.build_persistent_scheduler();
 
         assert!(scheduler.arc_environment().native_text_plan().is_none());

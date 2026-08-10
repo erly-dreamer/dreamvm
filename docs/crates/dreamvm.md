@@ -72,15 +72,24 @@ runtime. Schedulers built from one seed share its atom table, its modules, and
 its logging state, and clone its code path and optional environment.
 
 Generated composition may additionally give the seed a bundle-bound
-native-text identity input. Its profile, archive identities, and independently
-observed feature set are already live facts, while capabilities and ABI facts
-remain pending. The seed waits for its actual capability-gated BIF table,
-finalizes the identity with the canonical helper and BIF ABI producers, and
-passes an exact plan with selected inert limits to the shared environment.
-Those limits and their checked reservation arithmetic allocate nothing and
-grant no store, compiler, mapping, binding, publication, or invocation
-authority. An absent or inexact expectation leaves no plan and does not change
-execution.
+native-text identity input and stateless backend factory. Its profile, archive
+identities, and independently observed feature set are already live facts,
+while capabilities and ABI facts remain pending. The seed waits for its actual
+capability-gated BIF table, finalizes the identity with the canonical helper
+and BIF ABI producers, and asks the factory for one opaque move-only service
+owner. That owner becomes the shared environment's sole native-text lifetime
+field; sibling schedulers do not construct another service. Separate seed
+builds create separate VM stores even for equal plans. An absent or inexact
+expectation leaves no owner and does not change execution.
+
+This facade can configure and carry the opaque owner without naming its
+backend or exposing a store. The current private service request has no
+production caller, so composition grants no generated address, binding,
+publication, invocation, or second compilation path beside the legacy hook.
+VM shutdown consumes the owner through one synchronized close coordinator and
+joins its bounded worker before the term domain begins closing. Concurrent
+scheduler shutdown callers wait for that completion rather than treating a
+moved-out owner as already closed.
 
 The module store holds each lowered module behind an `Arc`. Every consumer
 wants a shared handle: `Vm::call` assembles a cross-module resolution table of

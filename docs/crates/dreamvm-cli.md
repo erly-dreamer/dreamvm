@@ -182,6 +182,16 @@ and compatibility entry points. Each VM completes the identity from its actual
 BIF table. The stock CLI and generic `run_with_bundle()` path carry no
 expectation.
 
+When that input finalizes exactly, the stock composition root also supplies
+the Cranelift backend's stateless native-code service factory. Each VM
+constructs one opaque service owner after its actual BIF table exists and
+moves it into the shared scheduler environment. Scheduler siblings reuse that
+environment; they do not construct per-scheduler stores. Separate VMs retain
+separate store, worker, map, and accounting lifetimes. The concrete P3 request
+remains unreachable from production, so this construction neither duplicates
+the legacy hook's compilation nor enables generated publication or execution.
+Generic and inexact paths construct no service.
+
 The generator copies the distribution executable's exact OTP ZIP, paired OTP
 BootImage, and optional Elixir ZIP into `.dreamvm/runtime`. It writes relative
 Cargo environment configuration for the extracted `dreamvm-cli` build script.
@@ -832,9 +842,10 @@ and helper descendants are stopped with it.
 - Generated native binaries require unwinding. Assembly rejects
   `panic = "abort"` because synchronous native panic isolation depends on
   `catch_unwind`.
-- Runtime payloads are per VM, but allocator, native code, JIT registration,
-  and other process-wide host facilities are still shared by VMs in one OS
-  process. This crate is not a hostile-tenant sandbox boundary.
+- Runtime payloads and the unreachable P3 native-text store are per VM. The
+  allocator, current legacy native code, JIT registration, and other
+  process-wide host facilities are still shared by VMs in one OS process.
+  This crate is not a hostile-tenant sandbox boundary.
 
 ## Cargo features
 

@@ -3968,22 +3968,23 @@ async fn run_node(
     let _self_tool_commands =
         expose_self_tool_commands(&environment, args.beam_env).map_err(DaemonError::load)?;
     let bif_table = crate::build_bif_table();
-    let native_text_plan = native_text_plan_input.as_ref().and_then(|input| {
+    let native_code_service = native_text_plan_input.as_ref().and_then(|input| {
         let bif_abi = bif_table.abi_fingerprint().ok()?;
-        input
+        let plan = input
             .finalize(
                 std::collections::BTreeSet::new(),
                 dreamvm_native_code::helper_abi_fingerprint(),
                 dreamvm_native_code::Fingerprint::new(*bif_abi.as_bytes()),
             )
-            .ok()
+            .ok()?;
+        Some(dreamvm_jit_cranelift::native_code_service_factory().build(plan))
     });
-    let mut scheduler = match native_text_plan {
-        Some(plan) => Scheduler::with_environment_and_native_text_plan(
+    let mut scheduler = match native_code_service {
+        Some(service) => Scheduler::with_environment_and_native_code_service(
             atom_table,
             bif_table,
             environment,
-            plan,
+            service,
         ),
         None => Scheduler::with_environment(atom_table, bif_table, environment),
     };

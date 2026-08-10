@@ -149,8 +149,9 @@ retired generations never receive the capability.
 The exact product, key-v2, manifest-v1, and static catalog-selection work does
 not itself prove any ADR 0044 packet. Separate inactive P1 and P2
 implementations now prove safe loading, map ownership, artifact sealing, and
-final-owner reclaim. P3 VM-local store ownership and P4 capability-keyed
-binding publication remain absent. Linked process-image text stays in
+final-owner reclaim. The unreachable P3 proof now adds VM-local store
+ownership without a production request. P4 capability-keyed binding
+publication remains absent. Linked process-image text stays in
 `LegacyPerHookBindingV1`
 only in the current pre-5b era. Slice 5b makes it incapable of publication; a
 later AOT object needs independently owned backing and the new product before
@@ -712,8 +713,10 @@ the service may bind it.
 - ADR 0044 boundary: P1 emits each complete graph through the existing
   `ObjectModule` seam, safely validates the exact current object subset, and
   moves separate sealed text and material maps by value into the P2 artifact.
-  P3 retains it in one bounded store shared by this VM's hooks. No map clone or
-  pointer escapes construction.
+  The unreachable P3 worker can retain it in one bounded store shared by this
+  VM's schedulers. Its private request is not connected to these current
+  production entry points, so no map clone or pointer escapes construction and
+  no duplicate build runs beside the legacy hook.
 - Fail closed: backend panic, unsupported IR, poisoned compiler, invalid target,
   unavailable independent text owner, or missing complete C5 descriptor cannot
   produce callable text.
@@ -1399,8 +1402,9 @@ The implementation order forced by this inventory is:
    platform-unwind disposition, and no public raw pointer. Compiler completion
    remains incapable of publication.
 3. P3 introduces one bounded non-evicting VM-local text owner shared by
-   schedulers, then moves dynamic lookup to product handles rather than
-   per-hook text. Retained static lookup stays legacy until it has an
+   schedulers. That unreachable ownership proof is complete. Moving dynamic
+   lookup to product handles belongs to the later production switch, after P4
+   and its prerequisites. Retained static lookup stays legacy until it has an
    independently owned backing.
 4. P4 accepts a code-server-owned `CommittedGenerationSeal` only after the
    complete commit, dispatch, generation-increment, and epoch-bump transaction.

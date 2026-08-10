@@ -114,6 +114,8 @@ mod compiler;
 mod context;
 mod dispatch;
 mod frame;
+#[allow(dead_code)]
+mod native_code_service;
 #[cfg(feature = "register-storage-tournament")]
 mod register_storage_tournament;
 // ADR 0044 P1 and its first owner-local accounting precursor remain an
@@ -132,6 +134,9 @@ mod static_catalog;
 // This module owns no map, store, binding, publication, or invocation route.
 #[allow(dead_code)]
 mod text_artifact_observation;
+
+#[doc(hidden)]
+pub use native_code_service::native_code_service_factory;
 
 /// Pointer-free access to the real text-artifact budget diagnostic.
 ///

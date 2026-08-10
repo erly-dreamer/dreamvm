@@ -692,7 +692,7 @@ impl ArtifactAccountingSnapshot {
 }
 
 #[derive(Clone, Default)]
-struct ArtifactAccountingScope {
+pub(super) struct ArtifactAccountingScope {
     snapshot: Arc<Mutex<ArtifactAccountingSnapshot>>,
 }
 
@@ -706,7 +706,7 @@ impl fmt::Debug for ArtifactAccountingScope {
 }
 
 impl ArtifactAccountingScope {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 
@@ -715,6 +715,10 @@ impl ArtifactAccountingScope {
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn observation(&self) -> TextArtifactAccountingObservation {
+        budget_accounting_observation(self.snapshot())
     }
 
     fn update(&self, operation: impl FnOnce(&mut ArtifactAccountingSnapshot)) {
@@ -1069,7 +1073,7 @@ impl Drop for FinalOwnerTerminal {
 /// fn requires_clone<T: Clone>() {}
 /// requires_clone::<TextArtifact>();
 /// ```
-struct TextArtifact {
+pub(super) struct TextArtifact {
     descriptor: TextArtifactDescriptor,
     text: TrackedMap<Mmap>,
     material: Option<TrackedMap<Mmap>>,
@@ -4026,6 +4030,13 @@ fn load_static_module_artifact(
     seal_artifact_draft(draft)
 }
 
+pub(super) fn load_static_module_artifact_for_store(
+    artifact: StaticModuleArtifact,
+    accounting: &ArtifactAccountingScope,
+) -> Result<Arc<TextArtifact>, ()> {
+    load_static_module_artifact(artifact, accounting).map_err(|_| ())
+}
+
 fn budget_accounting_observation(
     snapshot: ArtifactAccountingSnapshot,
 ) -> TextArtifactAccountingObservation {
@@ -4084,7 +4095,7 @@ fn budget_p2_failure_witness(facts: &ArtifactLoadFacts) -> TextArtifactP2Failure
     }
 }
 
-fn budget_actuals(artifact: &TextArtifact) -> TextArtifactBudgetActuals {
+pub(super) fn budget_actuals(artifact: &TextArtifact) -> TextArtifactBudgetActuals {
     let ledger = artifact.descriptor.ledger();
     let maximum_requested_alignment = artifact
         .descriptor
@@ -4147,6 +4158,12 @@ fn budget_actuals(artifact: &TextArtifact) -> TextArtifactBudgetActuals {
         platform_unwind: ledger.platform_unwind(),
         unavailable_costs: *ledger.unavailable_costs(),
     }
+}
+
+pub(super) fn text_artifact_digest(
+    artifact: &TextArtifact,
+) -> dreamvm_native_code::ArtifactKeyDigest {
+    artifact.descriptor.artifact()
 }
 
 /// Traverse the real P1 load, P2 seal, and final-owner drop without letting

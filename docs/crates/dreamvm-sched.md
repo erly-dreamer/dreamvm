@@ -155,11 +155,15 @@ runtime metrics, init settings, scheduler counts, the halt latch, and the
 migration override directory. Mutable members provide their own
 synchronization.
 
-Generated composition may also retain one exact dormant `VmNativeTextPlan` in
-that environment. Scheduler siblings share the same `Arc` value, while equal
-plans in separate VMs have separate ownership. No scheduler path reads the
-plan during dispatch, compilation, loading, or shutdown, and generic or
-inexact composition retains none.
+Exact generated composition may also install one move-only opaque
+`NativeCodeServiceOwner` in that environment. It is the sole native-text
+lifetime field and retains the finalized `VmNativeTextPlan`; the environment
+does not keep a parallel plan or backend handle. Scheduler siblings therefore
+share one service owner, while equal plans in separate VMs construct separate
+owners. The environment exposes only cloned immutable plan facts for internal
+diagnostics. No scheduler dispatch, compilation, loading, lookup, or native
+entry can reach the concrete store. Generic or inexact composition installs no
+owner and remains interpreter-only at this boundary.
 
 The current C1 proof precursor adds one `TermDomainState` to this same
 `Environment`. It owns open, closing, and terminal state, nonwrapping
@@ -177,7 +181,18 @@ term-domain claim, moves the unique owner into `Environment`, and keeps the
 atomically returned lease. Each successfully constructed sibling asks that
 owner for one fresh non-cloneable lease. `Scheduler::begin_vm_shutdown` is the
 single environment-backed admission seal used by VM-global halt, node
-termination, host-runtime shutdown, and CLI signal shutdown. A worker-local
+termination, host-runtime shutdown, and CLI signal shutdown. It first takes
+and consumes the opaque native-code owner through an `Open`, `Closing`, and
+`Closed` coordinator. The owner seals admission, terminalizes pending
+outcomes, disconnects and joins its bounded worker, and drops owned text.
+Concurrent shutdown callers wait on a condition variable until that close
+completes; none can begin term-domain close merely because the owner has moved
+out. Backend unwind publishes close completion and wakes waiters before it
+resumes, while the destructor contains that unwind and still preserves close
+order. Poisoned coordinator guards recover the state instead of skipping it.
+Repeated shutdown calls observe the completed state, and owner drop is a
+fail-safe for construction or teardown paths that never reach explicit
+shutdown. A worker-local
 `begin_shutdown_drain` only drains that scheduler and cannot seal the shared
 domain. The term lease is the scheduler's penultimate field, immediately
 before identity runtime ownership, so scheduler-local state retires first and
@@ -227,6 +242,11 @@ The global lock order is:
 ```text
 ets_registry -> code_server -> code_path -> modules
 ```
+
+The opaque native-code close coordinator is not part of scheduler dispatch and
+is never nested with that order. It releases its mutex while the consuming
+owner close and worker join run; concurrent shutdown callers wait on its
+condition variable without holding another environment lock.
 
 Do not hold one of these locks while calling back into code that may acquire an
 earlier lock. In particular, slot code takes short-lived snapshots of module

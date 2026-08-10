@@ -787,6 +787,27 @@ mapped-byte and metadata-byte declarations. Placeholder identity and post-build
 admission are invalid. A same-key construction join cannot block a scheduler;
 an unavailable artifact falls back to the interpreter.
 
+The current unreachable proof implements only that P3 artifact-store half.
+The environment holds one move-only lower-layer owner and no parallel plan or
+backend handle. Its private compact request has no production caller; a bounded
+worker creates the exact persistent key, prepared build, maps, and sealed
+artifact after conservative admission. The store uses fixed slots and
+pre-reserved source and artifact indexes, then owns successful results by exact
+artifact digest. Separate VMs retain separate stores and accounting scopes.
+Consuming close detaches only inert typed terminal receipts, releases every
+reservation, and leaves the service closing until every worker/product permit
+retires. One synchronized VM-local coordinator makes concurrent shutdown
+callers wait for that completion before term-domain close; unwind publishes the
+completion before it resumes. No receipt retains service, store, artifact,
+worker, reservation, or accounting authority.
+
+The P3 ledger treats exact mapped and metadata extents as live with the sealed
+product. P2 transient peak is separate historical evidence. Fixed slot-vector
+payload bytes are exact, while receipt `Arc` allocations, hash-map buckets,
+free-slot vectors, allocator rounding, and container overhead expose bounded
+counts or capacities with typed-unavailable byte measurements. This is not a
+claim of complete physical-memory conservation.
+
 P3 grants immutable ownership and deduplication only. It has no entry address,
 `BindingOpen`, publication, or invocation authority. The service mints a
 non-cloneable one-shot `BindingOpen` only from an exact capability supplied by

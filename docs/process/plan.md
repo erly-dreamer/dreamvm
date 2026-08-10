@@ -210,9 +210,10 @@ typed exits. Its first surface is
 committed-generation scheduled local `Call`, `CallOnly`, collapsed `CallLast`,
 and same-binding fused recursion. Entry consumes `RunLease`; yield or
 suspension returns it, and resume consumes a fresh one. Every other route is
-interpreter-only. The service, P3 store, P4 directory, C5 product, completed C3,
-and production cutover are not implemented; P1, P2, and the store-free P3
-prerequisites are current inactive inputs. The eventual switch deletes the
+interpreter-only. The service and bounded P3 store are implemented as an
+unreachable VM-local ownership proof with no production request route. The P4
+directory, C5 product, completed C3, and production cutover are not
+implemented. The eventual switch deletes the
 rejection-only `LegacyOwningAbi12` tag plus residual global, thread-local,
 per-scheduler, raw-target, and graveyard source. Later AOT submits the same
 closed object and manifest through this service.

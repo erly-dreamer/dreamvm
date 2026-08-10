@@ -1,0 +1,2441 @@
+//! Unreachable P3 VM-local native-text ownership proof.
+//!
+//! The service owns and deduplicates sealed `TextArtifact` values. It exposes
+//! no lookup or invocation API outside this crate. Production composition
+//! constructs it once per VM behind `dreamvm-native-code`'s opaque owner, but
+//! no scheduler or legacy JIT hook can submit work to it yet.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{BeamSourceIdentity, DreamModule};
+use dreamvm_loader::RawBeamSha256;
+use dreamvm_native_code::{
+    ArtifactKeyDigest, NativeCodeServiceBackendFactory, NativeCodeServiceFactory,
+    NativeCodeServiceLifecycle, VmNativeTextBudgetDimension, VmNativeTextLimits, VmNativeTextPlan,
+    VmNativeTextPrebuildDeclaration, VmNativeTextReservation, VmNativeTextReservationError,
+    VmNativeTextRetainedActual,
+};
+
+use crate::safe_artifact_loader::{
+    ArtifactAccountingScope, TextArtifact, budget_actuals, load_static_module_artifact_for_store,
+    text_artifact_digest,
+};
+#[cfg(test)]
+use crate::text_artifact_observation::TextArtifactAccountingObservation;
+use crate::text_artifact_observation::TextArtifactBudgetActuals;
+
+/// Build a reusable composition factory which creates one fresh service per
+/// finalized VM plan.
+#[doc(hidden)]
+pub fn native_code_service_factory() -> NativeCodeServiceFactory {
+    NativeCodeServiceFactory::new(CraneliftNativeCodeServiceFactory)
+}
+
+struct CraneliftNativeCodeServiceFactory;
+
+impl NativeCodeServiceBackendFactory for CraneliftNativeCodeServiceFactory {
+    fn build(&self, plan: Arc<VmNativeTextPlan>) -> Box<dyn NativeCodeServiceLifecycle> {
+        Box::new(NativeCodeService::new(plan))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceLifecycle {
+    Open,
+    Closing,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeTextTerminal {
+    Owned,
+    InvalidSourceIdentity,
+    Capacity(VmNativeTextBudgetDimension),
+    AttemptExhausted,
+    StoreClosed,
+    WorkerUnavailable,
+    BackendRejected,
+    NoDefinitions,
+    ActualExceedsDeclaration,
+    WorkerPanicked,
+    Abandoned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitResolution {
+    Pending,
+    Terminal(NativeTextTerminal),
+}
+
+enum NativeTextRequest {
+    Owned,
+    Pending(BuildWaiter),
+    Bypass(NativeTextTerminal),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NativeCodeServiceCounters {
+    saturated: bool,
+    requests: u64,
+    owned_hits: u64,
+    misses: u64,
+    builders_admitted: u64,
+    build_joiners: u64,
+    duplicate_builds_avoided: u64,
+    capacity_refusals: u64,
+    invalid_source_refusals: u64,
+    closed_refusals: u64,
+    worker_refusals: u64,
+    build_successes: u64,
+    build_rejections: u64,
+    worker_panics: u64,
+    abandoned_builds: u64,
+    close_terminals: u64,
+    outcome_slots_acquired: u64,
+    outcome_slots_released: u64,
+    waiter_reservations_acquired: u64,
+    waiter_reservations_released: u64,
+}
+
+macro_rules! increment_counter {
+    ($counters:expr, $field:ident) => {{
+        if let Some(next) = $counters.$field.checked_add(1) {
+            $counters.$field = next;
+        } else {
+            $counters.$field = u64::MAX;
+            $counters.saturated = true;
+        }
+    }};
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StorePhysicalSnapshot {
+    // Exact requested payload bytes for the fixed slot vectors. Allocator
+    // rounding and every other container allocation are typed unavailable
+    // below rather than inferred from Rust layout.
+    entry_slot_payload_bytes_created: u64,
+    entry_slot_payload_bytes_released: u64,
+    outcome_slot_payload_bytes_created: u64,
+    outcome_slot_payload_bytes_released: u64,
+    entry_slot_capacity: usize,
+    outcome_slot_capacity: usize,
+    free_entry_slot_capacity: usize,
+    free_outcome_slot_capacity: usize,
+    outcome_receipt_allocation_ceiling: usize,
+    source_index_capacity: usize,
+    artifact_index_capacity: usize,
+    outcome_receipt_bytes: StoreByteMeasurement,
+    source_index_bucket_bytes: StoreByteMeasurement,
+    artifact_index_bucket_bytes: StoreByteMeasurement,
+    free_entry_slot_bytes: StoreByteMeasurement,
+    free_outcome_slot_bytes: StoreByteMeasurement,
+    allocator_and_container_overhead_bytes: StoreByteMeasurement,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StoreByteMeasurement {
+    #[default]
+    Uninitialized,
+    Unavailable(StoreByteUnavailableReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreByteUnavailableReason {
+    OutcomeReceiptArcAllocation,
+    HashMapBucketAllocation,
+    FreeSlotVectorAllocation,
+    AllocatorAndContainerOverhead,
+}
+
+#[derive(Clone, Default)]
+struct StorePhysicalAccounting {
+    snapshot: Arc<Mutex<StorePhysicalSnapshot>>,
+}
+
+#[derive(Clone, Copy)]
+struct StoreBoundedAllocationShape {
+    entry_slot_payload_bytes: u64,
+    outcome_slot_payload_bytes: u64,
+    entry_slot_capacity: usize,
+    outcome_slot_capacity: usize,
+    free_entry_slot_capacity: usize,
+    free_outcome_slot_capacity: usize,
+    source_index_capacity: usize,
+    artifact_index_capacity: usize,
+}
+
+impl StorePhysicalAccounting {
+    fn record_creation(&self, shape: StoreBoundedAllocationShape) {
+        let mut snapshot = lock(&self.snapshot);
+        snapshot.entry_slot_payload_bytes_created = shape.entry_slot_payload_bytes;
+        snapshot.outcome_slot_payload_bytes_created = shape.outcome_slot_payload_bytes;
+        snapshot.entry_slot_capacity = shape.entry_slot_capacity;
+        snapshot.outcome_slot_capacity = shape.outcome_slot_capacity;
+        snapshot.free_entry_slot_capacity = shape.free_entry_slot_capacity;
+        snapshot.free_outcome_slot_capacity = shape.free_outcome_slot_capacity;
+        snapshot.outcome_receipt_allocation_ceiling = shape.outcome_slot_capacity;
+        snapshot.source_index_capacity = shape.source_index_capacity;
+        snapshot.artifact_index_capacity = shape.artifact_index_capacity;
+        snapshot.outcome_receipt_bytes = StoreByteMeasurement::Unavailable(
+            StoreByteUnavailableReason::OutcomeReceiptArcAllocation,
+        );
+        snapshot.source_index_bucket_bytes =
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::HashMapBucketAllocation);
+        snapshot.artifact_index_bucket_bytes =
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::HashMapBucketAllocation);
+        snapshot.free_entry_slot_bytes =
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::FreeSlotVectorAllocation);
+        snapshot.free_outcome_slot_bytes =
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::FreeSlotVectorAllocation);
+        snapshot.allocator_and_container_overhead_bytes = StoreByteMeasurement::Unavailable(
+            StoreByteUnavailableReason::AllocatorAndContainerOverhead,
+        );
+    }
+
+    fn record_state_release(&self) {
+        let mut snapshot = lock(&self.snapshot);
+        snapshot.entry_slot_payload_bytes_released = snapshot.entry_slot_payload_bytes_created;
+        snapshot.outcome_slot_payload_bytes_released = snapshot.outcome_slot_payload_bytes_created;
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> StorePhysicalSnapshot {
+        *lock(&self.snapshot)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BuildProductAccountingSnapshot {
+    saturated: bool,
+    products_created: u64,
+    products_released: u64,
+    text_mapped_bytes_created: u64,
+    text_mapped_bytes_released: u64,
+    material_mapped_bytes_created: u64,
+    material_mapped_bytes_released: u64,
+    metadata_bytes_created: u64,
+    metadata_bytes_released: u64,
+    historical_transient_peak_samples: u64,
+    historical_transient_peak_bytes: u64,
+}
+
+#[derive(Clone, Default)]
+struct BuildProductAccounting {
+    snapshot: Arc<Mutex<BuildProductAccountingSnapshot>>,
+}
+
+impl BuildProductAccounting {
+    fn record_creation(&self, actual: BuildActual) {
+        // Mapped and metadata extents remain live with the sealed product.
+        // P2's transient peak happened during the completed build, so retain
+        // it only as historical evidence and never manufacture a live/release
+        // lifetime for it here.
+        let mut snapshot = lock(&self.snapshot);
+        add_product_accounting(&mut snapshot, |state| &mut state.products_created, 1);
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.text_mapped_bytes_created,
+            actual.retained.text_mapped_bytes(),
+        );
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.material_mapped_bytes_created,
+            actual.retained.material_mapped_bytes(),
+        );
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.metadata_bytes_created,
+            actual.retained.metadata_bytes(),
+        );
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.historical_transient_peak_samples,
+            1,
+        );
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.historical_transient_peak_bytes,
+            actual.transient_build_bytes,
+        );
+    }
+
+    fn record_release(&self, actual: BuildActual) {
+        let mut snapshot = lock(&self.snapshot);
+        add_product_accounting(&mut snapshot, |state| &mut state.products_released, 1);
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.text_mapped_bytes_released,
+            actual.retained.text_mapped_bytes(),
+        );
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.material_mapped_bytes_released,
+            actual.retained.material_mapped_bytes(),
+        );
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.metadata_bytes_released,
+            actual.retained.metadata_bytes(),
+        );
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> BuildProductAccountingSnapshot {
+        *lock(&self.snapshot)
+    }
+}
+
+fn add_product_accounting(
+    snapshot: &mut BuildProductAccountingSnapshot,
+    field: impl FnOnce(&mut BuildProductAccountingSnapshot) -> &mut u64,
+    amount: u64,
+) {
+    let saturated = {
+        let field = field(snapshot);
+        if let Some(next) = field.checked_add(amount) {
+            *field = next;
+            false
+        } else {
+            *field = u64::MAX;
+            true
+        }
+    };
+    if saturated {
+        snapshot.saturated = true;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildAttempt(u64);
+
+struct BuildOutcome {
+    attempt: BuildAttempt,
+    joiners: usize,
+    receipt: Arc<OutcomeReceipt>,
+}
+
+/// Caller-owned terminal receipt detached from all service authority.
+///
+/// The receipt is count-bounded by terminal-outcome admission. It contains no
+/// service, store, worker, artifact, reservation, or accounting handle, so a
+/// receipt retained across VM teardown pins none of those lifetimes.
+struct OutcomeReceipt {
+    terminal: Mutex<Option<NativeTextTerminal>>,
+}
+
+impl OutcomeReceipt {
+    fn pending() -> Self {
+        Self {
+            terminal: Mutex::new(None),
+        }
+    }
+
+    fn resolve(&self, terminal: NativeTextTerminal) {
+        let mut resolution = lock(&self.terminal);
+        assert!(
+            resolution.is_none(),
+            "one admitted build has exactly one terminal"
+        );
+        *resolution = Some(terminal);
+    }
+
+    fn resolution(&self) -> WaitResolution {
+        lock(&self.terminal).map_or(WaitResolution::Pending, WaitResolution::Terminal)
+    }
+
+    fn is_resolved(&self) -> bool {
+        lock(&self.terminal).is_some()
+    }
+}
+
+struct Entry {
+    source: RawBeamSha256,
+    attempt: BuildAttempt,
+    state: EntryState,
+}
+
+enum EntryState {
+    Building {
+        declaration: VmNativeTextPrebuildDeclaration,
+        outcome_slot: usize,
+    },
+    Owned {
+        artifact_key: ArtifactKeyDigest,
+        product: BuildProduct,
+    },
+}
+
+enum StoredArtifact {
+    Production(Arc<TextArtifact>),
+    #[cfg(test)]
+    Test(TestArtifact),
+}
+
+impl fmt::Debug for StoredArtifact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Production(_) => formatter.write_str("StoredArtifact::Production(..)"),
+            #[cfg(test)]
+            Self::Test(_) => formatter.write_str("StoredArtifact::Test(..)"),
+        }
+    }
+}
+
+struct StoreState {
+    lifecycle: ServiceLifecycle,
+    limits: VmNativeTextLimits,
+    next_attempt: u64,
+    entries: Vec<Option<Entry>>,
+    free_entry_slots: Vec<usize>,
+    outcomes: Vec<Option<BuildOutcome>>,
+    free_outcome_slots: Vec<usize>,
+    source_index: HashMap<RawBeamSha256, usize>,
+    artifact_index: HashMap<ArtifactKeyDigest, usize>,
+    initial_source_index_capacity: usize,
+    initial_artifact_index_capacity: usize,
+    live_permits: usize,
+    retiring_products: usize,
+    reservation: VmNativeTextReservation,
+    counters: NativeCodeServiceCounters,
+    physical: StorePhysicalAccounting,
+}
+
+impl StoreState {
+    fn new(limits: VmNativeTextLimits, physical: StorePhysicalAccounting) -> Self {
+        let entry_limit = limits.capacity().max_entries().get();
+        let outcome_limit = limits.capacity().max_terminal_outcomes().get();
+        let mut entries = Vec::with_capacity(entry_limit);
+        entries.resize_with(entry_limit, || None);
+        let mut free_entry_slots = Vec::with_capacity(entry_limit);
+        free_entry_slots.extend((0..entry_limit).rev());
+        let mut outcomes = Vec::with_capacity(outcome_limit);
+        outcomes.resize_with(outcome_limit, || None);
+        let mut free_outcome_slots = Vec::with_capacity(outcome_limit);
+        free_outcome_slots.extend((0..outcome_limit).rev());
+        let source_index = HashMap::with_capacity(entry_limit);
+        let artifact_index = HashMap::with_capacity(entry_limit);
+        let initial_source_index_capacity = source_index.capacity();
+        let initial_artifact_index_capacity = artifact_index.capacity();
+        assert!(
+            initial_source_index_capacity >= entry_limit,
+            "source index reserves the complete entry ceiling"
+        );
+        assert!(
+            initial_artifact_index_capacity >= entry_limit,
+            "artifact index reserves the complete entry ceiling"
+        );
+        let entry_bytes = allocation_bytes::<Option<Entry>>(entries.capacity());
+        let outcome_bytes = allocation_bytes::<Option<BuildOutcome>>(outcomes.capacity());
+        physical.record_creation(StoreBoundedAllocationShape {
+            entry_slot_payload_bytes: entry_bytes,
+            outcome_slot_payload_bytes: outcome_bytes,
+            entry_slot_capacity: entries.capacity(),
+            outcome_slot_capacity: outcomes.capacity(),
+            free_entry_slot_capacity: free_entry_slots.capacity(),
+            free_outcome_slot_capacity: free_outcome_slots.capacity(),
+            source_index_capacity: initial_source_index_capacity,
+            artifact_index_capacity: initial_artifact_index_capacity,
+        });
+        Self {
+            lifecycle: ServiceLifecycle::Open,
+            limits,
+            next_attempt: 1,
+            entries,
+            free_entry_slots,
+            outcomes,
+            free_outcome_slots,
+            source_index,
+            artifact_index,
+            initial_source_index_capacity,
+            initial_artifact_index_capacity,
+            live_permits: 0,
+            retiring_products: 0,
+            reservation: VmNativeTextReservation::empty(),
+            counters: NativeCodeServiceCounters::default(),
+            physical,
+        }
+    }
+
+    fn find_entry(&self, source: RawBeamSha256) -> Option<usize> {
+        self.source_index.get(&source).copied()
+    }
+
+    fn entry(&self, slot: usize) -> &Entry {
+        self.entries[slot]
+            .as_ref()
+            .expect("indexed entry slot remains populated")
+    }
+
+    fn entry_mut(&mut self, slot: usize) -> &mut Entry {
+        self.entries[slot]
+            .as_mut()
+            .expect("indexed entry slot remains populated")
+    }
+
+    fn take_entry(&mut self, slot: usize) -> Entry {
+        let entry = self.entries[slot]
+            .take()
+            .expect("indexed entry slot remains populated");
+        assert_eq!(
+            self.source_index.remove(&entry.source),
+            Some(slot),
+            "source index points to the exact occupied slot"
+        );
+        if let EntryState::Owned { artifact_key, .. } = &entry.state {
+            assert_eq!(
+                self.artifact_index.remove(artifact_key),
+                Some(slot),
+                "artifact index points to the exact owned slot"
+            );
+        }
+        self.free_entry_slots.push(slot);
+        entry
+    }
+
+    fn assert_index_capacities(&self) {
+        assert_eq!(
+            self.source_index.capacity(),
+            self.initial_source_index_capacity,
+            "bounded source index must never reallocate"
+        );
+        assert_eq!(
+            self.artifact_index.capacity(),
+            self.initial_artifact_index_capacity,
+            "bounded artifact index must never reallocate"
+        );
+    }
+
+    fn acquire_permit(&mut self) {
+        self.live_permits = self
+            .live_permits
+            .checked_add(1)
+            .expect("permit population is bounded by admitted attempts");
+    }
+
+    fn release_permit(&mut self) {
+        assert!(self.live_permits > 0, "one live permit is being released");
+        self.live_permits -= 1;
+        self.finish_close();
+    }
+
+    fn reserve_waiter(&mut self, outcome_slot: usize) -> Result<(), VmNativeTextReservationError> {
+        let outcome = self.outcomes[outcome_slot]
+            .as_ref()
+            .expect("building entry owns its fixed outcome slot");
+        let resulting = std::num::NonZeroUsize::new(outcome.joiners.saturating_add(1))
+            .expect("one joined waiter is nonzero");
+        let next = self.reservation.reserve_joiner(self.limits, resulting)?;
+        self.reservation = next;
+        self.outcomes[outcome_slot]
+            .as_mut()
+            .expect("building entry owns its fixed outcome slot")
+            .joiners = resulting.get();
+        increment_counter!(self.counters, build_joiners);
+        increment_counter!(self.counters, duplicate_builds_avoided);
+        increment_counter!(self.counters, waiter_reservations_acquired);
+        Ok(())
+    }
+
+    fn reserve_new_build(
+        &mut self,
+        source: RawBeamSha256,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> Result<(BuildAttempt, usize), NativeTextTerminal> {
+        let Some(&outcome_slot) = self.free_outcome_slots.last() else {
+            return Err(NativeTextTerminal::Capacity(
+                VmNativeTextBudgetDimension::TerminalOutcomes,
+            ));
+        };
+        let Some(&entry_slot) = self.free_entry_slots.last() else {
+            return Err(NativeTextTerminal::Capacity(
+                VmNativeTextBudgetDimension::Entries,
+            ));
+        };
+        let next = self
+            .reservation
+            .reserve_prebuild(self.limits, declaration, 1)
+            .and_then(|reserved| reserved.reserve_terminal_outcome(self.limits))
+            .map_err(reservation_terminal)?;
+        let attempt = BuildAttempt(self.next_attempt);
+        let next_attempt = self
+            .next_attempt
+            .checked_add(1)
+            .ok_or(NativeTextTerminal::AttemptExhausted)?;
+        self.next_attempt = next_attempt;
+        assert_eq!(self.free_outcome_slots.pop(), Some(outcome_slot));
+        assert_eq!(self.free_entry_slots.pop(), Some(entry_slot));
+        self.outcomes[outcome_slot] = Some(BuildOutcome {
+            attempt,
+            joiners: 1,
+            receipt: Arc::new(OutcomeReceipt::pending()),
+        });
+        self.entries[entry_slot] = Some(Entry {
+            source,
+            attempt,
+            state: EntryState::Building {
+                declaration,
+                outcome_slot,
+            },
+        });
+        assert_eq!(
+            self.source_index.insert(source, entry_slot),
+            None,
+            "one provisional source owns one store entry"
+        );
+        self.assert_index_capacities();
+        self.reservation = next;
+        increment_counter!(self.counters, misses);
+        increment_counter!(self.counters, builders_admitted);
+        increment_counter!(self.counters, outcome_slots_acquired);
+        increment_counter!(self.counters, waiter_reservations_acquired);
+        Ok((attempt, outcome_slot))
+    }
+
+    fn resolve_outcome(
+        &mut self,
+        outcome_slot: usize,
+        attempt: BuildAttempt,
+        terminal: NativeTextTerminal,
+    ) {
+        let outcome = self.outcomes[outcome_slot]
+            .as_ref()
+            .expect("admitted build retains its fixed outcome slot");
+        assert_eq!(outcome.attempt, attempt, "outcome attempt remains exact");
+        outcome.receipt.resolve(terminal);
+        let clear = outcome.joiners == 0;
+        if clear {
+            self.clear_outcome(outcome_slot);
+        }
+    }
+
+    fn clear_outcome(&mut self, outcome_slot: usize) {
+        let outcome = self.outcomes[outcome_slot]
+            .take()
+            .expect("fixed outcome slot is populated before release");
+        assert_eq!(outcome.joiners, 0, "live waiters retain their outcome");
+        assert!(
+            outcome.receipt.is_resolved(),
+            "pending outcomes are not released"
+        );
+        self.free_outcome_slots.push(outcome_slot);
+        self.reservation = self
+            .reservation
+            .release_terminal_outcome()
+            .expect("a populated outcome owns one reservation");
+        increment_counter!(self.counters, outcome_slots_released);
+        self.finish_close();
+    }
+
+    fn release_waiter(&mut self, outcome_slot: usize, attempt: BuildAttempt) {
+        let clear = {
+            let Some(outcome) = self.outcomes[outcome_slot].as_mut() else {
+                return;
+            };
+            if outcome.attempt != attempt {
+                return;
+            }
+            assert!(outcome.joiners > 0, "live waiter owns one reservation");
+            outcome.joiners -= 1;
+            outcome.joiners == 0 && outcome.receipt.is_resolved()
+        };
+        self.reservation = self
+            .reservation
+            .release_joiner()
+            .expect("live waiter owns one aggregate reservation");
+        increment_counter!(self.counters, waiter_reservations_released);
+        if clear {
+            self.clear_outcome(outcome_slot);
+        }
+    }
+
+    fn complete(
+        &mut self,
+        source: RawBeamSha256,
+        attempt: BuildAttempt,
+        product: BuildProduct,
+    ) -> Result<(), NativeTextTerminal> {
+        let Some(index) = self.find_entry(source) else {
+            return Err(NativeTextTerminal::StoreClosed);
+        };
+        if self.entry(index).attempt != attempt {
+            return Err(NativeTextTerminal::Abandoned);
+        }
+        if product.source != source {
+            return Err(NativeTextTerminal::InvalidSourceIdentity);
+        }
+        let (declaration, outcome_slot) = match &self.entry(index).state {
+            EntryState::Building {
+                declaration,
+                outcome_slot,
+            } => (*declaration, *outcome_slot),
+            EntryState::Owned { .. } => {
+                return Err(NativeTextTerminal::Abandoned);
+            }
+        };
+        if !actual_fits(declaration, product.actual) {
+            return Err(NativeTextTerminal::ActualExceedsDeclaration);
+        }
+        if self.artifact_index.contains_key(&product.artifact_key) {
+            return Err(NativeTextTerminal::BackendRejected);
+        }
+        let next = match self
+            .reservation
+            .retain_completed_prebuild(declaration, product.actual.retained)
+        {
+            Ok(next) => next,
+            Err(_) => {
+                return Err(NativeTextTerminal::ActualExceedsDeclaration);
+            }
+        };
+        self.reservation = next;
+        let artifact_key = product.artifact_key;
+        self.entry_mut(index).state = EntryState::Owned {
+            artifact_key,
+            product,
+        };
+        assert_eq!(self.artifact_index.insert(artifact_key, index), None);
+        self.assert_index_capacities();
+        self.resolve_outcome(outcome_slot, attempt, NativeTextTerminal::Owned);
+        increment_counter!(self.counters, build_successes);
+        Ok(())
+    }
+
+    fn reject(
+        &mut self,
+        source: RawBeamSha256,
+        attempt: BuildAttempt,
+        terminal: NativeTextTerminal,
+    ) -> bool {
+        let Some(index) = self.find_entry(source) else {
+            return false;
+        };
+        if self.entry(index).attempt != attempt {
+            return false;
+        }
+        let (declaration, outcome_slot) = match &self.entry(index).state {
+            EntryState::Building {
+                declaration,
+                outcome_slot,
+            } => (*declaration, *outcome_slot),
+            EntryState::Owned { .. } => return false,
+        };
+        self.take_entry(index);
+        self.reservation = self
+            .reservation
+            .terminalize_prebuild(declaration)
+            .expect("building entry owns its complete pre-build reservation");
+        self.resolve_outcome(outcome_slot, attempt, terminal);
+        increment_counter!(self.counters, build_rejections);
+        match terminal {
+            NativeTextTerminal::WorkerPanicked => increment_counter!(self.counters, worker_panics),
+            NativeTextTerminal::Abandoned => increment_counter!(self.counters, abandoned_builds),
+            NativeTextTerminal::StoreClosed => increment_counter!(self.counters, close_terminals),
+            NativeTextTerminal::WorkerUnavailable => {
+                increment_counter!(self.counters, worker_refusals);
+            }
+            _ => {}
+        }
+        self.finish_close();
+        true
+    }
+
+    fn begin_close(&mut self) -> Vec<BuildProduct> {
+        if self.lifecycle != ServiceLifecycle::Open {
+            return Vec::new();
+        }
+        self.lifecycle = ServiceLifecycle::Closing;
+        let mut products = Vec::new();
+        for slot in 0..self.entries.len() {
+            if self.entries[slot].is_none() {
+                continue;
+            }
+            let entry = self.take_entry(slot);
+            match entry.state {
+                EntryState::Building {
+                    declaration,
+                    outcome_slot,
+                } => {
+                    self.reservation = self
+                        .reservation
+                        .terminalize_prebuild(declaration)
+                        .expect("building entry owns its complete reservation");
+                    self.resolve_outcome(
+                        outcome_slot,
+                        entry.attempt,
+                        NativeTextTerminal::StoreClosed,
+                    );
+                    increment_counter!(self.counters, build_rejections);
+                    increment_counter!(self.counters, close_terminals);
+                }
+                EntryState::Owned { product, .. } => {
+                    self.retiring_products = self
+                        .retiring_products
+                        .checked_add(1)
+                        .expect("retiring count is bounded by entry capacity");
+                    products.push(product);
+                }
+            }
+        }
+        // Receipts are caller-owned inert terminal values after close. They
+        // retain no service authority, so release every waiter and outcome
+        // reservation now rather than making VM lifetime depend on receipt
+        // drop. Already-terminal receipts preserve their original terminal.
+        for outcome_slot in 0..self.outcomes.len() {
+            let Some(outcome) = self.outcomes[outcome_slot].as_ref() else {
+                continue;
+            };
+            assert!(
+                outcome.receipt.is_resolved(),
+                "close resolves every outcome before detaching receipts"
+            );
+            let joiners = outcome.joiners;
+            self.outcomes[outcome_slot]
+                .as_mut()
+                .expect("close retains the outcome until detachment")
+                .joiners = 0;
+            self.reservation = self
+                .reservation
+                .release_joiners(joiners)
+                .expect("detached receipts own the recorded waiter reservations");
+            add_counter(
+                &mut self.counters.waiter_reservations_released,
+                &mut self.counters.saturated,
+                u64::try_from(joiners).unwrap_or(u64::MAX),
+            );
+            self.clear_outcome(outcome_slot);
+        }
+        self.finish_close();
+        products
+    }
+
+    fn release_retiring_product(&mut self, actual: VmNativeTextRetainedActual) {
+        assert!(self.retiring_products > 0, "retiring product is accounted");
+        self.retiring_products -= 1;
+        self.reservation = self
+            .reservation
+            .release_retained(actual)
+            .expect("retiring artifact retains its exact reservation through drop");
+        self.finish_close();
+    }
+
+    fn finish_close(&mut self) {
+        if self.lifecycle == ServiceLifecycle::Closing
+            && self.source_index.is_empty()
+            && self.artifact_index.is_empty()
+            && self.live_permits == 0
+            && self.retiring_products == 0
+            && self.outcomes.iter().all(Option::is_none)
+        {
+            self.lifecycle = ServiceLifecycle::Closed;
+        }
+    }
+}
+
+impl Drop for StoreState {
+    fn drop(&mut self) {
+        self.physical.record_state_release();
+    }
+}
+
+struct ServiceInner {
+    plan: Arc<VmNativeTextPlan>,
+    accounting: ArtifactAccountingScope,
+    product_accounting: BuildProductAccounting,
+    state: Mutex<StoreState>,
+}
+
+impl ServiceInner {
+    fn admit(
+        self: &Arc<Self>,
+        source: RawBeamSha256,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let mut state = lock(&self.state);
+        increment_counter!(state.counters, requests);
+        if let Some(index) = state.find_entry(source) {
+            let attempt = state.entry(index).attempt;
+            match &state.entry(index).state {
+                EntryState::Owned { .. } => {
+                    increment_counter!(state.counters, owned_hits);
+                    return NativeTextRequest::Owned;
+                }
+                EntryState::Building { outcome_slot, .. } => {
+                    let outcome_slot = *outcome_slot;
+                    if let Err(error) = state.reserve_waiter(outcome_slot) {
+                        increment_counter!(state.counters, capacity_refusals);
+                        return NativeTextRequest::Bypass(reservation_terminal(error));
+                    }
+                    let receipt = Arc::clone(
+                        &state.outcomes[outcome_slot]
+                            .as_ref()
+                            .expect("building entry owns its outcome")
+                            .receipt,
+                    );
+                    return NativeTextRequest::Pending(BuildWaiter {
+                        inner: Arc::downgrade(self),
+                        receipt,
+                        outcome_slot,
+                        attempt,
+                        builder: false,
+                        released: false,
+                    });
+                }
+            }
+        }
+        if state.lifecycle != ServiceLifecycle::Open {
+            increment_counter!(state.counters, closed_refusals);
+            return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+        }
+        let (attempt, outcome_slot) = match state.reserve_new_build(source, declaration) {
+            Ok(admitted) => admitted,
+            Err(terminal) => {
+                increment_counter!(state.counters, capacity_refusals);
+                return NativeTextRequest::Bypass(terminal);
+            }
+        };
+        let receipt = Arc::clone(
+            &state.outcomes[outcome_slot]
+                .as_ref()
+                .expect("new build owns its outcome")
+                .receipt,
+        );
+        NativeTextRequest::Pending(BuildWaiter {
+            inner: Arc::downgrade(self),
+            receipt,
+            outcome_slot,
+            attempt,
+            builder: true,
+            released: false,
+        })
+    }
+
+    fn permit(self: &Arc<Self>, source: RawBeamSha256) -> Option<BuildPermit> {
+        let mut state = lock(&self.state);
+        let entry = state.entry(state.find_entry(source)?);
+        if !matches!(&entry.state, EntryState::Building { .. }) {
+            return None;
+        }
+        let attempt = entry.attempt;
+        state.acquire_permit();
+        Some(BuildPermit {
+            inner: Arc::downgrade(self),
+            source,
+            attempt,
+            resolved: false,
+            released: false,
+        })
+    }
+
+    fn reject_invalid_source(&self) -> NativeTextRequest {
+        let mut state = lock(&self.state);
+        increment_counter!(state.counters, requests);
+        increment_counter!(state.counters, invalid_source_refusals);
+        NativeTextRequest::Bypass(NativeTextTerminal::InvalidSourceIdentity)
+    }
+
+    fn close(&self) {
+        let products = lock(&self.state).begin_close();
+        for product in products {
+            let actual = product.actual.retained;
+            // The product RAII owner releases its artifact and P3 physical
+            // actual-byte ledger before the admission reservation is retired.
+            drop(product);
+            lock(&self.state).release_retiring_product(actual);
+        }
+    }
+}
+
+struct BuildWaiter {
+    inner: Weak<ServiceInner>,
+    receipt: Arc<OutcomeReceipt>,
+    outcome_slot: usize,
+    attempt: BuildAttempt,
+    builder: bool,
+    released: bool,
+}
+
+impl BuildWaiter {
+    fn resolution(&self) -> WaitResolution {
+        self.receipt.resolution()
+    }
+}
+
+impl Drop for BuildWaiter {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(inner) = self.inner.upgrade() {
+            lock(&inner.state).release_waiter(self.outcome_slot, self.attempt);
+        }
+    }
+}
+
+struct BuildPermit {
+    inner: Weak<ServiceInner>,
+    source: RawBeamSha256,
+    attempt: BuildAttempt,
+    resolved: bool,
+    released: bool,
+}
+
+impl BuildPermit {
+    fn is_active(&self) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let state = lock(&inner.state);
+        let Some(slot) = state.find_entry(self.source) else {
+            return false;
+        };
+        let entry = state.entry(slot);
+        entry.attempt == self.attempt && matches!(&entry.state, EntryState::Building { .. })
+    }
+
+    fn reject(&mut self, terminal: NativeTextTerminal) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        if let Some(inner) = self.inner.upgrade() {
+            lock(&inner.state).reject(self.source, self.attempt, terminal);
+        }
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(inner) = self.inner.upgrade() {
+            lock(&inner.state).release_permit();
+        }
+    }
+}
+
+impl Drop for BuildPermit {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.reject(if thread::panicking() {
+                NativeTextTerminal::WorkerPanicked
+            } else {
+                NativeTextTerminal::Abandoned
+            });
+        }
+        self.release();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BuildActual {
+    retained: VmNativeTextRetainedActual,
+    object_bytes: u64,
+    transient_build_bytes: u64,
+}
+
+struct BuildProduct {
+    source: RawBeamSha256,
+    artifact_key: ArtifactKeyDigest,
+    artifact: Option<StoredArtifact>,
+    actual: BuildActual,
+    accounting: BuildProductAccounting,
+}
+
+impl BuildProduct {
+    fn new(
+        source: RawBeamSha256,
+        artifact_key: ArtifactKeyDigest,
+        artifact: StoredArtifact,
+        actual: BuildActual,
+        accounting: BuildProductAccounting,
+    ) -> Self {
+        accounting.record_creation(actual);
+        Self {
+            source,
+            artifact_key,
+            artifact: Some(artifact),
+            actual,
+            accounting,
+        }
+    }
+}
+
+impl Drop for BuildProduct {
+    fn drop(&mut self) {
+        // Release the physical artifact first. The P3 retained-product ledger
+        // remains live until map ownership has run its P2 terminal path.
+        drop(self.artifact.take());
+        self.accounting.record_release(self.actual);
+    }
+}
+
+struct FinalInsertGuard {
+    permit: Option<BuildPermit>,
+    product: Option<BuildProduct>,
+}
+
+impl FinalInsertGuard {
+    fn new(permit: BuildPermit, product: BuildProduct) -> Self {
+        Self {
+            permit: Some(permit),
+            product: Some(product),
+        }
+    }
+
+    fn insert(mut self) -> Result<(), NativeTextTerminal> {
+        let mut permit = self.permit.take().expect("final insert owns its permit");
+        let product = self.product.take().expect("final insert owns its artifact");
+        let Some(inner) = permit.inner.upgrade() else {
+            drop(product);
+            permit.resolved = true;
+            return Err(NativeTextTerminal::Abandoned);
+        };
+        let completion = {
+            let mut state = lock(&inner.state);
+            state.complete(permit.source, permit.attempt, product)
+        };
+        match completion {
+            Ok(()) => {
+                permit.resolved = true;
+                Ok(())
+            }
+            Err(terminal) => {
+                // `complete` drops the rejected physical artifact while the
+                // state lock still protects its conservative reservation.
+                permit.reject(terminal);
+                Err(terminal)
+            }
+        }
+    }
+
+    fn reject(mut self, terminal: NativeTextTerminal) {
+        // Physical ownership terminates before its conservative reservation
+        // and visible waiter terminal are released.
+        drop(self.product.take());
+        if let Some(mut permit) = self.permit.take() {
+            permit.reject(terminal);
+        }
+    }
+}
+
+impl Drop for FinalInsertGuard {
+    fn drop(&mut self) {
+        drop(self.product.take());
+        if let Some(mut permit) = self.permit.take() {
+            permit.reject(if thread::panicking() {
+                NativeTextTerminal::WorkerPanicked
+            } else {
+                NativeTextTerminal::Abandoned
+            });
+        }
+    }
+}
+
+struct ProductionBuildRequest {
+    source: RawBeamSha256,
+    module: Arc<DreamModule>,
+    bif_table: Arc<BifTable>,
+}
+
+enum WorkerBuild {
+    Production(ProductionBuildRequest),
+    #[cfg(test)]
+    Test(TestBuild),
+}
+
+struct BuildCommand {
+    permit: BuildPermit,
+    declaration: VmNativeTextPrebuildDeclaration,
+    build: WorkerBuild,
+}
+
+struct NativeCodeService {
+    inner: Arc<ServiceInner>,
+    sender: Mutex<Option<SyncSender<BuildCommand>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl NativeCodeService {
+    fn new(plan: Arc<VmNativeTextPlan>) -> Self {
+        Self::new_with_limits(plan.clone(), plan.limits())
+    }
+
+    fn new_with_limits(plan: Arc<VmNativeTextPlan>, limits: VmNativeTextLimits) -> Self {
+        let physical = StorePhysicalAccounting::default();
+        let inner = Arc::new(ServiceInner {
+            plan,
+            accounting: ArtifactAccountingScope::new(),
+            product_accounting: BuildProductAccounting::default(),
+            state: Mutex::new(StoreState::new(limits, physical)),
+        });
+        let (sender, receiver) = mpsc::sync_channel(limits.capacity().max_inflight_builds().get());
+        let worker_inner = Arc::downgrade(&inner);
+        let worker = thread::Builder::new()
+            .name("dreamvm-native-code".to_owned())
+            .spawn(move || worker_loop(receiver, worker_inner));
+        match worker {
+            Ok(worker) => Self {
+                inner,
+                sender: Mutex::new(Some(sender)),
+                worker: Mutex::new(Some(worker)),
+            },
+            Err(_) => {
+                // Resource exhaustion at VM composition is an unavailable
+                // optional execution tier, not permission to crash the VM.
+                // The failed spawn drops the receiver; seal the empty store
+                // so any private proof request falls back immediately.
+                inner.close();
+                Self {
+                    inner,
+                    sender: Mutex::new(None),
+                    worker: Mutex::new(None),
+                }
+            }
+        }
+    }
+
+    /// Submit one compact, validated-IR handle to the unreachable proof path.
+    ///
+    /// This function is private and has no production caller. It copies only
+    /// the existing raw-source digest and `Arc` handles. The persistent key,
+    /// prepared graph, object, maps, and P2 seal are all produced by the
+    /// bounded worker. Every pending result means the caller must continue in
+    /// the interpreter; polling is test evidence, not scheduler blocking.
+    #[allow(dead_code)]
+    fn request_module(
+        &self,
+        module: Arc<DreamModule>,
+        bif_table: Arc<BifTable>,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            BeamSourceIdentity::Synthetic => return self.inner.reject_invalid_source(),
+        };
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::Production(ProductionBuildRequest {
+                source,
+                module,
+                bif_table,
+            }),
+        )
+    }
+
+    fn submit(
+        &self,
+        source: RawBeamSha256,
+        declaration: VmNativeTextPrebuildDeclaration,
+        build: WorkerBuild,
+    ) -> NativeTextRequest {
+        let request = self.inner.admit(source, declaration);
+        let NativeTextRequest::Pending(waiter) = request else {
+            return request;
+        };
+        // A duplicate request joined the existing attempt and must not enqueue
+        // another build. Only the first waiter has an unclaimed permit.
+        if !waiter.builder {
+            return NativeTextRequest::Pending(waiter);
+        }
+        let Some(permit) = self.inner.permit(source) else {
+            return NativeTextRequest::Pending(waiter);
+        };
+        let mut command = BuildCommand {
+            permit,
+            declaration,
+            build,
+        };
+        let Some(sender) = lock(&self.sender).as_ref().cloned() else {
+            // Close or worker loss raced admission. A completed close already
+            // assigned `StoreClosed`; otherwise this exact permit owns the
+            // worker-unavailable terminal and releases the admitted row.
+            command.permit.reject(NativeTextTerminal::WorkerUnavailable);
+            return NativeTextRequest::Pending(waiter);
+        };
+        match sender.try_send(command) {
+            Ok(()) => {}
+            Err(TrySendError::Full(mut command)) | Err(TrySendError::Disconnected(mut command)) => {
+                command.permit.reject(NativeTextTerminal::WorkerUnavailable);
+            }
+        }
+        NativeTextRequest::Pending(waiter)
+    }
+
+    fn close(&self) {
+        self.inner.close();
+        // Disconnecting wakes the worker after any already-received command.
+        // Queued permits are dropped and therefore terminalized if close did
+        // not already do so.
+        lock(&self.sender).take();
+    }
+
+    #[cfg(test)]
+    fn disconnect_worker(&self) {
+        lock(&self.sender).take();
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> NativeCodeServiceSnapshot {
+        let state = lock(&self.inner.state);
+        NativeCodeServiceSnapshot {
+            lifecycle: state.lifecycle,
+            reservation: state.reservation,
+            counters: state.counters,
+            building_entries: state
+                .entries
+                .iter()
+                .flatten()
+                .filter(|entry| matches!(&entry.state, EntryState::Building { .. }))
+                .count(),
+            owned_entries: state
+                .entries
+                .iter()
+                .flatten()
+                .filter(|entry| matches!(&entry.state, EntryState::Owned { .. }))
+                .count(),
+            live_outcomes: state.outcomes.iter().flatten().count(),
+            live_permits: state.live_permits,
+            physical: state.physical.snapshot(),
+            artifact_accounting: self.inner.accounting.observation(),
+            product_accounting: self.inner.product_accounting.snapshot(),
+        }
+    }
+}
+
+impl NativeCodeServiceLifecycle for NativeCodeService {
+    fn begin_close(&self) {
+        self.close();
+    }
+}
+
+impl Drop for NativeCodeService {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(worker) = lock(&self.worker).take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn worker_loop(receiver: Receiver<BuildCommand>, inner: Weak<ServiceInner>) {
+    while let Ok(command) = receiver.recv() {
+        execute_build(command, &inner);
+    }
+}
+
+fn execute_build(mut command: BuildCommand, inner: &Weak<ServiceInner>) {
+    if !command.permit.is_active() {
+        command.permit.resolved = true;
+        return;
+    }
+    let build = catch_unwind(AssertUnwindSafe(|| {
+        build_product(
+            &command.build,
+            command.declaration,
+            inner,
+            command.permit.source,
+        )
+    }));
+    let (product, panic_before_insert) = match build {
+        Ok(Ok(product)) => product,
+        Ok(Err(terminal)) => {
+            command.permit.reject(terminal);
+            return;
+        }
+        Err(_) => {
+            command.permit.reject(NativeTextTerminal::WorkerPanicked);
+            return;
+        }
+    };
+    let guard = FinalInsertGuard::new(command.permit, product);
+    if panic_before_insert {
+        let mut guard = Some(guard);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            panic!("injected final-insert panic");
+        }));
+        debug_assert!(result.is_err());
+        guard
+            .take()
+            .expect("injected panic retains final guard")
+            .reject(NativeTextTerminal::WorkerPanicked);
+        return;
+    }
+    let _ = guard.insert();
+}
+
+fn build_product(
+    build: &WorkerBuild,
+    declaration: VmNativeTextPrebuildDeclaration,
+    inner: &Weak<ServiceInner>,
+    _source: RawBeamSha256,
+) -> Result<(BuildProduct, bool), NativeTextTerminal> {
+    match build {
+        WorkerBuild::Production(request) => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            let key = crate::compiler::static_artifact_key(
+                request.module.metadata.source_identity,
+                inner.plan.runtime().clone(),
+            )
+            .map_err(|_| NativeTextTerminal::InvalidSourceIdentity)?;
+            if key.beam() != request.source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
+            let max_object_bytes =
+                usize::try_from(declaration.object_bytes().get()).map_err(|_| {
+                    NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
+                })?;
+            let artifact = crate::compiler::emit_static_module_artifact_for_store(
+                &request.module,
+                &key,
+                &request.bif_table,
+                max_object_bytes,
+            )
+            .map_err(|_| NativeTextTerminal::BackendRejected)?
+            .ok_or(NativeTextTerminal::NoDefinitions)?;
+            let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            if text_artifact_digest(&artifact) != key.digest() {
+                return Err(NativeTextTerminal::BackendRejected);
+            }
+            let actuals = budget_actuals(&artifact);
+            let actual = build_actual(actuals)?;
+            Ok((
+                BuildProduct::new(
+                    request.source,
+                    key.digest(),
+                    StoredArtifact::Production(artifact),
+                    actual,
+                    inner.product_accounting.clone(),
+                ),
+                false,
+            ))
+        }
+        #[cfg(test)]
+        WorkerBuild::Test(build) => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            build.run(_source, inner.product_accounting.clone())
+        }
+    }
+}
+
+fn build_actual(actual: TextArtifactBudgetActuals) -> Result<BuildActual, NativeTextTerminal> {
+    let retained = VmNativeTextRetainedActual::new(
+        actual.text.mapped_bytes,
+        actual.material.map_or(0, |material| material.mapped_bytes),
+        actual.metadata.retained_heap_bytes,
+    )
+    .map_err(|_| NativeTextTerminal::ActualExceedsDeclaration)?;
+    if retained.retained_requested_bytes() != actual.retained_requested_bytes {
+        return Err(NativeTextTerminal::ActualExceedsDeclaration);
+    }
+    Ok(BuildActual {
+        retained,
+        object_bytes: actual.object_bytes,
+        transient_build_bytes: actual.transient_peak_bytes,
+    })
+}
+
+fn actual_fits(declaration: VmNativeTextPrebuildDeclaration, actual: BuildActual) -> bool {
+    actual.object_bytes <= declaration.object_bytes().get()
+        && actual.retained.text_mapped_bytes() <= declaration.text_mapped_bytes().get()
+        && actual.retained.material_mapped_bytes() <= declaration.material_mapped_bytes().get()
+        && actual.retained.metadata_bytes() <= declaration.metadata_bytes().get()
+        && actual.retained.retained_requested_bytes()
+            <= declaration.retained_requested_bytes().get()
+        && actual.transient_build_bytes <= declaration.transient_build_bytes().get()
+}
+
+fn reservation_terminal(error: VmNativeTextReservationError) -> NativeTextTerminal {
+    match error {
+        VmNativeTextReservationError::ArithmeticOverflow { dimension }
+        | VmNativeTextReservationError::ArithmeticUnderflow { dimension }
+        | VmNativeTextReservationError::ArtifactLimitExceeded { dimension, .. }
+        | VmNativeTextReservationError::AggregateLimitExceeded { dimension, .. } => {
+            NativeTextTerminal::Capacity(dimension)
+        }
+    }
+}
+
+fn allocation_bytes<T>(capacity: usize) -> u64 {
+    let payload = capacity
+        .checked_mul(size_of::<T>())
+        .expect("an allocated fixed-slot vector has a representable payload");
+    u64::try_from(payload).expect("the supported native-text target represents payloads in u64")
+}
+
+fn add_counter(counter: &mut u64, saturated: &mut bool, amount: u64) {
+    if let Some(next) = counter.checked_add(amount) {
+        *counter = next;
+    } else {
+        *counter = u64::MAX;
+        *saturated = true;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+struct TestArtifact {
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl Drop for TestArtifact {
+    fn drop(&mut self) {
+        self.drops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+enum TestBuild {
+    Complete {
+        actual: BuildActual,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+        panic_before_insert: bool,
+    },
+    Reject(NativeTextTerminal),
+    Panic,
+    Hold {
+        entered: SyncSender<()>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        actual: BuildActual,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    },
+}
+
+#[cfg(test)]
+impl TestBuild {
+    fn run(
+        &self,
+        source: RawBeamSha256,
+        accounting: BuildProductAccounting,
+    ) -> Result<(BuildProduct, bool), NativeTextTerminal> {
+        let artifact_key = ArtifactKeyDigest::new(source.into_bytes());
+        match self {
+            Self::Complete {
+                actual,
+                drops,
+                panic_before_insert,
+            } => Ok((
+                BuildProduct::new(
+                    source,
+                    artifact_key,
+                    StoredArtifact::Test(TestArtifact {
+                        drops: Arc::clone(drops),
+                    }),
+                    *actual,
+                    accounting,
+                ),
+                *panic_before_insert,
+            )),
+            Self::Reject(terminal) => Err(*terminal),
+            Self::Panic => panic!("injected worker panic"),
+            Self::Hold {
+                entered,
+                release,
+                actual,
+                drops,
+            } => {
+                let product = BuildProduct::new(
+                    source,
+                    artifact_key,
+                    StoredArtifact::Test(TestArtifact {
+                        drops: Arc::clone(drops),
+                    }),
+                    *actual,
+                    accounting,
+                );
+                entered.send(()).expect("test receives worker checkpoint");
+                let (released, wake) = &**release;
+                let mut released = lock(released);
+                while !*released {
+                    released = wake
+                        .wait(released)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                Ok((product, false))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct NativeCodeServiceSnapshot {
+    lifecycle: ServiceLifecycle,
+    reservation: VmNativeTextReservation,
+    counters: NativeCodeServiceCounters,
+    building_entries: usize,
+    owned_entries: usize,
+    live_outcomes: usize,
+    live_permits: usize,
+    physical: StorePhysicalSnapshot,
+    artifact_accounting: TextArtifactAccountingObservation,
+    product_accounting: BuildProductAccountingSnapshot,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    use dreamvm_atom_table::AtomTable;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    use dreamvm_ir::{AtomLowerer, lower};
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    use dreamvm_loader::parse_beam;
+    use dreamvm_native_code::{
+        Fingerprint, RuntimeIdentity, VmNativeTextArtifactLimits, VmNativeTextCapacityLimits,
+        VmNativeTextMemoryLimits, VmNativeTextPlanExpectation,
+    };
+    use dreamvm_term::AtomIndex;
+    use erly_symbols::Atom;
+
+    use super::*;
+
+    fn plan() -> Arc<VmNativeTextPlan> {
+        let runtime = RuntimeIdentity {
+            otp_release: "28".to_owned(),
+            runtime_profile: "p3-test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: Fingerprint::new([3; 32]),
+            bif_abi: Fingerprint::new([4; 32]),
+        };
+        Arc::new(
+            VmNativeTextPlanExpectation::new(runtime.clone(), BTreeSet::new())
+                .bind_runtime("28", "p3-test", BTreeMap::new())
+                .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
+                .expect("exact runtime produces a native-text plan"),
+        )
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    struct TableLowerer<'a>(&'a AtomTable);
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    impl AtomLowerer for TableLowerer<'_> {
+        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+            self.0.intern(atom.as_str()).expect("intern must succeed")
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    fn production_plan(bif_table: &BifTable) -> Arc<VmNativeTextPlan> {
+        let bif_abi = bif_table
+            .abi_fingerprint()
+            .expect("test BIF inventory is dense");
+        let runtime = RuntimeIdentity {
+            otp_release: "28".to_owned(),
+            runtime_profile: "p3-production-test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: Fingerprint::new(*bif_abi.as_bytes()),
+        };
+        Arc::new(
+            VmNativeTextPlanExpectation::new(runtime.clone(), BTreeSet::new())
+                .bind_runtime("28", "p3-production-test", BTreeMap::new())
+                .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
+                .expect("exact runtime produces a native-text plan"),
+        )
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    fn lowered_fixture_module(name: &str, bif_table: &BifTable) -> Arc<DreamModule> {
+        let atoms = AtomTable::default();
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("committed fixture must parse");
+        Arc::new(
+            lower(&repr, &TableLowerer(&atoms), bif_table).expect("committed fixture must lower"),
+        )
+    }
+
+    fn limits(max_entries: usize, max_inflight: usize) -> VmNativeTextLimits {
+        let nz_usize = |value| NonZeroUsize::new(value).expect("test limit is nonzero");
+        let nz_u64 = |value| NonZeroU64::new(value).expect("test limit is nonzero");
+        let capacity = VmNativeTextCapacityLimits::new(
+            nz_usize(max_entries),
+            nz_usize(max_entries),
+            nz_usize(max_inflight),
+            nz_usize(max_inflight * 2),
+            nz_usize(2),
+        )
+        .expect("test capacities are coherent");
+        let artifact = VmNativeTextArtifactLimits::new(
+            nz_u64(16),
+            nz_u64(8),
+            nz_u64(4),
+            nz_u64(4),
+            nz_u64(16),
+            nz_u64(32),
+        )
+        .expect("test artifact envelope is coherent");
+        let multiplier = u64::try_from(max_entries).expect("test count fits u64");
+        let memory = VmNativeTextMemoryLimits::new(
+            nz_u64(16 * multiplier),
+            nz_u64(8 * multiplier),
+            nz_u64(4 * multiplier),
+            nz_u64(4 * multiplier),
+            nz_u64(32 * multiplier),
+        )
+        .expect("test aggregate memory is coherent");
+        VmNativeTextLimits::new(capacity, artifact, memory)
+            .expect("test artifact fits aggregate limits")
+    }
+
+    fn declaration(limits: VmNativeTextLimits) -> VmNativeTextPrebuildDeclaration {
+        limits.artifact().prebuild_declaration()
+    }
+
+    fn actual() -> BuildActual {
+        BuildActual {
+            retained: VmNativeTextRetainedActual::new(8, 4, 4)
+                .expect("test actual has a checked retained sum"),
+            object_bytes: 12,
+            transient_build_bytes: 24,
+        }
+    }
+
+    fn source(byte: u8) -> RawBeamSha256 {
+        RawBeamSha256::new([byte; 32])
+    }
+
+    fn empty_module(source_identity: BeamSourceIdentity) -> Arc<DreamModule> {
+        let name = AtomIndex::pack(
+            Atom::from_utf8(b"native_store_empty").expect("test atom is valid"),
+            0,
+            0,
+        );
+        let mut module =
+            DreamModule::with_defaults(name, Vec::new(), Vec::new(), Default::default());
+        module.metadata.source_identity = source_identity;
+        Arc::new(module)
+    }
+
+    fn pending(request: NativeTextRequest) -> BuildWaiter {
+        match request {
+            NativeTextRequest::Pending(waiter) => waiter,
+            NativeTextRequest::Owned => panic!("expected pending build, found owned artifact"),
+            NativeTextRequest::Bypass(terminal) => {
+                panic!("expected pending build, found bypass {terminal:?}")
+            }
+        }
+    }
+
+    fn await_terminal(waiter: &BuildWaiter) -> NativeTextTerminal {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match waiter.resolution() {
+                WaitResolution::Terminal(terminal) => return terminal,
+                WaitResolution::Pending if Instant::now() < deadline => thread::yield_now(),
+                WaitResolution::Pending => panic!("worker did not resolve build before deadline"),
+            }
+        }
+    }
+
+    type TestRelease = Arc<(Mutex<bool>, std::sync::Condvar)>;
+    type HeldBuild = (TestBuild, Receiver<()>, TestRelease);
+
+    fn held_build(actual: BuildActual, drops: Arc<AtomicUsize>) -> HeldBuild {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        (
+            TestBuild::Hold {
+                entered: entered_tx,
+                release: Arc::clone(&release),
+                actual,
+                drops,
+            },
+            entered_rx,
+            release,
+        )
+    }
+
+    fn release_build(release: &TestRelease) {
+        let (released, wake) = &**release;
+        *lock(released) = true;
+        wake.notify_all();
+    }
+
+    fn await_drop(drops: &AtomicUsize, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while drops.load(Ordering::Relaxed) != expected && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), expected);
+    }
+
+    fn await_closed(service: &NativeCodeService) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.snapshot().lifecycle != ServiceLifecycle::Closed && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        assert_eq!(service.snapshot().lifecycle, ServiceLifecycle::Closed);
+    }
+
+    fn assert_terminal_conserved(
+        service: &NativeCodeService,
+        waiter: BuildWaiter,
+        terminal: NativeTextTerminal,
+        physical_products: u64,
+    ) {
+        assert_eq!(await_terminal(&waiter), terminal);
+        drop(waiter);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.snapshot().live_permits != 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.reservation, VmNativeTextReservation::empty());
+        assert_eq!(snapshot.building_entries, 0);
+        assert_eq!(snapshot.owned_entries, 0);
+        assert_eq!(snapshot.live_outcomes, 0);
+        assert_eq!(snapshot.live_permits, 0);
+        assert_eq!(
+            snapshot.product_accounting.products_created,
+            physical_products
+        );
+        assert_eq!(
+            snapshot.product_accounting.products_released,
+            physical_products
+        );
+        assert_eq!(
+            snapshot.product_accounting.text_mapped_bytes_created,
+            snapshot.product_accounting.text_mapped_bytes_released
+        );
+        assert_eq!(
+            snapshot.product_accounting.material_mapped_bytes_created,
+            snapshot.product_accounting.material_mapped_bytes_released
+        );
+        assert_eq!(
+            snapshot.product_accounting.metadata_bytes_created,
+            snapshot.product_accounting.metadata_bytes_released
+        );
+        let state = lock(&service.inner.state);
+        assert!(state.source_index.is_empty());
+        assert!(state.artifact_index.is_empty());
+    }
+
+    #[test]
+    fn same_key_joins_without_blocking_and_one_owner_is_retained() {
+        let limits = limits(2, 2);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (build, entered, release) = held_build(actual(), Arc::clone(&drops));
+        let first =
+            pending(service.submit(source(1), declaration(limits), WorkerBuild::Test(build)));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker reaches deterministic build checkpoint");
+
+        let second = pending(service.submit(
+            source(1),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Panic),
+        ));
+        assert_eq!(first.resolution(), WaitResolution::Pending);
+        assert_eq!(second.resolution(), WaitResolution::Pending);
+        let building = service.snapshot();
+        assert_eq!(building.counters.builders_admitted, 1);
+        assert_eq!(building.counters.build_joiners, 1);
+        assert_eq!(building.counters.duplicate_builds_avoided, 1);
+        assert_eq!(building.building_entries, 1);
+
+        release_build(&release);
+        assert_eq!(await_terminal(&first), NativeTextTerminal::Owned);
+        assert_eq!(await_terminal(&second), NativeTextTerminal::Owned);
+        let owned = service.snapshot();
+        assert_eq!(owned.owned_entries, 1);
+        assert_eq!(owned.reservation.entries(), 1);
+        assert_eq!(owned.reservation.inflight_builds(), 0);
+        assert_eq!(owned.reservation.total_joiners(), 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(owned.product_accounting.products_created, 1);
+        assert_eq!(owned.product_accounting.products_released, 0);
+        assert_eq!(
+            owned.physical.source_index_capacity,
+            lock(&service.inner.state).source_index.capacity()
+        );
+        assert_eq!(
+            owned.physical.artifact_index_capacity,
+            lock(&service.inner.state).artifact_index.capacity()
+        );
+
+        drop(first);
+        drop(second);
+        assert_eq!(service.snapshot().live_outcomes, 0);
+        service.close();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let closed = service.snapshot();
+        assert_eq!(closed.lifecycle, ServiceLifecycle::Closed);
+        assert_eq!(closed.reservation, VmNativeTextReservation::empty());
+        assert_eq!(closed.product_accounting.products_released, 1);
+        assert_eq!(
+            closed.product_accounting.text_mapped_bytes_created,
+            closed.product_accounting.text_mapped_bytes_released
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[test]
+    fn private_worker_owns_one_real_sealed_artifact_by_exact_digest() {
+        let bif_table = Arc::new(BifTable::new());
+        let plan = production_plan(&bif_table);
+        let limits = plan.limits();
+        let service = NativeCodeService::new(Arc::clone(&plan));
+        let module = lowered_fixture_module("arith", &bif_table);
+        let expected_key = crate::compiler::static_artifact_key(
+            module.metadata.source_identity,
+            plan.runtime().clone(),
+        )
+        .expect("real raw fixture admits the exact key")
+        .digest();
+
+        let waiter = pending(service.request_module(
+            Arc::clone(&module),
+            Arc::clone(&bif_table),
+            declaration(limits),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+
+        let owned = service.snapshot();
+        assert_eq!(owned.owned_entries, 1);
+        assert_eq!(owned.artifact_accounting.successful_loads, 1);
+        assert_eq!(owned.product_accounting.products_created, 1);
+        assert_eq!(owned.product_accounting.products_released, 0);
+        assert!(
+            lock(&service.inner.state)
+                .artifact_index
+                .contains_key(&expected_key),
+            "the owned store index uses the worker-produced exact artifact digest"
+        );
+
+        drop(waiter);
+        service.close();
+        let closed = service.snapshot();
+        assert_eq!(closed.reservation, VmNativeTextReservation::empty());
+        assert_eq!(closed.product_accounting.products_created, 1);
+        assert_eq!(closed.product_accounting.products_released, 1);
+        assert_eq!(
+            closed.product_accounting.text_mapped_bytes_created,
+            closed.product_accounting.text_mapped_bytes_released
+        );
+        assert!(closed.artifact_accounting.load_terminals_conserve());
+        assert!(closed.artifact_accounting.final_owner_terminals_conserve(0));
+        assert!(closed.artifact_accounting.map_terminals_conserve(0, 0));
+    }
+
+    #[test]
+    fn close_terminalizes_permit_held_build_before_late_artifact_drop() {
+        let limits = limits(1, 1);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (build, entered, release) = held_build(actual(), Arc::clone(&drops));
+        let waiter =
+            pending(service.submit(source(2), declaration(limits), WorkerBuild::Test(build)));
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker holds the admitted permit");
+
+        service.close();
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::StoreClosed);
+        let closing = service.snapshot();
+        // Release the deterministic worker hold before assertions so a test
+        // failure cannot strand service drop while it joins the worker.
+        release_build(&release);
+        assert_eq!(closing.lifecycle, ServiceLifecycle::Closing);
+        assert_eq!(closing.building_entries, 0);
+        assert_eq!(closing.reservation.entries(), 0);
+        assert_eq!(closing.reservation.inflight_builds(), 0);
+        assert_eq!(closing.reservation.total_joiners(), 0);
+        assert_eq!(closing.live_outcomes, 0);
+        assert_eq!(closing.live_permits, 1);
+        assert_eq!(closing.counters.close_terminals, 1);
+        assert_eq!(closing.product_accounting.products_created, 1);
+        assert_eq!(closing.product_accounting.products_released, 0);
+
+        await_drop(&drops, 1);
+        await_closed(&service);
+        assert_eq!(service.snapshot().product_accounting.products_released, 1);
+        assert_eq!(service.snapshot().live_permits, 0);
+        drop(waiter);
+        assert_eq!(service.snapshot().lifecycle, ServiceLifecycle::Closed);
+        assert_eq!(service.snapshot().counters.build_rejections, 1);
+    }
+
+    #[test]
+    fn worker_failure_panic_and_final_insert_panic_each_resolve_once() {
+        let limits = limits(2, 2);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+
+        let rejected = pending(service.submit(
+            source(3),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Reject(NativeTextTerminal::BackendRejected)),
+        ));
+        assert_eq!(
+            await_terminal(&rejected),
+            NativeTextTerminal::BackendRejected
+        );
+        drop(rejected);
+
+        let panicked = pending(service.submit(
+            source(4),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Panic),
+        ));
+        assert_eq!(
+            await_terminal(&panicked),
+            NativeTextTerminal::WorkerPanicked
+        );
+        drop(panicked);
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let insert_panicked = pending(service.submit(
+            source(5),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Complete {
+                actual: actual(),
+                drops: Arc::clone(&drops),
+                panic_before_insert: true,
+            }),
+        ));
+        assert_eq!(
+            await_terminal(&insert_panicked),
+            NativeTextTerminal::WorkerPanicked
+        );
+        await_drop(&drops, 1);
+        drop(insert_panicked);
+
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.counters.builders_admitted, 3);
+        assert_eq!(snapshot.counters.build_rejections, 3);
+        assert_eq!(snapshot.counters.worker_panics, 2);
+        assert_eq!(snapshot.reservation, VmNativeTextReservation::empty());
+        service.close();
+    }
+
+    #[test]
+    fn worker_unavailable_terminal_releases_admission_without_stale_indexes() {
+        let limits = limits(1, 1);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        service.disconnect_worker();
+        let waiter = pending(service.submit(
+            source(13),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Panic),
+        ));
+
+        assert_terminal_conserved(&service, waiter, NativeTextTerminal::WorkerUnavailable, 0);
+        assert_eq!(service.snapshot().counters.worker_refusals, 1);
+        service.close();
+    }
+
+    #[test]
+    fn actual_exceeds_declaration_drops_product_and_clears_indexes() {
+        let limits = limits(1, 1);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let oversized = BuildActual {
+            retained: VmNativeTextRetainedActual::new(9, 4, 4)
+                .expect("oversized test actual still has a checked sum"),
+            object_bytes: 12,
+            transient_build_bytes: 24,
+        };
+        let waiter = pending(service.submit(
+            source(14),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Complete {
+                actual: oversized,
+                drops: Arc::clone(&drops),
+                panic_before_insert: false,
+            }),
+        ));
+
+        assert_terminal_conserved(
+            &service,
+            waiter,
+            NativeTextTerminal::ActualExceedsDeclaration,
+            1,
+        );
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let accounting = service.snapshot().product_accounting;
+        assert_eq!(accounting.historical_transient_peak_samples, 1);
+        assert_eq!(
+            accounting.historical_transient_peak_bytes,
+            oversized.transient_build_bytes
+        );
+        service.close();
+    }
+
+    #[test]
+    fn synthetic_source_is_rejected_before_admission_or_indexing() {
+        let bif_table = Arc::new(BifTable::new());
+        let limits = limits(1, 1);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        let request = service.request_module(
+            empty_module(BeamSourceIdentity::Synthetic),
+            bif_table,
+            declaration(limits),
+        );
+
+        assert!(matches!(
+            request,
+            NativeTextRequest::Bypass(NativeTextTerminal::InvalidSourceIdentity)
+        ));
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.reservation, VmNativeTextReservation::empty());
+        assert_eq!(snapshot.live_outcomes, 0);
+        assert_eq!(
+            snapshot.product_accounting,
+            BuildProductAccountingSnapshot::default()
+        );
+        assert_eq!(snapshot.counters.invalid_source_refusals, 1);
+        let state = lock(&service.inner.state);
+        assert!(state.source_index.is_empty());
+        assert!(state.artifact_index.is_empty());
+        drop(state);
+        service.close();
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[test]
+    fn no_definition_terminal_releases_admission_without_a_product() {
+        let bif_table = Arc::new(BifTable::new());
+        let plan = production_plan(&bif_table);
+        let limits = plan.limits();
+        let service = NativeCodeService::new(plan);
+        let waiter = pending(service.request_module(
+            empty_module(BeamSourceIdentity::RawBeam(source(15))),
+            bif_table,
+            declaration(limits),
+        ));
+
+        assert_terminal_conserved(&service, waiter, NativeTextTerminal::NoDefinitions, 0);
+        assert_eq!(
+            service.snapshot().artifact_accounting,
+            TextArtifactAccountingObservation::default()
+        );
+        service.close();
+    }
+
+    #[test]
+    fn permit_abandonment_duplicate_completion_and_capacity_refusal_conserve() {
+        let limits = limits(1, 1);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+
+        let abandoned = pending(service.inner.admit(source(6), declaration(limits)));
+        let permit = service
+            .inner
+            .permit(source(6))
+            .expect("admitted build has one permit");
+        drop(permit);
+        assert_eq!(await_terminal(&abandoned), NativeTextTerminal::Abandoned);
+        drop(abandoned);
+
+        let duplicate_waiter = pending(service.inner.admit(source(7), declaration(limits)));
+        let first = service
+            .inner
+            .permit(source(7))
+            .expect("admitted build has one permit");
+        let second = service
+            .inner
+            .permit(source(7))
+            .expect("fault test duplicates the permit before completion");
+        let first_drops = Arc::new(AtomicUsize::new(0));
+        FinalInsertGuard::new(
+            first,
+            BuildProduct::new(
+                source(7),
+                ArtifactKeyDigest::new(source(7).into_bytes()),
+                StoredArtifact::Test(TestArtifact {
+                    drops: Arc::clone(&first_drops),
+                }),
+                actual(),
+                service.inner.product_accounting.clone(),
+            ),
+        )
+        .insert()
+        .expect("first completion owns the artifact");
+        let duplicate_drops = Arc::new(AtomicUsize::new(0));
+        assert_eq!(
+            FinalInsertGuard::new(
+                second,
+                BuildProduct::new(
+                    source(7),
+                    ArtifactKeyDigest::new(source(7).into_bytes()),
+                    StoredArtifact::Test(TestArtifact {
+                        drops: Arc::clone(&duplicate_drops),
+                    }),
+                    actual(),
+                    service.inner.product_accounting.clone(),
+                ),
+            )
+            .insert(),
+            Err(NativeTextTerminal::Abandoned)
+        );
+        assert_eq!(duplicate_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(await_terminal(&duplicate_waiter), NativeTextTerminal::Owned);
+        drop(duplicate_waiter);
+
+        match service.submit(
+            source(8),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Panic),
+        ) {
+            NativeTextRequest::Bypass(NativeTextTerminal::Capacity(
+                VmNativeTextBudgetDimension::Entries,
+            )) => {}
+            _ => panic!("owned entry must refuse a distinct source at the entry cap"),
+        }
+        let before_close = service.snapshot();
+        assert_eq!(before_close.counters.build_successes, 1);
+        assert_eq!(before_close.counters.build_rejections, 1);
+        assert_eq!(before_close.counters.capacity_refusals, 1);
+        service.close();
+        assert_eq!(first_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            service.snapshot().reservation,
+            VmNativeTextReservation::empty()
+        );
+    }
+
+    #[test]
+    fn equal_sources_in_two_vms_keep_stores_and_accounting_isolated() {
+        let limits = limits(1, 1);
+        let first = NativeCodeService::new_with_limits(plan(), limits);
+        let second = NativeCodeService::new_with_limits(plan(), limits);
+        assert!(!Arc::ptr_eq(&first.inner, &second.inner));
+        assert!(!Arc::ptr_eq(
+            &first.inner.product_accounting.snapshot,
+            &second.inner.product_accounting.snapshot
+        ));
+
+        let first_drops = Arc::new(AtomicUsize::new(0));
+        let second_drops = Arc::new(AtomicUsize::new(0));
+        let first_waiter = pending(first.submit(
+            source(9),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Complete {
+                actual: actual(),
+                drops: Arc::clone(&first_drops),
+                panic_before_insert: false,
+            }),
+        ));
+        let second_waiter = pending(second.submit(
+            source(9),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Complete {
+                actual: actual(),
+                drops: Arc::clone(&second_drops),
+                panic_before_insert: false,
+            }),
+        ));
+        assert_eq!(await_terminal(&first_waiter), NativeTextTerminal::Owned);
+        assert_eq!(await_terminal(&second_waiter), NativeTextTerminal::Owned);
+        assert_eq!(first.snapshot().owned_entries, 1);
+        assert_eq!(second.snapshot().owned_entries, 1);
+
+        drop(first_waiter);
+        first.close();
+        assert_eq!(first_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(second_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(second.snapshot().owned_entries, 1);
+        drop(second_waiter);
+        second.close();
+        assert_eq!(second_drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancelled_waiter_releases_after_its_build_terminalizes() {
+        let limits = limits(1, 1);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        let waiter = pending(service.inner.admit(source(10), declaration(limits)));
+        let permit = service
+            .inner
+            .permit(source(10))
+            .expect("admitted build has one permit");
+
+        drop(waiter);
+        let waiting_for_terminal = service.snapshot();
+        assert_eq!(waiting_for_terminal.live_outcomes, 1);
+        assert_eq!(waiting_for_terminal.reservation.total_joiners(), 0);
+        drop(permit);
+
+        let terminal = service.snapshot();
+        assert_eq!(terminal.live_outcomes, 0);
+        assert_eq!(terminal.reservation, VmNativeTextReservation::empty());
+        assert_eq!(terminal.counters.abandoned_builds, 1);
+    }
+
+    #[test]
+    fn teardown_terminal_survives_the_service_owner() {
+        let limits = limits(2, 2);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        let physical = lock(&service.inner.state).physical.clone();
+        let service_inner = Arc::downgrade(&service.inner);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let owned = pending(service.submit(
+            source(11),
+            declaration(limits),
+            WorkerBuild::Test(TestBuild::Complete {
+                actual: actual(),
+                drops: Arc::clone(&drops),
+                panic_before_insert: false,
+            }),
+        ));
+        assert_eq!(await_terminal(&owned), NativeTextTerminal::Owned);
+        let pending = pending(service.inner.admit(source(12), declaration(limits)));
+
+        service.close();
+        assert_eq!(
+            owned.resolution(),
+            WaitResolution::Terminal(NativeTextTerminal::Owned)
+        );
+        assert_eq!(
+            pending.resolution(),
+            WaitResolution::Terminal(NativeTextTerminal::StoreClosed)
+        );
+        let closed = service.snapshot();
+        assert_eq!(closed.lifecycle, ServiceLifecycle::Closed);
+        assert_eq!(closed.reservation, VmNativeTextReservation::empty());
+        assert_eq!(closed.building_entries, 0);
+        assert_eq!(closed.owned_entries, 0);
+        assert_eq!(closed.live_outcomes, 0);
+        assert_eq!(closed.product_accounting.products_created, 1);
+        assert_eq!(closed.product_accounting.products_released, 1);
+        assert_eq!(
+            closed.product_accounting.text_mapped_bytes_created,
+            closed.product_accounting.text_mapped_bytes_released
+        );
+        assert_eq!(
+            closed.product_accounting.material_mapped_bytes_created,
+            closed.product_accounting.material_mapped_bytes_released
+        );
+        assert_eq!(
+            closed.product_accounting.metadata_bytes_created,
+            closed.product_accounting.metadata_bytes_released
+        );
+        assert_eq!(
+            closed.product_accounting.historical_transient_peak_samples,
+            1
+        );
+        assert_eq!(
+            closed.product_accounting.historical_transient_peak_bytes,
+            actual().transient_build_bytes
+        );
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            closed.artifact_accounting,
+            TextArtifactAccountingObservation::default()
+        );
+
+        drop(service);
+        assert!(
+            service_inner.upgrade().is_none(),
+            "inert receipts pin no service, store, worker, or accounting owner"
+        );
+        assert_eq!(
+            owned.resolution(),
+            WaitResolution::Terminal(NativeTextTerminal::Owned)
+        );
+        assert_eq!(
+            pending.resolution(),
+            WaitResolution::Terminal(NativeTextTerminal::StoreClosed)
+        );
+        let owner_gone = physical.snapshot();
+        assert_eq!(
+            owner_gone.entry_slot_payload_bytes_created,
+            owner_gone.entry_slot_payload_bytes_released
+        );
+        assert_eq!(
+            owner_gone.outcome_slot_payload_bytes_created,
+            owner_gone.outcome_slot_payload_bytes_released
+        );
+        drop(owned);
+        drop(pending);
+    }
+
+    #[test]
+    fn fixed_entry_and_outcome_slot_vectors_are_accounted_until_state_drop() {
+        let limits = limits(2, 2);
+        let service = NativeCodeService::new_with_limits(plan(), limits);
+        let physical = lock(&service.inner.state).physical.clone();
+        let live = physical.snapshot();
+        assert!(live.entry_slot_payload_bytes_created > 0);
+        assert!(live.outcome_slot_payload_bytes_created > 0);
+        assert_eq!(live.entry_slot_payload_bytes_released, 0);
+        assert_eq!(live.outcome_slot_payload_bytes_released, 0);
+        assert_eq!(live.entry_slot_capacity, 2);
+        assert_eq!(live.outcome_slot_capacity, 2);
+        assert_eq!(live.free_entry_slot_capacity, 2);
+        assert_eq!(live.free_outcome_slot_capacity, 2);
+        assert_eq!(live.outcome_receipt_allocation_ceiling, 2);
+        assert_eq!(
+            live.outcome_receipt_bytes,
+            StoreByteMeasurement::Unavailable(
+                StoreByteUnavailableReason::OutcomeReceiptArcAllocation
+            )
+        );
+        assert_eq!(
+            live.source_index_bucket_bytes,
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::HashMapBucketAllocation)
+        );
+        assert_eq!(
+            live.artifact_index_bucket_bytes,
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::HashMapBucketAllocation)
+        );
+        assert_eq!(
+            live.free_entry_slot_bytes,
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::FreeSlotVectorAllocation)
+        );
+        assert_eq!(
+            live.free_outcome_slot_bytes,
+            StoreByteMeasurement::Unavailable(StoreByteUnavailableReason::FreeSlotVectorAllocation)
+        );
+        assert_eq!(
+            live.allocator_and_container_overhead_bytes,
+            StoreByteMeasurement::Unavailable(
+                StoreByteUnavailableReason::AllocatorAndContainerOverhead
+            )
+        );
+        let service_snapshot = service.snapshot();
+        assert_eq!(service_snapshot.physical, live);
+        assert_eq!(
+            service_snapshot.artifact_accounting,
+            TextArtifactAccountingObservation::default()
+        );
+
+        drop(service);
+        let released = physical.snapshot();
+        assert_eq!(
+            released.entry_slot_payload_bytes_created,
+            released.entry_slot_payload_bytes_released
+        );
+        assert_eq!(
+            released.outcome_slot_payload_bytes_created,
+            released.outcome_slot_payload_bytes_released
+        );
+    }
+}

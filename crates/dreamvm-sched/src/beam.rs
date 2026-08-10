@@ -1200,21 +1200,21 @@ impl Scheduler {
         )
     }
 
-    /// Construct a scheduler with curated environment and an exact dormant
-    /// native-text plan.
+    /// Construct a scheduler with curated environment and the sole opaque
+    /// native-code service owner.
     #[doc(hidden)]
-    pub fn with_environment_and_native_text_plan(
+    pub fn with_environment_and_native_code_service(
         atom_table: AtomTable,
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-        native_text_plan: dreamvm_native_code::VmNativeTextPlan,
+        native_code_service: dreamvm_native_code::NativeCodeServiceOwner,
     ) -> Self {
         Self::build(
             Arc::new(atom_table),
             bif_table,
             None,
             Some(environment),
-            Some(native_text_plan),
+            Some(native_code_service),
         )
     }
 
@@ -1230,20 +1230,20 @@ impl Scheduler {
     }
 
     /// Construct a scheduler with shared atom and logging state plus an
-    /// optional exact dormant native-text plan.
+    /// optional opaque native-code service owner.
     #[doc(hidden)]
-    pub fn with_shared_atom_table_logging_and_native_text_plan(
+    pub fn with_shared_atom_table_logging_and_native_code_service(
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
-        native_text_plan: Option<dreamvm_native_code::VmNativeTextPlan>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
     ) -> Self {
         Self::build(
             atom_table,
             bif_table,
             Some(logging_backend),
             None,
-            native_text_plan,
+            native_code_service,
         )
     }
 
@@ -1265,21 +1265,21 @@ impl Scheduler {
     }
 
     /// Construct a scheduler with shared atom, logging, environment, and an
-    /// optional exact dormant native-text plan.
+    /// optional opaque native-code service owner.
     #[doc(hidden)]
-    pub fn with_shared_atom_table_logging_environment_and_native_text_plan(
+    pub fn with_shared_atom_table_logging_environment_and_native_code_service(
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
-        native_text_plan: Option<dreamvm_native_code::VmNativeTextPlan>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
     ) -> Self {
         Self::build(
             atom_table,
             bif_table,
             Some(logging_backend),
             Some(environment),
-            native_text_plan,
+            native_code_service,
         )
     }
 
@@ -1288,7 +1288,7 @@ impl Scheduler {
         mut bif_table: BifTable,
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
-        native_text_plan: Option<dreamvm_native_code::VmNativeTextPlan>,
+        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
     ) -> Self {
         // Host filesystem probes belong to VM setup, before any BEAM process
         // can occupy this scheduler. `system_info/1` reads the cached snapshot.
@@ -1408,7 +1408,7 @@ impl Scheduler {
             .claim_term_domain_owner()
             .expect("a fresh VM runtime-owner group claims its term domain once");
         let env = Arc::new(Environment::new(
-            native_text_plan.map(Arc::new),
+            native_code_service,
             Arc::clone(&atom_table),
             bif_table,
             dispatch_table,

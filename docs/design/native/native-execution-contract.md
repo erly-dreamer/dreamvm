@@ -3,8 +3,9 @@
 ## Status and outcome
 
 Status: Selected contract for C0. The inactive P1 loader, private caller-scoped
-accounting, and P2 `TextArtifact` seal are implemented. The store, binding, and
-production adoption remain absent. The owning work is the
+accounting, P2 `TextArtifact` seal, and bounded VM-local P3 store are
+implemented. The P3 request remains unreachable. Binding and production
+adoption remain absent. The owning work is the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
 Production adoption belongs to C4 and C5.
 
@@ -95,31 +96,54 @@ C4 text ownership crosses four boundaries in order:
 | --- | --- | --- | --- |
 | P1 | Private safe loader plus by-value text and optional material maps | Inspect one complete `ObjectModule` product, admit only the exact current section and relocation subset, and bound every four-byte field against its source definition's `code_size`, source-section extent, and mapping-relative text-map extent. Before the first copy or write of any kind, validate each actual map base against target-page alignment and every checked `base + section_offset` address against its section alignment. Copy and relocate while read-write, seal text read-execute and material read-only, retire object scratch, and observe OS reclaim after the final owner | Artifact publication, store insertion, generation authority, raw-pointer escape, or invocation |
 | P2 | Unpublished VM-neutral sealed `TextArtifact` | Join the non-authoritative descriptor to immutable draft facts and actual maps. Prove minimal section and page layout, exact canonical descriptor and key allocations, every inventory and owner payload, non-overlapping P1 and P2 scratch peaks, actual material and relocation bytes, cache, pipeline, and typed unwind state with every local text edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
-| P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, close, lease, one-VM, two-VM, and memory conservation pass | Host-wide sharing, eviction, or native publication |
+| P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, synchronized close, terminal outcome, one-VM, two-VM, exact retained-byte lifetime, bounded container-capacity, and typed-unavailable overhead evidence pass | Host-wide sharing, eviction, complete process-memory accounting, or native publication |
 | P4 | Exact-generation `CodeBinding` published in the service directory through one consumed `BindingOpen` | Code-server-owned committed-generation capability, late revalidation, atomic publication, stale-result rejection, and activation- and continuation-owned lease conservation | Service ownership of generation lifecycle or outstanding leases; publication by compile request, digest, address, or current-code lookup |
 
-P1 and P2 now complete the first two rows without adding runtime reachability.
+P1 through P3 now complete the first three rows without adding generated-code
+runtime reachability.
 The private consumer validates the unpublished draft into a declared
 `TextArtifactDescriptor`, then joins every field to the closed `TextArtifact`
 and actual maps. It moves both maps and the final-owner terminal into one outer
 `Arc` only after that join and rejects every schema, map, material-digest, or
-patched-byte mismatch without returning a partial value. P3 remains the first
-VM-local authority.
+patched-byte mismatch without returning a partial value. P3 is the first
+VM-local authority, but it exposes no generated execution authority.
 
-VM composition now provides the narrow prerequisite for that authority. A
-generated runtime expectation is paired with independently observed live
-code-affecting features and joined to canonical profile and exact archive bytes
-from the selected bundle. It is completed only after the VM's actual
-capability-gated BIF table exists. The shared `Environment` retains the
-resulting exact identity and selected inert typed limits. Generic composition,
-a dense BIF fingerprint failure, or any inexact runtime dimension retains no
-plan. Nonzero fields make missing and zero limits unrepresentable. Checked
-constructors enforce nested byte and reachable count relationships, while the
-zero-allocation reservation witness rejects arithmetic overflow and exhausted
-per-artifact or aggregate dimensions. Neither value is store state or owns
-text, a compiler, lookup table, build coordination, a publication route, or
-invocation authority. The VM-local store and its runtime ownership remain
-absent, so the P3 row remains open.
+VM composition provides that authority only for an exact runtime. A generated
+expectation is paired with independently observed live code-affecting features
+and joined to canonical profile and exact archive bytes from the selected
+bundle. It is completed only after the VM's actual capability-gated BIF table
+exists. Exact composition gives the shared `Environment` one move-only opaque
+service owner as its sole native-text lifetime field. Generic composition, a
+dense BIF fingerprint failure, or any inexact runtime dimension constructs no
+owner. Nonzero fields make missing and zero limits unrepresentable. Checked
+constructors enforce nested byte and reachable count relationships.
+
+The concrete P3 backend preallocates fixed entry and outcome slots and
+pre-reserves O(1) provisional-source and exact-artifact indexes through the
+selected ceiling. Admission reserves the complete declared count, mapped,
+metadata, retained, and transient envelope before the bounded worker constructs
+the persistent key or prepared build. Same-source requests join without
+blocking and use interpreter fallback while pending. The owner stores a sealed
+artifact only after validating its exact worker-produced artifact digest.
+Close prevents admission, terminalizes every build, releases waiter and outcome
+reservations, and leaves the service `Closing` while a permit can still witness
+worker or product lifetime. Consuming close disconnects and joins the worker,
+retires those permits, and drops all physical products before term-domain
+close. Concurrent VM shutdown callers wait on one condition variable until
+that transition completes; unwind publishes completion before resuming. A
+retained terminal receipt owns no service, store, worker, artifact,
+reservation, or accounting handle.
+
+Per-VM P2 map accounting and separate P3 product accounting cover exact live
+mapped and metadata extents from sealed-product creation through final drop.
+The observed transient peak is historical build evidence, not live product
+memory. Fixed slot vectors record requested payload bytes. Receipt `Arc`
+allocations, hash-map buckets, free-slot vectors, allocator rounding, and
+container overhead retain bounded counts or capacities but typed-unavailable
+byte measurements. P3 therefore does not claim complete physical or RSS
+conservation. The request has no production caller, so P3 does not compile or
+map beside the legacy hook and exposes no lookup, address, binding,
+publication, or invocation route.
 
 P1 owns each map exactly once by value. The loader inventories every allocated
 section, requires the exact 64-bit little-endian x86_64 ELF target, accepts

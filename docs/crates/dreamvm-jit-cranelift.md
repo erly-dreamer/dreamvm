@@ -16,15 +16,16 @@ sealed text owner, generation seal, or binding open.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
 the safe closed-object loader, by-value `TextArtifact` maps, bounded VM-local
 store, and P1 through P4 ordering for that continuation. The private P1
-loader, reclaim evidence, owner-local accounting, and P2 closed artifact seal
-are implemented but unreachable from every runtime route. The first P3
-prerequisite now prepares one exact, one-shot object build without creating a
-store. A non-default, pointer-free tool diagnostic consumes that handoff once
-through real object emission, P1 load, P2 seal, and final drop. The xtask
-corpus command supplies the representative evidence behind the selected inert
-byte envelope without making the seam runtime-reachable. Concurrency limits
-remain explicit conservative admission policy rather than measured corpus
-facts. The VM-local store and all of P4 remain unimplemented.
+loader, reclaim evidence, owner-local accounting, P2 closed artifact seal, and
+P3 bounded VM-local store are implemented but unreachable from every runtime
+route. A private worker consumes one exact prepared build through object
+emission, P1 load, and P2 seal. The store owns the sealed result by exact
+artifact identity and deduplicates provisional same-source construction. A
+non-default, pointer-free tool diagnostic and the xtask corpus command supply
+the representative evidence behind the selected fixed envelope without
+making the service request seam runtime-reachable. Concurrency limits remain
+explicit conservative admission policy rather than measured corpus facts.
+All of P4 remains unimplemented.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
@@ -470,22 +471,65 @@ a successful load.
 
 The observer scope is absent from manifest and sealed-content equality and
 carries no VM identity. Equal artifacts may have independent scopes and
-physical mappings. P3 may root one scope per VM, while a future host-shared
+physical mappings. P3 now roots one scope per VM, while a future host-shared
 store may replace that observer policy without changing the VM-neutral P2
 content schema. The private artifact moves the scope only as physical-owner
-metadata. No store insertion, publication handle, or invocation capability
-exists.
+metadata. The independent diagnostic still performs no store insertion, and
+neither path exposes a publication handle or invocation capability.
 
-P3 roots one bounded non-evicting concrete store and one accounting scope
-behind a lower-layer opaque owner in each scheduler `Environment`. All hooks
-for that VM share them. No process-global or host-wide store is selected. Safe
-compilation and the
-interpreter remain available when `unsafe-jit` is off. Mapping construction
-may proceed without invocation. Production publication and invocation wait
-for P4, a later activation decision, and fresh ADR 0009 evidence for the unsafe
+P3 roots one bounded non-evicting concrete store, one P2 map-accounting scope,
+and one separate P3 build-product ledger behind a lower-layer opaque owner in
+each scheduler `Environment`. Scheduler siblings share that exact owner;
+separate VMs receive distinct stores, maps, workers, and accounting. Fixed
+entry and outcome slots plus pre-reserved source and artifact indexes prove no
+store-index growth at the selected ceiling. `RawBeamSha256` is only the
+provisional same-runtime singleflight identity. A successful worker result is
+validated and retained under its exact `ArtifactKeyDigest` while the
+`TextArtifact` retains canonical key bytes.
+
+Admission reserves entries, in-flight builds, outcome slots, joiners, declared
+maps, metadata, retained bytes, and transient bytes before work begins. A
+same-source request joins an existing outcome without blocking; pending,
+capacity, closed, and worker-unavailable results all leave the interpreter
+available. Per-build RAII accounts exact live text-map, material-map, and
+metadata bytes from sealed-product creation through drop or transfer into the
+owned row. The P2 transient peak is historical build evidence only; P3 records
+it separately and does not treat it as product-live or release it with the
+artifact.
+
+The fixed entry and outcome vectors record exact requested slot-payload bytes.
+Receipt `Arc` allocations, hash-map buckets, free-slot vectors, allocator
+rounding, and container overhead expose their bounded counts or capacities but
+carry explicit typed-unavailable byte measurements. At most one receipt
+allocation exists per outcome slot while admission is open; close may detach
+only those already-bounded receipts. Receipt clones are bounded by the joiner
+limits while admission remains open. Consequently P3 makes no claim of
+complete store-allocation or process-memory conservation.
+
+Close seals admission and assigns one terminal to every admitted outcome. It
+releases every waiter and outcome reservation during close. A caller may retain
+only an inert typed terminal receipt afterward; that receipt contains no
+service, store, worker, artifact, reservation, or accounting handle. A permit
+is also the worker/product lifetime witness, so the service remains `Closing`
+after terminal visibility and reservation release until that permit and any
+physical product retire. The environment's synchronized one-way close makes
+concurrent shutdown callers wait for that completion. Only afterward may any
+caller close the term domain. Backend unwind still publishes native close
+completion and wakes waiters before it resumes; poisoned coordinator guards are
+recovered. The consuming close disconnects and joins the bounded worker, and
+drop repeats that close only as a fail-safe.
+
+The production-shaped request function remains private and has no production
+caller. It copies only an existing source digest and `Arc` handles. Persistent
+key construction, prepared planning, emission, mapping, and sealing happen on
+the single bounded worker. Consequently P3 never builds or maps a production
+request beside `LegacyPerHookBindingV1`. Safe compilation and the interpreter
+remain available when `unsafe-jit` is off. Mapping construction may proceed
+without invocation. Production publication and invocation wait for P4, a
+later activation decision, and fresh ADR 0009 evidence for the unsafe
 execution boundary actually used.
 
-The implemented store-free prerequisite joins the complete canonical
+The prepared-build prerequisite joins the complete canonical
 persistent-key bytes, closed definition closure, and existing consumer plan in
 one private `PreparedTextArtifactBuild`. It declares exact source-entry,
 definition, rejection, local-binding, recipe, recipe-member, canonical-key,
@@ -562,17 +606,18 @@ an empty object or manifest.
 For a nonempty plan, consumer projection now happens exactly once before the
 private prepared-build value is constructed. The object adapter takes that
 value by move, revalidates its exact key, closure, and checked declarations,
-then consumes the retained consumer plan. This is only a handoff boundary for
-the later P3 singleflight builder. It does not retain a result or introduce a
-second compilation path.
+then consumes the retained consumer plan. The private P3 worker uses this same
+one-shot handoff under its admitted output ceiling. Ordinary static assembly
+also consumes it independently; neither path replans a prepared value.
 
 The active adapter remains the long-lived per-hook bridge. ADR 0044's inactive
 adapter emits one complete graph through `ObjectModule`, safely loads the
 checked object into separate text and material maps, and moves those maps by
 value through an unpublished draft into one P2-sealed artifact. The current
 `JITModule`, its built-in arena drop behavior, finalized pointers, and
-linked-static registrations cannot be used as that owner. No store, binding,
-publication, address derivation, or invocation consumes the sealed artifact.
+linked-static registrations cannot be used as that owner. The private P3 store
+can retain the sealed artifact, but no binding, publication, address
+derivation, or invocation consumes it.
 
 A returned value keeps object bytes and manifest together and provides
 borrowing access or one consuming split for the assembly driver.
@@ -1464,9 +1509,10 @@ Fallback is expected rather than exceptional. Important limits include:
   scopes, and test-only OS reclaim proof now exist. The scopes use one
   consistent saturating snapshot, carry no VM or scalar provenance identity,
   and do not participate in artifact content equality. A private one-shot
-  prepared-build handoff now retains exact persistent identity, closure, and
-  truthful pre-inspection declarations, but there is still no VM-local shared
-  text store or production reachability from ADR 0044;
+  prepared-build handoff retains exact persistent identity, closure, and
+  truthful pre-inspection declarations. The bounded VM-local shared text store
+  consumes that handoff only through its unreachable worker proof; there is no
+  production request or generated-code reachability from ADR 0044;
 - no production producer or consumer for the shared static statepoint
   schema, and therefore no statepoint-based generated admission; and
 - all allocating and folded UTF commands in `bs_match` remain typed unresolved,
@@ -1512,6 +1558,13 @@ ran. The principal tests are:
   complete load, owner, map, and mapped-byte conservation through final drop,
   cover a no-definition terminal and a typed P1 rejection, and prove an exact
   object limit rejects before output allocation;
+- private P3 store tests prove nonblocking same-source singleflight, exact
+  artifact ownership, fixed index capacity, conservative-to-actual reservation
+  transitions, exact retained-product lifetime, fixed slot-payload accounting,
+  typed-unavailable container bytes, cancellation, capacity refusal, duplicate
+  completion, worker unavailable, worker rejection and panic, oversized actual,
+  invalid source, no definitions, close races, teardown terminals, and
+  equal-source isolation across two VMs;
 - xtask corpus tests traverse the same feature-gated value-only seam over a
   canonical boot plus named root/list populations, pin a committed small
   budget golden, and prove deterministic hashes, normalized provenance,
