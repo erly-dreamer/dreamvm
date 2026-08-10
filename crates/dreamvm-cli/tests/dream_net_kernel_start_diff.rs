@@ -39,8 +39,6 @@ fn dream_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
 }
 
-/// A private `epmd` from the pinned mise OTP, killed on drop so no daemon leaks.
-
 /// A real OTP peer node (`erl -sname <node>`) on the private epmd, kept alive
 /// for the test and reaped on drop. Used to exercise the on-demand bring-up's
 /// cross-node serving (connect + handshake + registered echo).

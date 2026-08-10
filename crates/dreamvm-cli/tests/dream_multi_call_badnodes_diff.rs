@@ -66,10 +66,8 @@
 
 mod support;
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use support::{TempFile, executable_tempfile};

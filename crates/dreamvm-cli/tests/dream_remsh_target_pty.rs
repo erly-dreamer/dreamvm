@@ -21,7 +21,6 @@
 //! Python 3, or the reference OTP is unavailable.
 
 use std::io::Write;
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
