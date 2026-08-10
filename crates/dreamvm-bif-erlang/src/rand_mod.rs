@@ -1808,17 +1808,16 @@ fn uniform_range_big(range: &BigUint, v: BigUint, s: &mut RandState) -> BigUint 
     let weak_low_bits = s.alg().weak_low_bits();
     // Shift = Bits - WeakLowBits; ShiftMask = bnot ?MASK(WeakLowBits).
     let shift = bits - weak_low_bits;
-    let shift_mask: u64 = !((1u64 << weak_low_bits) - 1);
     let range_minus_1 = range - BigUint::one();
     if (range & &range_minus_1).is_zero() {
         // Power of 2: generate at least Bits bits for the range.
         let target = range >> bits;
-        let (v1, _b) = uniform_range_stitch(&target, v, shift_mask, shift, bits, s);
+        let (v1, _b) = uniform_range_stitch(&target, v, weak_low_bits, shift, bits, s);
         (v1 & &range_minus_1) + BigUint::one()
     } else {
         // Generate a value with at least two bits more than the range.
         let target = range >> (bits - 2);
-        let (v1, b) = uniform_range_stitch(&target, v, shift_mask, shift, bits, s);
+        let (v1, b) = uniform_range_stitch(&target, v, weak_low_bits, shift, bits, s);
         let i = &v1 % range;
         // if (V1 - I) =< (1 bsl B) - Range -> accept, else re-draw.
         let bound = (BigUint::one() << b) - range;
@@ -1835,10 +1834,19 @@ fn uniform_range_big(range: &BigUint, v: BigUint, s: &mut RandState) -> BigUint 
 ///
 /// Returns `(V, B)` where `B` is the accumulated bit count.
 /// OTP `rand.erl` line ~830.
+///
+/// `ShiftMask` is `bnot ?MASK(WeakLowBits)` in OTP: an Erlang integer is
+/// arbitrary-precision two's complement, so `bnot` leaves ONES all the way up
+/// and `V band ShiftMask` clears only the weak low bits, keeping every bit
+/// stitched in so far. Modelling it as a `u64` mask instead silently truncated
+/// the accumulator to 64 bits on every round, so a draw over `1 bsl 128`
+/// carried 122 bits rather than 128 and never reached the top of its own range
+/// -- values stayed in range, so nothing raised and nothing looked wrong.
+/// Clearing the low bits directly is the faithful operation and has no width.
 fn uniform_range_stitch(
     range: &BigUint,
     v: BigUint,
-    shift_mask: u64,
+    weak_low_bits: u32,
     shift: u32,
     b: u32,
     s: &mut RandState,
@@ -1848,9 +1856,9 @@ fn uniform_range_stitch(
     } else {
         let v1 = s.next_word();
         // ((V band ShiftMask) bsl Shift) bor V1
-        let masked = &v & BigUint::from(shift_mask);
+        let masked = (&v >> weak_low_bits) << weak_low_bits;
         let new_v = (masked << shift) | BigUint::from(v1);
-        uniform_range_stitch(&(range >> shift), new_v, shift_mask, shift, b + shift, s)
+        uniform_range_stitch(&(range >> shift), new_v, weak_low_bits, shift, b + shift, s)
     }
 }
 
@@ -2016,26 +2024,89 @@ fn parse_seed(alg: Alg, seed: &Term) -> Result<RandState, Exception> {
             // matching the implicit `band ?MASK(64)` in OTP's splitmix path.
             Ok(seed_from_int(alg, big_low_u64(seed)?))
         }
-        ReprView::Cons(_, _) | ReprView::Nil => {
-            let mut acc: u64 = 0x9E3779B97F4A7C15;
-            let mut cur = seed.clone();
-            loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(boxed_h, boxed_t) => {
-                        let (head, tail) = (boxed_h, boxed_t);
-                        let v = int_to_u64(&head)?;
-                        acc ^= v.wrapping_mul(0xBF58476D1CE4E5B9);
-                        acc = acc.rotate_left(17);
-                        cur = tail;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-            }
-            Ok(seed_from_int(alg, acc))
-        }
+        ReprView::Cons(_, _) | ReprView::Nil => seed_from_list(alg, seed),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// `erlang:error(Atom)` -- the shape `rand`'s seed validation raises.
+fn rand_error(name: &str) -> Exception {
+    Exception::error(atom_named(name))
+}
+
+/// `seed_nz(N, Ss, M, NZ)` -- take a LIST seed as the generator's state.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `seed_nz/4` (line ~3296) and its
+/// `seed58_nz/2` / `seed64_nz/2` wrappers.
+///
+/// Each element is masked to `m` bits and becomes one state word DIRECTLY; a
+/// short list is padded with zeros, an all-zero (or empty) seed is
+/// `zero_seed`, a list longer than the algorithm's state is
+/// `too_many_seed_integers`, and a non-integer element is `non_integer_seed`.
+///
+/// This is the whole point of the list form: the tuple form is scrambled
+/// through splitmix so that nearby seeds diverge, while the list form sets the
+/// state so a caller can REPRODUCE a known sequence. DREAM used to run the
+/// list through an ad-hoc hash into the integer-seed path instead, so a pinned
+/// seed produced a different sequence here than on OTP -- silently, since
+/// every value was still well-formed.
+fn seed_words_from_list(seed: &Term, n: usize, m: u32) -> Result<Vec<u64>, Exception> {
+    let mask = if m >= 64 { u64::MAX } else { (1u64 << m) - 1 };
+    let mut out = Vec::with_capacity(n);
+    let mut any_nonzero = false;
+    let mut cur = seed.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(head, tail) => {
+                if out.len() == n {
+                    return Err(rand_error("too_many_seed_integers"));
+                }
+                let word = match head.view() {
+                    ReprView::Int(_) | ReprView::BigInt(_) => int_to_u64(&head)? & mask,
+                    _ => return Err(rand_error("non_integer_seed")),
+                };
+                any_nonzero |= word != 0;
+                out.push(word);
+                cur = tail;
+            }
+            // An improper tail is not a `list()`, so it never reaches
+            // `seed_nz`; `mk_alg`'s seed fun has no clause for it.
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    if !any_nonzero {
+        return Err(rand_error("zero_seed"));
+    }
+    out.resize(n, 0);
+    Ok(out)
+}
+
+fn ring_from_words(words: Vec<u64>) -> Ring16 {
+    let mut w = [0u64; 16];
+    w.copy_from_slice(&words);
+    Ring16 { words: w, pos: 0 }
+}
+
+fn seed_from_list(alg: Alg, seed: &Term) -> Result<RandState, Exception> {
+    let state = match alg {
+        // `exsss_seed/1`, `exrop_seed/1`, `exsplus_seed/1`: `[S0,S1] =
+        // seed58_nz(2, L)`.
+        Alg::Exsss | Alg::Exrop | Alg::Exsp | Alg::ExsplusLegacy => {
+            let w = seed_words_from_list(seed, 2, 58)?;
+            seed_small(alg, [w[0], w[1]])
+        }
+        // `exs64_seed/1`: `[R] = seed64_nz(1, L)`.
+        Alg::Exs64 => RandState::Exs64(seed_words_from_list(seed, 1, 64)?[0]),
+        // `exs1024_seed/1`: `{seed64_nz(16, L), []}`.
+        Alg::Exs1024s => RandState::Exs1024s(ring_from_words(seed_words_from_list(seed, 16, 64)?)),
+        Alg::Exs1024 => RandState::Exs1024(ring_from_words(seed_words_from_list(seed, 16, 64)?)),
+        // `exro928_seed/1`: `{seed58_nz(16, L), []}`.
+        Alg::Exro928ss => {
+            RandState::Exro928ss(ring_from_words(seed_words_from_list(seed, 16, 58)?))
+        }
+    };
+    Ok(state)
 }
 
 fn int_to_u64(t: &Term) -> Result<u64, Exception> {
@@ -4970,5 +5041,148 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(a, a2, "same seed must reproduce same first draw");
+    }
+
+    // -----------------------------------------------------------------------
+    // LIST seeds set the state directly, and wide ranges cover their range
+    // -----------------------------------------------------------------------
+    //
+    // Reference values probed against OTP 29.0.5 (see the notes on each test).
+
+    /// `rand`'s two documented seed forms do different things: the integer
+    /// triple is scrambled through splitmix so that nearby seeds diverge,
+    /// while a LIST sets the algorithm state DIRECTLY -- which is the whole
+    /// reason the list form exists, since it is what lets a caller reproduce
+    /// a pinned sequence. DREAM used to run the list through an ad-hoc hash
+    /// into the integer-seed path, so a pinned seed produced a different
+    /// sequence here than on OTP, silently.
+    ///
+    /// OTP 29.0.5:
+    ///   rand:export_seed_s(rand:seed_s(exsss, [12345678, 12345678]))
+    ///     -> {exsss, [12345678|12345678]}
+    ///   rand:export_seed_s(rand:seed_s(exs64, [12345678]))
+    ///     -> {exs64, 12345678}
+    ///   rand:export_seed_s(rand:seed_s(exsss, [7]))       -> {exsss, [7|0]}
+    ///   rand:export_seed_s(rand:seed_s(exsss, [1 bsl 60, 3]))
+    ///     -> {exsss, [0|3]}   (each element is masked to the algorithm width)
+    #[test]
+    fn list_seed_becomes_the_state_verbatim() {
+        let words = |terms: Vec<Term>, alg: &str| -> RandState {
+            let seed = terms
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |acc, e| Term::cons(e, acc));
+            let tuple =
+                bif_rand_seed_s_2_inner(atom_named(alg), seed).expect("list seed must be accepted");
+            decode_state_tuple(&tuple).expect("state tuple round-trips")
+        };
+
+        match words(vec![Term::int(12_345_678), Term::int(12_345_678)], "exsss") {
+            RandState::Small { words, .. } => assert_eq!(words, [12_345_678, 12_345_678]),
+            other => panic!("expected a two-word state, got {other:?}"),
+        }
+        match words(vec![Term::int(12_345_678)], "exs64") {
+            RandState::Exs64(r) => assert_eq!(r, 12_345_678),
+            other => panic!("expected an exs64 state, got {other:?}"),
+        }
+        // A short list is zero-padded (`seed_nz(N, [], M, true)`).
+        match words(vec![Term::int(7)], "exsss") {
+            RandState::Small { words, .. } => assert_eq!(words, [7, 0]),
+            other => panic!("expected a two-word state, got {other:?}"),
+        }
+        // Each element is masked to the algorithm's word width, and a masked
+        // element may become zero without making the whole seed zero.
+        match words(vec![Term::int(1 << 60), Term::int(3)], "exsss") {
+            RandState::Small { words, .. } => assert_eq!(words, [0, 3]),
+            other => panic!("expected a two-word state, got {other:?}"),
+        }
+    }
+
+    /// The list form's own error atoms, from `rand.erl`'s `seed_nz/4`.
+    ///
+    /// OTP 29.0.5: `rand:seed_s(exsss, [0,0])` and `rand:seed_s(exsss, [])`
+    /// raise `zero_seed`; `[1,2,3]` raises `too_many_seed_integers`; `[1,a]`
+    /// raises `non_integer_seed`.
+    #[test]
+    fn list_seed_errors_match_otp() {
+        let list = |items: Vec<Term>| -> Term {
+            items
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |acc, e| Term::cons(e, acc))
+        };
+        let reason = |seed: Term| -> String {
+            let e = bif_rand_seed_s_2_inner(atom_named("exsss"), seed)
+                .expect_err("a bad list seed must raise");
+            match e.value.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                other => panic!("expected an atom reason, got {other:?}"),
+            }
+        };
+        assert_eq!(reason(list(vec![Term::int(0), Term::int(0)])), "zero_seed");
+        assert_eq!(reason(Term::nil()), "zero_seed");
+        assert_eq!(
+            reason(list(vec![Term::int(1), Term::int(2), Term::int(3)])),
+            "too_many_seed_integers"
+        );
+        assert_eq!(
+            reason(list(vec![Term::int(1), atom_named("a")])),
+            "non_integer_seed"
+        );
+    }
+
+    /// `uniform_s(N, State)` for an `N` wider than the generator's word
+    /// stitches several draws together (`rand.erl` `uniform_range/4,7`).
+    /// OTP's `ShiftMask` is `bnot ?MASK(WeakLowBits)`, an arbitrary-precision
+    /// two's-complement value whose high bits are all ones; modelling it as a
+    /// `u64` mask truncated the accumulator on every round, so a draw over
+    /// `1 bsl 128` carried about 122 bits and never reached the top of its own
+    /// range. Nothing raised and every value stayed in range, so the only way
+    /// to see it was to compare the actual sequence.
+    ///
+    /// OTP 29.0.5, first five draws from `rand:seed_s(exsss, {1,2,3})`:
+    ///   N = 1 bsl 128 (power of two, so the `Range bsr Bits` arm)
+    ///   N = (1 bsl 128) - 159 (not a power of two, so the two-extra-bits arm)
+    #[test]
+    fn wide_range_uniform_s_matches_otp() {
+        let expect = |n: BigUint, want: &[&str]| {
+            let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
+            let mut s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2");
+            for (i, w) in want.iter().enumerate() {
+                let n_term = biguint_to_term(n.clone());
+                let r = bif_rand_uniform_s_2_inner(n_term, s).expect("uniform_s/2");
+                let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
+                    panic!("draw {i} is not a tuple");
+                };
+                let got = match parts[0].view() {
+                    ReprView::BigInt(b) => b.to_biguint().expect("non-negative draw"),
+                    ReprView::Int(v) => BigUint::from(v as u64),
+                    other => panic!("draw {i} is not an integer: {other:?}"),
+                };
+                assert_eq!(got.to_str_radix(10), *w, "draw {i}");
+                s = parts[1].clone();
+            }
+        };
+
+        expect(
+            BigUint::one() << 128u32,
+            &[
+                "75317707885652946475969893675178858251",
+                "31117755395179812195068288837338988458",
+                "288282826801133022417342076997823484145",
+                "181615010920845273193705338221349139066",
+                "269003793208777457375430377453645801994",
+            ],
+        );
+        expect(
+            (BigUint::one() << 128u32) - BigUint::from(159u32),
+            &[
+                "75317707885652946475975997743166650356",
+                "31117755395179812195070808565154561864",
+                "288282826801133022417345322487514107537",
+                "181615010920845273193714467199124475124",
+                "269003793208777457375432256979947312309",
+            ],
+        );
     }
 }

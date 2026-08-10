@@ -15,7 +15,7 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-114 suites, 2625 cases. **2515 actually compared**, of which 2219 agree with C BEAM. 53 suites are fully compared and fully agreeing.
+114 suites, 2625 cases. **2515 actually compared**, of which 2221 agree with C BEAM. 53 suites are fully compared and fully agreeing.
 
 **110 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -108,7 +108,7 @@ count is how a suite that measured nothing reports as perfect.
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 9 | 0 | 0 |
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 74 | 0 | 0 |
-| `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 15 | 18 | 0 |
+| `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 17 | 16 | 0 |
 | `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
 | `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 16 | 22 | 1 |
 | `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
@@ -3635,41 +3635,56 @@ and it is blocked on the same two open defects.
 
 `lib/stdlib/test/rand_SUITE.erl`
 
-- **`basic_stats_shuffle`** — ADDRESS. DREAM's algorithm-handler map omits the function fields OTP's `rand` code
-reads. Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
-`#{type => exsss, next => #Fun<rand.0.34536423>, bits => 58, ...}` on OTP
-29.0.5 and `#{bits => 58, type => exsss}` here.
+- **`basic_stats_shuffle`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-Every `rand` path DREAM intercepts natively works, and the values agree
-exactly: `seed_s/2` with a tuple seed, `uniform_s/1,2`, `jump/1` and
-`uniform_real_s/1` all produce identical output on both engines for
-`exsss`, `exrop`, `exsp`, `exs1024s`, `exs64`, `exsplus` and `exro928ss`. It
-is the paths DREAM does NOT intercept that break, because they fall through to
-the real `rand.erl` and read the map: `rand:shuffle/1,2` reaches
-`shuffle_init_bitstream(R, #{bits := Bits, next := Next})` (`rand.erl:2078`)
-and there is no clause for a map without `next`.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-ADDRESS. The handler map is not private state; `rand`'s own documented
-plug-in protocol is that a caller can supply a map with `next`, `uniform` and
-`uniform_n`, so its shape is part of the contract. Anything in stdlib or in
-user code that goes through the generic path rather than a BIF DREAM shadows
-hits this, and `shuffle` is only the first example the corpus reached.
-- **`bytes_count`** — ADDRESS. The crypto-backed `rand` algorithms are unavailable: `crypto:rand_seed_alg/2`
-raises `badarg`. Measured directly:
-`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` answers a handler map on OTP
-29.0.5 and `{'EXIT',{badarg,[{crypto,rand_seed_alg,2,_}|_]}}` here.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`bytes_count`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-The suite's `rand_crypto_seed/2` helper seeds `crypto_aes` and `crypto_prng1`
-through that function and `crypto64_seed/0` builds a handler around
-`crypto:strong_rand_bytes/1`, so every case that iterates the full algorithm
-list dies on the first crypto entry rather than on anything about `rand`.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-ADDRESS. `crypto:rand_seed_alg/1,2` and `rand_seed_s/0,1` are the documented
-way to get a cryptographically strong generator behind the `rand` API, which
-is what code reaches for when `rand`'s default is not good enough. The
-underlying primitive already exists here (`crypto:strong_rand_bytes/1` works),
-so this is the `rand` plug-in wiring rather than a missing algorithm, and it
-shares the missing-handler-field shape recorded for `shuffle`.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
 - **`doctests`** — ADDRESS. `ct_doctest` reports `{5, errors}` over the `rand` module's own documentation
 examples.
 
@@ -3679,163 +3694,204 @@ does not reproduce is a user-visible wrong answer with its expected value
 published beside it. Given the four `rand` defects classified in this file,
 the likely producers are the seeding examples, which is worth checking before
 treating these as five separate findings.
-- **`initial_jump`** — ADDRESS. The crypto-backed `rand` algorithms are unavailable: `crypto:rand_seed_alg/2`
-raises `badarg`. Measured directly:
-`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` answers a handler map on OTP
-29.0.5 and `{'EXIT',{badarg,[{crypto,rand_seed_alg,2,_}|_]}}` here.
+- **`initial_jump`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-The suite's `rand_crypto_seed/2` helper seeds `crypto_aes` and `crypto_prng1`
-through that function and `crypto64_seed/0` builds a handler around
-`crypto:strong_rand_bytes/1`, so every case that iterates the full algorithm
-list dies on the first crypto entry rather than on anything about `rand`.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-ADDRESS. `crypto:rand_seed_alg/1,2` and `rand_seed_s/0,1` are the documented
-way to get a cryptographically strong generator behind the `rand` API, which
-is what code reaches for when `rand`'s default is not good enough. The
-underlying primitive already exists here (`crypto:strong_rand_bytes/1` works),
-so this is the `rand` plug-in wiring rather than a missing algorithm, and it
-shares the missing-handler-field shape recorded for `shuffle`.
-- **`interval_float`** — ADDRESS. The crypto-backed `rand` algorithms are unavailable: `crypto:rand_seed_alg/2`
-raises `badarg`. Measured directly:
-`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` answers a handler map on OTP
-29.0.5 and `{'EXIT',{badarg,[{crypto,rand_seed_alg,2,_}|_]}}` here.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`interval_float`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-The suite's `rand_crypto_seed/2` helper seeds `crypto_aes` and `crypto_prng1`
-through that function and `crypto64_seed/0` builds a handler around
-`crypto:strong_rand_bytes/1`, so every case that iterates the full algorithm
-list dies on the first crypto entry rather than on anything about `rand`.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-ADDRESS. `crypto:rand_seed_alg/1,2` and `rand_seed_s/0,1` are the documented
-way to get a cryptographically strong generator behind the `rand` API, which
-is what code reaches for when `rand`'s default is not good enough. The
-underlying primitive already exists here (`crypto:strong_rand_bytes/1` works),
-so this is the `rand` plug-in wiring rather than a missing algorithm, and it
-shares the missing-handler-field shape recorded for `shuffle`.
-- **`interval_int`** — ADDRESS. `rand:uniform_s(N, State)` covers only a fraction of the range when `N`
-exceeds the generator's native width. Measured over 200,000 draws with
-`N = 1 bsl 128` from `rand:seed_s(exsss, {1,2,3})`: the largest value seen is
-0.99999 of `N` on OTP 29.0.5 and 0.015625 of `N` here, which is exactly
-1/64, so DREAM is producing 122 bits where the range needs 128 and never
-reaches the top six bits.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`interval_int`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-That is what the case reports: its failure term is
-`{max, 340282366920938463463374607431768211456, 5316906286546672601272279160742612069, ...}`,
-the range against the largest value it observed.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-ADDRESS, and silent: values stay inside the requested range, so nothing raises
-and nothing looks wrong. Anything drawing a large random integer (a 128-bit
-identifier, a token, a UUID-sized value) gets 122 bits of entropy while
-believing it asked for 128. `rand:uniform_s/2` extends the generator's output
-across several draws for exactly this case, so the gap is in the extension
-rather than in the generator.
-- **`measure`** — ADDRESS. The crypto-backed `rand` algorithms are unavailable: `crypto:rand_seed_alg/2`
-raises `badarg`. Measured directly:
-`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` answers a handler map on OTP
-29.0.5 and `{'EXIT',{badarg,[{crypto,rand_seed_alg,2,_}|_]}}` here.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
 
-The suite's `rand_crypto_seed/2` helper seeds `crypto_aes` and `crypto_prng1`
-through that function and `crypto64_seed/0` builds a handler around
-`crypto:strong_rand_bytes/1`, so every case that iterates the full algorithm
-list dies on the first crypto entry rather than on anything about `rand`.
+This case's earlier cause is closed. `rand:uniform_s(1 bsl 128, State)` used to
+cover 1/64 of its stated range — `uniform_range/7`'s `ShiftMask` is
+`bnot ?MASK(WeakLowBits)`, an arbitrary-precision value whose high bits are
+all ones, and modelling it as a 64-bit mask truncated the accumulator on every
+stitch, so a 128-bit draw carried about 122 bits and never reached its top.
+The draws now agree with OTP value-for-value, and the case stops at
+`rand_crypto_seed/2` (`rand_SUITE.erl:154`) instead.
+- **`measure`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-ADDRESS. `crypto:rand_seed_alg/1,2` and `rand_seed_s/0,1` are the documented
-way to get a cryptographically strong generator behind the `rand` API, which
-is what code reaches for when `rand`'s default is not good enough. The
-underlying primitive already exists here (`crypto:strong_rand_bytes/1` works),
-so this is the `rand` plug-in wiring rather than a missing algorithm, and it
-shares the missing-handler-field shape recorded for `shuffle`.
-- **`measure_shuffle`** — ADDRESS. DREAM's algorithm-handler map omits the function fields OTP's `rand` code
-reads. Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
-`#{type => exsss, next => #Fun<rand.0.34536423>, bits => 58, ...}` on OTP
-29.0.5 and `#{bits => 58, type => exsss}` here.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-Every `rand` path DREAM intercepts natively works, and the values agree
-exactly: `seed_s/2` with a tuple seed, `uniform_s/1,2`, `jump/1` and
-`uniform_real_s/1` all produce identical output on both engines for
-`exsss`, `exrop`, `exsp`, `exs1024s`, `exs64`, `exsplus` and `exro928ss`. It
-is the paths DREAM does NOT intercept that break, because they fall through to
-the real `rand.erl` and read the map: `rand:shuffle/1,2` reaches
-`shuffle_init_bitstream(R, #{bits := Bits, next := Next})` (`rand.erl:2078`)
-and there is no clause for a map without `next`.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`measure_shuffle`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-ADDRESS. The handler map is not private state; `rand`'s own documented
-plug-in protocol is that a caller can supply a map with `next`, `uniform` and
-`uniform_n`, so its shape is part of the contract. Anything in stdlib or in
-user code that goes through the generic path rather than a BIF DREAM shadows
-hits this, and `shuffle` is only the first example the corpus reached.
-- **`plugin`** — ADDRESS. The crypto-backed `rand` algorithms are unavailable: `crypto:rand_seed_alg/2`
-raises `badarg`. Measured directly:
-`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` answers a handler map on OTP
-29.0.5 and `{'EXIT',{badarg,[{crypto,rand_seed_alg,2,_}|_]}}` here.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-The suite's `rand_crypto_seed/2` helper seeds `crypto_aes` and `crypto_prng1`
-through that function and `crypto64_seed/0` builds a handler around
-`crypto:strong_rand_bytes/1`, so every case that iterates the full algorithm
-list dies on the first crypto entry rather than on anything about `rand`.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`plugin`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-ADDRESS. `crypto:rand_seed_alg/1,2` and `rand_seed_s/0,1` are the documented
-way to get a cryptographically strong generator behind the `rand` API, which
-is what code reaches for when `rand`'s default is not good enough. The
-underlying primitive already exists here (`crypto:strong_rand_bytes/1` works),
-so this is the `rand` plug-in wiring rather than a missing algorithm, and it
-shares the missing-handler-field shape recorded for `shuffle`.
-- **`reference`** — ADDRESS. A LIST seed is re-hashed instead of being used as the state, so every
-reference vector diverges. `rand`'s documented seed forms are
-`{integer(), integer(), integer()}`, which is scrambled, and a list of
-integers, which sets the internal state directly. Measured on both engines:
-`rand:export_seed_s(rand:seed_s(exsss, [12345678,12345678]))` is
-`{exsss,[12345678|12345678]}` on OTP 29.0.5 and
-`{exsss,[113269797974770565|203712828204459737]}` here. The tuple form agrees
-exactly on both engines, so it is the list form specifically.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-That is why these three cases report `wrong_value` rather than a crash: the
-suite seeds each algorithm with the exact list the reference sequences were
-generated from (`rand_SUITE.erl:826`), and DREAM starts from a different
-state, so the whole sequence differs. `exs64` seeded `[12345678]` and
-`exs1024s` seeded with sixteen copies diverge the same way.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`reference_jump_procdict`** — ADDRESS. `rand:jump/0,1` is not implemented for the sixteen-word ring algorithms.
+Measured on both engines:
+`rand:jump(rand:seed_s(exs1024s, {1,2,3}))` answers a jumped state on OTP
+29.0.5 and raises `badarg` here, and the same holds for `exs1024` and
+`exro928ss`; `exsss`, `exrop`, `exsp` and `exsplus` agree exactly on both
+engines. `exs64` has no jump on either.
 
-ADDRESS. The list form exists precisely so a caller can reproduce a known
-sequence, which is what makes this a correctness gap rather than a cosmetic
-one: a program that pins a seed to get repeatable output gets different output
-on DREAM, silently.
-- **`reference_jump_procdict`** — ADDRESS. A LIST seed is re-hashed instead of being used as the state, so every
-reference vector diverges. `rand`'s documented seed forms are
-`{integer(), integer(), integer()}`, which is scrambled, and a list of
-integers, which sets the internal state directly. Measured on both engines:
-`rand:export_seed_s(rand:seed_s(exsss, [12345678,12345678]))` is
-`{exsss,[12345678|12345678]}` on OTP 29.0.5 and
-`{exsss,[113269797974770565|203712828204459737]}` here. The tuple form agrees
-exactly on both engines, so it is the list form specifically.
+That is where these two cases now stop. Their earlier cause — a LIST seed
+being re-hashed instead of used as the state — is fixed, so the reference
+sequences they compare now start from the same state on both engines; the
+first `rand:jump/1` in `gen_jump_3` (`rand_SUITE.erl:2415`) then raises for
+the ring algorithms.
 
-That is why these three cases report `wrong_value` rather than a crash: the
-suite seeds each algorithm with the exact list the reference sequences were
-generated from (`rand_SUITE.erl:826`), and DREAM starts from a different
-state, so the whole sequence differs. `exs64` seeded `[12345678]` and
-`exs1024s` seeded with sixteen copies diverge the same way.
+ADDRESS. `jump/0,1` is documented for every algorithm that has one, and it is
+what a caller uses to give each of N workers a non-overlapping sub-sequence
+from one seed. Raising `badarg` is at least loud, so nobody silently gets an
+overlapping stream, but three of the eight algorithms cannot be used that way
+at all. The remaining work is transcribing the two jump polynomials from
+`rand.erl` (`exs1024_jump/1` and `exro928_jump/1`); the ring state and its
+`next` are already exact here.
+- **`reference_jump_state`** — ADDRESS. `rand:jump/0,1` is not implemented for the sixteen-word ring algorithms.
+Measured on both engines:
+`rand:jump(rand:seed_s(exs1024s, {1,2,3}))` answers a jumped state on OTP
+29.0.5 and raises `badarg` here, and the same holds for `exs1024` and
+`exro928ss`; `exsss`, `exrop`, `exsp` and `exsplus` agree exactly on both
+engines. `exs64` has no jump on either.
 
-ADDRESS. The list form exists precisely so a caller can reproduce a known
-sequence, which is what makes this a correctness gap rather than a cosmetic
-one: a program that pins a seed to get repeatable output gets different output
-on DREAM, silently.
-- **`reference_jump_state`** — ADDRESS. A LIST seed is re-hashed instead of being used as the state, so every
-reference vector diverges. `rand`'s documented seed forms are
-`{integer(), integer(), integer()}`, which is scrambled, and a list of
-integers, which sets the internal state directly. Measured on both engines:
-`rand:export_seed_s(rand:seed_s(exsss, [12345678,12345678]))` is
-`{exsss,[12345678|12345678]}` on OTP 29.0.5 and
-`{exsss,[113269797974770565|203712828204459737]}` here. The tuple form agrees
-exactly on both engines, so it is the list form specifically.
+That is where these two cases now stop. Their earlier cause — a LIST seed
+being re-hashed instead of used as the state — is fixed, so the reference
+sequences they compare now start from the same state on both engines; the
+first `rand:jump/1` in `gen_jump_3` (`rand_SUITE.erl:2415`) then raises for
+the ring algorithms.
 
-That is why these three cases report `wrong_value` rather than a crash: the
-suite seeds each algorithm with the exact list the reference sequences were
-generated from (`rand_SUITE.erl:826`), and DREAM starts from a different
-state, so the whole sequence differs. `exs64` seeded `[12345678]` and
-`exs1024s` seeded with sixteen copies diverge the same way.
-
-ADDRESS. The list form exists precisely so a caller can reproduce a known
-sequence, which is what makes this a correctness gap rather than a cosmetic
-one: a program that pins a seed to get repeatable output gets different output
-on DREAM, silently.
+ADDRESS. `jump/0,1` is documented for every algorithm that has one, and it is
+what a caller uses to give each of N workers a non-overlapping sub-sequence
+from one seed. Raising `badarg` is at least loud, so nobody silently gets an
+overlapping stream, but three of the eight algorithms cannot be used that way
+at all. The remaining work is transcribing the two jump polynomials from
+`rand.erl` (`exs1024_jump/1` and `exro928_jump/1`); the ring state and its
+`next` are already exact here.
 - **`seed`** — ADDRESS. `rand:export_seed/0` does not notice `erase(rand_seed)`. Measured on both
 engines: after `rand:seed(exsss, {1,2,3})` and then `erase(rand_seed)`,
 `rand:export_seed()` is `undefined` on OTP 29.0.5 and
@@ -3849,68 +3905,91 @@ process asks for a fresh one, so DREAM is holding generator state somewhere
 the caller cannot clear. That makes the seed outlive the erase, which is a
 correctness problem for any code that reseeds deliberately (a test wanting
 reproducibility, a worker wanting to diverge from its parent).
-- **`short_jump`** — ADDRESS. The crypto-backed `rand` algorithms are unavailable: `crypto:rand_seed_alg/2`
-raises `badarg`. Measured directly:
-`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` answers a handler map on OTP
-29.0.5 and `{'EXIT',{badarg,[{crypto,rand_seed_alg,2,_}|_]}}` here.
 
-The suite's `rand_crypto_seed/2` helper seeds `crypto_aes` and `crypto_prng1`
-through that function and `crypto64_seed/0` builds a handler around
-`crypto:strong_rand_bytes/1`, so every case that iterates the full algorithm
-list dies on the first crypto entry rather than on anything about `rand`.
+Where the state lives is the reason. OTP keeps it in the process dictionary
+under `rand_seed` and reads it back on every call, so erasing the key IS
+clearing the generator. DREAM keeps the operational state on the process
+itself and only MIRRORS it into `rand_seed`, so a pdict mutation of that key
+changes the copy the caller can see and not the one the next draw uses. The
+mirror is written through `Process::pending_pdict_writes` because the pdict
+lives a layer above the BIFs; closing this needs the reverse direction as
+well, so that `erase(rand_seed)` drops the cached state and
+`put(rand_seed, State)` installs it.
+- **`short_jump`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-ADDRESS. `crypto:rand_seed_alg/1,2` and `rand_seed_s/0,1` are the documented
-way to get a cryptographically strong generator behind the `rand` API, which
-is what code reaches for when `rand`'s default is not good enough. The
-underlying primitive already exists here (`crypto:strong_rand_bytes/1` works),
-so this is the `rand` plug-in wiring rather than a missing algorithm, and it
-shares the missing-handler-field shape recorded for `shuffle`.
-- **`shuffle_elements`** — ADDRESS. DREAM's algorithm-handler map omits the function fields OTP's `rand` code
-reads. Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
-`#{type => exsss, next => #Fun<rand.0.34536423>, bits => 58, ...}` on OTP
-29.0.5 and `#{bits => 58, type => exsss}` here.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-Every `rand` path DREAM intercepts natively works, and the values agree
-exactly: `seed_s/2` with a tuple seed, `uniform_s/1,2`, `jump/1` and
-`uniform_real_s/1` all produce identical output on both engines for
-`exsss`, `exrop`, `exsp`, `exs1024s`, `exs64`, `exsplus` and `exro928ss`. It
-is the paths DREAM does NOT intercept that break, because they fall through to
-the real `rand.erl` and read the map: `rand:shuffle/1,2` reaches
-`shuffle_init_bitstream(R, #{bits := Bits, next := Next})` (`rand.erl:2078`)
-and there is no clause for a map without `next`.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`shuffle_elements`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-ADDRESS. The handler map is not private state; `rand`'s own documented
-plug-in protocol is that a caller can supply a map with `next`, `uniform` and
-`uniform_n`, so its shape is part of the contract. Anything in stdlib or in
-user code that goes through the generic path rather than a BIF DREAM shadows
-hits this, and `shuffle` is only the first example the corpus reached.
-- **`shuffle_reference`** — ADDRESS. DREAM's algorithm-handler map omits the function fields OTP's `rand` code
-reads. Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
-`#{type => exsss, next => #Fun<rand.0.34536423>, bits => 58, ...}` on OTP
-29.0.5 and `#{bits => 58, type => exsss}` here.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-Every `rand` path DREAM intercepts natively works, and the values agree
-exactly: `seed_s/2` with a tuple seed, `uniform_s/1,2`, `jump/1` and
-`uniform_real_s/1` all produce identical output on both engines for
-`exsss`, `exrop`, `exsp`, `exs1024s`, `exs64`, `exsplus` and `exro928ss`. It
-is the paths DREAM does NOT intercept that break, because they fall through to
-the real `rand.erl` and read the map: `rand:shuffle/1,2` reaches
-`shuffle_init_bitstream(R, #{bits := Bits, next := Next})` (`rand.erl:2078`)
-and there is no clause for a map without `next`.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`shuffle_reference`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
 
-ADDRESS. The handler map is not private state; `rand`'s own documented
-plug-in protocol is that a caller can supply a map with `next`, `uniform` and
-`uniform_n`, so its shape is part of the contract. Anything in stdlib or in
-user code that goes through the generic path rather than a BIF DREAM shadows
-hits this, and `shuffle` is only the first example the corpus reached.
-- **`stats_standard_normal_box_muller`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
-under the corpus harness while DREAM records `ok`. A pass the reference engine
-cannot itself produce is not evidence about DREAM, in either direction.
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
 
-VERIFY. Recorded rather than dropped so the pair stays visible instead of
-being read as DREAM outperforming the reference. What settles it is running
-the case against OTP outside this harness: if it passes there, the harness is
-what differs and the entry closes; if it fails there too, it belongs upstream.
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
 - **`uniform_real_conv`** — ADDRESS. `rand:uniform_real_s/1`'s float conversion disagrees at an edge value. The
 case sweeps `uniform_real_gen/1` across the conversion boundaries and reports
 `{error, badarg, 0.9999999999999999, ...}` from `uniform_real_conv_check/3`.
