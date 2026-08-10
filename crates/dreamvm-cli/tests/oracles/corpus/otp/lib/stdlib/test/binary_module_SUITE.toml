@@ -89,7 +89,7 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+`erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:831). Everything the case tests BEFORE that line
 already agrees with OTP: `binary:copy/1,2` badargs, the `random_copy(3000)`
 comparison against `binref`, the huge-count `system_limit`. The run dies on the
@@ -102,8 +102,10 @@ a process inside one (`kill_copy_loop/1`). DREAM's `binary` BIFs are flat
 `BifReturn::Trap` in `dreamvm-bif-erlang/src/binary_mod.rs`), so there is no
 loop for a limit to bound. Accepting the key and ignoring it would turn the case
 green while testing nothing, which is the mock-that-passes-while-reality-is-
-broken anti-pattern; the honest `undef` is what `erts_debug.rs` already gives
-every other unmodelled key.
+broken anti-pattern; the honest `badarg` is what `erts_debug.rs` already gives
+every other unmodelled key -- the same answer C BEAM gives once
+`available_internal_state` is set, so the suite reads it as "this emulator does
+not have that knob" rather than as "enable the gate and retry".
 
 Closing this means the underlying gap first: `binary:copy/2`, `binary:match`,
 and `longest_common_{prefix,suffix}` need size-proportional reduction charging
@@ -162,7 +164,7 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+`erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:279), on the case's second line. The case is a pure
 whitebox trap-forcing test (its own comment is "Whitebox test to force special
 trap conditions in longest_common_{prefix,suffix}"), so with no trap loop in
@@ -177,7 +179,7 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-`erts_debug:set_internal_state(binary_loop_limit, N)` raises `undef`
+`erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:1022). The case had already logged 6787 successful
 comparisons of `binary:match`/`matches`/`split`/`replace` against the `binref`
 reference implementation by then, so the differential content of the case
