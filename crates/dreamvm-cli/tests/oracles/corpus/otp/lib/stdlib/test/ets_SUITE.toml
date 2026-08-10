@@ -213,1474 +213,3810 @@ name = "ets_SUITE.erl"
 case = "bad_table"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "baddelete"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "badfile"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
+both engines:
 
+    file2tab on a garbage file   OTP {error,{read_error,...}}   DREAM raises error:{error,badfile}
+    file2tab on a missing file   OTP {error,{read_error,...}}   DREAM raises error:{error,enoent}
+    file2tab on a good file      ok on both
+
+`badfile/1` is the clearest of the three because it ASSERTS the error value:
+`{error, badfile} = ets:file2tab(File)` cannot match a raise. `tabfile_ext3`
+and `tabfile_ext4` hit the same call on files they wrote themselves.
+
+ADDRESS, and it is a resilience-discipline row as much as a parity one: this is
+a format boundary reading user-supplied bytes, where errors are values.
+`ets:tabfile_info/1` next to it already returns `{error,{read_error,_}}`
+correctly on both engines, so the two entry points disagree with each other
+inside DREAM.
 """
 
 [[suite.divergence]]
 case = "badinsert"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "badlookup"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "badnew"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "bound_maps"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "compress_magic_ref"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "default"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "delete_elem"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "delete_large_named_table"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "delete_large_tab"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets_SUITE:delete_large_tab_2/4` fails its own check with a bare
+`{test_case_failed, failed}` (`ets_SUITE.erl:4598`), which is all the suite
+reports: it compares behaviour around deleting a large table and says only that
+the comparison did not hold.
 
+ADDRESS, not yet isolated. Recorded with the little that is known rather than
+guessed at, and the next step is running `delete_large_tab_2/4`'s branches by
+hand since the case gives the reader nothing to go on.
 """
 
 [[suite.divergence]]
 case = "delete_tab"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "delete_unfix_race"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "doctests"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "dups"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "empty"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "end_per_group"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "error_info"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "ets_all"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "evil_delete"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "evil_rename"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "evil_update_counter"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "exit_large_table_owner"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "exit_many_large_table_owner"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "exit_many_many_tables_owner"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "exit_many_tables_owner"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "firstnext"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "firstnext_concurrent"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "firstnext_lookup"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "firstnext_lookup_concurrent"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "fixtable_insert"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "fixtable_iter_bag"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "fixtable_next"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "fold_badarg"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "fold_empty"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "foldl"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "foldl_ordered"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "foldr"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "foldr_ordered"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "give_away"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "grow_pseudo_deleted"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "grow_shrink"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "hash_clash"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:info(Tab, stats)` reports zero buckets, and the case turns that into a
+`badarg` one call later. `hash_clash` reads
+`Buckets = element(1, ets:info(Tab, stats))` and then calls
+`erlang:phash2(<<"123">>, Buckets)`; DREAM answers `0` for the bucket count and
+`phash2/2` correctly rejects a range of `0` with `*** argument 2: out of range`.
 
+Measured on both engines for a plain `set` table: `ets:info(T, stats)` is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP 29.0.5 and `{0,0.0,0.0,0.0,0,0,0,1}` here.
+
+ADDRESS. Same underlying gap as the 42 `stimulate_contention` rows in this
+suite, seen through a different caller: `stats` is not being reported. The
+`phash2` error is correct behaviour on a wrong input, not a `phash2` gap.
 """
 
 [[suite.divergence]]
 case = "heavy_concurrent"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "heavy_lookup"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "heavy_lookup_element"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "heir"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "heir_2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "info"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:info(Tab, binary)` does not report the off-heap binaries a table holds:
+the case matches `[{BinPtr,BinSz,2}]` and gets `[]` (`ets_SUITE.erl:5540`). It
+reads the value from a second process while the table is `safe_fixtable`d, so
+what is missing is the per-table binary reference list rather than the fixation.
 
+ADDRESS. `ets:info(_, binary)` is how a program accounts for refc binaries
+pinned by a table, so an empty list is a silently wrong answer rather than an
+error.
 """
 
 [[suite.divergence]]
 case = "info_binary_stress"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "info_whereis_busy"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "insert_trap_delete"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "insert_trap_rename"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "interface_equality"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The same `ets` call answers differently depending on whether the table is named
+by its tid or by its name. `equal_results/5` applies one function twice with
+only the first argument changed and requires the results to be equal
+(`ets_SUITE.erl:3989`); DREAM's second call answers `a` where the first
+answered something else.
 
+ADDRESS, and it is the silent kind: every `ets` entry point takes either form
+and callers assume they are interchangeable, which is exactly what this case
+exists to pin.
 """
 
 [[suite.divergence]]
 case = "keypos2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "lookup_element_default"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "lookup_element_mult"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "lookup_order"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "massive_ets_all"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "match1"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "match2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:match/2` returns the right answers in a different ORDER.
+`ets:match(Tab, {value2_1, '$2'})` is `[[key2_wannabe],[key2]]` on OTP and
+`[[key2],[key2_wannabe]]` here (`ets_SUITE.erl:5185`), so both matches are
+found and the sequence differs.
 
+ADDRESS, with a caveat worth carrying: `ets` does not document an order for
+`set` tables, so this is upstream's own suite pinning its hash layout rather
+than a documented contract. It is recorded because a program written against
+C BEAM can depend on it in practice, and because the order is a visible
+consequence of a different bucket structure, which is the same area as this
+suite's `stats` rows.
 """
 
 [[suite.divergence]]
 case = "match_delete"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "match_delete3"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "match_heavy"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "match_object"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "match_object2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "member"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "memory"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "meta_lookup_named_read"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "meta_lookup_named_write"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "meta_lookup_unnamed_read"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "meta_lookup_unnamed_write"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "meta_newdel_named"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "meta_newdel_unnamed"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "meta_wb"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "misc1"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "ms_excessive_nesting"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "named"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "ordered"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "ordered_match"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "otp_10182"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_5340"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_6338"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_6842_select_1000"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_7665"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_8166"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_8732"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_9423"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "otp_9932"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "partly_bound"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A partially-bound key does not make the lookup cheaper.
+`ets_SUITE:make_better/0` requires the partly-bound form to beat the full scan
+in at least half of its samples and DREAM fails that threshold
+(`fifty_percent_success/4`, `ets_SUITE.erl:6659`).
 
+ADDRESS. This is a performance-shaped assertion but not a throughput one: it
+says a `select` whose key is partly bound must NARROW the traversal, and a
+result that is right but unnarrowed means the optimisation is absent rather
+than slow.
 """
 
 [[suite.divergence]]
 case = "privacy"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "racy_rename"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "rename"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "rename_unnamed"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "safe_fixtable"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A fixed table does not report its fixation. `ets:info(Tab, safe_fixed)` and
+`ets:info(Tab, safe_fixed_monotonic_time)` must answer
+`{Time, [{Pid, Count}]}` while the table is fixed, and DREAM answers `false`
+(`ets_SUITE.erl:5364`).
 
+ADDRESS. `ets:safe_fixtable/2` itself is being honoured elsewhere in the suite,
+so what is missing is the reporting: a program cannot ask who is holding a
+table fixed or since when.
 """
 
 [[suite.divergence]]
 case = "select_bound_chunk"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "select_fail"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "select_fixtab_owner_change"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "select_mbuf_trapping"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "setbag"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "setopts"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "shrink_pseudo_deleted"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "slot"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "smp_fixed_delete"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "smp_insert"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "smp_ordered_iteration"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "smp_select_delete"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "smp_select_replace"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "smp_unfix_fix"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_bucket_disappears"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_delete_all_objects"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "t_delete_all_objects_trap"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:delete_all_objects/1` does not yield. The case fills a large table, calls
+it, and watches for the BIF to trap back to the scheduler; DREAM fails with
+`{test_case_failed, "No trap detected"}`.
 
+ADDRESS. A non-yielding BIF over an unbounded table holds its scheduler for as
+long as the table is big, which is a latency property of the whole VM rather
+than of `ets`: everything else on that scheduler waits. The sibling
+`t_delete_all_objects` fails earlier, on this suite's `stimulate_contention`
+helper, so the pair is not yet a clean comparison.
 """
 
 [[suite.divergence]]
 case = "t_delete_object"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_ets_dets"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_init_table"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_bag"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_delete_parallel"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_delete_set"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_duplicate_bag"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_insert_order_preserved"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_kill_process"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_parallel"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "t_insert_list_set"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "t_insert_new"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_match_spec_run"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "Intentional deviation"
 note = """
+DREAM has no boot-time port where OTP has one. The case reaches `erlang:ports()`
+through `ets_SUITE:make_port/0` (`ets_SUITE.erl:10003`) expecting at least one
+entry, and gets `hd([])`; OTP's entry is the `forker`, the `erl_child_setup`
+helper it spawns at boot to fork external processes. DREAM spawns them directly
+from Rust and so has no forker, which is an architectural choice with an
+observable trace rather than a missing feature. Synthesising a phantom port to
+satisfy `hd/1` would be a false-parity mock.
 
+Same deviation already recorded against `fun_SUITE` and `guard_SUITE` in this
+corpus, reached here through a `match_spec` case that only wants any port to
+put in a term.
 """
 
 [[suite.divergence]]
 case = "t_named_select"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_repair_continuation"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_select_delete"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_select_flatmap_term_copy_bug"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_select_hashmap_term_copy_bug"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_select_pam_stack_overflow_bug"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_select_replace"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:select_replace/2` rejects a match specification OTP accepts. The pattern
+has an improper-list head:
 
+    ets:select_replace(Tid, [{{[a,a|'$1'],'$2','$3'}, [], [{{[a,a|'$1'],'$3','$2'}}]}])
+    *** argument 2: not a valid match specification
+
+so DREAM's match-spec validator does not allow a variable in the TAIL position
+of a list pattern.
+
+ADDRESS, and the same validator family as the `{caller_line}` and
+`{current_stacktrace}` body rows already recorded against the logger suites:
+DREAM's match-spec compiler is narrower than OTP's in more than one place.
 """
 
 [[suite.divergence]]
 case = "t_select_replace_next_bug"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_select_reverse"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "t_test_ms"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "t_whitebox"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "tab2file"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `compressed` option does not survive a round trip through a file:
+`true = ets:info(Tab2, compressed)` fails after `ets:file2tab/1` reads back a
+table written with it (`ets_SUITE.erl:6119`).
 
+ADDRESS. The data is readable, so this is table metadata rather than contents,
+which makes it the quiet kind of wrong: the table comes back working and no
+longer compressed.
 """
 
 [[suite.divergence]]
 case = "tab2file2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "tab2list"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "tabfile_ext1"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "tabfile_ext2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "tabfile_ext3"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
+both engines:
 
+    file2tab on a garbage file   OTP {error,{read_error,...}}   DREAM raises error:{error,badfile}
+    file2tab on a missing file   OTP {error,{read_error,...}}   DREAM raises error:{error,enoent}
+    file2tab on a good file      ok on both
+
+`badfile/1` is the clearest of the three because it ASSERTS the error value:
+`{error, badfile} = ets:file2tab(File)` cannot match a raise. `tabfile_ext3`
+and `tabfile_ext4` hit the same call on files they wrote themselves.
+
+ADDRESS, and it is a resilience-discipline row as much as a parity one: this is
+a format boundary reading user-supplied bytes, where errors are values.
+`ets:tabfile_info/1` next to it already returns `{error,{read_error,_}}`
+correctly on both engines, so the two entry points disagree with each other
+inside DREAM.
 """
 
 [[suite.divergence]]
 case = "tabfile_ext4"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets:file2tab/1` RAISES where OTP RETURNS an error value. Measured directly on
+both engines:
 
+    file2tab on a garbage file   OTP {error,{read_error,...}}   DREAM raises error:{error,badfile}
+    file2tab on a missing file   OTP {error,{read_error,...}}   DREAM raises error:{error,enoent}
+    file2tab on a good file      ok on both
+
+`badfile/1` is the clearest of the three because it ASSERTS the error value:
+`{error, badfile} = ets:file2tab(File)` cannot match a raise. `tabfile_ext3`
+and `tabfile_ext4` hit the same call on files they wrote themselves.
+
+ADDRESS, and it is a resilience-discipline row as much as a parity one: this is
+a format boundary reading user-supplied bytes, where errors are values.
+`ets:tabfile_info/1` next to it already returns `{error,{read_error,_}}`
+correctly on both engines, so the two entry points disagree with each other
+inside DREAM.
 """
 
 [[suite.divergence]]
 case = "table_leak"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "take"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "test_decentralized_counters_setting"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "test_delete_table_while_size_snapshot"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "test_table_memory_concurrency"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "test_table_size_concurrency"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "test_throughput_benchmark"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "types"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "update_counter"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "update_counter_table_growth"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "update_counter_with_default"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "update_counter_with_default_bad_default"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "update_counter_with_default_bad_pos"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's shared table constructor cannot run, so 42 cases fail before
+testing anything. `ets_SUITE:ets_new/4` calls `stimulate_contention/3` for
+every `write_concurrency` variant, and its first statement raises here:
 
+    erts_debug:set_internal_state(ets_force_split, {T, true})
+
+Measured on both engines after the suite's own
+`erts_debug:set_internal_state(available_internal_state, true)` unlock: OTP
+29.0.5 answers `ok`, DREAM raises `badarg`. The very next assertion in the same
+helper needs the second half of the same surface: `ets:info(Tab, stats)` for an
+`ordered_set` is `{0,1,0}` on OTP and `false` here, and for a `set` it is
+`{256,0.0,0.0,0.0,0,0,0,1}` on OTP against `{0,0.0,...}` here, so DREAM reports
+zero buckets.
+
+`ets_force_split` is a C BEAM `ordered_set` routing-tree knob and DREAM owes no
+routing tree, so matching what it DOES is out of domain. What is not out of
+domain is the cost: 42 cases about ordinary `ets` behaviour cannot run because
+a debug knob raises instead of being accepted and ignored. ADDRESS on those
+terms, and the fix is small: accept the knob as a no-op and report `stats` in
+the shape OTP does. Only then do these 42 cases say anything about `ets`.
 """
 
 [[suite.divergence]]
 case = "update_element"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "update_element_default"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "verybadnew"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Stale: this case is recorded as `absent`, meaning DREAM never ran it, and DREAM
+now RUNS it and PASSES.
 
+The recording caught the suite stopping after two cases. On today's main it
+reaches 122 of the suite's 166 and this is one of the 44 previously-absent
+cases that now pass. Nothing about `ets` was ever measured for this row, which
+is why `absent` and not `failed`.
+
+VERIFY rather than a deletion: a re-record is owed for the whole suite, and it
+drops this entry if the pass holds. What settles it is
+`cargo xtask corpus regen otp/lib/stdlib/test/ets_SUITE.erl`.
 """
 
 [[suite.divergence]]
 case = "whereis_table"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
 
 [[suite.divergence]]
 case = "write_concurrency"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Still `absent`, but for a different reason than when it was recorded, and the
+distance matters. The recording caught DREAM stopping after TWO cases; today it
+runs 122 of the suite's 166 and then wedges in
+`t_select_hashmap_term_copy_bug`, which starts and never ends.
 
+The stall dump the harness recovered is worth reading, because of what is NOT
+in it: every process listed is `Waiting`, including `ct_run:add_jobs/4`,
+`test_server_ctrl` and `test_server_sup`, and there is no process running a
+test case and no `test_server_sup:timetrap/4` for the case that started. So the
+case process is gone and Common Test was never told, which is why the run hangs
+rather than failing that one case. A timetrap that is also gone means the
+suite's own hang detector cannot fire either.
+
+ADDRESS, and it is the highest-leverage row in this suite: 64 cases including
+this one have still never been measured in either direction, and one wedge is
+what stands between them and a real verdict.
 """
