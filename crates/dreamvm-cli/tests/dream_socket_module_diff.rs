@@ -2650,6 +2650,7 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     let otp = otp_line(&otp_root, &script, "socket_global_info=");
     let dream = dream_line(&script, "socket_global_info=");
     let dream_load_result = dream_line(&script, "socket_global_load_result=");
+    let otp_load_result = otp_line(&otp_root, &script, "socket_global_load_result=");
     let otp_sctp = otp_line(&otp_root, &script, "socket_sctp_backend=");
     let dream_sctp = dream_line(&script, "socket_sctp_backend=");
 
@@ -2682,10 +2683,21 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
         Some("socket_sctp_backend=absent"),
         "DREAM must not advertise libsctp helper entry points it does not link"
     );
+    // `ok` on both engines. This asserted `{error,{load,not_supported}}` while
+    // DREAM reported that for a backend that demonstrably worked --
+    // `socket:open(inet, seqpacket, sctp)` succeeds and
+    // `socket:is_supported(sctp)` answers `true` on the same binary. It was a
+    // false negative, and OTP's own suites gate on this field: it skipped
+    // `socket_traffic_SUITE` (71 cases) and `socket_sctp_SUITE` (32) outright.
+    //
+    // The value reports whether a socket backend loaded, not whose. DREAM's is
+    // native rather than OTP's NIF, and `prim_socket`'s `on_load/1` commits
+    // either way; the result only ever changed what the module *said*.
     assert_eq!(
         dream_load_result.as_deref(),
-        Some("socket_global_load_result={error,{load,not_supported}}"),
-        "DREAM must report that its native prim_socket host does not load OTP's NIF"
+        otp_load_result.as_deref(),
+        "DREAM's socket backend loads, so it must report the same load result \
+         as OTP rather than a false negative that skips upstream suites"
     );
 }
 
