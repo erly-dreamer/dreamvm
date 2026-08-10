@@ -15,7 +15,7 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-114 suites, 2625 cases. **2515 actually compared**, of which 2220 agree with C BEAM. 53 suites are fully compared and fully agreeing.
+114 suites, 2625 cases. **2515 actually compared**, of which 2244 agree with C BEAM. 53 suites are fully compared and fully agreeing.
 
 **110 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -58,7 +58,7 @@ count is how a suite that measured nothing reports as perfect.
 | `socket_sctp_example_SUITE.erl` | `lib/kernel/test/socket_sctp_example_SUITE.erl` | 6 | 3 | 3 | 0 | 3 |
 | `socket_traffic_SUITE.erl` | `lib/kernel/test/socket_traffic_SUITE.erl` | 71 | 71 | 0 | 71 | 0 |
 | `wrap_log_reader_SUITE.erl` | `lib/kernel/test/wrap_log_reader_SUITE.erl` | 13 | 13 | 13 | 0 | 0 |
-| `zlib_SUITE.erl` | `lib/kernel/test/zlib_SUITE.erl` | 40 | 40 | 19 | 21 | 0 |
+| `zlib_SUITE.erl` | `lib/kernel/test/zlib_SUITE.erl` | 40 | 40 | 37 | 3 | 0 |
 | `zzz_SUITE.erl` | `lib/kernel/test/zzz_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `argparse_SUITE.erl` | `lib/stdlib/test/argparse_SUITE.erl` | 35 | 35 | 35 | 0 | 0 |
 | `array_SUITE.erl` | `lib/stdlib/test/array_SUITE.erl` | 56 | 56 | 56 | 0 | 0 |
@@ -108,9 +108,9 @@ count is how a suite that measured nothing reports as perfect.
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 9 | 0 | 0 |
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 74 | 0 | 0 |
-| `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 15 | 18 | 0 |
+| `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 17 | 16 | 0 |
 | `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
-| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 12 | 26 | 1 |
+| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 16 | 22 | 1 |
 | `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
 | `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
@@ -160,13 +160,44 @@ What actually diverges is `process_info(Pid, binary)`: DREAM answers `[]` for
 every process. OTP walks `MSO(rp)` and `rp->wrt_bins` (`erl_bif_info.c`,
 ERTS_PI_IX_BINARY) and reports `{Ptr, Size, RefCount}` per off-heap binary.
 DREAM's large binaries are `Arc<[u8]>`, which has a faithful analogue for all
-three fields, so the gap is the TRAVERSAL, not the representation: answering
-this key means walking a process's live terms (heap, mailbox, dictionary,
-registers), and DREAM exposes no such whole-process walk (`term_roots_mut`
-covers continuations only). Building one lands inside the process- and
-heap-residency contracts the runtime architecture program is re-plumbing, so it
-is sequenced behind that work rather than racing it. The same `[]` answer is
-noted at its source in `dreamvm-bif-erlang/src/process.rs`.
+three fields (identity, `len()`, `Arc::strong_count`), so the gap is the
+TRAVERSAL, not the representation.
+
+The traversal EXISTS. `dreamvm-sched`'s `root_inventory` is "the scheduler's
+single process-GC root schema", and `dreamvm-gc`'s `Rootset` documents the
+categories it covers: X registers and Y stack, the process dictionary, the
+on-heap mailbox, caught stacktrace and exception terms, parked continuations,
+and a sequence-trace token's label. That is the same set OTP's `setup_rootset`
+walks, and the schema already carries a `Taskless` lifecycle for "process
+record with no interpreter task", which is exactly the shape `process_info/2`
+needs when it is asked about ANOTHER process.
+
+So the blocker is narrower than "no whole-process walk exists", and it is
+three specific things rather than a program:
+
+1. Direction. `Rootset` yields `&mut Term` slots so a collector can rewrite
+   them in place; `process_info/2` needs an immutable read of the same
+   categories and must not mutate the inspected process.
+2. Layering. `root_inventory` is a private module of `dreamvm-sched`, and
+   `dreamvm-sched` depends on `dreamvm-bif-erlang`, not the reverse, so the
+   BIF cannot reach the schema. It has to be handed the walk rather than call
+   it.
+3. Timing. The schema is driven at a GC point on the running process;
+   `process_info/2` asks off a GC point, about a process that may be parked.
+   The `Taskless` lifecycle is the closest existing answer to that.
+
+Checked against `feat(dreamvm-term): model B5 binary lease ownership`, which
+is NOT this walk despite reading like it: `scan_binary_vheap(&self, roots:
+&[ExecutionWord])` takes the root set as an ARGUMENT, so it is a graph walk
+from supplied roots rather than a root enumeration, and the crate's own scope
+doc records that the precursor "remains unreachable from `ProcessHeap` and
+exposes no production constructor" with "production binary-vheap accounting"
+still open. It would be the counting half once a root enumeration hands it
+roots; it is not the enumeration.
+
+The same `[]` answer is noted at its source in
+`dreamvm-bif-erlang/src/process.rs`, whose comment carries the older and now
+too-general claim.
 
 ### `erts_debug_SUITE.erl`
 
@@ -218,7 +249,14 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 
 `erts/emulator/test/ref_SUITE.erl`
 
-- **`external_size`** — UNCLASSIFIED. 
+- **`external_size`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
+
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
 
 ### `small_SUITE.erl`
 
@@ -269,240 +307,2733 @@ noted at its source in `dreamvm-bif-erlang/src/process.rs`.
 
 `lib/kernel/test/multi_load_SUITE.erl`
 
-- **`basic_atomic_load`** — UNCLASSIFIED. 
-- **`basic_errors`** — UNCLASSIFIED. 
-- **`on_load_failing`** — UNCLASSIFIED. 
+- **`basic_atomic_load`** — ADDRESS. `code:which/1` answers `preloaded` for a module loaded from a binary through
+`code:prepare_loading/1` and `code:finish_loading/1`. The case asserts
+`[F = code:which(M) || {M,F,_} <- MsVer2]` (`multi_load_SUITE.erl:87`), where
+`F` is the filename the module was loaded from, and DREAM answers the atom
+`preloaded` instead. `basic_errors` fails on the same suite's error taxonomy
+for `code:atomic_load/1`, and `on_load_failing` exceeds its timetrap while
+waiting for a failing `on_load` to be reported.
+
+ADDRESS. `code:which/1` is how tooling locates a module's beam file, so
+answering `preloaded` for something that was demonstrably loaded from a path
+makes `code:which/1` unusable as a locator after any atomic load. The
+loader already knows the filename it was given, so this is a bookkeeping gap
+rather than a missing mechanism.
+- **`basic_errors`** — ADDRESS. `code:which/1` answers `preloaded` for a module loaded from a binary through
+`code:prepare_loading/1` and `code:finish_loading/1`. The case asserts
+`[F = code:which(M) || {M,F,_} <- MsVer2]` (`multi_load_SUITE.erl:87`), where
+`F` is the filename the module was loaded from, and DREAM answers the atom
+`preloaded` instead. `basic_errors` fails on the same suite's error taxonomy
+for `code:atomic_load/1`, and `on_load_failing` exceeds its timetrap while
+waiting for a failing `on_load` to be reported.
+
+ADDRESS. `code:which/1` is how tooling locates a module's beam file, so
+answering `preloaded` for something that was demonstrably loaded from a path
+makes `code:which/1` unusable as a locator after any atomic load. The
+loader already knows the filename it was given, so this is a bookkeeping gap
+rather than a missing mechanism.
+- **`on_load_failing`** — ADDRESS. `code:which/1` answers `preloaded` for a module loaded from a binary through
+`code:prepare_loading/1` and `code:finish_loading/1`. The case asserts
+`[F = code:which(M) || {M,F,_} <- MsVer2]` (`multi_load_SUITE.erl:87`), where
+`F` is the filename the module was loaded from, and DREAM answers the atom
+`preloaded` instead. `basic_errors` fails on the same suite's error taxonomy
+for `code:atomic_load/1`, and `on_load_failing` exceeds its timetrap while
+waiting for a failing `on_load` to be reported.
+
+ADDRESS. `code:which/1` is how tooling locates a module's beam file, so
+answering `preloaded` for something that was demonstrably loaded from a path
+makes `code:which/1` unusable as a locator after any atomic load. The
+loader already knows the filename it was given, so this is a bookkeeping gap
+rather than a missing mechanism.
 
 ### `net_SUITE.erl`
 
 `lib/kernel/test/net_SUITE.erl`
 
-- **`api_b_gethostname`** — UNCLASSIFIED. 
-- **`api_b_getifaddrs`** — UNCLASSIFIED. 
-- **`api_b_getservbyname`** — UNCLASSIFIED. 
-- **`api_b_getservbyport`** — UNCLASSIFIED. 
-- **`api_b_name_and_addr_info`** — UNCLASSIFIED. 
-- **`api_b_name_and_index`** — UNCLASSIFIED. 
-- **`api_m_getservbyname_overflow`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`init_per_suite`** — UNCLASSIFIED. 
+- **`api_b_gethostname`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`api_b_getifaddrs`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`api_b_getservbyname`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`api_b_getservbyport`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`api_b_name_and_addr_info`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`api_b_name_and_index`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`api_m_getservbyname_overflow`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`end_per_group`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`end_per_suite`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`init_per_group`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
+- **`init_per_suite`** — ADDRESS. The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case, and the
+group hooks never run at all (`init_per_group` / `end_per_group` are absent
+for that reason, not as a second finding).
+
+The `net` functions themselves work. Measured on this build:
+`net:gethostname()` -> `{ok,"cidergum"}`, `net:getservbyname("ssh", tcp)` ->
+`{ok,22}`, `net:getservbyport(22, tcp)` -> `{ok,"ssh"}`,
+`net:if_name2index("lo")` -> `{ok,1}`, and `net:if_names/0`,
+`net:getifaddrs/0` and `net:getaddrinfo/1` all answer `{ok, _}`. So this is a
+capability REPORT gap rather than a capability gap.
+
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`. Closing it makes every entry here a real verdict rather
+than a skip, which is the only way to learn what this suite actually says
+about DREAM.
 
 ### `pdict_SUITE.erl`
 
 `lib/kernel/test/pdict_SUITE.erl`
 
-- **`complicated`** — UNCLASSIFIED. 
-- **`heavy`** — UNCLASSIFIED. 
-- **`mixed`** — UNCLASSIFIED. 
+- **`complicated`** — ADDRESS. Two timetrap timeouts and one `badarg`. `complicated` and `heavy` exceed their
+timetraps while hammering the process dictionary with large key sets;
+`mixed` raises `badarg` inside `pdict_SUITE:do_mixed/5`
+(`pdict_SUITE.erl:452`), which is a real disagreement rather than a slow one.
+
+ADDRESS. The two timeouts belong to the interpreter-throughput row the parity
+register carries, and are a useful probe for it because the process dictionary
+is pure in-VM work with no I/O. The `badarg` is separate and not yet isolated:
+`do_mixed/5` interleaves `put/2`, `get/1`, `erase/1` and `get_keys/1` over a
+generated key sequence, so isolating it means bisecting that sequence.
+- **`heavy`** — ADDRESS. Two timetrap timeouts and one `badarg`. `complicated` and `heavy` exceed their
+timetraps while hammering the process dictionary with large key sets;
+`mixed` raises `badarg` inside `pdict_SUITE:do_mixed/5`
+(`pdict_SUITE.erl:452`), which is a real disagreement rather than a slow one.
+
+ADDRESS. The two timeouts belong to the interpreter-throughput row the parity
+register carries, and are a useful probe for it because the process dictionary
+is pure in-VM work with no I/O. The `badarg` is separate and not yet isolated:
+`do_mixed/5` interleaves `put/2`, `get/1`, `erase/1` and `get_keys/1` over a
+generated key sequence, so isolating it means bisecting that sequence.
+- **`mixed`** — ADDRESS. Two timetrap timeouts and one `badarg`. `complicated` and `heavy` exceed their
+timetraps while hammering the process dictionary with large key sets;
+`mixed` raises `badarg` inside `pdict_SUITE:do_mixed/5`
+(`pdict_SUITE.erl:452`), which is a real disagreement rather than a slow one.
+
+ADDRESS. The two timeouts belong to the interpreter-throughput row the parity
+register carries, and are a useful probe for it because the process dictionary
+is pure in-VM work with no I/O. The `badarg` is separate and not yet isolated:
+`do_mixed/5` interleaves `put/2`, `get/1`, `erase/1` and `get_keys/1` over a
+generated key sequence, so isolating it means bisecting that sequence.
 
 ### `pg_SUITE.erl`
 
 `lib/kernel/test/pg_SUITE.erl`
 
-- **`exchange`** — UNCLASSIFIED. 
-- **`foursplit`** — UNCLASSIFIED. 
-- **`monitor_scope`** — UNCLASSIFIED. 
-- **`thundering_herd`** — UNCLASSIFIED. 
-- **`trisplit`** — UNCLASSIFIED. 
+- **`exchange`** — ADDRESS. `pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
+
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
+- **`foursplit`** — ADDRESS. `pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
+
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
+- **`monitor_scope`** — ADDRESS. `pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
+
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
+- **`thundering_herd`** — ADDRESS. `pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
+
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
+- **`trisplit`** — ADDRESS. `pg` group membership does not converge across nodes, and the failures are not
+stable between runs. All five cases assert group membership after a
+multi-node change: `pg:get_members/2` returns a set the suite does not expect
+(`pg_SUITE.erl:287`, `:304`, `:374`, `:457`), `trisplit` gets
+`{badrpc, {'EXIT', {timeout, {sys, log, _}}}}` from a peer, and
+`monitor_scope` ends on `{normal, {gen_server, call, [<15849.19.0>, flush]}}`,
+a call to a peer's scope process that returns `normal` instead of a reply.
+
+Instability is itself part of the finding: two runs today disagreed on
+`foursplit` and `thundering_herd`, which passed in one and failed in the
+other, and the suite is stable on C BEAM. A mature upstream suite flipping
+between runs on DREAM and not on OTP is a DREAM defect, not harness noise.
+
+ADDRESS, not yet isolated. The two candidate layers are `pg`'s own exchange
+protocol over distribution and the delivery guarantees underneath it; the
+`{timeout, {sys, log, _}}` and the `normal`-instead-of-a-reply both point at a
+peer-side process that stopped answering rather than at a membership
+calculation, which is the cheaper of the two to check first.
+
+Recorded against a run that also truncates on the boot-driver defect that
+takes out `socket_traffic_SUITE`, so a re-record is worth doing once that is
+fixed: some of these five may be that rather than `pg`.
 
 ### `prim_file_SUITE.erl`
 
 `lib/kernel/test/prim_file_SUITE.erl`
 
-- **`cur_dir_1`** — UNCLASSIFIED. 
-- **`large_write`** — UNCLASSIFIED. 
-- **`make_del_dir`** — UNCLASSIFIED. 
-- **`rename`** — UNCLASSIFIED. 
+- **`cur_dir_1`** — ADDRESS. `erlang:nif_error/1` is undefined, so `prim_file`'s own NIF stub raises the
+wrong exception. The case calls `prim_file:get_dcwd/1`, which reaches
+`prim_file:get_device_cwd_nif/1`; DREAM does not intercept that function, so
+the pure-Erlang body runs and calls `erlang:nif_error(_)`, which is itself
+missing: `undefined function erlang:nif_error/1` at `prim_file.erl:869`.
+
+ADDRESS, and two separable pieces. `erlang:nif_error/1,2` is a documented BIF
+whose whole job is to raise on behalf of an unloaded NIF, and every OTP module
+with a NIF stub calls it, so its absence turns "this NIF is not loaded" into
+"the emulator is missing a BIF" everywhere, not only here. Separately,
+`get_device_cwd_nif/1` (the per-drive cwd, a Windows concept) has no DREAM
+implementation; on a POSIX host OTP still answers rather than raising.
+- **`large_write`** — ADDRESS. `os:cmd/1` refuses a deep iolist. The case builds its command as
+`["df -k '", Path, "'"]` and DREAM raises `badarg` from `os:cmd/1`, where OTP
+flattens it and runs the command.
+
+ADDRESS. `os:cmd/1`'s documented argument type is `os:os_command()`, which is
+`atom() | io_lib:chars()`, so a nested character list is the ordinary way to
+build one and refusing it is an over-strict argument check rather than a
+missing capability. The case never reaches what it is testing (a write larger
+than 2 GB), so closing this only turns the entry into a real verdict.
+- **`make_del_dir`** — ADDRESS. `prim_file` accepts an ATOM where OTP rejects it, on two entry points.
+
+`make_del_dir` asserts `{error, badarg} = prim_file:make_dir('mk-dir')`
+(`prim_file_SUITE.erl:248`) and DREAM answers `ok`, so it CREATES a directory
+named after the atom. `rename` asserts
+`{error, badarg} = prim_file:rename(Name1, foobar)`
+(`prim_file_SUITE.erl:1293`) and DREAM answers `{error, enoent}`, so it treated
+the atom as a path and then reported the path missing.
+
+ADDRESS, and the `make_dir` half is the serious one: a typo that OTP catches at
+the API boundary silently creates a directory here. One shape, two call sites:
+the filename argument is coerced instead of type-checked. OTP's rule is in
+`prim_file.erl` itself, which guards on `is_list`/`is_binary` before reaching
+the NIF.
+- **`rename`** — ADDRESS. `prim_file` accepts an ATOM where OTP rejects it, on two entry points.
+
+`make_del_dir` asserts `{error, badarg} = prim_file:make_dir('mk-dir')`
+(`prim_file_SUITE.erl:248`) and DREAM answers `ok`, so it CREATES a directory
+named after the atom. `rename` asserts
+`{error, badarg} = prim_file:rename(Name1, foobar)`
+(`prim_file_SUITE.erl:1293`) and DREAM answers `{error, enoent}`, so it treated
+the atom as a path and then reported the path missing.
+
+ADDRESS, and the `make_dir` half is the serious one: a typo that OTP catches at
+the API boundary silently creates a directory here. One shape, two call sites:
+the filename argument is coerced instead of type-checked. OTP's rule is in
+`prim_file.erl` itself, which guards on `is_list`/`is_binary` before reaching
+the NIF.
 
 ### `prim_net_SUITE.erl`
 
 `lib/kernel/test/prim_net_SUITE.erl`
 
-- **`if_index2name`** — UNCLASSIFIED. 
-- **`if_name2index`** — UNCLASSIFIED. 
+- **`if_index2name`** — ADDRESS. Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
+suite and it still matches this baseline, so the divergence is live rather
+than stale.
+
+What is already known, and what is NOT: both entry points EXIST and are
+dispatched — `prim_net:if_index2name/1` is `bif_pn_if_index2name_1` in
+`dreamvm-bif-inet/src/net_nif.rs`, registered in that crate's `dispatch.rs`,
+and a unit test round-trips `lo` through both directions. So this is not the
+missing-BIF shape, and it must not be recorded as one. The CT reason line was
+not captured during this run, so the actual failure is unmeasured: it could be
+a wrong error term, a wrong success shape, or an interface the case expects
+that this host does not have.
+
+Now measured, so no longer merely unproven: `prim_net:if_index2name(-1)`
+answers `{error, einval}` here where OTP 29.0.5 raises `error:badarg`. The
+divergence is in how a BAD ARGUMENT is reported, not in interface lookup, so the
+earlier worry that this might be host-dependent is settled: it is a DREAM
+defect, and it reproduces on any machine because the argument never reaches an
+interface table.
+- **`if_name2index`** — ADDRESS. Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
+suite and it still matches this baseline, so the divergence is live rather
+than stale.
+
+What is already known, and what is NOT: both entry points EXIST and are
+dispatched — `prim_net:if_name2index/1` is `bif_pn_if_name2index_1` in
+`dreamvm-bif-inet/src/net_nif.rs`, registered in that crate's `dispatch.rs`,
+and a unit test round-trips `lo` through both directions. So this is not the
+missing-BIF shape, and it must not be recorded as one. The CT reason line was
+not captured during this run, so the actual failure is unmeasured: it could be
+a wrong error term, a wrong success shape, or an interface the case expects
+that this host does not have.
+
+Now measured, so no longer merely unproven: `prim_net:if_name2index/1` reports a
+bad argument as a failed lookup rather than a bad argument. It answers `einval`
+where OTP 29.0.5 raises `function_clause`, and `enodev` where OTP answers
+`einval`. So the earlier worry that this might be host-dependent is settled: the
+argument never reaches an interface table, and the divergence reproduces
+anywhere.
 
 ### `rpc_SUITE.erl`
 
 `lib/kernel/test/rpc_SUITE.erl`
 
-- **`block_call`** — UNCLASSIFIED. 
-- **`call`** — UNCLASSIFIED. 
-- **`call_benchmark`** — UNCLASSIFIED. 
-- **`call_reqtmo`** — UNCLASSIFIED. 
-- **`called_dies`** — UNCLASSIFIED. 
-- **`called_node_dies`** — UNCLASSIFIED. 
-- **`called_throws`** — UNCLASSIFIED. 
-- **`multicall_mix`** — UNCLASSIFIED. 
-- **`timeout_limit`** — UNCLASSIFIED. 
+- **`block_call`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
+
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
+
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
+
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
+
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
+- **`call`** — ADDRESS. Three separate `rpc` gaps that share no cause beyond the module.
+
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
+- **`call_benchmark`** — ADDRESS. Three separate `rpc` gaps that share no cause beyond the module.
+
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
+- **`call_reqtmo`** — ADDRESS. Three separate `rpc` gaps that share no cause beyond the module.
+
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
+- **`called_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
+
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
+
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
+
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
+
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
+- **`called_node_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
+
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
+
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
+
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
+
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
+- **`called_throws`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
+
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
+
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
+
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
+
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
+- **`multicall_mix`** — ADDRESS. NOT a `{rex, Node}` call, despite an earlier classification lumping it in with
+the four `block_call` rows in this file. `rpc_SUITE.erl:577` is
+`rpc:multicall(Nodes, erlang, node, [])`, which runs on `erpc` / `spawn_request`
+and never reaches the `rex` server at all. The case starts its peers as
+`?CT_PEER(#{connection => 0})` (a TCP control channel rather than the dist one),
+stops `Peer2`, and expects every surviving node in the answered list with
+`[Node2]` in the unanswered one. DREAM answers only the local node and puts ALL
+five peers in the unanswered list.
+
+ADDRESS, not yet isolated. `multicall` PASSES on this engine with
+`?CT_PEER([...])` peers, which use the dist control channel, so the first
+discriminator to run is whether a `connection => 0` DREAM peer ever establishes
+a distribution connection back to the origin. These peers are also `peer`-spawned
+and therefore carry the kernel-less boot documented in the `block_call` rows
+below; whether that alone accounts for this row is unproven.
+- **`timeout_limit`** — ADDRESS. The case reports
+`"The ?MAX_INT_TIMEOUT define in rpc.erl needs to be updated to reflect max
+timeout value in a receive/after..."`, which is how the suite says the largest
+timeout a `receive ... after` accepts differs from what `rpc` was built
+against.
+
+ADDRESS, not yet isolated to the boundary value. What settles it is one
+comparison: the largest integer `receive after N` accepts before raising
+`timeout_value` on each engine. OTP's ceiling is a documented emulator limit
+that `rpc:call/4`'s own timeout handling is written around, so a different
+ceiling here changes which timeouts `rpc` treats as infinite.
 
 ### `sendfile_SUITE.erl`
 
 `lib/kernel/test/sendfile_SUITE.erl`
 
-- **`t_sendfile_arguments`** — UNCLASSIFIED. 
-- **`t_sendfile_big_all`** — UNCLASSIFIED. 
-- **`t_sendfile_big_size`** — UNCLASSIFIED. 
-- **`t_sendfile_closeduring`** — UNCLASSIFIED. 
-- **`t_sendfile_recvduring`** — UNCLASSIFIED. 
-- **`t_sendfile_sendduring`** — UNCLASSIFIED. 
+- **`t_sendfile_arguments`** — ADDRESS. The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
+
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
+- **`t_sendfile_big_all`** — ADDRESS. The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
+
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
+- **`t_sendfile_big_size`** — ADDRESS. The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
+
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
+- **`t_sendfile_closeduring`** — ADDRESS. The case body passes; `end_per_testcase/2` fails it on file-descriptor
+accounting. The suite records the open-fd count in `init_per_testcase/2` and
+fails the case with `"Too many (or too few) fds open"` when `read_fd_info/0`
+reports a different count afterwards, so DREAM leaves the descriptor table in a
+different state than it found it.
+
+ADDRESS. Which direction it leaks is not isolated yet, and the suite's own log
+carries both counts, so the next step is reading them rather than
+re-instrumenting: a descriptor DREAM opens and does not close is a real leak, a
+descriptor it closes eagerly is a lifetime difference that a long-lived
+`gen_tcp` or `file` handle would notice. Either way the divergence is in
+resource lifetime, not in what `file:sendfile/2,4,5` returns, since the
+transfer assertions inside the case all pass first.
+- **`t_sendfile_recvduring`** — DEFERRED. A DREAM socket is a REFERENCE where an OTP socket is a PORT, and the case's
+`case Sock of {'$inet', Handler, _} -> ...` finds no clause for it:
+`{case_clause, #Ref<0.2110289424.32551.0>}` at `sendfile_SUITE.erl:98`.
+
+Measured directly on both engines: `gen_tcp:listen(0, [binary,{active,false}])`
+answers `#Port<0.3>` on OTP 29.0.5 and `#Ref<0.4163671376.32723.0>` here, so
+`is_port(Sock)` is `true` there and `false` here.
+
+DEFERRED, as the port-versus-resource impedance the parity register already
+records for `prim_inet:open/3,4`: OTP hands back an `is_port`-guarded linked
+driver port and DREAM has no linked-in driver to hand back. The consequence is
+wider than that row's wording suggests, though, and this case is the evidence:
+any upstream code that discriminates a socket with `is_port/1`, or that reaches
+for `erlang:port_info/1,2` or `port_close/1` on one, takes a different branch
+on DREAM. Worth carrying as its own register row rather than only as the
+`prim_inet` entry.
+- **`t_sendfile_sendduring`** — DEFERRED. A DREAM socket is a REFERENCE where an OTP socket is a PORT, and the case's
+`case Sock of {'$inet', Handler, _} -> ...` finds no clause for it:
+`{case_clause, #Ref<0.2110289424.32551.0>}` at `sendfile_SUITE.erl:98`.
+
+Measured directly on both engines: `gen_tcp:listen(0, [binary,{active,false}])`
+answers `#Port<0.3>` on OTP 29.0.5 and `#Ref<0.4163671376.32723.0>` here, so
+`is_port(Sock)` is `true` there and `false` here.
+
+DEFERRED, as the port-versus-resource impedance the parity register already
+records for `prim_inet:open/3,4`: OTP hands back an `is_port`-guarded linked
+driver port and DREAM has no linked-in driver to hand back. The consequence is
+wider than that row's wording suggests, though, and this case is the evidence:
+any upstream code that discriminates a socket with `is_port/1`, or that reaches
+for `erlang:port_info/1,2` or `port_close/1` on one, takes a different branch
+on DREAM. Worth carrying as its own register row rather than only as the
+`prim_inet` entry.
 
 ### `socket_sctp_SUITE.erl`
 
 `lib/kernel/test/socket_sctp_SUITE.erl`
 
-- **`b_open_and_close_ipv4`** — UNCLASSIFIED. 
-- **`b_open_and_close_ipv6`** — UNCLASSIFIED. 
-- **`b_open_and_info_ipv4`** — UNCLASSIFIED. 
-- **`b_open_and_info_ipv6`** — UNCLASSIFIED. 
-- **`b_open_bind_and_close_ipv4`** — UNCLASSIFIED. 
-- **`b_open_bind_and_close_ipv6`** — UNCLASSIFIED. 
-- **`b_open_connect_and_close_ipv4`** — UNCLASSIFIED. 
-- **`b_open_connect_and_close_ipv6`** — UNCLASSIFIED. 
-- **`b_open_listen_and_close_ipv4`** — UNCLASSIFIED. 
-- **`b_open_listen_and_close_ipv6`** — UNCLASSIFIED. 
-- **`b_simple_open_and_close_ipv4`** — UNCLASSIFIED. 
-- **`b_simple_open_and_close_ipv6`** — UNCLASSIFIED. 
-- **`b_stream`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`init_per_suite`** — UNCLASSIFIED. 
-- **`m_buffers`** — UNCLASSIFIED. 
-- **`m_min_data_exchange_ipv4`** — UNCLASSIFIED. 
-- **`m_min_data_exchange_ipv6`** — UNCLASSIFIED. 
-- **`m_multihoming_ipv4`** — UNCLASSIFIED. 
-- **`m_multihoming_ipv4_and_ipv6`** — UNCLASSIFIED. 
-- **`m_multihoming_ipv6`** — UNCLASSIFIED. 
-- **`m_peeloff_ipv4`** — UNCLASSIFIED. 
-- **`m_peeloff_ipv6`** — UNCLASSIFIED. 
-- **`m_recv_close`** — UNCLASSIFIED. 
-- **`m_stream_min_data_exchange_ipv4`** — UNCLASSIFIED. 
-- **`m_stream_min_data_exchange_ipv6`** — UNCLASSIFIED. 
-- **`m_unihoming_ipv6`** — UNCLASSIFIED. 
-- **`o_default_sri_ipv4`** — UNCLASSIFIED. 
-- **`t_exchange_mt_ipv4`** — UNCLASSIFIED. 
-- **`t_exchange_mt_ipv6`** — UNCLASSIFIED. 
-- **`t_exchange_st_ipv4`** — UNCLASSIFIED. 
-- **`t_exchange_st_ipv6`** — UNCLASSIFIED. 
+- **`b_open_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_and_close_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_and_info_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_and_info_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_bind_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_bind_and_close_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_connect_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_connect_and_close_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_listen_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_open_listen_and_close_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_simple_open_and_close_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_simple_open_and_close_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`b_stream`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`end_per_group`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`end_per_suite`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`init_per_group`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`init_per_suite`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_buffers`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_min_data_exchange_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_min_data_exchange_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_multihoming_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_multihoming_ipv4_and_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_multihoming_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_peeloff_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_peeloff_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_recv_close`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_stream_min_data_exchange_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_stream_min_data_exchange_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`m_unihoming_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`o_default_sri_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`t_exchange_mt_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`t_exchange_mt_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`t_exchange_st_ipv4`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
+- **`t_exchange_st_ipv6`** — VERIFY. Not a parity finding as recorded, and stale in a second way. These verdicts
+were recorded as `skipped` by a run whose `socket:info()` gate declined; that
+gate is fixed, and today's run gets past it and produces REAL verdicts for the
+first cases (`b_simple_open_and_close_ipv4/6`, `b_open_and_info_ipv4/6` and
+`b_open_listen_and_close_ipv4/6` all pass) before ending with
+`driver wedged after the run queue drained`, so most of this file records
+cases that were never reached rather than cases that were skipped.
+
+VERIFY, with one real finding already visible and worth carrying forward:
+`b_open_and_close_ipv4` and `b_open_and_close_ipv6` fail with
+`{command_failed, 10, {invalid, {socket_option, {otp, controlling_process}}}}`,
+so `socket:setopt(S, {otp, controlling_process}, Pid)` is refused where OTP
+accepts it. That is an ADDRESS in its own right and does not need this suite
+to complete.
+
+The rest waits on the same boot-driver defect that truncates
+`socket_traffic_SUITE` and `pg_SUITE`, which is owned elsewhere. Re-record and
+classify once a run finishes.
 
 ### `socket_traffic_SUITE.erl`
 
 `lib/kernel/test/socket_traffic_SUITE.erl`
 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`init_per_suite`** — UNCLASSIFIED. 
-- **`traffic_bench_send_and_recv_tcp4`** — UNCLASSIFIED. 
-- **`traffic_bench_send_and_recv_tcp6`** — UNCLASSIFIED. 
-- **`traffic_bench_send_and_recv_tcpL`** — UNCLASSIFIED. 
-- **`traffic_bench_sendv_and_recv_tcp4`** — UNCLASSIFIED. 
-- **`traffic_bench_sendv_and_recv_tcp6`** — UNCLASSIFIED. 
-- **`traffic_bench_sendv_and_recv_tcpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_send_and_recv_sctp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_send_and_recv_sctp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_send_and_recv_tcp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_send_and_recv_tcp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_send_and_recv_tcpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_send_and_recv_sctp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_send_and_recv_sctp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_send_and_recv_tcp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_send_and_recv_tcp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_send_and_recv_tcpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_medium_sendto_and_recvfrom_udpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_send_and_recv_sctp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_send_and_recv_sctp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_send_and_recv_tcp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_send_and_recv_tcp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_send_and_recv_tcpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udpL`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendto_and_recvfrom_udp4`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendto_and_recvfrom_udp6`** — UNCLASSIFIED. 
-- **`traffic_ping_pong_small_sendto_and_recvfrom_udpL`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_chunks_sctp4`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_chunks_sctp6`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_chunks_tcp4`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_chunks_tcp6`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_chunks_tcpL`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_counters_sctp4`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_counters_sctp6`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_counters_tcp4`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_counters_tcp6`** — UNCLASSIFIED. 
-- **`traffic_send_and_recv_counters_tcpL`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_sctp4`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_sctp6`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_tcp4`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_tcp6`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_tcpL`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_udp4`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_udp6`** — UNCLASSIFIED. 
-- **`traffic_sendmsg_and_recvmsg_counters_udpL`** — UNCLASSIFIED. 
-- **`traffic_sendto_and_recvfrom_counters_udp4`** — UNCLASSIFIED. 
-- **`traffic_sendto_and_recvfrom_counters_udp6`** — UNCLASSIFIED. 
-- **`traffic_sendto_and_recvfrom_counters_udpL`** — UNCLASSIFIED. 
+- **`end_per_group`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`end_per_suite`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`init_per_group`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`init_per_suite`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_bench_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_bench_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_bench_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_bench_sendv_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_bench_sendv_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_bench_sendv_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_send_and_recv_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_send_and_recv_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_send_and_recv_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_send_and_recv_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_medium_sendto_and_recvfrom_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_send_and_recv_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_send_and_recv_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_send_and_recv_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_send_and_recv_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_send_and_recv_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendmsg_and_recvmsg_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_ping_pong_small_sendto_and_recvfrom_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_chunks_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_chunks_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_chunks_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_chunks_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_chunks_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_counters_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_counters_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_counters_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_counters_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_send_and_recv_counters_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_sctp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_sctp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_tcp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_tcp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_tcpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendmsg_and_recvmsg_counters_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendto_and_recvfrom_counters_udp4`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendto_and_recvfrom_counters_udp6`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
+- **`traffic_sendto_and_recvfrom_counters_udpL`** — VERIFY. Not a parity finding: this suite cannot be run to completion on DREAM, so the
+entries record an UNFINISHED run rather than a comparison. Two fresh attempts
+today both ended with `driver wedged after the run queue drained` after Common
+Test had written six lines of `suite.log`, with the boot processes idle and
+`net_kernel` left `Runnable` against no task. The recorded verdicts come from
+an earlier run that ended the same way, which is why `init_per_suite` itself
+carries a verdict no source path in the suite produces.
+
+VERIFY. Nothing here says anything about `socket` traffic behaviour yet, in
+either direction, and treating these as gaps would invent 73 findings out of
+one. What settles them is the boot-driver defect underneath, which is owned
+elsewhere and is not specific to this suite: `socket_sctp_SUITE` and
+`pg_SUITE` truncate the same way. Once the run completes, re-record and
+classify what it actually reports; a re-record drops the entries that stop
+diverging and keeps notes only for those that do not.
 
 ### `zlib_SUITE.erl`
 
 `lib/kernel/test/zlib_SUITE.erl`
 
-- **`api_deflate`** — UNCLASSIFIED. 
-- **`api_deflateEnd`** — UNCLASSIFIED. 
-- **`api_deflateInit`** — UNCLASSIFIED. 
-- **`api_deflateReset`** — UNCLASSIFIED. 
-- **`api_deflateSetDictionary`** — UNCLASSIFIED. 
-- **`api_g_un_zip`** — UNCLASSIFIED. 
-- **`api_inflate2`** — UNCLASSIFIED. 
-- **`api_inflate3`** — UNCLASSIFIED. 
-- **`api_inflateEnd`** — UNCLASSIFIED. 
-- **`api_inflateGetDictionary`** — UNCLASSIFIED. 
-- **`api_inflateInit`** — UNCLASSIFIED. 
-- **`api_inflateSetDictionary`** — UNCLASSIFIED. 
-- **`api_un_compress`** — UNCLASSIFIED. 
-- **`api_un_zip`** — UNCLASSIFIED. 
-- **`chunk_bench_rand`** — UNCLASSIFIED. 
-- **`compress_usage`** — UNCLASSIFIED. 
-- **`deflate_bench_rand`** — UNCLASSIFIED. 
-- **`dictionary_usage`** — UNCLASSIFIED. 
-- **`inflate_bench_rand`** — UNCLASSIFIED. 
-- **`smp`** — UNCLASSIFIED. 
-- **`zip_usage`** — UNCLASSIFIED. 
+- **`chunk_bench_rand`** — ADDRESS. Not a `zlib` divergence: all three cases time out in the suite's own
+`gen_determ_rand_bytes/1` helper (`zlib_SUITE.erl:1077`) before any `zlib`
+call runs, because building a binary by APPENDING to it is quadratic here.
+
+Measured on both engines, `app(N, Acc) -> app(N-1, <<Acc/binary, 0:128>>)`:
+
+    N        OTP 29.0.5    DREAM
+    16384         0 ms      116 ms
+    32768         0 ms      403 ms
+    65536         1 ms     1393 ms
+    131072        1 ms     7009 ms
+
+OTP is flat and DREAM roughly quadruples per doubling, which is the signature
+of copying the accumulator on every append. C BEAM avoids that with the
+writable-binary optimisation: a `<<Acc/binary, _>>` whose result immediately
+replaces `Acc` grows a private over-allocated buffer in place. The helper
+itself splits the same way: its `md5_update`/`md5_final` half is 44 ms against
+OTP's 12 ms over 65536 rounds, while its append half is 1455 ms against 0 ms.
+
+ADDRESS, and NOT in the `zlib` surface — it belongs to binary construction in
+the interpreter. Recorded here because this is where the corpus first hit it,
+and because it is worth more than these three rows: accumulating a binary in a
+loop is an everyday Erlang idiom, so any code doing it pays O(n^2) on DREAM
+today. Every other `zlib` case in this suite now passes, so nothing about the
+compression surface is implicated.
+- **`deflate_bench_rand`** — ADDRESS. Not a `zlib` divergence: all three cases time out in the suite's own
+`gen_determ_rand_bytes/1` helper (`zlib_SUITE.erl:1077`) before any `zlib`
+call runs, because building a binary by APPENDING to it is quadratic here.
+
+Measured on both engines, `app(N, Acc) -> app(N-1, <<Acc/binary, 0:128>>)`:
+
+    N        OTP 29.0.5    DREAM
+    16384         0 ms      116 ms
+    32768         0 ms      403 ms
+    65536         1 ms     1393 ms
+    131072        1 ms     7009 ms
+
+OTP is flat and DREAM roughly quadruples per doubling, which is the signature
+of copying the accumulator on every append. C BEAM avoids that with the
+writable-binary optimisation: a `<<Acc/binary, _>>` whose result immediately
+replaces `Acc` grows a private over-allocated buffer in place. The helper
+itself splits the same way: its `md5_update`/`md5_final` half is 44 ms against
+OTP's 12 ms over 65536 rounds, while its append half is 1455 ms against 0 ms.
+
+ADDRESS, and NOT in the `zlib` surface — it belongs to binary construction in
+the interpreter. Recorded here because this is where the corpus first hit it,
+and because it is worth more than these three rows: accumulating a binary in a
+loop is an everyday Erlang idiom, so any code doing it pays O(n^2) on DREAM
+today. Every other `zlib` case in this suite now passes, so nothing about the
+compression surface is implicated.
+- **`inflate_bench_rand`** — ADDRESS. Not a `zlib` divergence: all three cases time out in the suite's own
+`gen_determ_rand_bytes/1` helper (`zlib_SUITE.erl:1077`) before any `zlib`
+call runs, because building a binary by APPENDING to it is quadratic here.
+
+Measured on both engines, `app(N, Acc) -> app(N-1, <<Acc/binary, 0:128>>)`:
+
+    N        OTP 29.0.5    DREAM
+    16384         0 ms      116 ms
+    32768         0 ms      403 ms
+    65536         1 ms     1393 ms
+    131072        1 ms     7009 ms
+
+OTP is flat and DREAM roughly quadruples per doubling, which is the signature
+of copying the accumulator on every append. C BEAM avoids that with the
+writable-binary optimisation: a `<<Acc/binary, _>>` whose result immediately
+replaces `Acc` grows a private over-allocated buffer in place. The helper
+itself splits the same way: its `md5_update`/`md5_final` half is 44 ms against
+OTP's 12 ms over 65536 rounds, while its append half is 1455 ms against 0 ms.
+
+ADDRESS, and NOT in the `zlib` surface — it belongs to binary construction in
+the interpreter. Recorded here because this is where the corpus first hit it,
+and because it is worth more than these three rows: accumulating a binary in a
+loop is an everyday Erlang idiom, so any code doing it pays O(n^2) on DREAM
+today. Every other `zlib` case in this suite now passes, so nothing about the
+compression surface is implicated.
 
 ### `zzz_SUITE.erl`
 
 `lib/kernel/test/zzz_SUITE.erl`
 
-- **`lc_graph`** — UNCLASSIFIED. 
+- **`lc_graph`** — OUT-OF-DOMAIN. `erts_debug:lc_graph/0` raises `badarg`. The case dumps the C emulator's
+lock-checker graph, which only exists in a build compiled with lock checking
+(`--enable-lock-checking`), and writes it for later analysis.
+
+OUT-OF-DOMAIN. C BEAM lock ordering and the lock-checker that validates it are
+emulator internals with no counterpart in DREAM, and ADR 0016 puts that whole
+surface (lock counting, `runnable_ports`, DTrace/SystemTap) outside the
+project's ownership. Both the `kernel` and `stdlib` copies of `zzz_SUITE`
+carry the same case for the same reason.
 
 ### `beam_lib_SUITE.erl`
 
 `lib/stdlib/test/beam_lib_SUITE.erl`
 
-- **`strip`** — UNCLASSIFIED. 
-- **`strip_add_chunks`** — UNCLASSIFIED. 
+- **`strip`** — ADDRESS. DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
+cases strip a set of modules and then reload each one with
+`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
+`{error, badfile}` here.
+
+ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
+already carries: that row is about the loader ACCEPTING a beam missing a chunk
+it should require, and this is the loader REFUSING a beam that is missing only
+chunks stripping is allowed to remove. Isolating it means diffing the chunk
+list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
+the suite already produces on disk. Loud rather than silent, so nothing wrong
+runs; the cost is that a stripped release does not load at all.
+- **`strip_add_chunks`** — ADDRESS. DREAM's loader refuses a `beam_lib:strip/1` output that C BEAM loads. Both
+cases strip a set of modules and then reload each one with
+`code:load_abs/1` (`beam_lib_SUITE.erl:408` and `:501`); every reload answers
+`{error, badfile}` here.
+
+ADDRESS, and the natural neighbour of the `Recs`-chunk row the parity register
+already carries: that row is about the loader ACCEPTING a beam missing a chunk
+it should require, and this is the loader REFUSING a beam that is missing only
+chunks stripping is allowed to remove. Isolating it means diffing the chunk
+list `beam_lib:strip/1` leaves against the set DREAM's loader requires, which
+the suite already produces on disk. Loud rather than silent, so nothing wrong
+runs; the cost is that a stripped release does not load at all.
 
 ### `binary_module_SUITE.erl`
 
@@ -591,76 +3122,286 @@ makes this case that row's standing regression test.
 
 `lib/stdlib/test/digraph_utils_SUITE.erl`
 
-- **`traversals`** — UNCLASSIFIED. 
+- **`traversals`** — ADDRESS. `digraph_utils` traversal ORDER differs. The case asserts an exact vertex list
+from a traversal and DREAM answers `[a,b,c,d,e,1,2,0]`
+(`digraph_utils_SUITE.erl:272`), so the same vertices come back in a different
+sequence.
+
+ADDRESS. `digraph` keeps its vertices and edges in ETS tables and the
+traversal functions fold over them, so the order a caller sees is the order
+the underlying table yields. OTP does not document an order for
+`digraph_utils:postorder/1` and friends, but the value is observable and
+upstream's own suite pins it, and DREAM's aim is behavioural equivalence on
+the same input rather than equivalence up to an undocumented reordering. The
+comparison to make is DREAM's ETS traversal order against C BEAM's for the
+same insert sequence, which also decides whether anything else built on `ets`
+ordering diverges.
 
 ### `edlin_expand_SUITE.erl`
 
 `lib/stdlib/test/edlin_expand_SUITE.erl`
 
-- **`binding_completion`** — UNCLASSIFIED. 
-- **`function_parameter_completion`** — UNCLASSIFIED. 
-- **`type_completion`** — UNCLASSIFIED. 
+- **`binding_completion`** — ADDRESS. Shell completion does not offer a variable binding. The case sets a binding in
+the shell's environment and expects `edlin_expand:expand/2` to complete its
+name; DREAM answers `{no, [], []}` (`edlin_expand_SUITE.erl:235`), the "no
+completion" result.
+
+ADDRESS. Binding completion is the shell feature that makes a long variable
+name usable interactively, and `{no,[],[]}` is a silent miss rather than an
+error, so the shell simply does nothing when the user presses Tab. The rest of
+this suite's completion cases pass, so the gap is the binding source
+specifically rather than the completion machinery.
+- **`function_parameter_completion`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
+
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
+- **`get_coverage`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
+
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
 
 ### `erl_eval_SUITE.erl`
 
 `lib/stdlib/test/erl_eval_SUITE.erl`
 
-- **`custom_stacktrace`** — UNCLASSIFIED. 
-- **`otp_14826`** — UNCLASSIFIED. 
+- **`custom_stacktrace`** — ADDRESS. Stack-trace entries from `erl_eval` interpreted funs carry no location.
+`remove_error_info/1` has no clause for what DREAM produces
+(`{erl_eval, '-inside-an-interpreted-fun-', [a]}` and `{erl_eval, foo, 2}`),
+because the helper is written for OTP's four-element entries with a
+`[{file,_},{line,_}]` tail.
+
+ADDRESS. A stack trace is a documented value: `erlang:get_stacktrace`-shaped
+terms flow into `erl_error`, into every crash report, and into user code that
+pattern-matches on them, so a missing location element changes what a caller
+can read rather than only how a message prints. The two cases cover the two
+producers, an interpreted fun and a local function call under
+`erl_eval:local_func/8`, so they are one shape rather than two.
+- **`otp_14826`** — ADDRESS. Stack-trace entries from `erl_eval` interpreted funs carry no location.
+`remove_error_info/1` has no clause for what DREAM produces
+(`{erl_eval, '-inside-an-interpreted-fun-', [a]}` and `{erl_eval, foo, 2}`),
+because the helper is written for OTP's four-element entries with a
+`[{file,_},{line,_}]` tail.
+
+ADDRESS. A stack trace is a documented value: `erlang:get_stacktrace`-shaped
+terms flow into `erl_error`, into every crash report, and into user code that
+pattern-matches on them, so a missing location element changes what a caller
+can read rather than only how a message prints. The two cases cover the two
+producers, an interpreted fun and a local function call under
+`erl_eval:local_func/8`, so they are one shape rather than two.
 
 ### `erl_pp_SUITE.erl`
 
 `lib/stdlib/test/erl_pp_SUITE.erl`
 
-- **`otp_10820`** — UNCLASSIFIED. 
+- **`otp_10820`** — ADDRESS. `erl_pp` pretty-prints a form that then fails to recompile. The case
+round-trips generated forms through `erl_pp` and back through the compiler,
+and DREAM's run gets `{error, [{File, _}]}` where OTP gets a clean compile.
+
+ADDRESS, not yet isolated: the case generates many forms and reports only the
+first failure, so isolating it means bisecting the generated set. The two
+candidate layers are `erl_pp`'s output and the compiler's acceptance of it,
+and they are separable by printing the offending form and compiling it by
+hand, which the case's own log already carries.
 
 ### `erl_scan_SUITE.erl`
 
 `lib/stdlib/test/erl_scan_SUITE.erl`
 
-- **`otp_7810`** — UNCLASSIFIED. 
+- **`otp_7810`** — ADDRESS. `erl_scan` token text and location do not survive compaction. The case fails
+with
+`{compaction_error, {white_space, [{text,"\n"}, {location,{2,1}}], "\n"}}`
+(`erl_scan_SUITE.erl:1754`): a white-space token carries both a `text`
+annotation and a `location` where the compacted form should carry only one of
+them.
+
+ADDRESS. `erl_scan`'s annotations are a documented value that every tool
+reading Erlang source consumes (the compiler, `erl_pp`, formatters, language
+servers), and `erl_anno` compaction is what keeps a token's annotation small
+when the text can be recovered from the location. A token that does not
+compact is observable through `erl_anno:text/1` and `erl_scan:tokens/3`
+output, not only internally.
 
 ### `error_logger_h_SUITE.erl`
 
 `lib/stdlib/test/error_logger_h_SUITE.erl`
 
-- **`logfile`** — UNCLASSIFIED. 
-- **`logfile_truncated`** — UNCLASSIFIED. 
-- **`tty`** — UNCLASSIFIED. 
+- **`logfile`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
+handler renders it. All four cases route the same emulator error through the
+tty and logfile handlers and then run `match_emulator_error/1` over the written
+text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
+
+ADDRESS, and the same defect the corpus already records for `logger` from the
+handler side: the emulator's own log event reaches the handler with the wrong
+shape, tagged as an `error_logger` report rather than as an emulator event, so
+whatever formats it downstream produces different text. Recorded here as well
+because these four cases test the FORMATTED OUTPUT rather than the event term,
+and a fix has to satisfy both.
+- **`logfile_truncated`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
+handler renders it. All four cases route the same emulator error through the
+tty and logfile handlers and then run `match_emulator_error/1` over the written
+text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
+
+ADDRESS, and the same defect the corpus already records for `logger` from the
+handler side: the emulator's own log event reaches the handler with the wrong
+shape, tagged as an `error_logger` report rather than as an emulator event, so
+whatever formats it downstream produces different text. Recorded here as well
+because these four cases test the FORMATTED OUTPUT rather than the event term,
+and a fix has to satisfy both.
+- **`tty`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
+handler renders it. All four cases route the same emulator error through the
+tty and logfile handlers and then run `match_emulator_error/1` over the written
+text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
+
+ADDRESS, and the same defect the corpus already records for `logger` from the
+handler side: the emulator's own log event reaches the handler with the wrong
+shape, tagged as an `error_logger` report rather than as an emulator event, so
+whatever formats it downstream produces different text. Recorded here as well
+because these four cases test the FORMATTED OUTPUT rather than the event term,
+and a fix has to satisfy both.
 
 ### `ets_tough_SUITE.erl`
 
 `lib/stdlib/test/ets_tough_SUITE.erl`
 
-- **`ex1`** — UNCLASSIFIED. 
+- **`ex1`** — ADDRESS. `ets_tough_SUITE:ex1` fails with a bare `failed`, which is what the case
+reports when its generated ETS workload disagrees with the expected result.
+The case builds a large mixed sequence of inserts, lookups, deletes and
+`match`/`select` traversals over several table types and compares against a
+model.
+
+ADDRESS, not yet isolated. The suite is deliberately whole-workload rather
+than per-operation, so the useful next step is to shrink it: it seeds from a
+fixed sequence, so re-running with the sequence truncated bisects to a single
+operation. Every other `ets` case in this corpus passes, which says the gap is
+in a combination rather than in one primitive.
 
 ### `filelib_SUITE.erl`
 
 `lib/stdlib/test/filelib_SUITE.erl`
 
-- **`find_source`** — UNCLASSIFIED. 
-- **`find_source_otp`** — UNCLASSIFIED. 
-- **`find_source_subdir`** — UNCLASSIFIED. 
+- **`find_source`** — ADDRESS. `filelib:find_source/1,3` cannot find sources under DREAM's embedded OTP root.
+`find_source_otp` says so exactly:
+`{failed_to_find, "socket_registry",
+"/__dream_embedded_otp__/lib/erts-17.0.5/ebin/socket_registry.beam",
+{error,not_found}}`. `find_source` and `find_source_subdir` fail the same way
+on their own staged trees, with `{error, not_found}`.
+
+ADDRESS, and downstream of the `code:root_dir/0` row the parity register
+already carries: `filelib:find_source/1` walks up from a beam file's directory
+looking for `src/`, and DREAM's beams are served from an in-binary archive
+rooted at a virtual path with no on-disk existence, so there is nothing to walk
+up to. The visible consumers are the same class as that row's `mix release`
+case: anything that maps a loaded module back to its source (a debugger, a
+coverage tool, `ct_doctest` on an OTP module).
+- **`find_source_otp`** — ADDRESS. `filelib:find_source/1,3` cannot find sources under DREAM's embedded OTP root.
+`find_source_otp` says so exactly:
+`{failed_to_find, "socket_registry",
+"/__dream_embedded_otp__/lib/erts-17.0.5/ebin/socket_registry.beam",
+{error,not_found}}`. `find_source` and `find_source_subdir` fail the same way
+on their own staged trees, with `{error, not_found}`.
+
+ADDRESS, and downstream of the `code:root_dir/0` row the parity register
+already carries: `filelib:find_source/1` walks up from a beam file's directory
+looking for `src/`, and DREAM's beams are served from an in-binary archive
+rooted at a virtual path with no on-disk existence, so there is nothing to walk
+up to. The visible consumers are the same class as that row's `mix release`
+case: anything that maps a loaded module back to its source (a debugger, a
+coverage tool, `ct_doctest` on an OTP module).
+- **`find_source_subdir`** — ADDRESS. `filelib:find_source/1,3` cannot find sources under DREAM's embedded OTP root.
+`find_source_otp` says so exactly:
+`{failed_to_find, "socket_registry",
+"/__dream_embedded_otp__/lib/erts-17.0.5/ebin/socket_registry.beam",
+{error,not_found}}`. `find_source` and `find_source_subdir` fail the same way
+on their own staged trees, with `{error, not_found}`.
+
+ADDRESS, and downstream of the `code:root_dir/0` row the parity register
+already carries: `filelib:find_source/1` walks up from a beam file's directory
+looking for `src/`, and DREAM's beams are served from an in-binary archive
+rooted at a virtual path with no on-disk existence, so there is nothing to walk
+up to. The visible consumers are the same class as that row's `mix release`
+case: anything that maps a loaded module back to its source (a debugger, a
+coverage tool, `ct_doctest` on an OTP module).
 
 ### `format_SUITE.erl`
 
 `lib/stdlib/test/format_SUITE.erl`
 
-- **`hang_1`** — UNCLASSIFIED. 
+- **`hang_1`** — ADDRESS. `io:format/3` with an invalid device answers `ok` where OTP raises. The case
+asserts `?assertException(error, _, io:format({}, "", []))`
+(`format_SUITE.erl:65`) and records `{unexpected_success, ok}`: DREAM accepted
+`{}` as an io device and wrote through it.
+
+ADDRESS, and the same family as the `io` device rows the parity register
+carries for `calling_self` and for an unregistered atom device that writes to
+the default device instead of raising. One rule underneath all of them: an
+unrecognised device must be refused at the API boundary rather than fall
+through to the default output.
 
 ### `gen_event_SUITE.erl`
 
 `lib/stdlib/test/gen_event_SUITE.erl`
 
-- **`send_request_check_reqid_collection`** — UNCLASSIFIED. 
-- **`send_request_receive_reqid_collection`** — UNCLASSIFIED. 
-- **`start_opt`** — UNCLASSIFIED. 
+- **`send_request_check_reqid_collection`** — ADDRESS. A `gen_event` request whose server was killed reports a different error term.
+Both cases build a `reqid_collection`, kill the manager, and expect a specific
+shape back from `gen_event:receive_response/3` and `check_response/3`; DREAM
+delivers `{error, {killed, <0.285.0>}}` for the outstanding request where the
+suite's helper expects the response it was written for.
+
+ADDRESS, not yet isolated to which half is wrong: the error CLASS reaching the
+caller, or the point in the collection at which it is delivered (the same run
+still carries three unanswered request ids in the collection map). The suite's
+own helper name, `send_request_receive_reqid_collection_error/3`, says the
+error path is the subject, so the comparison to make is the exact term OTP
+delivers for a killed manager against DREAM's, on a collection with more than
+one outstanding request.
+- **`send_request_receive_reqid_collection`** — ADDRESS. A `gen_event` request whose server was killed reports a different error term.
+Both cases build a `reqid_collection`, kill the manager, and expect a specific
+shape back from `gen_event:receive_response/3` and `check_response/3`; DREAM
+delivers `{error, {killed, <0.285.0>}}` for the outstanding request where the
+suite's helper expects the response it was written for.
+
+ADDRESS, not yet isolated to which half is wrong: the error CLASS reaching the
+caller, or the point in the collection at which it is delivered (the same run
+still carries three unanswered request ids in the collection map). The suite's
+own helper name, `send_request_receive_reqid_collection_error/3`, says the
+error path is the subject, so the comparison to make is the exact term OTP
+delivers for a killed manager against DREAM's, on a collection with more than
+one outstanding request.
+- **`start_opt`** — DEFERRED. `{min_heap_size, N}` passed through `gen_event`'s `spawn_opt` does not reach
+the process. The case starts a manager with
+`{spawn_opt, [{min_heap_size, MinHeapSz}]}` and then asserts
+`HeapSz > MinHeapSz` from `erlang:process_info(Pid, heap_size)`
+(`gen_event_SUITE.erl:291`); DREAM's heap is smaller.
+
+DEFERRED, as the `min_heap_size` row the parity register already carries:
+observable only through `process_info` heap-size edges and GC timing, with a
+tiny behavioural impact, and DREAM is granted its own allocation strategy by
+the BEAM-compatibility stewardship doc. Recorded here so the row has a
+concrete upstream assertion attached to it rather than only a description.
 
 ### `gen_fsm_SUITE.erl`
 
 `lib/stdlib/test/gen_fsm_SUITE.erl`
 
-- **`hibernate`** — UNCLASSIFIED. 
+- **`hibernate`** — ADDRESS. A hibernating process does not report `erlang:hibernate/3` as its current
+function. The case hibernates a `gen_fsm` and then checks
+`erlang:process_info(Pid, current_function)`, failing with
+`{test_case_failed, not_in_erlang_hibernate_3}`.
+
+ADDRESS. `current_function` reporting `{erlang, hibernate, 3}` is how OTP's own
+code, and every process-inspection tool built on `process_info/2`, tells a
+hibernated process apart from a merely idle one. DREAM hibernates (the case
+reaches this check, so the process did suspend); it is the reported current
+function that differs, which is the same class as the register's row about a
+suspended BIF reporting the caller's MFA rather than its own.
 
 ### `lists_SUITE.erl`
 
@@ -732,62 +3473,769 @@ and it is blocked on the same two open defects.
 
 `lib/stdlib/test/rand_SUITE.erl`
 
-- **`basic_stats_shuffle`** — UNCLASSIFIED. 
-- **`bytes_count`** — UNCLASSIFIED. 
-- **`doctests`** — UNCLASSIFIED. 
-- **`initial_jump`** — UNCLASSIFIED. 
-- **`interval_float`** — UNCLASSIFIED. 
-- **`interval_int`** — UNCLASSIFIED. 
-- **`measure`** — UNCLASSIFIED. 
-- **`measure_shuffle`** — UNCLASSIFIED. 
-- **`plugin`** — UNCLASSIFIED. 
-- **`reference`** — UNCLASSIFIED. 
-- **`reference_jump_procdict`** — UNCLASSIFIED. 
-- **`reference_jump_state`** — UNCLASSIFIED. 
-- **`seed`** — UNCLASSIFIED. 
-- **`short_jump`** — UNCLASSIFIED. 
-- **`shuffle_elements`** — UNCLASSIFIED. 
-- **`shuffle_reference`** — UNCLASSIFIED. 
-- **`stats_standard_normal_box_muller`** — UNCLASSIFIED. 
-- **`uniform_real_conv`** — UNCLASSIFIED. 
+- **`basic_stats_shuffle`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`bytes_count`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`doctests`** — ADDRESS. `ct_doctest` reports `{5, errors}` over the `rand` module's own documentation
+examples.
+
+ADDRESS, and the same class as the `sofs` documentation-example row the parity
+register carries: a `-doc` example is executable documentation, so one that
+does not reproduce is a user-visible wrong answer with its expected value
+published beside it. Given the four `rand` defects classified in this file,
+the likely producers are the seeding examples, which is worth checking before
+treating these as five separate findings.
+- **`initial_jump`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`interval_float`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`interval_int`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+
+This case's earlier cause is closed. `rand:uniform_s(1 bsl 128, State)` used to
+cover 1/64 of its stated range — `uniform_range/7`'s `ShiftMask` is
+`bnot ?MASK(WeakLowBits)`, an arbitrary-precision value whose high bits are
+all ones, and modelling it as a 64-bit mask truncated the accumulator on every
+stitch, so a 128-bit draw carried about 122 bits and never reached its top.
+The draws now agree with OTP value-for-value, and the case stops at
+`rand_crypto_seed/2` (`rand_SUITE.erl:154`) instead.
+- **`measure`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`measure_shuffle`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`plugin`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`reference_jump_procdict`** — ADDRESS. `rand:jump/0,1` is not implemented for the sixteen-word ring algorithms.
+Measured on both engines:
+`rand:jump(rand:seed_s(exs1024s, {1,2,3}))` answers a jumped state on OTP
+29.0.5 and raises `badarg` here, and the same holds for `exs1024` and
+`exro928ss`; `exsss`, `exrop`, `exsp` and `exsplus` agree exactly on both
+engines. `exs64` has no jump on either.
+
+That is where these two cases now stop. Their earlier cause — a LIST seed
+being re-hashed instead of used as the state — is fixed, so the reference
+sequences they compare now start from the same state on both engines; the
+first `rand:jump/1` in `gen_jump_3` (`rand_SUITE.erl:2415`) then raises for
+the ring algorithms.
+
+ADDRESS. `jump/0,1` is documented for every algorithm that has one, and it is
+what a caller uses to give each of N workers a non-overlapping sub-sequence
+from one seed. Raising `badarg` is at least loud, so nobody silently gets an
+overlapping stream, but three of the eight algorithms cannot be used that way
+at all. The remaining work is transcribing the two jump polynomials from
+`rand.erl` (`exs1024_jump/1` and `exro928_jump/1`); the ring state and its
+`next` are already exact here.
+- **`reference_jump_state`** — ADDRESS. `rand:jump/0,1` is not implemented for the sixteen-word ring algorithms.
+Measured on both engines:
+`rand:jump(rand:seed_s(exs1024s, {1,2,3}))` answers a jumped state on OTP
+29.0.5 and raises `badarg` here, and the same holds for `exs1024` and
+`exro928ss`; `exsss`, `exrop`, `exsp` and `exsplus` agree exactly on both
+engines. `exs64` has no jump on either.
+
+That is where these two cases now stop. Their earlier cause — a LIST seed
+being re-hashed instead of used as the state — is fixed, so the reference
+sequences they compare now start from the same state on both engines; the
+first `rand:jump/1` in `gen_jump_3` (`rand_SUITE.erl:2415`) then raises for
+the ring algorithms.
+
+ADDRESS. `jump/0,1` is documented for every algorithm that has one, and it is
+what a caller uses to give each of N workers a non-overlapping sub-sequence
+from one seed. Raising `badarg` is at least loud, so nobody silently gets an
+overlapping stream, but three of the eight algorithms cannot be used that way
+at all. The remaining work is transcribing the two jump polynomials from
+`rand.erl` (`exs1024_jump/1` and `exro928_jump/1`); the ring state and its
+`next` are already exact here.
+- **`seed`** — ADDRESS. `rand:export_seed/0` does not notice `erase(rand_seed)`. Measured on both
+engines: after `rand:seed(exsss, {1,2,3})` and then `erase(rand_seed)`,
+`rand:export_seed()` is `undefined` on OTP 29.0.5 and
+`{exsss,[117085240290607817|199386643319833935]}` here, which is the seed from
+before the erase. The process dictionary itself agrees on both engines that
+the only key is `rand_seed` and that it is gone.
+
+ADDRESS. The documented contract is explicit that `export_seed/0` answers
+`undefined` when the process has no seed, and erasing `rand_seed` is how a
+process asks for a fresh one, so DREAM is holding generator state somewhere
+the caller cannot clear. That makes the seed outlive the erase, which is a
+correctness problem for any code that reseeds deliberately (a test wanting
+reproducibility, a worker wanting to diverge from its parent).
+
+Where the state lives is the reason. OTP keeps it in the process dictionary
+under `rand_seed` and reads it back on every call, so erasing the key IS
+clearing the generator. DREAM keeps the operational state on the process
+itself and only MIRRORS it into `rand_seed`, so a pdict mutation of that key
+changes the copy the caller can see and not the one the next draw uses. The
+mirror is written through `Process::pending_pdict_writes` because the pdict
+lives a layer above the BIFs; closing this needs the reverse direction as
+well, so that `erase(rand_seed)` drops the cached state and
+`put(rand_seed, State)` installs it.
+- **`short_jump`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`shuffle_elements`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`shuffle_reference`** — ADDRESS. `rand`'s documented PLUG-IN protocol is not supported: DREAM's native `rand`
+answers a handler map with no function fields, and refuses a foreign one.
+Measured on both engines: `element(1, rand:seed_s(exsss, {1,2,3}))` is
+`#{type => exsss, next => #Fun<rand.0...>, bits => 58, ...}` on OTP 29.0.5 and
+`#{bits => 58, type => exsss}` here, and
+`crypto:rand_seed_alg(crypto_aes, <<1:64>>)` — which is exactly
+`rand:seed(rand_seed_alg_s(Alg, Seed))`, a `rand:seed/1` call carrying
+crypto's own handler map — raises `badarg` from `crypto.erl:2318` here and
+answers a handler map on OTP.
+
+One cause, two symptoms, and it is the largest single item in this file. The
+paths DREAM intercepts natively are exact: `seed_s/2` with a tuple or list
+seed, `uniform_s/1,2`, `uniform_real_s/1` and the `jump` the ring algorithms
+lack all agree value-for-value on both engines. It is the paths that go
+THROUGH the map that break — `rand:shuffle/1,2` matches
+`#{bits := Bits, next := Next}` (`rand.erl:2078`) and has no clause for a map
+without `next`, and `rand:seed/1` on a handler DREAM does not own is refused
+rather than run.
+
+ADDRESS. The handler map is not private state: `rand` documents it as the
+interface a caller supplies to plug in its own generator, and `crypto` is the
+in-tree consumer of exactly that. The fix is structural rather than
+arithmetic — DREAM's native `rand` must either publish a complete handler map
+or decline the generic entry points so the real `rand.erl` runs — so it wants
+a decision recorded before the code, not a patch per case.
+- **`uniform_real_conv`** — ADDRESS. `rand:uniform_real_s/1`'s float conversion disagrees at an edge value. The
+case sweeps `uniform_real_gen/1` across the conversion boundaries and reports
+`{error, badarg, 0.9999999999999999, ...}` from `uniform_real_conv_check/3`.
+
+ADDRESS, not yet isolated further. The ordinary path agrees:
+`rand:uniform_real_s(rand:seed_s(exsss, {1,2,3}))` answers
+`0.5455598952593053` on both engines. So this is the conversion's extreme end
+rather than the generator, which narrows it to how a 58-bit draw is turned
+into a float once the leading bits are all ones. The case prints the offending
+value, so the next step is reading its log rather than instrumenting anything.
 
 ### `re_SUITE.erl`
 
 `lib/stdlib/test/re_SUITE.erl`
 
-- **`combined_options`** — UNCLASSIFIED. 
-- **`compile_options`** — UNCLASSIFIED. 
-- **`error_handling`** — UNCLASSIFIED. 
-- **`error_info`** — UNCLASSIFIED. 
-- **`global_capture`** — UNCLASSIFIED. 
-- **`import`** — UNCLASSIFIED. 
-- **`kill_yielding`** — UNCLASSIFIED. 
-- **`last_test`** — UNCLASSIFIED. 
-- **`match_limit`** — UNCLASSIFIED. 
-- **`old_pcre1`** — UNCLASSIFIED. 
-- **`opt_dupnames`** — UNCLASSIFIED. 
-- **`opt_never_utf`** — UNCLASSIFIED. 
-- **`opt_no_start_optimize`** — UNCLASSIFIED. 
-- **`pcre2`** — UNCLASSIFIED. 
-- **`pcre2_incompat`** — UNCLASSIFIED. 
-- **`pcre_compile_workspace_overflow`** — UNCLASSIFIED. 
-- **`re_backwards_accented`** — UNCLASSIFIED. 
-- **`re_infinite_loop`** — UNCLASSIFIED. 
-- **`re_version`** — UNCLASSIFIED. 
-- **`replace_autogen`** — UNCLASSIFIED. 
-- **`replace_return`** — UNCLASSIFIED. 
-- **`replace_with_fun`** — UNCLASSIFIED. 
-- **`run_options`** — UNCLASSIFIED. 
-- **`split_autogen`** — UNCLASSIFIED. 
-- **`split_options`** — UNCLASSIFIED. 
-- **`sub_binaries`** — UNCLASSIFIED. 
-- **`yield_on_subject_validation`** — UNCLASSIFIED. 
+- **`combined_options`** — ADDRESS. The `{newline, cr}` and `{newline, any}` conventions have no backend
+equivalent, so DREAM refuses them rather than silently using `lf` semantics:
+`re:compile("abcd.*D", [{newline,cr}])` is `{ok, MP}` on OTP 29.0.5 and
+`{error, {"{newline, cr|any} is not supported by the DREAM regex engine; use
+{newline, lf|crlf|anycrlf}", 0}}` here, and each of these cases dies on the
+first line that asks for one.
+
+The engine has exactly two line-terminator settings: `\n` (the OTP default,
+which is `lf`) and a CRLF mode covering `\r\n`, `\r` and `\n` (exact for
+`anycrlf`, an approximation for strict `crlf`). `cr` needs a terminator set of
+`\r` ALONE — so `.` must skip `\r` but match `\n`, the opposite of the
+engine's only other mode — and `any` needs the full Unicode set (VT, FF, NEL,
+LS, PS as well). Both are reachable by rewriting `.`, `^` and `$` in the
+pattern the way DREAM already rewrites `$` and `\R`; neither is expressible by
+a builder flag.
+
+ADDRESS. `{newline, Type}` is a documented compile option and refusing two of
+its five values is a real gap, not a backend-capability boundary of the kind
+ADR 0027 covers: the refusal is loud (an `{error, _}` naming the option), so
+nothing silently mismatches, but a caller with CR-terminated input cannot
+express it at all.
+- **`compile_options`** — ADDRESS. The `{newline, cr}` and `{newline, any}` conventions have no backend
+equivalent, so DREAM refuses them rather than silently using `lf` semantics:
+`re:compile("abcd.*D", [{newline,cr}])` is `{ok, MP}` on OTP 29.0.5 and
+`{error, {"{newline, cr|any} is not supported by the DREAM regex engine; use
+{newline, lf|crlf|anycrlf}", 0}}` here, and each of these cases dies on the
+first line that asks for one.
+
+The engine has exactly two line-terminator settings: `\n` (the OTP default,
+which is `lf`) and a CRLF mode covering `\r\n`, `\r` and `\n` (exact for
+`anycrlf`, an approximation for strict `crlf`). `cr` needs a terminator set of
+`\r` ALONE — so `.` must skip `\r` but match `\n`, the opposite of the
+engine's only other mode — and `any` needs the full Unicode set (VT, FF, NEL,
+LS, PS as well). Both are reachable by rewriting `.`, `^` and `$` in the
+pattern the way DREAM already rewrites `$` and `\R`; neither is expressible by
+a builder flag.
+
+ADDRESS. `{newline, Type}` is a documented compile option and refusing two of
+its five values is a real gap, not a backend-capability boundary of the kind
+ADR 0027 covers: the refusal is loud (an `{error, _}` naming the option), so
+nothing silently mismatches, but a caller with CR-terminated input cannot
+express it at all.
+- **`error_info`** — ADDRESS. Nine of `re`'s `error_info` maps disagree with OTP. `error_info_lib` compares
+the `error_info` map on each `re` BIF's `badarg` against OTP's, and the case
+reports `{test_case_failed, {9, errors}}`.
+
+ADDRESS, and already carried by the parity register's BIF `error_info` row,
+which records that the class and reason are right throughout and only the
+explanation is absent or blames the wrong argument. That row also separates the
+`re` entries that differ ONLY in the regex engine's own compile diagnostic,
+which are a `c-pcre2` matter rather than an `error_info` one; this case counts
+both kinds together, so closing the `error_info` half will lower the number
+without taking it to zero.
+- **`import`** — ADDRESS. `re:import/1` does not rebuild a working pattern from an exported one.
+`import_do/2` exports a compiled pattern, re-imports it, and asserts
+`match = re:run("exported", Imported, [{capture,none}])`; DREAM answers
+`nomatch`.
+
+ADDRESS, and the in-DREAM half of the export row the parity register already
+carries. That row is about the export tuple DREAM produces being rejected by
+C BEAM; this is the round trip failing inside DREAM itself, on the fallback
+paths the case exercises (a tuple whose fallback binary has been replaced, and
+one whose PCRE version has been bumped so the fallback must be used). The
+export tuple carries the pattern SOURCE precisely so it can be recompiled by a
+foreign engine, so both halves are reachable from the same fix.
+- **`kill_yielding`** — ADDRESS. `re:run/2,3` runs to completion in one uninterrupted native body.
+`yield_on_subject_validation` traces the matching process with
+`erlang:trace(P, true, [running])` and requires at least five `out`/`in` pairs
+while a large subject is validated; DREAM produces none. `kill_yielding`
+spawns a match, kills the process mid-run, and requires the exit reason to be
+`killed`; DREAM's process is already `normal` because the match finished before
+the signal was handled.
+
+ADDRESS, and a consumer of the two register rows that own this class: long
+native bodies that do not yield, and a suspended BIF reporting the caller's MFA
+in the `running` trace. Both are needed here, since the case counts trace pairs
+by name. Scheduler-visible rather than cosmetic: a long `re:run` stalls every
+other process on its scheduler and cannot be interrupted.
+- **`last_test`** — OUT-OF-DOMAIN. `erts_debug:set_internal_state(available_internal_state, true)` raises `badarg`
+on the case's first line. Everything after it reads
+`erts_debug:get_internal_state(re_yield_coverage)`, a C BEAM counter recording
+which of the emulator's `re` yield points the run touched.
+
+OUT-OF-DOMAIN. `erts_debug`'s internal-state surface is C BEAM emulator
+introspection (ADR 0016), and `re_yield_coverage` in particular reports on the
+C `re` NIF's own trap points, which do not exist in a Rust backend. Same
+boundary as the other `erts_debug:set_internal_state/2` entries in this corpus.
+- **`match_limit`** — ADDRESS. `{match_limit, N}`, `{match_limit_recursion, N}` and `report_errors` are
+accepted and then ignored. Measured on both engines:
+`re:run("aaaaaaaaaaaaaz", "(a+)*zz", [{match_limit,3000}, report_errors])` is
+`{error, match_limit}` on OTP 29.0.5 and `nomatch` here. `re_infinite_loop`
+asserts the same shape for a catastrophically-backtracking email pattern.
+
+ADDRESS. Silently ignoring an accepted option is the wrong failure mode
+whichever way it is fixed: a caller that passes `report_errors` is asking to be
+told the difference between "no match" and "gave up", and DREAM currently
+collapses the two. The option is only meaningful for a backtracking engine, and
+the default backend is one, so this is not a backend-capability boundary the
+way the unsupported-construct group is.
+- **`old_pcre1`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\X` is `Invalid escape: \X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
+
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
+- **`opt_never_utf`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\X` is `Invalid escape: \X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
+
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
+- **`opt_no_start_optimize`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\X` is `Invalid escape: \X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
+
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
+- **`pcre2`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\X` is `Invalid escape: \X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
+
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
+- **`pcre2_incompat`** — ADDRESS. The `{newline, cr}` and `{newline, any}` conventions have no backend
+equivalent, so DREAM refuses them rather than silently using `lf` semantics:
+`re:compile("abcd.*D", [{newline,cr}])` is `{ok, MP}` on OTP 29.0.5 and
+`{error, {"{newline, cr|any} is not supported by the DREAM regex engine; use
+{newline, lf|crlf|anycrlf}", 0}}` here, and each of these cases dies on the
+first line that asks for one.
+
+The engine has exactly two line-terminator settings: `\n` (the OTP default,
+which is `lf`) and a CRLF mode covering `\r\n`, `\r` and `\n` (exact for
+`anycrlf`, an approximation for strict `crlf`). `cr` needs a terminator set of
+`\r` ALONE — so `.` must skip `\r` but match `\n`, the opposite of the
+engine's only other mode — and `any` needs the full Unicode set (VT, FF, NEL,
+LS, PS as well). Both are reachable by rewriting `.`, `^` and `$` in the
+pattern the way DREAM already rewrites `$` and `\R`; neither is expressible by
+a builder flag.
+
+ADDRESS. `{newline, Type}` is a documented compile option and refusing two of
+its five values is a real gap, not a backend-capability boundary of the kind
+ADR 0027 covers: the refusal is loud (an `{error, _}` naming the option), so
+nothing silently mismatches, but a caller with CR-terminated input cannot
+express it at all.
+- **`pcre_compile_workspace_overflow`** — DEFERRED. Both engines REFUSE the pattern; only the diagnostic text differs. The case
+compiles 1180 nested groups and accepts either of two PCRE2 messages,
+`"regular expression is too complicated"` or
+`"parentheses are too deeply nested (stack check)"`. DREAM answers
+`{error,{"Pattern too deeply nested",63}}`, which is its own backend's message
+for the same refusal.
+
+DEFERRED for the same reason the parity register already gives for the `re`
+entries in its `error_info` row: the expected strings are PCRE2's own compile
+diagnostics, so reproducing them verbatim means being PCRE2. Nothing about the
+outcome differs, only the text a user reads, and the safe default reports the
+message its engine actually produced rather than copying a string from an
+engine it is not.
+- **`re_backwards_accented`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\X` is `Invalid escape: \X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
+
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
+- **`re_infinite_loop`** — ADDRESS. `{match_limit, N}`, `{match_limit_recursion, N}` and `report_errors` are
+accepted and then ignored. Measured on both engines:
+`re:run("aaaaaaaaaaaaaz", "(a+)*zz", [{match_limit,3000}, report_errors])` is
+`{error, match_limit}` on OTP 29.0.5 and `nomatch` here. `re_infinite_loop`
+asserts the same shape for a catastrophically-backtracking email pattern.
+
+ADDRESS. Silently ignoring an accepted option is the wrong failure mode
+whichever way it is fixed: a caller that passes `report_errors` is asking to be
+told the difference between "no match" and "gave up", and DREAM currently
+collapses the two. The option is only meaningful for a backtracking engine, and
+the default backend is one, so this is not a backend-capability boundary the
+way the unsupported-construct group is.
+- **`re_version`** — FEATURE-FLAG. `re:version/0` names DREAM's own engine, not a PCRE release. Measured on both
+engines: OTP 29.0.5 answers `<<"10.47 2025-10-21">>` and DREAM answers
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`. The case asserts the value
+matches `^\d{2}\.\d{2} 20\d{2}-\d{2}-\d{2}`, which is the PCRE2
+version-and-date form, so it can only pass on a PCRE2-backed build.
+
+FEATURE-FLAG, for the same ADR 0027 reason as the unsupported-construct group:
+the default build is deliberately not PCRE2, and reporting a PCRE2 release
+string from a backend that is not PCRE2 would be a false claim about which
+constructs the engine supports, which is worse than failing this assertion.
+- **`replace_autogen`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\X` is `Invalid escape: \X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
+
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
+- **`replace_return`** — ADDRESS. Three `re:replace/4` and `re:split/3` argument and encoding gaps.
+
+`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
+`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
+once per match. Same shape as the `binary:replace/3,4` fun row the parity
+register already carries, and it needs the same thing: a native body that can
+call back into a fun.
+
+`replace_return`: without the `unicode` option DREAM re-encodes the subject.
+`re:replace("ABC\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
+is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
+latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
+call agree, so this is the non-unicode path specifically.
+
+`split_options`: `re:split/3` refuses a character list carrying codepoints
+above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
+accepts it against a unicode-compiled pattern.
+
+ADDRESS. The first is a missing capability, the second is a wrong answer, and
+the third is an over-strict argument check.
+- **`replace_with_fun`** — ADDRESS. Three `re:replace/4` and `re:split/3` argument and encoding gaps.
+
+`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
+`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
+once per match. Same shape as the `binary:replace/3,4` fun row the parity
+register already carries, and it needs the same thing: a native body that can
+call back into a fun.
+
+`replace_return`: without the `unicode` option DREAM re-encodes the subject.
+`re:replace("ABC\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
+is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
+latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
+call agree, so this is the non-unicode path specifically.
+
+`split_options`: `re:split/3` refuses a character list carrying codepoints
+above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
+accepts it against a unicode-compiled pattern.
+
+ADDRESS. The first is a missing capability, the second is a wrong answer, and
+the third is an over-strict argument check.
+- **`split_autogen`** — FEATURE-FLAG. The safe-default `re` backend refuses a pattern PCRE2 compiles. DREAM is not
+PCRE2-backed: the engine identifies itself as
+`<<"fancy-regex-0.18.0 (PCRE-subset/Rust)">>`, and each of these cases dies on
+the first construct outside that subset, with the backend's own diagnostic:
+`\X` is `Invalid escape: \X` (`re_backwards_accented`), `(*COMMIT)` is
+`Backtracking control verbs other than 'fail'` (`opt_no_start_optimize`),
+`(*UTF)` is parsed as a repeat and rejected (`opt_never_utf`), and the two
+generated PCRE corpora (`run_pcre_tests`, `run_old_pcre1_tests`) plus the
+generated `replace` and `split` corpora hit the same wall on their first
+unsupported pattern.
+
+FEATURE-FLAG under ADR 0027: this is the tail the default-off `c-pcre2`
+backend exists for, and the parity register already carries it as a
+FEATURE-FLAG row rather than a gap. The stock CLI stays pure Rust for `re`, so
+these cases fail by construction on a default build; a `c-pcre2` build is where
+they are expected to run.
+
+Loud rather than silent: every one of them raises `badarg` naming the
+construct, so a caller learns the pattern was refused instead of getting a
+wrong match.
+- **`split_options`** — ADDRESS. Three `re:replace/4` and `re:split/3` argument and encoding gaps.
+
+`replace_with_fun`: a `fun((binary()) -> iodata())` replacement raises
+`badarg` with `*** argument 3: not a valid replacement`, where OTP calls it
+once per match. Same shape as the `binary:replace/3,4` fun row the parity
+register already carries, and it needs the same thing: a native body that can
+call back into a fun.
+
+`replace_return`: without the `unicode` option DREAM re-encodes the subject.
+`re:replace("ABC\305abcdABCabcdA", "a(?<FOO>bcd)", "X", [global,{return,binary}])`
+is `<<"ABC",197,"XABCXA">>` on OTP and `<<"ABCÅXABCXA"/utf8>>` here, so a
+latin-1 byte comes back as two UTF-8 bytes. The `unicode` variants of the same
+call agree, so this is the non-unicode path specifically.
+
+`split_options`: `re:split/3` refuses a character list carrying codepoints
+above 255 as the subject (`*** argument 1: not an iodata term`) where OTP
+accepts it against a unicode-compiled pattern.
+
+ADDRESS. The first is a missing capability, the second is a wrong answer, and
+the third is an over-strict argument check.
+- **`sub_binaries`** — ADDRESS. Captured binaries do not reference the subject. The case matches against a
+4096-byte binary and asserts `binary:referenced_byte_size(B) =:= 4096` for each
+`{capture, _, binary}` result, which is how OTP proves the capture is a
+sub-binary into the subject rather than a copy. DREAM answers 288, the size of
+the captured slice itself.
+
+ADDRESS, measurable as memory rather than as a wrong value: every capture over
+a large subject copies its bytes, so a global match over a big binary
+allocates proportionally to the total captured length where OTP allocates
+sub-binary headers. `binary:referenced_byte_size/1` is a documented public
+function, so the difference is observable and not only an allocation strategy.
+- **`yield_on_subject_validation`** — ADDRESS. `re:run/2,3` runs to completion in one uninterrupted native body.
+`yield_on_subject_validation` traces the matching process with
+`erlang:trace(P, true, [running])` and requires at least five `out`/`in` pairs
+while a large subject is validated; DREAM produces none. `kill_yielding`
+spawns a match, kills the process mid-run, and requires the exit reason to be
+`killed`; DREAM's process is already `normal` because the match finished before
+the signal was handled.
+
+ADDRESS, and a consumer of the two register rows that own this class: long
+native bodies that do not yield, and a suspended BIF reporting the caller's MFA
+in the `running` trace. Both are needed here, since the case counts trace pairs
+by name. Scheduler-visible rather than cosmetic: a long `re:run` stalls every
+other process on its scheduler and cannot be interrupted.
 
 ### `records_SUITE.erl`
 
 `lib/stdlib/test/records_SUITE.erl`
 
-- **`doctests`** — UNCLASSIFIED. 
+- **`doctests`** — ADDRESS. `ct_doctest` disagrees on documentation examples in this module: `{7, errors}`
+for `records_SUITE`'s `doctests` case and `{3, errors}` for `zstd_SUITE`'s.
+
+ADDRESS, and the same class as the `sofs` documentation-example row the parity
+register carries. A `-doc` example is executable documentation: an example that
+does not reproduce is a user-visible wrong answer with a published expected
+value beside it, which makes these unusually cheap to isolate. Not yet reduced
+to individual calls; `ct_doctest` prints each failing example in the case's own
+log, so the next step is reading them rather than instrumenting anything.
 
 ### `shell_docs_SUITE.erl`
 
@@ -831,13 +4279,44 @@ visible.
 
 `lib/stdlib/test/supervisor_SUITE.erl`
 
-- **`simple_one_for_one_corruption`** — UNCLASSIFIED. 
+- **`simple_one_for_one_corruption`** — ADDRESS. A supervisor's heap does not shrink to OTP's size after an explicit
+`erlang:garbage_collect/1`. The case starts a temporary `simple_one_for_one`
+child with a 50,000-byte argument list, forces a GC on the supervisor, and
+fails if `process_info(SupPid, total_heap_size)` exceeds `2*N`, i.e. 100,000
+words. DREAM reports 121,536.
+
+ADDRESS, with one discriminator still open, and the discriminator matters
+because the two candidates get different classifications:
+
+- The supervisor is RETAINING the temporary child's argument list, which is
+  the leak the case was written to catch. That is a defect.
+- Or the term is gone and the heap is merely larger, which is the
+  post-fullsweep sizing headroom the parity register already carries as
+  DEFERRED: DREAM grows to fit twice the survivor count where OTP passes it
+  undoubled, and 121,536 against a 100,000 threshold is inside that factor.
+
+`total_heap_size` cannot tell them apart. What settles it is whether the
+50,000-element list is still reachable from the supervisor's state after the
+GC, which one heap walk answers. Recorded as ADDRESS until then, because a
+retention would be silent and unbounded, while the headroom reading only makes
+this entry noise.
 
 ### `tar_SUITE.erl`
 
 `lib/stdlib/test/tar_SUITE.erl`
 
-- **`unicode`** — UNCLASSIFIED. 
+- **`unicode`** — ADDRESS. A filename with a non-ASCII character does not round-trip:
+`{badmatch, {error, {"unicöde", enoent}}}` at `tar_SUITE.erl:1017`, so the
+file the case created a moment earlier cannot be found again by the same name.
+
+ADDRESS. The suite runs this case on a peer started with an explicit
+filename-encoding setting precisely because the answer depends on how the
+runtime converts between Erlang character data and the bytes it hands the
+operating system, so a mismatch means DREAM encodes on the way in and decodes
+differently on the way out (or vice versa). The consequence reaches well past
+`erl_tar`: any file whose name is not seven-bit ASCII is affected, and the
+failure mode is `enoent` on a file that exists, which reads as a missing file
+rather than as an encoding problem.
 
 ### `unicode_SUITE.erl`
 
@@ -856,13 +4335,47 @@ visible.
 
 `lib/stdlib/test/zstd_SUITE.erl`
 
-- **`cstream_with_dict`** — UNCLASSIFIED. 
-- **`doctests`** — UNCLASSIFIED. 
-- **`pledge`** — UNCLASSIFIED. 
+- **`cstream_with_dict`** — ADDRESS. `zstd:get_frame_header/1` is not implemented: `pledge` and `cstream_with_dict`
+both raise `badarg` from `zstd:get_frame_header_nif/1` (`zstd.erl:794`), the
+second by way of `zstd:get_dict_id/1`. `doctests` reports `{3, errors}` from
+`ct_doctest` over the `zstd` module's own documentation examples.
+
+ADDRESS. Frame-header inspection is how a caller learns a frame's content size
+and dictionary id before decompressing it, which is what `pledge/1` needs to
+size its output buffer, so the gap is a capability rather than a detail. The
+rest of the `zstd` surface passes, so this is a bounded addition rather than a
+backend question.
+- **`doctests`** — ADDRESS. `ct_doctest` disagrees on documentation examples in this module: `{7, errors}`
+for `records_SUITE`'s `doctests` case and `{3, errors}` for `zstd_SUITE`'s.
+
+ADDRESS, and the same class as the `sofs` documentation-example row the parity
+register carries. A `-doc` example is executable documentation: an example that
+does not reproduce is a user-visible wrong answer with a published expected
+value beside it, which makes these unusually cheap to isolate. Not yet reduced
+to individual calls; `ct_doctest` prints each failing example in the case's own
+log, so the next step is reading them rather than instrumenting anything.
+- **`pledge`** — ADDRESS. `zstd:get_frame_header/1` is not implemented: `pledge` and `cstream_with_dict`
+both raise `badarg` from `zstd:get_frame_header_nif/1` (`zstd.erl:794`), the
+second by way of `zstd:get_dict_id/1`. `doctests` reports `{3, errors}` from
+`ct_doctest` over the `zstd` module's own documentation examples.
+
+ADDRESS. Frame-header inspection is how a caller learns a frame's content size
+and dictionary id before decompressing it, which is what `pledge/1` needs to
+size its output buffer, so the gap is a capability rather than a detail. The
+rest of the `zstd` surface passes, so this is a bounded addition rather than a
+backend question.
 
 ### `zzz_SUITE.erl`
 
 `lib/stdlib/test/zzz_SUITE.erl`
 
-- **`lc_graph`** — UNCLASSIFIED. 
+- **`lc_graph`** — OUT-OF-DOMAIN. `erts_debug:lc_graph/0` raises `badarg`. The case dumps the C emulator's
+lock-checker graph, which only exists in a build compiled with lock checking
+(`--enable-lock-checking`), and writes it for later analysis.
+
+OUT-OF-DOMAIN. C BEAM lock ordering and the lock-checker that validates it are
+emulator internals with no counterpart in DREAM, and ADR 0016 puts that whole
+surface (lock counting, `runnable_ports`, DTrace/SystemTap) outside the
+project's ownership. Both the `kernel` and `stdlib` copies of `zzz_SUITE`
+carry the same case for the same reason.
 
