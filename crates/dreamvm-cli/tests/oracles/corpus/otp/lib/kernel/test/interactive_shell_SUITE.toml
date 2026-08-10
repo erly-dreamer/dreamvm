@@ -244,84 +244,96 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "external_editor"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
 case = "external_editor_unicode"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
 case = "external_editor_visual"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
@@ -352,28 +364,32 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "init_per_group"
 otp = "skipped"
 dream = "failed"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
@@ -564,28 +580,32 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_escape_sequence_end_of_prompt_followed_by_unicode"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
@@ -616,28 +636,32 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "shell_help"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
@@ -851,28 +875,32 @@ unknown in both directions, because no case in these groups has ever run.
 case = "shell_ignore_pager_commands"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
@@ -903,138 +931,158 @@ in the same group (`stop_during_init`, `wrap`, `noshell_raw`) pass.
 case = "shell_invalid_unicode"
 otp = "failed"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
 case = "shell_output_automatic_newline_ansi_escape_sequence"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
 case = "shell_suspend"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
 case = "test_invalid_keymap"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
 
 [[suite.divergence]]
 case = "test_valid_keymap"
 otp = "ok"
 dream = "skipped"
-classification = "ADDRESS"
+classification = "VERIFY"
 note = """
-`os:cmd/1` refuses a DEEP list where OTP accepts one, which fails
-`init_per_group` for the tmux groups and auto-skips every case inside them.
+FIXED since this was recorded, and not yet re-measured. `os:cmd/1` refused a
+DEEP list where OTP accepts any `io_lib:chars()`, which failed
+`init_per_group` for the tmux groups and auto-skipped every case inside them.
 `shell_test_lib:start_tmux/1` calls `shell_test_lib:tmux(["tmux ", "-V"])`
-(`shell_test_lib.erl:217`), and DREAM answers:
+(`shell_test_lib.erl:217`) and DREAM answered:
 
     bad argument
       in function  os:cmd/1
          called as os:cmd(["tmux ","-V"])
          *** argument 1: not a list of characters
 
-Measured directly on both engines, `os:cmd(["echo ", "hi"])` and
-`os:cmd(["echo", [32], ["hi"]])` are both `"hi\\n"` on OTP 29.0.5 and both
-raise `badarg` here; the flat `os:cmd("echo hi")` works on both, and a binary
-element (`os:cmd([<<"echo ">>, "hi"])`) raises on both. So the gap is exactly
-one thing: DREAM flattens no further than the top level, where OTP takes any
-iolist of characters.
+Measured on both engines at the time: `os:cmd(["echo ", "hi"])` and
+`os:cmd(["echo", [32], ["hi"]])` were both `"hi\n"` on OTP 29.0.5 and both
+raised here, while flat `os:cmd("echo hi")` worked on both.
 
-ADDRESS, and cheap relative to what it gates: this one argument conversion is
-the whole reason the tty and editor groups never start, here and in
-`io_ansi_SUITE`.
+`fix(bif-erlang): accept the deep list os:cmd/1 is documented to take` has
+since landed on main and flattens the argument as `io_lib:chars()` requires,
+so the reason these cases were skipped is gone.
+
+VERIFY, deliberately, rather than ADDRESS or a deletion. What is known: the
+gate that stopped the tmux groups starting is closed. What is NOT known is
+anything about the cases themselves, because none of them has ever run under
+DREAM in either direction. A re-record of this suite is what turns them into
+evidence.
 """
