@@ -130,21 +130,6 @@ pub enum BootExecError {
         budget: usize,
     },
 
-    /// Spawn-rate watchdog tripped: the live process count grew past the
-    /// configured cap mid-boot, which strongly suggests a supervised restart
-    /// loop. This bound stops pathological growth before the executor's outer
-    /// slot budget is exhausted.
-    #[error(
-        "boot script: spawn-loop suspected: process count grew to {process_count} mid-boot \
-         (cap={cap})"
-    )]
-    SpawnLoopSuspected {
-        /// The live process count when the watchdog tripped.
-        process_count: usize,
-        /// The configured cap.
-        cap: usize,
-    },
-
     /// ETF argument did not convert to a DREAM `Term`. The arg list in an
     /// `.apply` / `.kernelProcess` directive is verbatim ETF; an unconvertible
     /// shape (e.g. an unsupported reference form) becomes this.
@@ -235,20 +220,13 @@ pub enum BootExecError {
 /// Liveness is bounded by mechanisms that actually measure it, and they stay:
 /// the `Drained` arm of `drive_until_exit` gives every idle reason
 /// (autoload, hosted ingress, cross-scheduler, trap-waiting, ports, timers) its
-/// own wall-clock budget and returns `DriveOutcome::Wedged`, and
-/// `DEFAULT_SPAWN_LOOP_CAP` catches restart storms.
+/// own wall-clock budget and returns `DriveOutcome::Wedged`.
 ///
 /// What no longer self-terminates is a genuinely-running infinite loop, which
 /// OTP does not terminate either. Embedders that drive untrusted bytecode and
 /// need that backstop set an explicit bound with
 /// [`BootExecutor::with_apply_slot_budget`]; the tests here do exactly that.
 pub const DEFAULT_APPLY_SLOT_BUDGET: usize = usize::MAX;
-
-/// Default cap on the live process-table count during a boot script. A
-/// typical kernel + Elixir + logger boot reaches roughly 30-40 processes.
-/// Tripping this limit surfaces [`BootExecError::SpawnLoopSuspected`] before a
-/// restart loop consumes unbounded host memory.
-pub const DEFAULT_SPAWN_LOOP_CAP: usize = 1000;
 
 /// How long the drive loop may sit on a DRAINED run queue, without the node
 /// moving, before it calls the boot driver wedged.
@@ -454,9 +432,6 @@ impl<'a> BootExecutor<'a> {
                 arity: 1,
                 budget: apply_slot_budget,
             }),
-            DriveOutcome::SpawnLoop { process_count, cap } => {
-                Err(BootExecError::SpawnLoopSuspected { process_count, cap })
-            }
         }
     }
 }
@@ -801,9 +776,6 @@ enum DriveOutcome {
     Wedged(String),
     /// Slot budget exhausted; the target did not reach a terminal state.
     BudgetExceeded,
-    /// Live process-count grew past the watchdog cap; a spawn-restart loop
-    /// is suspected. Carries the observed count and the cap.
-    SpawnLoop { process_count: usize, cap: usize },
     /// `erlang:halt/0,1,2` (or `init:stop/0,1`) was called during the script.
     /// This is a clean exit, not a boot failure. Carries the raw OTP exit code.
     HaltRequested(i32),
@@ -860,23 +832,9 @@ fn drive_until_exit(
             let driver = std::thread::current();
             move || driver.unpark()
         }));
-    // Sample the live process count every 64 slots. A supervised restart loop
-    // can create processes much faster than the slot budget expires, so process
-    // growth needs its own bound.
-    const WATCHDOG_INTERVAL: usize = 64;
-    let cap = DEFAULT_SPAWN_LOOP_CAP;
-    for slot in 0..budget {
+    for _ in 0..budget {
         if let Some(hook) = progress_hook.as_deref_mut() {
             hook(scheduler);
-        }
-        if slot % WATCHDOG_INTERVAL == 0 {
-            let n = scheduler.process_count();
-            if n > cap {
-                return DriveOutcome::SpawnLoop {
-                    process_count: n,
-                    cap,
-                };
-            }
         }
         match scheduler.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
@@ -1631,7 +1589,7 @@ mod tests {
                 &hooked_target,
                 SLOT_BUDGET,
                 RETRY_SLEEP_BUDGET_MS,
-                None,
+                    None,
                 Some(&mut hook),
             ),
             DriveOutcome::BudgetExceeded
@@ -1735,7 +1693,6 @@ mod tests {
             | DriveOutcome::Crashed(_)
             | DriveOutcome::NodeDown(_)
             | DriveOutcome::BudgetExceeded
-            | DriveOutcome::SpawnLoop { .. }
             | DriveOutcome::HaltRequested(_) => {
                 panic!("socket delivery must wake the parked target to a normal return")
             }
@@ -1823,7 +1780,6 @@ mod tests {
             | DriveOutcome::Crashed(_)
             | DriveOutcome::NodeDown(_)
             | DriveOutcome::BudgetExceeded
-            | DriveOutcome::SpawnLoop { .. }
             | DriveOutcome::HaltRequested(_) => {
                 panic!("the napping target must reach a normal return")
             }
@@ -1938,7 +1894,6 @@ mod tests {
             | DriveOutcome::Crashed(_)
             | DriveOutcome::NodeDown(_)
             | DriveOutcome::BudgetExceeded
-            | DriveOutcome::SpawnLoop { .. }
             | DriveOutcome::HaltRequested(_) => {
                 panic!("expected a normal {{ok, woke}} return from the recovered receive")
             }
@@ -2020,7 +1975,6 @@ mod tests {
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
             | DriveOutcome::NodeDown(_)
-            | DriveOutcome::SpawnLoop { .. }
             | DriveOutcome::HaltRequested(_) => {
                 panic!("expected a normal `ok` return from the after-body")
             }
