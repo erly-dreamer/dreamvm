@@ -88,6 +88,11 @@ const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 // Other tags we need to skip over their fixed or length-prefixed bodies
 // so the prescan can navigate the byte stream correctly.
 const TAG_COMPRESSED: u8 = 80;
+/// `ATOM_INTERNAL_REF2`: a 16-bit index into an atom table, not a name. It
+/// introduces no atom, so the prescan skips its body without visiting.
+const TAG_ATOM_INTERNAL_REF2: u8 = 73;
+/// `ATOM_INTERNAL_REF3`: the same with a 24-bit index.
+const TAG_ATOM_INTERNAL_REF3: u8 = 75;
 const TAG_ATOM_CACHE_REF: u8 = 82;
 const TAG_SMALL_INTEGER_EXT: u8 = 97;
 const TAG_INTEGER_EXT: u8 = 98;
@@ -435,6 +440,8 @@ fn scan_uncompressed_structure(
             TAG_ATOM_CACHE_REF | TAG_SMALL_INTEGER_EXT => {
                 pos = checked_advance(payload, pos, 1)?;
             }
+            TAG_ATOM_INTERNAL_REF2 => pos = checked_advance(payload, pos, 2)?,
+            TAG_ATOM_INTERNAL_REF3 => pos = checked_advance(payload, pos, 3)?,
             TAG_INTEGER_EXT => pos = checked_advance(payload, pos, 4)?,
             TAG_FLOAT_EXT => pos = checked_advance(payload, pos, 31)?,
             TAG_NEW_FLOAT_EXT => pos = checked_advance(payload, pos, 8)?,

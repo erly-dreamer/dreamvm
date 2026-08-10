@@ -41,6 +41,10 @@ const LARGE_BIG_DIGIT_BYTE_CAP: usize = 65535 * 8;
 // Tag byte constants matching the OTP spec (mirrors `erly_etf::decode::tag`).
 mod tag {
     pub const RECORD_EXT: u8 = 67;
+    /// `ATOM_INTERNAL_REF2`, a 16-bit index into the node's atom table.
+    pub const ATOM_INTERNAL_REF2: u8 = 73;
+    /// `ATOM_INTERNAL_REF3`, a 24-bit index into the node's atom table.
+    pub const ATOM_INTERNAL_REF3: u8 = 75;
     pub const COMPRESSED: u8 = 80;
     pub const ATOM_CACHE_REF: u8 = 82;
     pub const SMALL_INTEGER_EXT: u8 = 97;
@@ -410,6 +414,15 @@ impl<'input> Decoder<'input, '_, '_, '_> {
                 let bytes = self.read_bytes(len)?;
                 ErlAtom::from_latin1(bytes).map_err(map_err)
             }
+            tag::ATOM_INTERNAL_REF2 => {
+                let index = u32::from(self.read_u16()?);
+                self.atom_at_registry_index(index)
+            }
+            tag::ATOM_INTERNAL_REF3 => {
+                let hi = u32::from(self.read_u8()?);
+                let index = (hi << 16) | u32::from(self.read_u16()?);
+                self.atom_at_registry_index(index)
+            }
             _ => Err(DecodeError::UnknownTag(t)),
         }?;
         if self
@@ -424,6 +437,34 @@ impl<'input> Decoder<'input, '_, '_, '_> {
             return Err(DecodeError::Truncated);
         }
         Ok(atom)
+    }
+
+    /// Resolve an already-existing atom named by its table index.
+    ///
+    /// `ATOM_INTERNAL_REF2` / `ATOM_INTERNAL_REF3` name an atom the runtime
+    /// already holds rather than spelling it out. OTP emits them only when
+    /// `DFLAG_INTERNAL_TAGS` is set — never from `term_to_binary/1,2` — but
+    /// `dec_term` accepts them from any source, checks the index with
+    /// `erts_is_atom_index_ok` and errors otherwise
+    /// (`erts/emulator/beam/external.c`). This mirrors that: an assigned index
+    /// resolves, an unassigned one is `badarg`.
+    ///
+    /// Real code reaches this. `ct_proper_ext:existing_atom/0`, which OTP's own
+    /// property suites use for `?CT_SAFE_ANY()` and `?CT_EXISTING_ATOM()`,
+    /// generates atoms by decoding `<<131, 75, Index:24>>` for a random index
+    /// below `system_info(atom_count)` — atom-limit-safe generation, since
+    /// inventing names would exhaust the table.
+    ///
+    /// The index space is the process-wide registry rather than a per-VM view,
+    /// which is the closest analogue DREAM has to OTP's node-wide atom table at
+    /// this layer: co-resident VMs share one registry, so an index assigned by
+    /// a sibling VM resolves here where OTP would have no such atom. It cannot
+    /// resolve to something that is not an atom, and the tag carries no name to
+    /// intern, so nothing new is admitted and no cap is bypassed.
+    fn atom_at_registry_index(&self, index: u32) -> Result<ErlAtom, DecodeError> {
+        dreamvm_term::atom_registry::resolve(index)
+            .map(|entry| entry.atom_index().atom().clone())
+            .ok_or(DecodeError::InvalidAtom)
     }
 
     /// Decode an atom tag straight to a DREAM atom term, building the index
@@ -533,9 +574,12 @@ impl<'input> Decoder<'input, '_, '_, '_> {
             }
             tag::FLOAT_EXT => self.decode_legacy_float().map_err(EtfError::Decode)?,
 
-            tag::ATOM_UTF8_EXT | tag::SMALL_ATOM_UTF8_EXT | tag::ATOM_EXT | tag::SMALL_ATOM_EXT => {
-                self.atom_term(t).map_err(EtfError::Decode)?
-            }
+            tag::ATOM_UTF8_EXT
+            | tag::SMALL_ATOM_UTF8_EXT
+            | tag::ATOM_EXT
+            | tag::SMALL_ATOM_EXT
+            | tag::ATOM_INTERNAL_REF2
+            | tag::ATOM_INTERNAL_REF3 => self.atom_term(t).map_err(EtfError::Decode)?,
 
             tag::SMALL_TUPLE_EXT => {
                 let arity = self.read_u8().map_err(EtfError::Decode)? as usize;
@@ -1735,6 +1779,57 @@ mod tests {
             Err(EtfError::Decode(DecodeError::NewFunPidExpected {
                 observed_tag: tag::SMALL_TUPLE_EXT
             }))
+        ));
+    }
+
+    /// Both internal atom-table tags resolve an atom already in the registry.
+    ///
+    /// `ct_proper_ext:existing_atom/0` builds exactly `<<131, 75, Index:24>>`
+    /// to draw an atom without inventing a name, so this is the shape OTP's own
+    /// property suites depend on. The index is taken from a freshly interned
+    /// atom rather than written as a literal: registry indices are assigned in
+    /// admission order, so a hard-coded one would assert on whatever the test
+    /// binary happened to intern first.
+    #[test]
+    fn the_internal_atom_ref_tags_resolve_a_registered_atom_by_index() {
+        let atom = ErlAtom::from_utf8(b"internal_ref_probe").expect("valid atom");
+        let index = dreamvm_term::atom_registry::intern_atom(&atom).index();
+
+        let ref3 = [
+            VERSION_BYTE,
+            tag::ATOM_INTERNAL_REF3,
+            (index >> 16) as u8,
+            (index >> 8) as u8,
+            index as u8,
+        ];
+        let decoded = binary_to_term(&ref3).expect("ATOM_INTERNAL_REF3 decodes");
+        assert_eq!(
+            decoded,
+            Term::atom_indexed(AtomIndex::pack(atom.clone(), 0, 0))
+        );
+
+        // The 16-bit form is the same lookup; it can only address the low
+        // 65,536 indices, so it is only exercised when the probe landed there.
+        if index <= u32::from(u16::MAX) {
+            let ref2 = [
+                VERSION_BYTE,
+                tag::ATOM_INTERNAL_REF2,
+                (index >> 8) as u8,
+                index as u8,
+            ];
+            let decoded = binary_to_term(&ref2).expect("ATOM_INTERNAL_REF2 decodes");
+            assert_eq!(decoded, Term::atom_indexed(AtomIndex::pack(atom, 0, 0)));
+        }
+    }
+
+    /// An index the registry never assigned is `badarg`, as OTP's
+    /// `erts_is_atom_index_ok` guard makes it.
+    #[test]
+    fn an_unassigned_internal_atom_index_is_rejected() {
+        let bytes = [VERSION_BYTE, tag::ATOM_INTERNAL_REF3, 0xFF, 0xFF, 0xFF];
+        assert!(matches!(
+            binary_to_term(&bytes),
+            Err(EtfError::Decode(DecodeError::InvalidAtom))
         ));
     }
 }
