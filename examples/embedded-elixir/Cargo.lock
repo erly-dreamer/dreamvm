@@ -1078,6 +1078,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-process",
  "dreamvm-resources",
@@ -1534,7 +1535,6 @@ dependencies = [
  "num-bigint",
  "tokio",
  "tracing",
- "yoke",
 ]
 
 [[package]]
@@ -1608,6 +1608,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "smallvec",
+ "yoke",
 ]
 
 [[package]]

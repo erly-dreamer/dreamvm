@@ -336,7 +336,6 @@ dependencies = [
  "num-bigint",
  "tokio",
  "tracing",
- "yoke",
 ]
 
 [[package]]
@@ -387,6 +386,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "smallvec",
+ "yoke",
 ]
 
 [[package]]
