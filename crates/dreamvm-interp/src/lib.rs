@@ -38301,7 +38301,7 @@ mod tests {
 
     #[test]
     fn rustler_nif_send_emits_process_trace_but_not_sequence_trace() {
-        use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken, SpawnOpts};
+        use dreamvm_process::{MsgToken, ProcessTable, RoutedPidSignal, SeqTraceToken, SpawnOpts};
         use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
         use dreamvm_trace::flags::TRACE_SEND;
 
@@ -38345,6 +38345,10 @@ mod tests {
             vec![a_tx, b_tx],
             Box::new(move |pid| usize::from(pid == &receiver_home)),
         );
+        let (routed_a_tx, _routed_a_rx) = Channel::<RoutedPidSignal>::new();
+        let (routed_b_tx, routed_b_rx) = Channel::<RoutedPidSignal>::new();
+        process_table
+            .install_routed_cross_sched_outbox(vec![routed_a_tx, routed_b_tx], Box::new(|_| None));
         process_table.install_inbox_directory(directory);
         let process_bif_table = ProcessBifTable::new();
         let caller_pid = process_table
@@ -38379,9 +38383,17 @@ mod tests {
         };
         assert!(delivered);
         assert!(
+            b_rx.drain().is_empty(),
+            "exact NIF delivery bypasses the raw scheduler-control lane"
+        );
+        assert!(
             matches!(
-                b_rx.drain().as_slice(),
-                [CrossSchedSignal::Wake { target }] if target == &receiver_pid
+                routed_b_rx.drain().as_slice(),
+                [signal]
+                    if matches!(
+                        signal.signal(),
+                        CrossSchedSignal::Wake { target } if target == &receiver_pid
+                    )
             ),
             "the reserved trace and payload share one sibling wake"
         );
