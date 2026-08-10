@@ -1801,84 +1801,104 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
     const USE_OS_THREADS: bool;
 }
 
+/// Instructions one slot may dispatch before yielding regardless of reductions.
+///
+/// [`StandardCost`] charges a reduction per call, matching OTP. That leaves one
+/// shape uncharged on both VMs: a backward branch with no call in the cycle,
+/// which decrements nothing and therefore never exhausts a slot. The Erlang and
+/// Elixir compilers cannot emit it (Erlang's only iteration construct is
+/// recursion, so every loop closes through a call), and C BEAM has the same
+/// hole for the same reason. DREAM does not rely on the input being
+/// compiler-generated: a wedged scheduler thread would take every other process
+/// on that scheduler down with it, and the resilience contract asks for a
+/// defined state on bytecode the loader accepted.
+///
+/// So the slot also ends after this many dispatched instructions. The counter
+/// is not `fcalls`: it charges no reduction, so `process_info(P, reductions)`,
+/// `statistics(reductions)` and a process's scheduler share are exactly what
+/// they were, and any BEAM-observable count stays OTP's. It is a bound on how
+/// long one slot may run, not a cost.
+///
+/// The cap is far above what real code reaches between calls. The widest loop
+/// body in the reduction differential dispatches on the order of ten
+/// instructions per call, so a function would have to run tens of thousands of
+/// consecutive call-free instructions to notice this at all; only a genuine
+/// call-free cycle runs forever into it.
+const SLOT_STEP_CAP: u32 = 500_000;
+
 // ---------------------------------------------------------------------------
-// Standard cost model: uniform cost 1 per instruction.
+// Standard cost model: one reduction per call boundary.
 // ---------------------------------------------------------------------------
 
-/// Standard uniform-cost model: every instruction costs 1 reduction.
+/// BEAM's call-boundary cost model: only calls and returns charge a reduction.
 ///
-/// Uses uniform cost throughout.
+/// A reduction on the BEAM is one *call*, not one instruction. Ordinary
+/// instructions (arithmetic, moves, guard tests, guard BIFs, tuple, list, map
+/// and binary construction, `try`/`catch` bookkeeping) reach the next
+/// instruction without touching the reduction counter, however many of them a
+/// function body contains.
+///
+/// # Where OTP charges
+///
+/// The pinned OTP 29 runs the `jit` emulator flavor
+/// (`erlang:system_info(emu_flavor)`), so its accounting is the authority.
+/// `a.dec(FCALLS)` appears at four places in `erts/emulator/beam/jit/x86/`:
+///
+/// - function *ingress*, `i_test_yield` in `instr_common.cpp`. `ops.tab`
+///   introduces it as "Handles yielding on function ingress (rather than on
+///   each call)": a tail call (`emit_i_call_only`) is a bare `jmp` charging
+///   nothing, and the callee's prologue pays for it.
+/// - `return`, `emit_return_do` in `instr_call.cpp`.
+/// - a BIF call, `emit_call_light_bif_shared` in `instr_bif.cpp`.
+/// - a NIF call, `emit_call_nif_yield_helper` in `instr_bif.cpp`.
+///
+/// The interpreted emulator reaches the same totals from the other end, with
+/// `FCALLS--` appearing five times in its whole instruction set: the four
+/// `DISPATCH` / `DISPATCH_EXPORT` / `DISPATCH_FUN` / `DISPATCH_RETURN` arms in
+/// `emu/macros.tab`, and `loop_rec_end` in `emu/msg_instrs.tab`.
+///
+/// DREAM has no ingress instruction, so it charges at the call site instead.
+/// That is observably equivalent for a running process: every call charged
+/// here reaches a function whose prologue would have charged on OTP.
+///
+/// # What is charged elsewhere
+///
+/// Work-proportional cost is not part of this model on either VM. OTP adds it
+/// as an explicit bump inside the operation: `ERTS_VBUMP_REDS(p, 4)` for a
+/// send plus one per `ERTS_MSG_COPY_WORDS_PER_REDUCTION` words copied
+/// (`erl_message.c`), one per non-matching message scanned in `loop_rec_end`,
+/// and the collector's own cost out of `erts_garbage_collect_nobump`. DREAM
+/// mirrors each at its own site: `op_send`, `op_loop_rec_end`, the collector,
+/// and the `#[bif]` macro's post-body `raw_cost` charge. None of them belong
+/// here.
 pub struct StandardCost;
 
 impl CostModel for StandardCost {
-    /// Per-instruction reduction cost.
-    ///
-    /// Guard-test instructions (`is_integer`, `is_atom`, `is_nil`, etc.) and
-    /// comparison guards (`is_eq_exact`, `is_lt`, `is_ge`, `is_ne_exact`,
-    /// `is_eq`, `is_ne`) are zero-cost in OTP's reduction model.
-    ///
-    /// OTP source: `erts/emulator/beam/beam_emu.c`. Guard-test opcodes are
-    /// not charged in `c_p->fcalls` (they decrement only by the instruction
-    /// overhead which the BEAM ignores for these). The BEAM Compiler Summary
-    /// lists guard BIFs as cost-free instructions.
+    /// Per-instruction reduction cost: 1 for a call or a return, 0 otherwise.
     #[inline(always)]
     fn cost(op: &Instruction) -> u32 {
         match op {
-            // Type-test guard instructions: zero-cost.
-            Instruction::IsInteger { .. }
-            | Instruction::IsAtom { .. }
-            | Instruction::IsPid { .. }
-            | Instruction::IsList { .. }
-            | Instruction::IsNil { .. }
-            | Instruction::IsAnyNativeRecord { .. }
-            | Instruction::IsNativeRecord { .. }
-            | Instruction::GetRecordElements { .. }
-            | Instruction::IsRecordAccessible { .. }
-            | Instruction::GetRecordField { .. }
-            | Instruction::IsTuple { .. }
-            | Instruction::IsFloat { .. }
-            | Instruction::IsNumber { .. }
-            | Instruction::IsReference { .. }
-            | Instruction::IsPort { .. }
-            | Instruction::IsBinary { .. }
-            | Instruction::IsFunction { .. }
-            | Instruction::IsFunction2 { .. }
-            | Instruction::IsBoolean { .. } => 0,
-            // Comparison guard instructions: zero-cost.
-            Instruction::IsEqExact { .. }
-            | Instruction::IsNeExact { .. }
-            | Instruction::IsEq { .. }
-            | Instruction::IsNe { .. }
-            | Instruction::IsGe { .. }
-            | Instruction::IsLt { .. } => 0,
-            // Receive-loop instructions: zero-cost via the dispatch model.
-            //
-            // OTP reference: `erts/emulator/beam/emu/msg_instrs.tab` --
-            // `i_loop_rec` uses `-no_next` (no standard NEXT reduction charge)
-            // and jumps to `loop_rec__` via goto, which charges nothing.
-            // `loop_rec_end` also uses goto to `loop_rec__` after an explicit
-            // `FCALLS--`. The net OTP cost is: 0 for LoopRec (no NEXT),
-            // 1 for LoopRecEnd (explicit FCALLS--). DREAM mirrors this by
-            // setting both to 0 here and charging 1 explicitly inside
-            // `op_loop_rec_end`.
-            Instruction::LoopRec { .. } | Instruction::LoopRecEnd { .. } => 0,
-            // Frame-deallocation is zero-cost: OTP never dispatches a
-            // standalone `deallocate`.
-            //
-            // OTP reference: `erts/emulator/beam/emu/instrs.tab` -- the
-            // `deallocate` instruction is marked `-no_prefetch` and only
-            // adjusts the E stack pointer; it never reaches a DISPATCH macro,
-            // so it charges no reduction. OTP fuses deallocation into
-            // `i_call_last` (`deallocate` macro inlined, one `DISPATCH_REL`
-            // charging a single reduction) and `deallocate_return`. DREAM
-            // lowers `call_last` / `call_ext_last` into a `Deallocate` plus a
-            // `CallOnly` / `CallExtOnly`; charging the `Deallocate` would make a
-            // tail call cost two reductions where OTP costs one. The companion
-            // `Allocate` stays at 1: OTP's `allocate` IS dispatched and charges
-            // one reduction, which DREAM already matches.
-            Instruction::Deallocate { .. } => 0,
-            // All other instructions: 1 reduction (uniform BEAM model).
-            _ => 1,
+            // Local and external calls, tail and non-tail. DREAM lowers
+            // `call_last` / `call_ext_last` into a `Deallocate` plus a
+            // `CallOnly` / `CallExtOnly`, so the tail forms arrive here as the
+            // `Only` arms and the `Deallocate` charges nothing.
+            Instruction::Call { .. }
+            | Instruction::CallOnly { .. }
+            | Instruction::CallExt { .. }
+            | Instruction::CallExtOnly { .. }
+            // Fun calls: OTP's `DISPATCH_FUN` arm.
+            | Instruction::CallFun { .. }
+            | Instruction::CallFun2 { .. }
+            | Instruction::CallFunLast { .. }
+            | Instruction::CallFun2Last { .. }
+            // `apply/2,3`: OTP's plain `DISPATCH` arm.
+            | Instruction::Apply { .. }
+            | Instruction::ApplyLast { .. }
+            // OTP's `DISPATCH_RETURN` arm.
+            | Instruction::Return => 1,
+            // Everything else reaches the next instruction without touching
+            // the counter, exactly as OTP's `Goto(dis_next)` does.
+            _ => 0,
         }
     }
 }
@@ -13935,6 +13955,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         //     `run`).
         let mut ip: usize = self.process.ip;
         let mut fcalls: i32 = self.process.fcalls;
+        // Slot-length safety valve, counted in dispatched instructions rather
+        // than reductions. See `SLOT_STEP_CAP`.
+        let mut steps: u32 = 0;
         loop {
             debug_assert_eq!(
                 self.process.pending_apply_fun.len(),
@@ -13964,6 +13987,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             let cost = P::CostModel::cost(instr);
             fcalls = fcalls.saturating_sub(cost as i32);
+            steps = steps.saturating_add(1);
 
             // K3 alloc-pressure: yield the slot when the reduction budget is
             // spent OR the running process has crossed its young-generation
@@ -13982,7 +14006,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // one predictable, always-false branch per reduction boundary.
             if self.preemptible
                 && P::ALLOW_PREEMPTION
-                && (P::YieldStrategy::should_yield(fcalls) || dreamvm_gc::young_alloc_pressure())
+                && (P::YieldStrategy::should_yield(fcalls)
+                    || steps >= SLOT_STEP_CAP
+                    || dreamvm_gc::young_alloc_pressure())
             {
                 // Boundary: flush the loop-locals so the signal drain and the
                 // scheduler observe the live position/budget.
@@ -46582,13 +46608,14 @@ mod tests {
             Term::from(99i64),
             "apply/2 must expand [99] and invoke the identity closure, yielding 99"
         );
-        // Charged instructions: driver Label, CallExt apply/2, closure Label,
-        // closure Return, and driver Return. OTP's i_apply_fun reaches the
-        // closure through DISPATCH_FUN, which supplies the ordinary call
-        // reduction; it does not add a five-reduction BIF cost.
+        // Three call boundaries are crossed: the `CallExt` to apply/2, the
+        // closure's `Return`, and the driver's `Return`. The labels charge
+        // nothing. OTP reaches the closure through `DISPATCH_FUN`, which
+        // supplies the ordinary call reduction and nothing on top, and its
+        // `apply/2` plus one return costs the same three.
         assert_eq!(
             budget - process.fcalls,
-            5,
+            3,
             "apply/2 must cost the same one-reduction call transition as apply/3"
         );
     }
@@ -46635,8 +46662,8 @@ mod tests {
         }
         assert_eq!(
             budget - process.fcalls,
-            2,
-            "a rejected apply/2 pays only the driver Label and CallExt baseline"
+            1,
+            "a rejected apply/2 pays only the CallExt that reached it"
         );
     }
 
@@ -46898,17 +46925,30 @@ mod tests {
         let bif_module = send_bif_module(&atom_table);
         let operator = consumed_by(&operator_module, &atom_table);
         let bif = consumed_by(&bif_module, &atom_table);
-        assert_eq!(operator, 7, "Label + Send(5) + Return must cost seven");
-        assert_eq!(bif, 7, "Label + CallExt send(5) + Return must cost seven");
+        // Both numbers are above OTP's and are pinned here as the open
+        // residual, not as parity. Measured on the pinned OTP 29, a loop body
+        // of one send plus its tail call costs 2.0 reductions for `P ! M` and
+        // 2.0 for `erlang:send(P, M)` alike: OTP charges ONE for a send to a
+        // local process. `ERTS_VBUMP_REDS(p, 4)` (`bif.c`) sits on the
+        // options-carrying `send/3` path, not on either of these. DREAM
+        // charges `SEND_COST = 4` on both, and the BIF form pays one more for
+        // the `CallExt` that reached it, which is the same double-charge every
+        // externally-called BIF carries. Both belong to the BIF-cost surface
+        // rather than the instruction cost model; see the reduction row in
+        // `docs/reference/otp-parity-gaps.md`.
+        assert_eq!(operator, 5, "SEND_COST + Return, one above OTP's two");
+        assert_eq!(bif, 6, "CallExt + SEND_COST + Return, two above OTP's two");
         assert_eq!(
             failed_cost(&operator_module, &atom_table),
-            2,
-            "a failed send pays Label + Send but not OTP's success-only body charge"
+            0,
+            "a failed send pays nothing: the Send instruction is not a call \
+             boundary and OTP's body charge is success-only"
         );
         assert_eq!(
             failed_cost(&bif_module, &atom_table),
-            2,
-            "a failed BIF send pays Label + CallExt but not OTP's success-only body charge"
+            1,
+            "a failed BIF send pays only its CallExt, not OTP's success-only \
+             body charge"
         );
     }
 
@@ -49795,8 +49835,8 @@ mod tests {
         assert!(matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
         assert_eq!(
             budget - process.fcalls,
-            4,
-            "Label + CallExt + OTP's module lookup + Return"
+            3,
+            "CallExt + OTP's module lookup + Return"
         );
     }
 
@@ -49991,13 +50031,13 @@ mod tests {
             .expect("tail call into done/0 must succeed");
         assert_eq!(result, Term::atom(ok_atom));
 
-        // Charged instructions executed: Label(1), Allocate, CallOnly,
-        // Label(2), Move, Return = 6. The `Deallocate` is zero-cost, so the
-        // tail-call transition (`Deallocate` + `CallOnly`) costs ONE reduction
-        // -- matching OTP's single `i_call_last` dispatch.
+        // Two call boundaries: the `CallOnly` that is the tail call, and the
+        // callee's `Return`. `Label`, `Allocate`, `Deallocate` and `Move`
+        // charge nothing, so the tail-call transition costs ONE reduction,
+        // matching OTP's single `i_call_last` dispatch.
         let consumed = budget - process.fcalls;
         assert_eq!(
-            consumed, 6,
+            consumed, 2,
             "tail call must cost one reduction for the Deallocate+CallOnly pair \
              (Deallocate is zero-cost, mirroring OTP's fused i_call_last); \
              consumed {consumed}"
