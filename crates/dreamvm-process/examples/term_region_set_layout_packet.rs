@@ -21,10 +21,19 @@ const MAX_PACKED_COORDINATE: u64 =
 const OTP_MAX_TUPLE_ARITY: u64 = (1 << 24) - 1;
 
 /// Layout-only model of the policy fields already held by `ProcessHeap`.
+///
+/// The five binary virtual-heap words are part of the policy retained across
+/// the future RegionSet replacement. Modelling them here does not claim that
+/// the current B5 precursor already implements those laws.
 #[repr(C)]
 pub struct HeapPolicyModel {
     young_limit: usize,
     old_limit: usize,
+    bin_vheap: usize,
+    bin_vheap_sz: usize,
+    bin_old_vheap: usize,
+    bin_old_vheap_sz: usize,
+    min_bin_vheap_size: usize,
     minor_gc_count: u16,
     max_minor_gcs: u16,
 }
@@ -81,7 +90,7 @@ fn pack_coordinate(segment_index: u64, local_word_offset: u64) -> u64 {
 #[cfg(feature = "term-heap-kernel-migration")]
 fn assert_concrete_owner_placement_candidates() {
     let inline_process_bytes = replacement_process_bytes(size_of::<LazyReplacementHeapModel>());
-    assert_eq!(inline_process_bytes, 744);
+    assert_eq!(inline_process_bytes, 784);
 
     for report in execution_word_proof().region_set_placement_candidate_reports() {
         let empty_process_requested_bytes = inline_process_bytes
@@ -92,20 +101,20 @@ fn assert_concrete_owner_placement_candidates() {
 
         match report.candidate {
             RegionSetPlacementCandidate::BoxedSemanticPrototype => {
-                assert_eq!(empty_process_requested_bytes, 872);
-                assert_eq!(density_10k, 8_720_000);
-                assert_eq!(density_100k, 87_200_000);
+                assert_eq!(empty_process_requested_bytes, 912);
+                assert_eq!(density_10k, 9_120_000);
+                assert_eq!(density_100k, 91_200_000);
             }
             RegionSetPlacementCandidate::LazySplitSemanticPrototype => {
-                assert_eq!(empty_process_requested_bytes, 776);
-                assert_eq!(density_10k, 7_760_000);
-                assert_eq!(density_100k, 77_600_000);
+                assert_eq!(empty_process_requested_bytes, 816);
+                assert_eq!(density_10k, 8_160_000);
+                assert_eq!(density_100k, 81_600_000);
             }
             RegionSetPlacementCandidate::CompactBoxedComponents
             | RegionSetPlacementCandidate::CompactFixedBacking => {
-                assert_eq!(empty_process_requested_bytes, 784);
-                assert_eq!(density_10k, 7_840_000);
-                assert_eq!(density_100k, 78_400_000);
+                assert_eq!(empty_process_requested_bytes, 824);
+                assert_eq!(density_10k, 8_240_000);
+                assert_eq!(density_100k, 82_400_000);
             }
         }
 
@@ -143,29 +152,29 @@ fn main() {
     assert_eq!(align_of::<Process>(), WORD_BYTES);
 
     let expected_heap_bytes = if cfg!(feature = "unsafe-arena") {
-        80
+        120
     } else {
-        72
+        112
     };
     let expected_process_bytes = if cfg!(feature = "unsafe-arena") {
-        792
+        832
     } else {
-        784
+        824
     };
     assert_eq!(size_of::<ProcessHeap>(), expected_heap_bytes);
     assert_eq!(size_of::<Process>(), expected_process_bytes);
 
-    assert_eq!(size_of::<HeapPolicyModel>(), 24);
+    assert_eq!(size_of::<HeapPolicyModel>(), 64);
     assert_eq!(size_of::<LazyRegionSetOwnerModel>(), 8);
-    assert_eq!(size_of::<LazyReplacementHeapModel>(), 32);
+    assert_eq!(size_of::<LazyReplacementHeapModel>(), 72);
     assert_eq!(size_of::<InlineRegionSetOwner48Model>(), 48);
-    assert_eq!(size_of::<InlineReplacementHeap48Model>(), 72);
+    assert_eq!(size_of::<InlineReplacementHeap48Model>(), 112);
     assert_eq!(size_of::<InlineRegionSetOwner64Model>(), 64);
-    assert_eq!(size_of::<InlineReplacementHeap64Model>(), 88);
+    assert_eq!(size_of::<InlineReplacementHeap64Model>(), 128);
 
-    assert_eq!(replacement_process_bytes(32), 744);
     assert_eq!(replacement_process_bytes(72), 784);
-    assert_eq!(replacement_process_bytes(88), 800);
+    assert_eq!(replacement_process_bytes(112), 824);
+    assert_eq!(replacement_process_bytes(128), 840);
 
     assert_eq!(COMPACT_BACKING_WORDS, 1 << 33);
     assert_eq!(COMPACT_BACKING_WORDS * WORD_BYTES as u64, 64 << 30);
@@ -193,8 +202,8 @@ fn main() {
 
     println!(
         "term-region-set-layout-v1 feature={} current_heap={} current_process={} \
-         lazy_heap=32 lazy_process=744 inline48_heap=72 inline48_process=784 \
-         inline64_heap=88 inline64_process=800 stride_words={} max_segments={} \
+         lazy_heap=72 lazy_process=784 inline48_heap=112 inline48_process=824 \
+         inline64_heap=128 inline64_process=840 stride_words={} max_segments={} \
          backing_words={} max_segment_index={} max_local_word_offset={} \
          max_packed_coordinate={} otp_max_tuple_arity={}",
         if cfg!(feature = "unsafe-arena") {

@@ -8,7 +8,7 @@
   Production storage and migration remain unchanged.
 - **Current state**: during migration, production removes the separate
   `Process` and `Task` records from their scheduler tables, packs their
-  1,352-byte declared Rust extent into a by-value migration payload, and
+  1,392-byte declared Rust extent into a by-value migration payload, and
   carries that payload through the cloneable cross-scheduler signal enum.
 - **Selected state**: one scheduler-local owner holds one
   `Box<ResidentBody { Process, Task }>`. A non-cloneable source guard bridges
@@ -148,9 +148,9 @@ The exact current 64-bit Linux Rust layouts are:
 
 | Value | Size | Alignment or note |
 | --- | ---: | --- |
-| `Process` | 792 B | complete lifecycle record |
-| `Task<LatencyPolicy>` | 560 B | complete execution record |
-| `ResidentBodyLayout` | 1,352 B | alignment 8 B |
+| `Process` | 824 B | complete safe-collector lifecycle record |
+| `Task<LatencyPolicy>` | 568 B | complete execution record |
+| `ResidentBodyLayout` | 1,392 B | alignment 8 B |
 | `Box<ResidentBodyLayout>` | 8 B | owning pointer only |
 | `ResidentIdentity` | 24 B | VM, PID, and directory identity |
 | `GrantCapability` | 56 B | exact accepted grant |
@@ -158,11 +158,11 @@ The exact current 64-bit Linux Rust layouts are:
 | `IngressFrontier` | 24 B | bounded ordering control |
 | Borrowing `RunLease` | 16 B | transient scheduler-stack value |
 | `ActivationQuiescence` | 5 B | shadow predicate fields |
-| Current by-value envelope layout | 1,440 B | capability, ingress, resident extent |
+| Current by-value envelope layout | 1,480 B | capability, ingress, resident extent |
 | Boxed-pointer envelope layout | 96 B | capability, ingress, owning pointer |
 | Persistent bridge bytes per process | 0 B | no new resident field |
 
-The envelope difference is 1,344 bytes because the 1,352-byte inline resident
+The envelope difference is 1,384 bytes because the 1,392-byte inline resident
 is replaced by one 8-byte owning pointer. Allocator headers, box allocation,
 channel capacity, scheduler maps, and recovery storage are excluded. The
 pointer is still dereferenced and the destination still pays its first body,
@@ -213,12 +213,12 @@ The following covers eight complete accepted transfers:
 
 | Candidate | Transfer lease acquire/release | Resident lookups | Shared atomics | Shared locks | Queue operations | Control/owner handoffs | Pointer handoffs | Pointer dereferences | Pointer moves | Declared resident extent | Notifications | First body/queue/heap touches | Recovery locks |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Current by-value | 8 / 8 | 16 | 96 | 16 | 40 | 16 / 40 | 0 | 0 | 0 | 10,816 B | 32 | 8 / 8 / 8 | 0 |
+| Current by-value | 8 / 8 | 16 | 96 | 16 | 40 | 16 / 40 | 0 | 0 | 0 | 11,136 B | 32 | 8 / 8 / 8 | 0 |
 | Boxed-pointer lease | 8 / 8 | 8 | 96 | 16 | 40 | 16 / 40 | 40 | 16 | 8 | 0 B | 32 | 8 / 8 / 8 | 0 |
 
 One transfer therefore performs the same declared grant, route, channel,
 ingress, runnable, and first-touch work in both arms. The selected arm replaces
-one 1,352-byte declared ownership movement with one resident-pointer move. It
+one 1,392-byte declared ownership movement with one resident-pointer move. It
 also records every five pointer-owner handoffs: source slot to guard, guard to
 outbound envelope, envelope to channel, channel to installer, and installer to
 destination slot.

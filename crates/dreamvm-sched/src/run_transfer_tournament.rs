@@ -1888,9 +1888,9 @@ mod tests {
     #[test]
     fn exact_layout_packet_stays_tied_to_selected_ra4_body() {
         let sizes = RunTransferTournament::new().sizes();
-        assert_eq!(sizes.process, 792);
-        assert_eq!(sizes.task, 560);
-        assert_eq!(sizes.resident_body, 1_352);
+        assert_eq!(sizes.process, 824);
+        assert_eq!(sizes.task, 568);
+        assert_eq!(sizes.resident_body, 1_392);
         assert_eq!(sizes.resident_body_alignment, 8);
         assert_eq!(sizes.box_pointer, 8);
         assert_eq!(sizes.persistent_per_process_bridge_bytes, 0);

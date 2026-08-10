@@ -168,7 +168,7 @@ cargo test -p dreamvm-jit-cranelift --no-default-features \
     -- --exact
 cargo test -p dreamvm-gc --no-default-features \
     --features term-heap-kernel-migration --lib \
-    migration_authority::tests::authority_does_not_expand_the_safe_heap_record \
+    migration_authority::tests::authority_is_zero_sized_and_alignment_neutral \
     -- --exact
 cargo test -p dreamvm-process --no-default-features \
     --features term-heap-kernel-migration --lib \

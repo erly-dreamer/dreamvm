@@ -45,10 +45,12 @@ zero-sized and adds no process state, attachment table, or eager manifest.
 The term-only Slice 4 owner does not replace that witness or add a parallel field.
 External attachment metadata remains required to be lazy or sparse per process.
 
-On a 64-bit target, the focused guards pin the safe `ProcessHeap` at 72 bytes
-and the safe `Process` hot record at its existing 784-byte baseline. The
-migration feature therefore establishes authority without weakening process
-density before a constructor moves.
+On a 64-bit target, the focused guards pin the safe `ProcessHeap` at 112 bytes
+and the safe `Process` hot record at its current 824-byte baseline. Five
+binary virtual-heap policy words account for the 40-byte increase from the
+historical pre-vheap controls. A separate guard pins the migration witness at
+zero bytes with alignment one. The migration feature therefore establishes
+authority without adding process state before a constructor moves.
 
 ## CLI feature resolution
 
@@ -73,7 +75,8 @@ The reusable script enters through the worktree Cargo target guard and checks:
 - the ordinary CLI still resolves the arena and legacy native ABI;
 - the migration-only CLI resolves neither old authority;
 - safe AOT object emission still runs in the migration build;
-- `ProcessHeap` and `Process` retain their safe layout baselines;
+- `ProcessHeap` and `Process` retain their current safe layout baselines, and
+  the migration witness remains zero-sized and alignment-neutral;
 - migration plus `unsafe-arena` fails with the heap-authority diagnostic; and
 - migration plus the CLI or direct Cranelift native entry fails with the exact
   legacy ABI diagnostic.

@@ -27,6 +27,11 @@
   behavior. C3-D1 and the first C3-D2 process-layer precursor separately adopt
   the safe hash-map cell and route-epoch capability described below.
 
+All 792-byte `Process` and 1,352-byte resident rows below are the historical
+selection-time control. They predate the five binary virtual-heap policy words
+and are not current-main layout claims. The maintained run-transfer packet
+owns the current source-size guard.
+
 ## Decision
 
 The proof leader has two deliberately different ownership regions:
@@ -107,12 +112,13 @@ declared Rust ownership boundary. It does not claim that the compiler emitted
 one literal `memcpy`. The current arm's nine movements carry a 1,352-byte
 `Process + Task` extent, for 12,168 bytes total.
 
-## Exact Rust layouts
+## Historical selection-time Rust layouts
 
-The packet preserves the complete current resident control: `Process` is 792
-bytes, `Task<LatencyPolicy>` is 560 bytes, and the combined C-layout body is
-1,352 bytes with no intervening size growth. The tournament does not split or
-shrink either record.
+The packet preserves the complete resident control measured when it selected
+the target: `Process` was 792 bytes, `Task<LatencyPolicy>` was 560 bytes, and
+the combined C-layout body was 1,352 bytes with no intervening size growth.
+These rows are historical tournament evidence, not current-main layout guards.
+The tournament does not split or shrink either record.
 
 The production C3-D1 cell, extended by the first C3-D2 process-layer
 precursor, measures 48 bytes with 8-byte alignment on 64-bit Linux. This is not

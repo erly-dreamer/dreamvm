@@ -242,10 +242,11 @@ The selected candidate allocates 1,024-slot directory segments lazily across
 64 VM-local shards. Each live stable slot carries PID id and serial, directory
 generation, route generation, lifecycle state, and one stable arrival cell.
 The owning scheduler separately holds an exact-generation local entry whose
-`Box` contains the complete 792-byte `Process` and 560-byte `Task`. Ordinary
+`Box` contains the complete 832-byte `Process` and 568-byte `Task` in the
+production `unsafe-arena` configuration. Ordinary
 same-owner work follows that local entry without touching the stable directory
 or wake line. Migration transfers the box pointer and advances the route
-generation, rather than carrying the 1,352-byte resident extent by value.
+generation, rather than carrying the 1,400-byte resident extent by value.
 
 The production precursor's `ArrivalCell` value currently measures 48 bytes at
 8-byte alignment on 64-bit Linux, before its `Arc` allocation, control block,

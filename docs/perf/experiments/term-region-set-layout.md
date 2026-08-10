@@ -4,10 +4,11 @@ Status: selected C1 contract and private Slice 4 proof implemented; historical
 B4 and B5 evidence retained; B5 selected by ADR 0049; no process storage change
 
 ADR 0049 now selects coallocated B5 as the sole production RegionSet. This
-packet remains the historical safe layout and semantic evidence; its
-nonselection, later-ADR, B4-retention, and historical process-density claims no
-longer govern production. The B5 implementation reruns current-main density
-before the direct heap-only 5b switch, and 5c may select attachment separately.
+packet retains the historical safe semantic and candidate evidence while its
+current-process rows are remeasured against current main. Its nonselection,
+later-ADR, and B4-retention claims no longer govern production. The B5
+implementation must rerun density again before the direct heap-only 5b switch,
+and 5c may select attachment separately.
 Production 5b uses owner generation, scope epoch, and neutral nonwrapping
 `DescriptorSlotGeneration`. Every attachment clock, receipt, guard, and
 `RegionAttachment` layout below is historical 5c candidate evidence only.
@@ -44,14 +45,16 @@ arithmetic:
 
 | Build | Current `ProcessHeap` | Current `Process` | Lazy replacement heap/process | Inline 48-byte owner heap/process | Inline 64-byte owner heap/process |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| default | 72 | 784 | 32 / 744 | 72 / 784 | 88 / 800 |
-| `unsafe-arena` | 80 | 792 | 32 / 744 | 72 / 784 | 88 / 800 |
+| default | 112 | 824 | 72 / 784 | 112 / 824 | 128 / 840 |
+| `unsafe-arena` | 120 | 832 | 72 / 784 | 112 / 824 | 128 / 840 |
 
-The replacement heap models retain the current 24 bytes of collection policy.
-The lazy candidate adds one eight-byte move-stable owner handle. The inline
-candidates model 48-byte and 64-byte owners. Each process result is computed as
+The replacement heap models retain the current 64 bytes of collection policy,
+including all five binary virtual-heap words. The lazy candidate adds one
+eight-byte move-stable owner handle. The inline candidates model 48-byte and
+64-byte owners. Each process result is computed as
 `current Process - current ProcessHeap + replacement ProcessHeap`, so none is
-an additive sidecar estimate.
+an additive sidecar estimate. The layout requirement does not claim that the
+current B5 precursor already implements the five binary-vheap laws.
 
 The values do not select a physical owner. The concrete
 [owner-placement candidates](term-region-set-placement-candidates.md) test the
@@ -78,20 +81,20 @@ The current private proof owner remains 128 bytes on the pinned 64-bit
 toolchain: 24 bytes for its publication marker, 32 bytes for each of two
 direct-space owners, and 40 bytes for the cold directory. It is a nonselected
 semantic prototype. Boxing it behind the required thin eight-byte handle keeps
-the replacement `ProcessHeap` at 32 bytes and its inline process model at 744
-bytes, but makes the empty requested process total 872 bytes. A concrete lazy
-split requests only 32 empty placement bytes and totals 776 bytes per process,
+the replacement `ProcessHeap` at 72 bytes and its inline process model at 784
+bytes, but makes the empty requested process total 912 bytes. A concrete lazy
+split requests only 32 empty placement bytes and totals 816 bytes per process,
 but adds one structural allocation and one direct and cold dereference when
 inhabited. A 40-byte compact core with three fixed backing handles passes the
-numeric placement limits and totals 784 requested bytes per empty process. It
+numeric placement limits and totals 824 requested bytes per empty process. It
 is still rejected because a fixed backing cannot hold arbitrary BEAM objects,
 while adding safe boxed chunks loses bounded depth and constant-time owner
 lookup. The linked placement packet records the exact layouts, depths,
 allocation counts, first-use amplification, and 10,000 and 100,000 process
 totals.
 
-The 32-byte `ProcessHeap` and 744-byte inline process target therefore required
-one thin eight-byte handle whose placement requested at most 40 empty bytes.
+The 72-byte `ProcessHeap` and 784-byte inline process target therefore requires
+one thin eight-byte handle whose placement requests at most 40 empty bytes.
 The follow-on
 [compact storage-kernel tournament](term-region-set-storage-kernel.md) retains
 the current full exact-domain marker through its higher-ranked owner callback.

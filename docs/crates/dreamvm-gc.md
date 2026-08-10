@@ -221,7 +221,11 @@ adds one private, zero-sized heap-authority witness to `ProcessHeap`. It adds no
 attachment table or eager per-process allocation. It is a composition proof,
 not a selected sidecar layout. Cargo rejects selecting it
 with `unsafe-arena`, and focused 64-bit layout guards retain the existing
-72-byte `ProcessHeap` and 784-byte process hot-record baselines. See the
+112-byte `ProcessHeap` and 824-byte process hot-record baselines. Five binary
+virtual-heap policy words account for the 40-byte increase from the historical
+pre-vheap controls. The authority proof separately pins its witness at zero
+bytes with alignment one, so a future baseline change cannot masquerade as
+witness overhead. See the
 [build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
 Its doc-hidden callback creates a fresh invariant `FamilyMigrationScope` brand
 while mutably borrowing that witness. Move-only process and detached legacy

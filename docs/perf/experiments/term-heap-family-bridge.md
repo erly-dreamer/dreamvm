@@ -46,8 +46,11 @@ zero-sized migration authority and creates a fresh invariant brand for its
 callback. Every admitted wrapper carries that brand. It cannot escape the
 callback or enter a different heap's scope, and no other mutable heap operation
 can run until the callback ends. The term adapter itself is also zero-sized.
-`ProcessHeap` remains 72 bytes on the supported 64-bit target, and the existing
-composition check retains the 784-byte safe `Process` baseline.
+`ProcessHeap` remains 112 bytes on the supported 64-bit target, and the
+existing composition check retains the 824-byte safe `Process` baseline. The
+five binary virtual-heap policy words account for the 40-byte increase from
+the historical pre-vheap controls; the zero-sized bridge authority adds none
+of it.
 
 An immediate is rejected because it owns no legacy storage. A process HAMT is
 also rejected, returning the identical unconsumed owner. Its structurally

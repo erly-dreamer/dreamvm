@@ -165,11 +165,13 @@ empty process:
 | 10,000 processes | 400,000 bytes |
 | 100,000 processes | 4,000,000 bytes |
 
-Replacing the current 72-byte safe `ProcessHeap` with the existing 32-byte
-policy-plus-handle model and adding the 32-byte owner allocation gives 776
-requested bytes per empty process, 7,760,000 bytes at 10,000 processes, and
-77,600,000 bytes at 100,000 processes. These are requested Rust layouts, not
-allocator usable size, metadata, PSS, or RSS.
+Replacing the current 112-byte safe `ProcessHeap` with the 72-byte
+policy-plus-handle model and adding the separate 32-byte owner allocation gives
+816 requested bytes per empty process, 8,160,000 bytes at 10,000 processes,
+and 81,600,000 bytes at 100,000 processes. The 64-byte policy portion retains
+all five binary virtual-heap words as layout obligations; the current B5
+precursor does not yet implement their laws. These are requested Rust layouts,
+not allocator usable size, metadata, PSS, or RSS.
 
 For the focused geometry of eight young words, four old words, two cold slots,
 and live lengths five, two, and one, the descriptor and backing sections are:

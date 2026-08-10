@@ -600,10 +600,10 @@ mod tests {
     }
 
     #[test]
-    fn bridge_wrappers_and_heap_authority_preserve_layout() {
+    fn bridge_wrappers_and_current_safe_heap_layout_are_pinned() {
         assert_eq!(std::mem::size_of::<LegacyProcessTerm<'static>>(), 8);
         assert_eq!(std::mem::size_of::<LegacyDetachedTerm<'static>>(), 8);
-        assert_eq!(std::mem::size_of::<ProcessHeap>(), 72);
+        assert_eq!(std::mem::size_of::<ProcessHeap>(), 112);
     }
 
     #[test]

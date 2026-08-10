@@ -51,12 +51,8 @@ mod tests {
     }
 
     #[test]
-    fn authority_does_not_expand_the_safe_heap_record() {
+    fn authority_is_zero_sized_and_alignment_neutral() {
         assert_eq!(std::mem::size_of::<MigrationHeapAuthority>(), 0);
-        assert_eq!(
-            std::mem::size_of::<crate::ProcessHeap>(),
-            72,
-            "the migration authority must not expand the safe ProcessHeap baseline"
-        );
+        assert_eq!(std::mem::align_of::<MigrationHeapAuthority>(), 1);
     }
 }

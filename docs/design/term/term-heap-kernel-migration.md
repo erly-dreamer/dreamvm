@@ -1736,12 +1736,14 @@ The selected kernel removes several fixed or per-object costs at once:
 - a process with one cons does not reserve a 64 KiB slab.
 
 The focused 64-bit layout probe asserts the exact current default
-`ProcessHeap` and `Process` sizes as 72 and 784 bytes. With `unsafe-arena` they
-are 80 and 792 bytes. Replacement arithmetic retains 24 bytes of current heap
-policy: one lazy owner handle gives a 32-byte heap and 744-byte process in both
-controls; model 48-byte and 64-byte inline owners give 72-byte and 88-byte
-heaps and 784-byte and 800-byte processes. These figures prove replacement
-cost, not additive sidecar cost. They do not freeze the final owner layout.
+`ProcessHeap` and `Process` sizes as 112 and 824 bytes. With `unsafe-arena`
+they are 120 and 832 bytes. Replacement arithmetic retains 64 bytes of current
+heap policy, including all five binary virtual-heap words: one lazy owner
+handle gives a 72-byte heap and 784-byte process in both controls; model
+48-byte and 64-byte inline owners give 112-byte and 128-byte heaps and 824-byte
+and 840-byte processes. These figures prove replacement cost, not additive
+sidecar cost. They do not freeze the final owner layout or claim that the
+current B5 precursor already implements the five binary-vheap laws.
 
 Before the independent Slice 5c mailbox integration, measure an empty owner, a
 single-root backing, a tiny cons and tuple backing, the first attachment and

@@ -7,8 +7,9 @@ ADR 0049 closes the selection this experiment informed. Coallocated B5 is the
 sole 64-bit production representation. B4 and all candidate-selection
 scaffolding are deleted before 5b; the measured candidate comparisons remain
 historical evidence only. The 72-byte `ProcessHeap` and 784-byte `Process`
-controls predate current binary-vheap fields and must be remeasured from current
-main before production authorization.
+controls predate the binary-vheap fields. The current-main remeasurement below
+records 112 and 824 bytes for the safe build. Production B5 authorization still
+requires its own fresh density packet after all five binary-vheap laws land.
 
 The attachment-oriented slot clock in this historical tournament is not the
 5b contract. Production 5b uses owner generation, scope epoch, and neutral
@@ -156,17 +157,18 @@ backing remain separate ledger rows.
 
 ## Empty-process density
 
-The current safe 64-bit `Process` is 784 bytes and its `ProcessHeap` is 72
-bytes. Replacing that heap with the 32-byte policy-plus-handle model leaves 744
-inline bytes. Adding the out-of-line placement gives these checked requested
-totals:
+The current safe 64-bit `Process` is 824 bytes and its `ProcessHeap` is 112
+bytes. Replacing that heap with the 72-byte policy-plus-handle model leaves 784
+inline bytes. The 64-byte policy model includes the five binary virtual-heap
+words but does not claim that the current B5 precursor implements their laws.
+Adding the out-of-line placement gives these checked requested totals:
 
 | Model | One process | 10,000 processes | 100,000 processes |
 | --- | ---: | ---: | ---: |
-| Current safe process | 784 | 7,840,000 | 78,400,000 |
-| Boxed semantic prototype | 872 | 8,720,000 | 87,200,000 |
-| Lazy-split semantic prototype | 776 | 7,760,000 | 77,600,000 |
-| Either 40-byte compact core | 784 | 7,840,000 | 78,400,000 |
+| Current safe process | 824 | 8,240,000 | 82,400,000 |
+| Boxed semantic prototype | 912 | 9,120,000 | 91,200,000 |
+| Lazy-split semantic prototype | 816 | 8,160,000 | 81,600,000 |
+| Either 40-byte compact core | 824 | 8,240,000 | 82,400,000 |
 
 The compact owner alone requests 48 bytes per process, including its handle,
 or 480,000 and 4,800,000 bytes at the two density checks. These arithmetic
