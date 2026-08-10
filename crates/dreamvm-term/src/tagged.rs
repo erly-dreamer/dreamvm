@@ -1493,21 +1493,16 @@ enum CopyFrame {
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 const COPY_SHARING_MEMO_THRESHOLD: usize = 64;
 
-/// Sharing is not representable in the independently-owned configurations: a
-/// `Term` there owns its whole subtree, and `clone_word` is itself a
-/// structural copy, so a memo hit would deep-copy again rather than acquire a
-/// second reference. `usize::MAX` compiles the memo out entirely rather than
-/// paying for a map that can never help.
-#[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
-const COPY_SHARING_MEMO_THRESHOLD: usize = usize::MAX;
-
 /// Structurally copy one term without using the native call stack.
 ///
 /// The copy is independent of the SOURCE -- no word in the result points into
-/// the source graph -- while sharing INSIDE the source is carried over rather
-/// than unfolded, via [`COPY_SHARING_MEMO_THRESHOLD`]'s memo. Immutable HAMT
-/// nodes and the Arc-backed interiors of leaf payloads keep their existing
-/// sharing as they always did.
+/// the source graph. In the arena representation, sharing INSIDE the source is
+/// carried over rather than unfolded once the copy crosses the memo threshold.
+/// Sharing is not representable in the independently-owned configurations: a
+/// `Term` there owns its whole subtree, and `clone_word` is itself a structural
+/// copy. Those configurations compile out the memo and its visit accounting
+/// entirely. Immutable HAMT nodes and the Arc-backed interiors of leaf payloads
+/// keep their existing sharing as they always did.
 ///
 /// This is where DREAM parts company with OTP's `copy_struct`, which rebuilds
 /// every occurrence and so pays a shared graph's TREE size. That difference is
@@ -1538,7 +1533,9 @@ fn copy_tree_word(root: u64) -> u64 {
     // Source word -> the copy already produced for it. Keyed by the source
     // word because that IS the source node's identity: two paths reaching the
     // same node carry the same word.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     let mut memo: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     let mut visited: usize = 0;
     work.push(CopyFrame::Visit(root));
 
@@ -1551,14 +1548,17 @@ fn copy_tree_word(root: u64) -> u64 {
                 // verbatim word copy the region owns, which is exactly what
                 // ordinary sharing-producing Erlang (`X = f(), {X, X}`) does
                 // already, so the collector sees nothing new.
-                if visited >= COPY_SHARING_MEMO_THRESHOLD
-                    && matches!(source & TAG_MASK, TAG_CONS | TAG_BOXED)
-                    && let Some(&done) = memo.get(&source)
+                #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
                 {
-                    results.push(Term::from_raw_word(clone_word(done)));
-                    continue;
+                    if visited >= COPY_SHARING_MEMO_THRESHOLD
+                        && matches!(source & TAG_MASK, TAG_CONS | TAG_BOXED)
+                        && let Some(&done) = memo.get(&source)
+                    {
+                        results.push(Term::from_raw_word(clone_word(done)));
+                        continue;
+                    }
+                    visited += 1;
                 }
-                visited += 1;
                 match source & TAG_MASK {
                     TAG_CONS => {
                         #[cfg(feature = "test-observability")]
@@ -1613,6 +1613,7 @@ fn copy_tree_word(root: u64) -> u64 {
                 }
                 // A leaf copy lands in `results` here too; record it so a
                 // repeated big binary or bignum is one allocation, not many.
+                #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
                 if visited >= COPY_SHARING_MEMO_THRESHOLD
                     && matches!(source & TAG_MASK, TAG_BOXED)
                     && !matches!(
@@ -1643,6 +1644,7 @@ fn copy_tree_word(root: u64) -> u64 {
                     work.push(CopyFrame::Visit(child));
                 } else {
                     finish_compound(source, kind, first_result, &mut results);
+                    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
                     if visited >= COPY_SHARING_MEMO_THRESHOLD
                         && let Some(copied) = results.last()
                     {
