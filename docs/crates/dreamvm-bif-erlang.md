@@ -184,6 +184,17 @@ OTP's file layout exactly:
   options are checked once clearing is selected. `erlang:system_monitor/1`'s
   tuple clause does not require a pid either, so `{undefined, Options}` clears.
   The one guard that runs first is `Options` being a list or `[]`.
+  `erts_debug:{get,set}_internal_state` model DREAM as a VM whose internal
+  state is permanently available, which is what the
+  `available_internal_state` key itself reports. OTP raises `undef` only while
+  that gate is shut and `badarg` for an unrecognised key once it is open, so
+  DREAM answers `badarg`. The distinction is load-bearing: OTP's own suites
+  read `undef` as "open the gate and call again", and a VM that answers
+  `undef` to a key it will never know turns that idiom into an infinite retry.
+  `ets_force_trap` answers `notsup`, the answer of a C BEAM built without
+  `ETS_DBG_FORCE_TRAP`, because DREAM has no force-trap mode either; `wait`
+  answers `badarg` because DREAM has no thread-progress or deferred-
+  deallocation barrier to wait on.
 - `re`, `zlib_mod`, `prim_buffer`, `prim_tty`, and `io_format` implement
   stateful or host-facing runtime modules using explicit resources.
   `io_format` converts DREAM terms through the generic erly formatter with an

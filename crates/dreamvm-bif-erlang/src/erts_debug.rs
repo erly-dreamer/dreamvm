@@ -238,19 +238,29 @@ pub fn bif_erts_debug_copy_shared_2(term: Term, _copy_literals: Term) -> Result<
 
 /// `erts_debug:get_internal_state/1(Key)` -- probe BEAM-internal state.
 ///
-/// In OTP this requires that `available_internal_state` be set first via
-/// `set_internal_state/2`. DREAM provides the following honest answers:
+/// OTP gates this BIF: with `available_internal_state` unset every key raises
+/// `error:undef`; once set, a key OTP does not know raises `error:badarg`.
+/// DREAM has no gate -- its internal state is permanently available, which is
+/// what the `available_internal_state` key itself reports -- so DREAM gives
+/// the answers OTP gives in the *enabled* state:
 ///
 /// - `available_internal_state` -> `true` (always available; no gate needed)
 /// - `reds_left` -> `0` (no reduction counter in the current call context)
 /// - `memory` -> `[]` (allocator memory stats; DREAM uses Rust alloc)
-/// - Any other key -> raises `error:undef` (matching OTP's gate behaviour
-///   when the internal state flag has not been set)
+/// - Any other key -> raises `error:badarg`
 ///
-/// Most callers that probe non-trivial keys are test suites or observer tools
-/// that handle undef or use try/catch.
+/// `badarg` rather than `undef` is load-bearing, not cosmetic. OTP's own test
+/// suites treat `undef` as "the gate is shut" and respond by enabling the gate
+/// and *calling again* -- `ets_SUITE`'s `pid_status/1` and
+/// `wait_for_memory_deallocations/0` both do. A VM that answers `undef` to a
+/// key it will never know turns that idiom into an infinite retry loop, which
+/// is what used to hang `ets_SUITE` on its first case. `badarg` is the answer
+/// those callers read as "this emulator does not have that internal state",
+/// and they degrade instead of looping.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c::erts_debug_get_internal_state_1`.
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::erts_debug_get_internal_state_1`
+/// (the `available_internal_state` gate at its head, `BIF_ERROR(BIF_P, BADARG)`
+/// at its tail).
 #[bif(
     module = "erts_debug",
     name = "get_internal_state",
@@ -269,9 +279,11 @@ pub fn bif_erts_debug_get_internal_state_1(key: Term) -> Result<Term, Exception>
                 // DREAM uses the Rust global allocator; no per-allocator stats.
                 Ok(Term::nil())
             }
-            _ => Err(Exception::undef_no_interner()),
+            _ => Err(Exception::badarg_no_interner()),
         },
-        _ => Err(Exception::undef_no_interner()),
+        // OTP dispatches on tuple keys too and falls through to the same
+        // `BADARG` tail for anything it does not recognise.
+        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
@@ -281,11 +293,34 @@ pub fn bif_erts_debug_get_internal_state_1(key: Term) -> Result<Term, Exception>
 /// In OTP, `{available_internal_state, true}` enables other `get/set`
 /// probes. DREAM has no internal-state gate; the flag is accepted silently.
 /// The previous value `false` is returned for the `available_internal_state`
-/// key (matching OTP first-call semantics). All other keys raise
-/// `error:undef` -- these are scheduler/GC knobs that have no DREAM
-/// analogue, and test suites that set them typically guard with try/catch.
+/// key (matching OTP first-call semantics).
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c::erts_debug_set_internal_state_2`.
+/// `ets_force_trap` answers `notsup`. In OTP the knob exists only when the
+/// emulator was built with `ETS_DBG_FORCE_TRAP`; a released C BEAM is not, and
+/// returns `notsup` so the caller proceeds without it. DREAM has no
+/// force-trap mode either, so `notsup` is both the truthful answer and the
+/// same branch a released C BEAM puts the caller on. It matters because
+/// `ets_SUITE`'s `init_per_suite/1` and `end_per_suite/1` call it uncaught:
+/// an `undef` there fails the config function and auto-skips the whole suite.
+///
+/// All other keys raise `error:badarg` -- these are scheduler/GC knobs that
+/// have no DREAM analogue, and `badarg` is what OTP answers for a key it does
+/// not recognise once the gate is open. See
+/// [`bif_erts_debug_get_internal_state_1`] for why answering `undef` instead
+/// hangs the callers that guard with try/catch: they read `undef` as "enable
+/// the gate and retry", and retry forever.
+///
+/// `wait` is one of those keys. OTP blocks until the named aux work (thread
+/// progress, deallocations, timer cancellations) has completed; DREAM has no
+/// deferred-deallocation or thread-progress machinery to wait on, and
+/// answering `ok` would promise a barrier that does not exist. `badarg` is the
+/// answer `ets_SUITE`'s `wait_for_memory_deallocations/0` documents as "the
+/// emulator we run on does not have the wait internal state", and it falls
+/// back to a sleep.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::erts_debug_set_internal_state_2`
+/// (the `available_internal_state` arm, then the gate, then
+/// `BIF_ERROR(BIF_P, BADARG)` at its tail).
 #[bif(
     module = "erts_debug",
     name = "set_internal_state",
@@ -299,9 +334,11 @@ pub fn bif_erts_debug_set_internal_state_2(key: Term, _value: Term) -> Result<Te
                 // Pretend state transitions: first call -> was false.
                 Ok(atom_false())
             }
-            _ => Err(Exception::undef_no_interner()),
+            // Compiled out of a released C BEAM, and absent from DREAM.
+            "ets_force_trap" => Ok(atom_str(b"notsup")),
+            _ => Err(Exception::badarg_no_interner()),
         },
-        _ => Err(Exception::undef_no_interner()),
+        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
@@ -713,11 +750,38 @@ mod tests {
         assert!(matches!(res.view(), ReprView::Int(0)));
     }
 
+    /// `badarg`, not `undef`. OTP answers `undef` only while the
+    /// `available_internal_state` gate is shut, and its own suites read that
+    /// as "open the gate and call again"; a permanently-available VM that
+    /// answers `undef` to a key it will never know sends them into an infinite
+    /// retry.
     #[test]
-    fn get_internal_state_unknown_key_raises_undef() {
-        let key = atom("totally_made_up_key");
-        let err = bif_erts_debug_get_internal_state_1_inner(key).unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
+    fn get_internal_state_unknown_key_raises_badarg() {
+        for key in [atom("totally_made_up_key"), atom("flxctr_memory_usage")] {
+            let err = bif_erts_debug_get_internal_state_1_inner(key).unwrap_err();
+            assert_eq!(err.class, dreamvm_error::Class::Error);
+            assert!(
+                matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                "expected badarg, got {:?}",
+                err.value
+            );
+        }
+    }
+
+    /// The same contract on the setter, and specifically for `wait`, the key
+    /// `ets_SUITE:wait_for_memory_deallocations/0` retries on `undef`.
+    #[test]
+    fn set_internal_state_unknown_key_raises_badarg() {
+        for key in [atom("wait"), atom("totally_made_up_key")] {
+            let err = bif_erts_debug_set_internal_state_2_inner(key, atom("thread_progress"))
+                .unwrap_err();
+            assert_eq!(err.class, dreamvm_error::Class::Error);
+            assert!(
+                matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                "expected badarg, got {:?}",
+                err.value
+            );
+        }
     }
 
     #[test]
@@ -729,6 +793,23 @@ mod tests {
             matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
             "expected false, got {res:?}"
         );
+    }
+
+    /// A released C BEAM has no `ETS_DBG_FORCE_TRAP` build and answers
+    /// `notsup`; DREAM has no such mode either. `undef` would be a different
+    /// claim, and `ok` would be a lie -- `ets_SUITE` reads the answer to
+    /// decide whether to assert on trap behaviour.
+    #[test]
+    fn set_internal_state_ets_force_trap_is_notsup() {
+        for value in ["true", "false"] {
+            let res =
+                bif_erts_debug_set_internal_state_2_inner(atom("ets_force_trap"), atom(value))
+                    .unwrap();
+            assert!(
+                matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "notsup"),
+                "expected notsup for {value}, got {res:?}"
+            );
+        }
     }
 
     #[test]
