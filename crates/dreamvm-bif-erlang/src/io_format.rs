@@ -929,7 +929,7 @@ fn io_device_precheck(
     device: &Term,
     original_args: &[&Term],
     caller: &Pid,
-    table: &ProcessTable,
+    table: &dreamvm_process::ResidentOps<'_>,
 ) -> Result<(), Exception> {
     let context = || ORequestContext {
         function: function.to_owned(),
