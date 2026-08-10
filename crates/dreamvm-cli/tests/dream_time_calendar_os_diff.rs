@@ -50,6 +50,17 @@
 //! - `os:find_executable/1`: `sh` present, unknown absent.
 //! - `os:env/0`: proper list of 2-tuples.
 //!
+//! ### `os:cmd/{1,2}` argument acceptance (exact -- value or `{Class,Reason}`)
+//! `os_command()` is `atom() | io_lib:chars()`, and `io_lib:chars()` is a
+//! *deep* list, so flattening is contractual: `os:cmd(["tmux ", "-V"])` is the
+//! shape `shell_test_lib:tmux/1` builds. Covered: deep and arbitrarily nested
+//! lists, `[]` segments, atoms, a non-ASCII codepoint; the rejections
+//! (binaries at top level and nested, improper tails, negative and
+//! out-of-range codepoints, floats, tuples, non-list non-atom arguments);
+//! trailing-zero trimming versus an interior zero; and the `orelse`
+//! short-circuit in OTP's `validate2/1` that leaves the tail of a list
+//! unvalidated once a nested segment ends in zeros.
+//!
 //! ## Method
 //!
 //! A single escript driver prints `KEY=VALUE` lines. OTP 29.0.5's `escript`
@@ -119,15 +130,23 @@ fn run(mut cmd: Command, timeout: Duration) -> Result<(String, String), String> 
 }
 
 /// Parse `KEY=VALUE` lines from `output`. Returns a map.
+///
+/// A key must be a non-empty run of `[A-Za-z0-9_]`, which is what the driver's
+/// `p/2` and `pw/2` emit. Anything else on stdout belongs to the engine, not
+/// to the probe: OTP's error logger writes `=ERROR REPORT==== <date> ===` for
+/// the port that rejects an out-of-range codepoint, and that line contains an
+/// `=` without being a verdict. The group leader serialises io requests, so
+/// such a report can appear between the probe's lines but never inside one.
 fn parse_lines(output: &str) -> HashMap<String, String> {
     output
         .lines()
         .filter_map(|line| {
             let eq = line.find('=')?;
-            Some((
-                line[..eq].trim().to_string(),
-                line[eq + 1..].trim().to_string(),
-            ))
+            let key = line[..eq].trim();
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            Some((key.to_string(), line[eq + 1..].trim().to_string()))
         })
         .collect()
 }
@@ -155,11 +174,19 @@ main(_) ->
     erlang_datetime_shapes(),
     os_time_shapes(),
     os_deterministic(),
+    os_cmd_argument_shapes(),
     halt(0).
 
 %% Print one KEY=VALUE line.
 p(Key, Val) ->
     io:format("~s=~0p~n", [Key, Val]).
+
+%% Print one KEY=VALUE line with `~w`, which never applies the printable-list
+%% heuristic. `os:cmd` returns charlists, and whether `~p` renders one as a
+%% quoted string depends on the device's encoding -- printing the raw integers
+%% keeps the comparison about `os:cmd` rather than about `io:format`.
+pw(Key, Val) ->
+    io:format("~s=~w~n", [Key, Val]).
 
 %% Normalise a variable integer (timestamp, monotonic time, etc.) to a
 %% stability tag that both OTP and DREAM must produce identically.
@@ -431,6 +458,69 @@ os_deterministic() ->
     Env = os:env(),
     AllPairs = lists:all(fun({K,V}) -> is_list(K) andalso is_list(V); (_) -> false end, Env),
     p("os_env_pairs",         norm_bool(is_list(Env) andalso length(Env) > 0 andalso AllPairs)).
+
+%% -------------------------------------------------------------------------
+%% 8. os:cmd/{1,2} argument acceptance
+%%
+%% `os_command()` is `atom() | io_lib:chars()`, and `io_lib:chars()` is a DEEP
+%% list, so flattening is part of the contract. Each case prints either
+%% `{ok, Charlist}` or the `{Class, Reason}` pair, so an engine that accepts
+%% what the other rejects (or vice versa) shows up as a value difference
+%% rather than as a crash.
+%% -------------------------------------------------------------------------
+os_cmd_argument_shapes() ->
+    %% Accepted: deep lists, nesting, `[]` segments, atoms.
+    pw("os_cmd_deep_two_segments",    cmd(["echo ", "hi"])),
+    pw("os_cmd_deep_nested_empties",  cmd([[], ["echo"], [[" "]], ["de", ["ep"]]])),
+    pw("os_cmd_atom",                 cmd('echo atomcmd')),
+    pw("os_cmd_flat_charlist",        cmd("echo flat")),
+    pw("os_cmd_latin1_codepoint",     cmd([$e,$c,$h,$o,$ ,16#E9])),
+
+    %% Rejected: a binary is not `io_lib:chars()`, at any depth.
+    pw("os_cmd_binary_toplevel",      cmd(<<"echo bin">>)),
+    pw("os_cmd_binary_nested",        cmd(["echo ", <<"nested">>])),
+
+    %% Rejected: improper lists and out-of-domain elements.
+    pw("os_cmd_improper_atom_tail",   cmd([$e,$c,$h,$o|foo])),
+    pw("os_cmd_improper_int_tail",    cmd([$e,$c,$h,$o|42])),
+    pw("os_cmd_negative_codepoint",   cmd([$e,$c,$h,$o,-1])),
+    pw("os_cmd_surrogate",            cmd([$e,$c,$h,$o,$ ,16#D800])),
+    pw("os_cmd_above_max_codepoint",  cmd([$e,$c,$h,$o,$ ,16#110000])),
+    pw("os_cmd_float_element",        cmd([$e,$c,$h,$o,1.0])),
+    pw("os_cmd_tuple_element",        cmd([$e,$c,$h,$o,{a}])),
+    pw("os_cmd_integer_toplevel",     cmd(42)),
+    pw("os_cmd_map_toplevel",         cmd(#{})),
+
+    %% Zeros: `validate2/1` hands the rest to `validate3/1`, which allows only
+    %% more zeros; `string:trim(List, trailing, [0])` then strips them.
+    pw("os_cmd_trailing_zeros",       cmd("echo trail\0\0")),
+    pw("os_cmd_nested_trailing_zero", cmd(["echo nz", [0]])),
+    pw("os_cmd_atom_trailing_nul",    cmd(list_to_atom("echo an" ++ [0]))),
+    pw("os_cmd_interior_zero_flat",   cmd("echo a\0b")),
+    %% A command trimmed to nothing is the empty-command case: the shell
+    %% reports a syntax error, and the exact wording depends on how the
+    %% command reaches the shell, so only the syntax error itself is pinned.
+    pw("os_cmd_only_zeros_syntax_err",
+       norm_bool(case cmd([0,0]) of
+                     {ok, Out} -> string:find(Out, "syntax error") =/= nomatch;
+                     _ -> false
+                 end)),
+
+    %% The `orelse` short-circuit in `validate2([List|Rest])`: once a NESTED
+    %% segment ends in the trailing-zero state, `Rest` is never validated. So
+    %% an interior zero reached that way runs (the flat form above does not),
+    %% and an unvalidated binary can reach the shell through this one path.
+    pw("os_cmd_interior_zero_nested", cmd(["echo a", [0], "b"])),
+    pw("os_cmd_skipped_binary",       cmd(["echo pre", [0], <<" post">>])),
+
+    %% os:cmd/2 reads its options before validating the command, so a call
+    %% wrong in both arguments is a complaint about argument 2.
+    pw("os_cmd2_deep_segments",       cmd(["echo ", "two"], #{})),
+    pw("os_cmd2_binary_toplevel",     cmd(<<"echo b2">>, #{})),
+    pw("os_cmd2_badcmd_and_badopt",   cmd(<<"echo x">>, not_a_map)).
+
+cmd(C) -> try {ok, os:cmd(C)} catch Class:Reason -> {Class, Reason} end.
+cmd(C, O) -> try {ok, os:cmd(C, O)} catch Class:Reason -> {Class, Reason} end.
 "#;
 
 // ---------------------------------------------------------------------------

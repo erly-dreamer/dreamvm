@@ -16,5 +16,8 @@ putenv(Key, Value) ->
 charlist(Value) when is_binary(Value) -> binary_to_list(Value);
 charlist(Value) -> Value.
 
+%% `os:cmd/1` takes an `os:os_command()`, which is `atom() | io_lib:chars()`.
+%% `io_lib:chars()` has no binary alternative, so a binary is `badarg` on OTP;
+%% the same conversion the accessors above do applies here.
 cmd(Command) ->
-    os:cmd(Command).
+    os:cmd(charlist(Command)).

@@ -92,15 +92,97 @@ fn cmd_1_echo_hello_returns_charlist_with_newline() {
     assert_eq!(s, "hello\n");
 }
 
-/// `os:cmd("echo hello")` accepts binary command argument.
+/// A binary is **not** a command. `os_command()` is `atom() | io_lib:chars()`,
+/// and `io_lib:chars()` has no binary alternative, so `validate1/1` has no
+/// clause for one. Verified against OTP 29.0.5: `os:cmd(<<"echo bin">>)`
+/// raises `error:badarg` with `*** argument 1: not a list of characters`.
+/// DREAM used to accept it, which was leniency, not compatibility.
 #[cfg(unix)]
 #[test]
-fn cmd_1_binary_command_arg_is_accepted() {
+fn cmd_1_binary_command_arg_is_badarg() {
     let t = BifTable::new();
     let cmd = Term::binary(b"echo binary".to_vec());
-    let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with binary");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "binary\n");
+    let err = call_os(&t, "cmd", &[cmd]).expect_err("a binary command must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+/// A binary *inside* the list is rejected the same way: `validate2/1` has no
+/// binary clause either. Verified against OTP 29.0.5:
+/// `os:cmd(["echo ", <<"nested">>])` raises `error:badarg`.
+#[cfg(unix)]
+#[test]
+fn cmd_1_nested_binary_is_badarg() {
+    let t = BifTable::new();
+    let cmd = Term::cons(
+        charlist("echo "),
+        Term::cons(Term::binary(b"nested".to_vec()), nil()),
+    );
+    let err = call_os(&t, "cmd", &[cmd]).expect_err("a nested binary must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+/// `io_lib:chars()` is a **deep** list, so `os:cmd` flattens it. This is the
+/// shape `shell_test_lib:tmux/1` builds, and rejecting it cost every case of
+/// `io_ansi_SUITE`. Verified against OTP 29.0.5: `os:cmd(["echo ", "hi"])`
+/// returns `"hi\n"`.
+#[cfg(unix)]
+#[test]
+fn cmd_1_deep_charlist_is_flattened() {
+    let t = BifTable::new();
+    let cmd = Term::cons(charlist("echo "), Term::cons(charlist("hi"), nil()));
+    let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with a deep list");
+    assert_eq!(flatten_charlist(&got).expect("charlist"), "hi\n");
+}
+
+/// Nesting is arbitrarily deep and `[]` may appear anywhere as an empty
+/// segment. Verified against OTP 29.0.5:
+/// `os:cmd([[],["echo"],[[" "]],["de",["ep"]]])` returns `"deep\n"`.
+#[cfg(unix)]
+#[test]
+fn cmd_1_arbitrary_nesting_and_empty_segments() {
+    let t = BifTable::new();
+    let cmd = Term::cons(
+        nil(),
+        Term::cons(
+            charlist("echo"),
+            Term::cons(
+                Term::cons(charlist(" "), nil()),
+                Term::cons(
+                    Term::cons(charlist("de"), Term::cons(charlist("ep"), nil())),
+                    nil(),
+                ),
+            ),
+        ),
+    );
+    let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with nested segments");
+    assert_eq!(flatten_charlist(&got).expect("charlist"), "deep\n");
+}
+
+/// Trailing zero codepoints are stripped (`string:trim(List, trailing, [0])`),
+/// but a zero followed by a non-zero has no `validate3/1` clause. Verified
+/// against OTP 29.0.5: `os:cmd("echo t\0\0")` returns `"t\n"` and
+/// `os:cmd("echo a\0b")` raises `error:badarg`.
+#[cfg(unix)]
+#[test]
+fn cmd_1_trailing_zeros_trimmed_interior_zero_is_badarg() {
+    let t = BifTable::new();
+    let got = call_os(&t, "cmd", &[charlist("echo t\0\0")]).expect("trailing zeros are trimmed");
+    assert_eq!(flatten_charlist(&got).expect("charlist"), "t\n");
+
+    let err = call_os(&t, "cmd", &[charlist("echo a\0b")])
+        .expect_err("a zero followed by a non-zero must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
+}
+
+/// An improper list has no clause in either walk. Verified against OTP 29.0.5:
+/// `os:cmd([$e,$c,$h,$o|foo])` raises `error:badarg`.
+#[cfg(unix)]
+#[test]
+fn cmd_1_improper_list_is_badarg() {
+    let t = BifTable::new();
+    let cmd = Term::cons(Term::from(i64::from(b'e')), atom_term("foo"));
+    let err = call_os(&t, "cmd", &[cmd]).expect_err("an improper list must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
 }
 
 /// `os:cmd("echo hello")` accepts atom command argument (OTP os_command() type

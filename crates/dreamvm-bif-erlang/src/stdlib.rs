@@ -5986,45 +5986,174 @@ pub fn bif_os_unsetenv_1(var_name: Term) -> Result<Term, Exception> {
 // os:cmd/{1,2} -- execute a shell command and capture its output
 // ---------------------------------------------------------------------------
 
-/// Decode a command argument (charlist, binary, or atom) into a Rust
-/// `String`. Mirrors OTP's `os_command()` type: `atom() | io_lib:chars()`.
-/// Raises `error:badarg` on anything that is not a valid command string.
+/// Decode a command argument into the string the shell is asked to run.
 ///
-/// OTP source: `lib/kernel/src/os.erl` `validate/1` + `do_cmd/2`; the
-/// emulator normalises atoms to strings before handing off to the shell.
+/// OTP's `os_command()` is `atom() | io_lib:chars()`, and `io_lib:chars()` is
+/// a **deep** list, so flattening is part of the contract rather than a
+/// courtesy the caller owes. `shell_test_lib:tmux/1` in the OTP test suites
+/// relies on exactly that, calling `os:cmd(["tmux ", Args])`.
+///
+/// The accepted shapes, taken from `validate/1` in `lib/kernel/src/os.erl` and
+/// confirmed against the pinned OTP 29.0.5:
+///
+/// * an atom (`validate1/1` runs `atom_to_list/1` and re-enters the list walk);
+/// * a proper, arbitrarily nested list of positive integer codepoints, with
+///   `[]` allowed anywhere as an empty segment;
+/// * optional *trailing* zero codepoints, which OTP strips with
+///   `string:trim(List, trailing, [0])`.
+///
+/// Everything else is `function_clause` inside `validate/1`'s
+/// `try ... catch error:_ -> throw(badarg)`, so it surfaces as `badarg`:
+/// a **binary** at any position (`io_lib:chars()` has no binary alternative,
+/// so `os:cmd(<<"echo hi">>)` is `badarg` on OTP, not a convenience), an
+/// improper tail, a negative integer, a float, a tuple, a pid, and a zero
+/// followed by a non-zero.
+///
+/// One OTP quirk is reproduced deliberately, because it is observable:
+/// `validate2([List|Rest]) -> validate2(List) orelse validate2(Rest)`
+/// short-circuits, so as soon as a *nested* segment ends in the trailing-zero
+/// state the rest of the list is never validated at all. That is why
+/// `os:cmd(["echo a", [0], "b"])` runs (the `"b"` is skipped, and the command
+/// keeps an interior NUL) while the flat `os:cmd("echo a\0b")` is `badarg`.
+/// The unvalidated remainder is still flattened, which is how a binary can
+/// reach the shell through that one path.
+///
+/// OTP source: `lib/kernel/src/os.erl` `validate/1`, `validate2/1`,
+/// `validate3/1`, and `mk_cmd/3`'s `unicode:characters_to_binary(Cmd)`.
 fn term_to_cmd_string(cmd: &Term) -> Result<String, Exception> {
     match cmd.view() {
-        // Atom: convert the atom name to its string representation.
-        ReprView::Atom(a) => Ok(a.atom().as_str().to_owned()),
-        // Binary: must be valid UTF-8.
-        ReprView::Binary(bytes) => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| Exception::badarg_no_interner()),
-        // Charlist: walk codepoints (same as term_to_env_name but allows empty).
-        ReprView::Nil => Ok(String::new()),
-        ReprView::Cons(_, _) => {
-            let mut buf = String::new();
-            let mut cur = cmd.clone();
-            loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(cell_h, cell_t) => {
-                        let (head, tail) = (cell_h, cell_t);
-                        let cp = match head.view() {
-                            ReprView::Int(n) if n >= 0 => n as u32,
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
-                        buf.push(ch);
-                        cur = tail;
-                    }
+        // `validate1(Atom) -> validate1(atom_to_list(Atom))`: an atom takes
+        // the same walk, so an atom whose name ends in NULs is trimmed and one
+        // with a NUL in the middle is `badarg`.
+        ReprView::Atom(a) => {
+            let name = a.atom().as_str();
+            match name.find('\0') {
+                None => Ok(name.to_owned()),
+                Some(first_nul) if name[first_nul..].bytes().all(|b| b == 0) => {
+                    Ok(name[..first_nul].to_owned())
+                }
+                Some(_) => Err(Exception::badarg_no_interner()),
+            }
+        }
+        ReprView::Nil | ReprView::Cons(_, _) => {
+            let trailing_zeros = validate_cmd_list(cmd)?;
+            let mut out = String::new();
+            flatten_cmd_chardata(cmd, &mut out)?;
+            if trailing_zeros {
+                out.truncate(out.trim_end_matches('\0').len());
+            }
+            Ok(out)
+        }
+        // Binaries land here too: `validate1/1` has no binary clause.
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// OTP's `validate2/1`: scan a command list for the codepoints it accepts.
+///
+/// Returns `true` when the scan ended in the trailing-zero state (the caller
+/// then strips trailing NULs, as `string:trim(List, trailing, [0])` does) and
+/// `false` when it reached the end of the list without meeting a zero.
+fn validate_cmd_list(list: &Term) -> Result<bool, Exception> {
+    // The `Rest` halves of `validate2([List|Rest])`. OTP joins the two halves
+    // with `orelse`, so these are dropped *unexamined* the moment a nested
+    // segment reports `true`.
+    let mut pending: Vec<&Term> = Vec::new();
+    let mut cur: &Term = list;
+    loop {
+        match cur.view() {
+            // `validate2([]) -> false`: resume the enclosing `orelse`.
+            ReprView::Nil => match pending.pop() {
+                Some(rest) => cur = rest,
+                None => return Ok(false),
+            },
+            ReprView::Cons(head, tail) => match head.view() {
+                // `validate2([0|Rest]) -> validate3(Rest)`. A validate3 that
+                // completes makes every enclosing `orelse` true at once, so
+                // every pending `Rest` is discarded without being validated.
+                ReprView::Int(0) => {
+                    validate_cmd_trailing_zeros(tail)?;
+                    return Ok(true);
+                }
+                ReprView::Int(n) if n > 0 => cur = tail,
+                ReprView::Nil | ReprView::Cons(_, _) => {
+                    pending.push(tail);
+                    cur = head;
+                }
+                // No `validate2/1` clause matches: `function_clause`, which
+                // `validate/1` converts to `badarg`.
+                _ => return Err(Exception::badarg_no_interner()),
+            },
+            // An improper tail is `validate2(NotAList)`: also no clause.
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
+/// OTP's `validate3/1`: once a zero has been seen, everything left must be
+/// zeros (or lists of zeros).
+///
+/// `validate3([List|Rest])` evaluates *both* halves rather than joining them
+/// with `orelse`, so unlike [`validate_cmd_list`] nothing is ever skipped and a
+/// plain work stack suffices.
+fn validate_cmd_trailing_zeros(rest: &Term) -> Result<(), Exception> {
+    let mut work: Vec<&Term> = vec![rest];
+    while let Some(cur) = work.pop() {
+        match cur.view() {
+            ReprView::Nil => {}
+            ReprView::Cons(head, tail) => {
+                work.push(tail);
+                match head.view() {
+                    ReprView::Int(0) => {}
+                    ReprView::Nil | ReprView::Cons(_, _) => work.push(head),
                     _ => return Err(Exception::badarg_no_interner()),
                 }
             }
-            Ok(buf)
+            _ => return Err(Exception::badarg_no_interner()),
         }
-        _ => Err(Exception::badarg_no_interner()),
     }
+    Ok(())
+}
+
+/// Flatten a validated command into the byte sequence OTP hands the shell.
+///
+/// This is `mk_cmd/3`'s `unicode:characters_to_binary(Cmd)` (with the
+/// `string:trim/3` that may precede it): it accepts full chardata -- nested
+/// lists, integer codepoints, and UTF-8 binaries -- because validation, not
+/// flattening, is what rejects a binary. A binary only ever reaches here
+/// through the `orelse` short-circuit described on [`term_to_cmd_string`].
+///
+/// OTP's `characters_to_binary/1` *returns* an error tuple for a surrogate or
+/// an out-of-range codepoint rather than raising, and the resulting
+/// `port_command/2` call then raises `error:badarg`. DREAM raises the same
+/// class and reason here; only the `error_info` cause differs, since DREAM has
+/// no port to blame.
+fn flatten_cmd_chardata(term: &Term, out: &mut String) -> Result<(), Exception> {
+    let mut work: Vec<&Term> = vec![term];
+    while let Some(cur) = work.pop() {
+        match cur.view() {
+            ReprView::Nil => {}
+            // Tail first, so the head pops next and the order is preserved.
+            ReprView::Cons(head, tail) => {
+                work.push(tail);
+                work.push(head);
+            }
+            ReprView::Int(n) => {
+                let ch = u32::try_from(n)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(Exception::badarg_no_interner)?;
+                out.push(ch);
+            }
+            ReprView::Binary(bytes) => {
+                let text =
+                    std::str::from_utf8(bytes).map_err(|_| Exception::badarg_no_interner())?;
+                out.push_str(text);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(())
 }
 
 /// Options decoded from the `os:cmd/2` map argument.
@@ -6154,6 +6283,14 @@ fn os_cmd_shell() -> &'static str {
 ///
 /// OTP source: `lib/kernel/src/os.erl::mk_cmd/3` (unix branch).
 fn wrap_cmd(cmd_str: &str) -> String {
+    // OTP writes the command to the shell's *stdin*, which can carry a NUL
+    // byte; `Command::arg` cannot, because argv is NUL-terminated. A NUL only
+    // survives validation through the `orelse` short-circuit described on
+    // [`term_to_cmd_string`], and `/bin/sh` discards it rather than truncating
+    // there: pinned OTP 29.0.5 answers `os:cmd(["echo a", [0], "b"])` with
+    // `"ab\n"`, exactly as for `os:cmd("echo ab")`. Dropping the byte here
+    // reproduces that instead of failing the whole call on an argv limitation.
+    let cmd_str: String = cmd_str.chars().filter(|ch| *ch != '\0').collect();
     format!("({cmd_str}\n) </dev/null")
 }
 
@@ -6245,7 +6382,12 @@ fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
 
 /// `os:cmd/1` -- execute `Cmd` in a shell, return output as a charlist.
 ///
-/// `Cmd` may be an atom, a charlist, or a binary (UTF-8). Stdout and stderr
+/// `Cmd` is an atom or `io_lib:chars()`, which is a *deep* list: nested
+/// segments such as `["tmux ", "-V"]` are flattened, and `[]` may appear
+/// anywhere. A binary is **not** a command (`io_lib:chars()` has no binary
+/// alternative), so `os:cmd(<<"echo hi">>)` raises `badarg`. Trailing zero
+/// codepoints are stripped; a zero followed by a non-zero is `badarg`.
+/// Stdout and stderr
 /// are merged. The return value is always a charlist (proper list of Unicode
 /// codepoints), matching OTP's `do_cmd/2` output.
 ///
