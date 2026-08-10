@@ -1,24 +1,8 @@
 //! Persistent TLS acceptor liveness after a failed handshake.
 //!
-//! Pins the bug filed in `docs/process/backlog.md` ("Persistent TLS acceptor
-//! wedges after a client aborts the handshake"): a server that loops
-//! `ssl:transport_accept/2` -> `ssl:handshake/2` must keep accepting NEW
-//! connections after one client FAILS the handshake.
-//!
-//! ## The wedge seam
-//!
-//! A blocking-I/O BIF (`ssl:transport_accept`, `ssl:connect`) traps via
-//! `dreamvm_bif_inet::trap_io`, which spawns the I/O work as a tokio task and
-//! parks the calling process `TrapWaiting`. The scheduler resumes the process
-//! when `resume_completed_traps` polls the (already-ready) `JoinHandle`. But the
-//! trap-completion did NOT poke any scheduler-idle notify: when the run queue
-//! drains with the acceptor parked `TrapWaiting` AND a `receive ... after T`
-//! timer pending, the scheduler parks in `park_until_next_timer` /
-//! `do_park_until_next_timer`, whose `tokio::select!` (and `thread::sleep`
-//! fallback) waits on port-data and socket-delivery notifies but NOT on trap
-//! completion -- so a trap that resolves mid-park is not noticed until the timer
-//! deadline fires (multi-second `transport_accept` / `recv` timeouts), which
-//! presents as a deaf listener.
+//! A server that loops `ssl:transport_accept/2` -> `ssl:handshake/2` must keep
+//! accepting NEW connections after one client FAILS the handshake, and the
+//! whole run must finish rather than pinning a scheduler thread afterwards.
 //!
 //! ## Shape
 //!
@@ -29,10 +13,34 @@
 //! `transport_accept` resumed). On a deaf listener the fixture returns
 //! `error({listener_deaf, ...})` (or never returns at all within the cap).
 //!
-//! This drives the real [`Scheduler::run_entry`] loop (NOT `BootExecutor`),
-//! because `run_entry` parks via `park_until_next_timer` -- the exact idle path
-//! that lacks the trap-completion wake. `BootExecutor`'s `has_trap_waiting`
-//! 1 ms re-poll masks the bug.
+//! It drives the real [`Scheduler::run_entry`] loop rather than `BootExecutor`,
+//! so both the trap-completion wake and `run_entry`'s own termination rule are
+//! under test at once.
+//!
+//! ## The two seams this covers
+//!
+//! **Trap completion.** A blocking-I/O BIF (`ssl:transport_accept`,
+//! `ssl:connect`) traps via `dreamvm_bif_inet::trap_io`, which spawns the I/O
+//! work as a tokio task and parks the calling process `TrapWaiting`. The
+//! producer stores its result and then pokes the socket-delivery waker
+//! (`dreamvm_resources::native_trap::store_and_wake`), which fans out to every
+//! scheduler's `socket_delivery_notify`; `do_park_until_next_timer` and
+//! `do_park_for_io` both keep that notify armed unconditionally, so a trap that
+//! resolves mid-park is noticed within one loop trip instead of waiting out a
+//! multi-second `transport_accept` / `recv` deadline.
+//!
+//! **Run termination.** The acceptor loop is deliberately written the way a
+//! naive one is: it loops on `{error, Reason}` instead of ending on `{error,
+//! closed}` the way `ranch_acceptor:loop/4` does. Once the fixture closes the
+//! listen socket, every further `transport_accept` answers `{error, closed}`
+//! immediately, so the acceptor becomes a process that is runnable at every
+//! slot boundary and never exits. `run_entry` used to keep driving after the
+//! entry process had already exited, waiting for the run queue to empty, which
+//! that acceptor guaranteed would never happen -- the entry's `ok` was computed
+//! in about two seconds and then withheld while a scheduler thread spun at 100%
+//! CPU. `run_entry` now returns at the entry's normal exit, which is where OTP
+//! ends an equivalent run (`escript:run/2` in `lib/stdlib/src/escript.erl` is
+//! `Module:main(Args), my_halt(0)`).
 //!
 //! ## OTP differential (ADR 0008)
 //!
@@ -181,14 +189,15 @@ fn tls_acceptor_survives_failed_handshake() {
             );
         }
         None => {
-            // Do not join: the scheduler thread is wedged idling on the trap with
-            // no completion wake; joining would hang the test process. Leak it
-            // and fail.
+            // Do not join: the scheduler thread is still driving and may never
+            // stop, so joining would hang the test process. Leak it and fail.
             panic!(
-                "persistent TLS acceptor wedged after a failed handshake \
-                 (no result within the wall-clock cap). The failed-handshake \
-                 trap completed without poking any scheduler-idle notify, so the \
-                 parked acceptor was not re-driven."
+                "persistent TLS acceptor run did not finish within the wall-clock \
+                 cap. Either a trap completed without poking a scheduler-idle \
+                 notify, so the parked acceptor was never re-driven, or the run \
+                 outlived the entry process -- the acceptor never exits, so \
+                 `run_entry` must return on the entry's own normal exit rather \
+                 than waiting for the run queue to empty."
             );
         }
     }
