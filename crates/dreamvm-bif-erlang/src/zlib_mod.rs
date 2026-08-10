@@ -69,7 +69,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use adler::{Adler32, adler32_slice};
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::read::MultiGzDecoder;
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 use std::io::Read;
@@ -315,6 +315,12 @@ pub(crate) struct DeflateStream {
     /// Output flushed by `deflateParams/3`'s internal `deflate(<<>>, sync)` that
     /// the NEXT `deflate` call must return, mirroring OTP's `save_progress/3`.
     pub(crate) saved: Vec<u8>,
+    /// Whether any input has reached the encoder since init or reset.
+    ///
+    /// zlib refuses `deflateSetDictionary` once the window is open; DREAM
+    /// buffers input instead of feeding it straight through, so the encoder's
+    /// own state cannot answer that question and this flag does.
+    pub(crate) fed: bool,
 }
 
 /// End-of-stream behaviour for inflate streams.
@@ -514,6 +520,27 @@ fn binary_term(bytes: Vec<u8>) -> Term {
     Term::binary(bytes)
 }
 
+/// The output of a STREAMING `zlib` call: an `iolist()`, not a binary.
+///
+/// `zlib:deflate/2,3`, `inflate/2,3` and `safeInflate/2` are documented to
+/// return `iolist()` (`erts/preloaded/src/zlib.erl`), and OTP produces one
+/// binary per internal output chunk -- `[]` when the call emitted nothing.
+/// Returning the bare binary instead broke every caller that pattern-matches
+/// the result, iterates it, or hands it to `list_to_binary/1`; `zlib:zip_usage`
+/// fails with exactly that `badarg`.
+///
+/// DREAM emits at most one chunk per call because it flushes the whole buffered
+/// input at once, which is a valid `iolist()` for the same bytes: the contract
+/// is the type, not the chunk boundaries (`zlib`'s own examples wrap every
+/// result in `iolist_to_binary/1`).
+fn iolist_term(bytes: Vec<u8>) -> Term {
+    if bytes.is_empty() {
+        Term::nil()
+    } else {
+        Term::cons(Term::binary(bytes), Term::nil())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // One-shot operations
 // ---------------------------------------------------------------------------
@@ -536,21 +563,41 @@ pub fn bif_zlib_compress(data: Term) -> Result<Term, Exception> {
 ///
 /// Decompress zlib-format data (with header + Adler-32 checksum).
 ///
+/// Truncated or corrupt compressed input raises `error:data_error`; it never
+/// answers the bytes decoded so far.
+///
+/// `uncompress/1` refuses anything under eight bytes outright, and both it and
+/// `unzip/1` finish with `inflateEnd/1`, which raises `data_error` unless the
+/// stream reached `Z_STREAM_END`. DREAM used to hand the input to a streaming
+/// reader and return whatever came out, so `zlib:uncompress(<<>>)` answered
+/// `<<>>` -- corrupt input silently became empty output, which is the worst
+/// shape available: a caller cannot tell it from a legitimately empty payload.
+///
+/// OTP source: `erts/preloaded/src/zlib.erl` `uncompress/1`, `unzip/1`.
+fn one_shot_inflate(input: &[u8], zlib_wrapped: bool) -> Result<Vec<u8>, Exception> {
+    let mut dec = Decompress::new(zlib_wrapped);
+    match decompress_with_dec_need_dict(&mut dec, input) {
+        // `Z_STREAM_END` not reached: `inflateEnd/1` raises `data_error`.
+        Ok((_, false)) => Err(data_error()),
+        Ok((out, true)) => Ok(out),
+        // `Z_NEED_DICT` too: neither one-shot supplies a dictionary, so the
+        // stream cannot finish.
+        Err(InflateError::NeedDict(_)) => Err(data_error()),
+        Err(InflateError::Other(e)) => Err(e),
+    }
+}
+
 /// OTP source: `erts/preloaded/src/zlib.erl` `uncompress/1`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "uncompress", arity = 1, cost = 20)]
 pub fn bif_zlib_uncompress(data: Term) -> Result<Term, Exception> {
     let input = flatten_iodata(&data)?;
-    let mut decoder = ZlibDecoder::new(input.as_slice());
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(|_| {
-        // OTP raises `error:data_error` for bad compressed data.
-        static DATA_ERROR: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        let atom = DATA_ERROR
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"data_error").expect("data_error atom"))
-            .clone();
-        Exception::error(Term::atom(atom))
-    })?;
-    Ok(binary_term(out))
+    // `if Size >= 8 -> ... ; true -> erlang:error(data_error)`. A zlib stream
+    // is a 2-byte header, a payload, and a 4-byte Adler-32, so anything shorter
+    // cannot be one.
+    if input.len() < 8 {
+        return Err(data_error());
+    }
+    Ok(binary_term(one_shot_inflate(&input, true)?))
 }
 
 /// `zlib:zip(Data) -> Compressed`
@@ -574,18 +621,12 @@ pub fn bif_zlib_zip(data: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/zlib.erl` `unzip/1`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "unzip", arity = 1, cost = 20)]
 pub fn bif_zlib_unzip(data: Term) -> Result<Term, Exception> {
-    use flate2::read::DeflateDecoder;
     let input = flatten_iodata(&data)?;
-    let mut decoder = DeflateDecoder::new(input.as_slice());
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(|_| {
-        static DATA_ERROR: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        let atom = DATA_ERROR
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"data_error").expect("data_error atom"))
-            .clone();
-        Exception::error(Term::atom(atom))
-    })?;
-    Ok(binary_term(out))
+    // No length floor here: a raw deflate stream has no header, so `unzip/1`
+    // relies entirely on the `inflateEnd/1` completeness check inside
+    // [`one_shot_inflate`] (probed OTP 29.0.5: `zlib:unzip(<<>>)` ->
+    // `error:data_error`).
+    Ok(binary_term(one_shot_inflate(&input, false)?))
 }
 
 /// `zlib:gzip(Data) -> Compressed`
@@ -630,15 +671,15 @@ pub fn bif_zlib_gzip(data: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "zlib", name = "gunzip", arity = 1, cost = 20)]
 pub fn bif_zlib_gunzip(data: Term) -> Result<Term, Exception> {
     let input = flatten_iodata(&data)?;
-    let mut decoder = GzDecoder::new(input.as_slice());
+    // RFC 1952: "A gzip file consists of a series of members [...] one after
+    // another [...] with no additional information before, between, or after
+    // them", and OTP decodes every one of them
+    // (`?m(Concatenated, zlib:gunzip([Comp, Comp]))`). A single-member decoder
+    // stops after the first, so a two-member file silently lost half its
+    // content -- `MultiGzDecoder` is the same decoder over the whole series.
+    let mut decoder = MultiGzDecoder::new(input.as_slice());
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(|_| {
-        static DATA_ERROR: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        let atom = DATA_ERROR
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"data_error").expect("data_error atom"))
-            .clone();
-        Exception::error(Term::atom(atom))
-    })?;
+    decoder.read_to_end(&mut out).map_err(|_| data_error())?;
     Ok(binary_term(out))
 }
 
@@ -701,14 +742,36 @@ fn make_deflate_stream(
         enc,
         pending: Vec::new(),
         saved: Vec::new(),
+        fed: false,
     })
 }
 
 /// Install a freshly-built `DeflateStream` into the resource, replacing any
 /// prior state.
+/// `d->state != ST_NONE -> already_initialized`.
+///
+/// Both `deflateInit*` and `inflateInit*` refuse to re-initialise a live
+/// stream (`zlib_nif.c` lines 619 and 788), and the suite asserts it directly:
+/// `?m(?EXIT(already_initialized), zlib:inflateInit(Z1, 15))` after a
+/// successful `inflateInit(Z1)`. DREAM used to overwrite the stream state and
+/// answer `ok`, discarding whatever the previous stream had buffered.
+///
+/// Checked after the argument decoders, matching the NIF's own order (bad
+/// arguments and a foreign controlling process both win over this).
+fn require_uninitialized(state: &StreamState) -> Result<(), Exception> {
+    match state {
+        StreamState::Uninit => Ok(()),
+        StreamState::Deflate(_) | StreamState::Inflate(_) => {
+            Err(zlib_error_atom(b"already_initialized"))
+        }
+        StreamState::Closed => Err(badarg()),
+    }
+}
+
 fn install_deflate_stream(z: &Term, ds: DeflateStream) -> Result<Term, Exception> {
     with_stream(z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        require_uninitialized(&guard)?;
         *guard = StreamState::Deflate(Box::new(ds));
         Ok(atom_ok())
     })
@@ -845,7 +908,20 @@ pub fn bif_zlib_deflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *guard {
             StreamState::Deflate(ds) => {
-                ds.enc.set_dictionary(&dict).map_err(|_| badarg())?;
+                // zlib accepts a preset dictionary only before any input has
+                // been fed and returns `Z_STREAM_ERROR` afterwards, which the
+                // NIF raises as `error:stream_error`. DREAM buffers input
+                // rather than feeding it immediately, so the encoder itself
+                // cannot tell -- the pending buffer is what records that the
+                // window has been opened. Probed OTP 29.0.5:
+                // `deflate(Z, Data, none)` then `deflateSetDictionary/2` is
+                // `stream_error`.
+                if !ds.pending.is_empty() || ds.fed {
+                    return Err(zlib_error_atom(b"stream_error"));
+                }
+                ds.enc
+                    .set_dictionary(&dict)
+                    .map_err(|_| zlib_error_atom(b"stream_error"))?;
                 // Seed depends on stream mode (see doc): raw uses seed 0, zlib
                 // (and gzip) seed 1.
                 let adler = match ds.mode {
@@ -892,6 +968,15 @@ pub fn bif_zlib_deflate_2(z: Term, data: Term) -> Result<Term, Exception> {
 /// Every call first drains any `saved` output left by a prior `deflateParams/3`
 /// (its internal `deflate(<<>>, sync)` Progress), mirroring OTP's `save_progress`.
 ///
+/// Residual, and bounded by the documented return type: WHEN bytes appear
+/// differs. OTP feeds every call straight to zlib, so a `none` flush already
+/// returns the two-byte stream header (`[<<120,156>>]`), and a large input is
+/// split across several output chunks; DREAM buffers until a flush point, so a
+/// `none` flush returns `[]` and one flush returns a single chunk. The
+/// concatenation is identical either way, and `iolist()` is what the function
+/// promises -- `zlib:deflate/3` is documented to return "compressed data, if
+/// any", with no guarantee about which call carries which byte.
+///
 /// OTP source: `erts/preloaded/src/zlib.erl` `deflate/3`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflate", arity = 3, cost = 20)]
 pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exception> {
@@ -902,6 +987,7 @@ pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exce
         match &mut *guard {
             StreamState::Deflate(ds) => {
                 ds.pending.extend_from_slice(&input);
+                ds.fed |= !input.is_empty();
                 // Output starts with any deflateParams-deferred Progress.
                 let mut out = std::mem::take(&mut ds.saved);
                 match flush_kind {
@@ -921,7 +1007,7 @@ pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exce
                         out.extend_from_slice(&chunk);
                     }
                 }
-                Ok(binary_term(out))
+                Ok(iolist_term(out))
             }
             StreamState::Uninit => Err(not_initialized()),
             StreamState::Closed => Err(badarg()),
@@ -983,6 +1069,7 @@ pub fn bif_zlib_deflate_end(z: Term) -> Result<Term, Exception> {
 pub fn bif_zlib_inflate_init_1(z: Term) -> Result<Term, Exception> {
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        require_uninitialized(&guard)?;
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode: InflateMode::Zlib,
             dec: new_inflate_decoder(InflateMode::Zlib),
@@ -1017,6 +1104,7 @@ pub fn bif_zlib_inflate_init_2(z: Term, window_bits: Term) -> Result<Term, Excep
     };
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        require_uninitialized(&guard)?;
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode,
             dec: new_inflate_decoder(mode),
@@ -1078,6 +1166,7 @@ pub fn bif_zlib_inflate_init_3(
     };
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        require_uninitialized(&guard)?;
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode,
             dec: new_inflate_decoder(mode),
@@ -1123,7 +1212,7 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
                     // zlib accepts a partial wrapper header into its internal
                     // state but cannot produce output yet. Keep the byte in
                     // our pending buffer until wrapper selection is possible.
-                    return Ok(binary_term(Vec::new()));
+                    return Ok(iolist_term(Vec::new()));
                 }
                 let full_input = std::mem::take(&mut is.pending);
                 let dec = is
@@ -1139,7 +1228,7 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
                         if eos {
                             is.eos = true;
                         }
-                        Ok(binary_term(out))
+                        Ok(iolist_term(out))
                     }
                     Err(InflateError::NeedDict(adler)) => {
                         // Restore unconsumed bytes to pending so the follow-up
@@ -1501,6 +1590,7 @@ pub fn bif_zlib_deflate_reset(z: Term) -> Result<Term, Exception> {
                 ds.enc.reset().map_err(|_| not_initialized())?;
                 ds.pending.clear();
                 ds.saved.clear();
+                ds.fed = false;
                 Ok(atom_ok())
             }
             StreamState::Uninit => Err(not_initialized()),
@@ -1634,11 +1724,18 @@ pub fn bif_zlib_inflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *guard {
             StreamState::Inflate(is) => {
+                // Out of sequence -- zlib only accepts a preset dictionary
+                // after `Z_NEED_DICT`, and returns `Z_STREAM_ERROR` otherwise.
+                // The NIF turns that into `error:stream_error`
+                // (`zlib_nif.c::zlib_inflate_set_dictionary`), which is what
+                // the suite asserts; DREAM raised a bare `badarg`, so the
+                // caller could not tell a mis-sequenced call from a bad
+                // argument.
                 is.dec
                     .as_mut()
-                    .ok_or_else(badarg)?
+                    .ok_or_else(|| zlib_error_atom(b"stream_error"))?
                     .set_dictionary(&dict)
-                    .map_err(|_| badarg())?;
+                    .map_err(|_| zlib_error_atom(b"stream_error"))?;
                 is.dict = Some(dict);
                 Ok(atom_ok())
             }
@@ -1917,10 +2014,7 @@ mod tests {
         let input = b"hello zlib world!";
         let compressed = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
         let decompressed = bif_zlib_uncompress_inner(compressed).unwrap();
-        match decompressed.view() {
-            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
-            _ => panic!("expected binary"),
-        }
+        assert_eq!(iolist_bytes(&decompressed), input);
     }
 
     #[test]
@@ -2026,10 +2120,10 @@ mod tests {
         .unwrap();
         bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
-        let got = match out.view() {
-            ReprView::Binary(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
-            other => panic!("deflate returned non-binary: {other:?}"),
-        };
+        let got = iolist_bytes(&out)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<String>();
         assert_eq!(
             got, golden,
             "streaming gzip bytes diverge from OTP 29.0.5 (OS byte)"
@@ -2061,10 +2155,7 @@ mod tests {
         // inflate.
         let decompressed = bif_zlib_inflate_2_inner(z.clone(), compressed).unwrap();
 
-        match decompressed.view() {
-            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
-            _ => panic!("expected binary"),
-        }
+        assert_eq!(iolist_bytes(&decompressed), input);
 
         // inflateEnd.
         bif_zlib_inflate_end_inner(z.clone()).unwrap();
@@ -2106,10 +2197,7 @@ mod tests {
         // Decompress: inflate/2 on zlib-format data with a dict requires
         // inflateSetDictionary (out of scope here). Instead, verify the
         // compressed output is non-empty and shorter/equal-length to input.
-        match compressed.view() {
-            ReprView::Binary(b) => assert!(!b.is_empty()),
-            _ => panic!("expected binary"),
-        }
+        assert!(!iolist_bytes(&compressed).is_empty());
     }
 
     /// `safeInflate` returns `{finished, [Binary]}` once the stream is done.
@@ -2375,10 +2463,7 @@ mod tests {
         bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
 
         let out1 = bif_zlib_inflate_2_inner(z.clone(), c1).unwrap();
-        match out1.view() {
-            ReprView::Binary(b) => assert_eq!(b, b"first stream"),
-            _ => panic!("expected binary for stream 1"),
-        }
+        assert_eq!(iolist_bytes(&out1), b"first stream");
 
         // Reset -- returns ok.
         let r = bif_zlib_inflate_reset_inner(z.clone()).unwrap();
@@ -2388,10 +2473,7 @@ mod tests {
         }
 
         let out2 = bif_zlib_inflate_2_inner(z.clone(), c2).unwrap();
-        match out2.view() {
-            ReprView::Binary(b) => assert_eq!(b, b"second stream"),
-            _ => panic!("expected binary for stream 2 after reset"),
-        }
+        assert_eq!(iolist_bytes(&out2), b"second stream");
 
         bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
@@ -2418,18 +2500,15 @@ mod tests {
         {
             let first = bif_zlib_inflate_2_inner(z.clone(), Term::binary(compressed[..1].to_vec()))
                 .unwrap();
-            match first.view() {
-                ReprView::Binary(value) => assert!(value.is_empty()),
-                other => panic!("expected empty binary for partial header, got {other:?}"),
-            }
+            assert!(
+                iolist_bytes(&first).is_empty(),
+                "expected no output for a partial header, got {first:?}"
+            );
 
             let output =
                 bif_zlib_inflate_2_inner(z.clone(), Term::binary(compressed[1..].to_vec()))
                     .unwrap();
-            match output.view() {
-                ReprView::Binary(value) => assert_eq!(value, input),
-                other => panic!("expected decoded binary, got {other:?}"),
-            }
+            assert_eq!(iolist_bytes(&output), input, "member {index}");
 
             if index < 2 {
                 bif_zlib_inflate_reset_inner(z.clone()).unwrap();
@@ -2501,7 +2580,7 @@ mod tests {
         // Note: the pre- and post-params outputs are independent streams
         // (encoder reset at new level); see the Known limitation in the
         // deflateParams doc comment.
-        assert!(matches!(compressed.view(), ReprView::Binary(b) if !b.is_empty()));
+        assert!(!iolist_bytes(&compressed).is_empty());
     }
 
     /// `deflateParams/3` with an unknown strategy raises `bad_compression_strategy`.
@@ -2589,7 +2668,7 @@ mod tests {
         let (z, data) = inflate_stream_and_payload();
         let opts = opt_list(vec![atom_of(b"bogus"), Term::int(7)]);
         let out = bif_zlib_inflate_3_inner(z, data, opts).expect("unknown options are skipped");
-        assert!(matches!(out.view(), ReprView::Binary(b) if b == b"hi"));
+        assert_eq!(iolist_bytes(&out), b"hi");
     }
 
     /// A non-boolean option value reaches the enclosing `case` unchanged.
@@ -2949,6 +3028,28 @@ mod tests {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
     }
 
+    /// Flatten a streaming `zlib` result, which is an `iolist()` and not a
+    /// binary. Every OTP example wraps these in `iolist_to_binary/1`; the
+    /// tests below assert on the bytes for the same reason.
+    fn iolist_bytes(t: &Term) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.view() {
+                ReprView::Binary(b) => {
+                    out.extend_from_slice(b);
+                    return out;
+                }
+                ReprView::Nil => return out,
+                ReprView::Cons(head, tail) => {
+                    out.extend_from_slice(&iolist_bytes(head));
+                    cur = tail.clone();
+                }
+                other => panic!("not an iolist: {other:?}"),
+            }
+        }
+    }
+
     /// `inflateInit/3` with EoSBehavior `cut` (the default) returns `ok`.
     ///
     /// OTP probe (OTP 29.0.5): `inflateInit(Z, 15, cut)` -> `ok`.
@@ -3029,10 +3130,7 @@ mod tests {
         let z = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();
         let out = bif_zlib_inflate_2_inner(z.clone(), compressed).unwrap();
-        match out.view() {
-            ReprView::Binary(b) => assert_eq!(b, input),
-            _ => panic!("expected binary, got {:?}", out),
-        }
+        assert_eq!(iolist_bytes(&out), input);
         bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
@@ -3110,22 +3208,14 @@ mod tests {
             bif_zlib_inflate_end_inner(z.clone()).unwrap();
             bif_zlib_close_inner(z).unwrap();
 
-            match out.view() {
-                ReprView::Binary(b) => {
-                    assert_eq!(
-                        b.len(),
-                        size,
-                        "size {size}: inflated {} bytes, expected {size} (truncation?)",
-                        b.len()
-                    );
-                    assert_eq!(
-                        b,
-                        orig.as_slice(),
-                        "size {size}: inflated bytes != OTP original"
-                    );
-                }
-                _ => panic!("size {size}: expected binary, got {out:?}"),
-            }
+            let bytes = iolist_bytes(&out);
+            assert_eq!(
+                bytes.len(),
+                size,
+                "size {size}: inflated {} bytes, expected {size} (truncation?)",
+                bytes.len()
+            );
+            assert_eq!(bytes, *orig, "size {size}: inflated bytes != OTP original");
         }
     }
 
@@ -3278,10 +3368,7 @@ mod tests {
 
         let mut reassembled = Vec::new();
         for part in [&o1, &o2] {
-            match part.view() {
-                ReprView::Binary(b) => reassembled.extend_from_slice(b),
-                _ => panic!("expected binary, got {part:?}"),
-            }
+            reassembled.extend_from_slice(&iolist_bytes(part));
         }
         assert_eq!(
             reassembled, split_out,
@@ -3314,16 +3401,14 @@ mod tests {
             // The 2nd+ calls carry a cumulative total_in past this member's
             // length -- the exact prim_zip panic trigger pre-fix.
             let out = bif_zlib_inflate_2_inner(z.clone(), Term::binary(comp.clone())).unwrap();
-            match out.view() {
-                ReprView::Binary(b) => assert_eq!(
-                    b,
-                    expected.as_slice(),
-                    "member {i}: reused-stream inflate != OTP ({} vs {} bytes)",
-                    b.len(),
-                    expected.len()
-                ),
-                _ => panic!("member {i}: expected binary, got {out:?}"),
-            }
+            let bytes = iolist_bytes(&out);
+            assert_eq!(
+                bytes,
+                *expected,
+                "member {i}: reused-stream inflate != OTP ({} vs {} bytes)",
+                bytes.len(),
+                expected.len()
+            );
         }
         bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
@@ -3374,15 +3459,11 @@ mod tests {
         // Pre-fix the 2nd `sync` deflate panicked on the cumulative offset.
         for (chunk, flush) in [(in_a, sync_atom.clone()), (in_b, sync_atom)] {
             let part = bif_zlib_deflate_3_inner(z.clone(), Term::binary(chunk), flush).unwrap();
-            if let ReprView::Binary(b) = part.view() {
-                compressed.extend_from_slice(b);
-            }
+            compressed.extend_from_slice(&iolist_bytes(&part));
         }
         let tail =
             bif_zlib_deflate_3_inner(z.clone(), Term::binary(Vec::new()), finish_atom).unwrap();
-        if let ReprView::Binary(b) = tail.view() {
-            compressed.extend_from_slice(b);
-        }
+        compressed.extend_from_slice(&iolist_bytes(&tail));
         bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
 
@@ -3393,15 +3474,13 @@ mod tests {
         bif_zlib_inflate_end_inner(zi.clone()).unwrap();
         bif_zlib_close_inner(zi).unwrap();
 
-        match back.view() {
-            ReprView::Binary(b) => assert_eq!(
-                b,
-                expected.as_slice(),
-                "reused-encoder deflate round-trip != OTP input ({} vs {} bytes)",
-                b.len(),
-                expected.len()
-            ),
-            _ => panic!("expected binary, got {back:?}"),
-        }
+        let bytes = iolist_bytes(&back);
+        assert_eq!(
+            bytes,
+            *expected,
+            "reused-encoder deflate round-trip != OTP input ({} vs {} bytes)",
+            bytes.len(),
+            expected.len()
+        );
     }
 }

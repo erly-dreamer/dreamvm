@@ -90,6 +90,29 @@ fn binary_term(bytes: Vec<u8>) -> Term {
     Term::binary(bytes)
 }
 
+/// Flatten a streaming `zlib` result. `zlib:deflate/2,3` and `inflate/2,3`
+/// answer an `iolist()`, which every OTP example passes through
+/// `iolist_to_binary/1`; the assertions here compare the bytes for the same
+/// reason.
+fn iolist_bytes(t: &Term) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            ReprView::Binary(b) => {
+                out.extend_from_slice(b);
+                return out;
+            }
+            ReprView::Nil => return out,
+            ReprView::Cons(head, tail) => {
+                out.extend_from_slice(&iolist_bytes(head));
+                cur = tail.clone();
+            }
+            other => panic!("expected binary or iolist, got {other:?}"),
+        }
+    }
+}
+
 fn unwrap_bif_return(r: NativeOutcome) -> Term {
     match r {
         NativeOutcome::Return(t) => t,
@@ -584,14 +607,11 @@ fn zlib_streaming_deflate_inflate_roundtrip() {
 
     let decompressed = unwrap_bif_return(bif_table.dispatch(inflate_ref, &[z.clone(), compressed]));
 
-    match decompressed.view() {
-        ReprView::Binary(b) => assert_eq!(
-            b,
-            input_data.as_slice(),
-            "streaming round-trip must recover original bytes"
-        ),
-        other => panic!("expected Binary from inflate, got {other:?}"),
-    }
+    assert_eq!(
+        iolist_bytes(&decompressed),
+        input_data,
+        "streaming round-trip must recover original bytes"
+    );
 
     unwrap_bif_return(bif_table.dispatch(inflate_end_ref, std::slice::from_ref(&z)));
     unwrap_bif_return(bif_table.dispatch(close_ref, &[z]));
@@ -660,14 +680,11 @@ fn zlib_streaming_gzip_roundtrip() {
 
     let decompressed = unwrap_bif_return(bif_table.dispatch(inflate_ref, &[z.clone(), compressed]));
 
-    match decompressed.view() {
-        ReprView::Binary(b) => assert_eq!(
-            b,
-            input_data.as_slice(),
-            "gzip streaming round-trip must recover original bytes"
-        ),
-        other => panic!("expected Binary from inflate, got {other:?}"),
-    }
+    assert_eq!(
+        iolist_bytes(&decompressed),
+        input_data,
+        "gzip streaming round-trip must recover original bytes"
+    );
 
     unwrap_bif_return(bif_table.dispatch(inflate_end_ref, std::slice::from_ref(&z)));
     unwrap_bif_return(bif_table.dispatch(close_ref, &[z]));

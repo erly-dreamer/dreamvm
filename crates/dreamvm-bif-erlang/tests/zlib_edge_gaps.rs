@@ -149,9 +149,25 @@ fn as_int(t: &Term) -> i64 {
 }
 
 fn as_binary(t: &Term) -> Vec<u8> {
-    match t.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        other => panic!("expected Binary, got {other:?}"),
+    // The streaming `zlib` calls answer an `iolist()` (`zlib:deflate/2,3`,
+    // `inflate/2,3`, `safeInflate/2`), the one-shots a binary. Accept either
+    // and flatten, which is what `iolist_to_binary/1` does in every OTP
+    // example of these functions.
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            ReprView::Binary(b) => {
+                out.extend_from_slice(b);
+                return out;
+            }
+            ReprView::Nil => return out,
+            ReprView::Cons(head, tail) => {
+                out.extend_from_slice(&as_binary(head));
+                cur = tail.clone();
+            }
+            other => panic!("expected binary or iolist, got {other:?}"),
+        }
     }
 }
 
@@ -980,7 +996,12 @@ fn deflate_reset_and_inflate_reset_produce_independent_streams() {
     ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z3)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z3)));
 
-    // Inflate A, then inflateReset, then inflate B.
+    // Inflate A, then inflateReset, then inflate B. `z2` is still inflating
+    // from the previous block, and `inflateInit` on a live stream raises
+    // `already_initialized` (`zlib_nif.c` line 788), so end that stream first
+    // -- it reached `Z_STREAM_END`, which is what makes `inflateEnd` return
+    // `ok` rather than `data_error`.
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
     let outa = as_binary(&ok_term(
         bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(ca)]),
@@ -1567,4 +1588,218 @@ fn zlib_controlling_process_contract() {
     );
 
     clear_current_pid();
+}
+
+// ---------------------------------------------------------------------------
+// 15. Streaming results are iolists, and misuse is named rather than silent
+// ---------------------------------------------------------------------------
+
+/// The reason atom of an `error`-class exception, or a panic naming what came
+/// back instead.
+fn error_reason(outcome: NativeOutcome, what: &str) -> String {
+    match outcome {
+        NativeOutcome::Except(exc) => {
+            assert_eq!(exc.class.as_str(), "error", "{what}: wrong exception class");
+            match exc.value.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                other => panic!("{what}: non-atom reason {other:?}"),
+            }
+        }
+        NativeOutcome::Return(t) => panic!("{what}: expected a raise, got {t:?}"),
+        other => panic!("{what}: expected a raise, got {other:?}"),
+    }
+}
+
+/// `zlib:deflate/2,3` and `inflate/2,3` are documented to return `iolist()`,
+/// and the suite asserts the type directly (`?m(L when is_list(L), ...)`,
+/// `?m([B] when is_binary(B), ...)`). DREAM returned the bare binary, which
+/// broke every caller that iterates the result or hands it to
+/// `list_to_binary/1` -- `zlib_SUITE:zip_usage` fails with exactly that
+/// `badarg`.
+///
+/// OTP 29.0.5:
+///   zlib:deflate(Z, <<"hello world hello world">>, finish) -> [<<120,156,...>>]
+///   zlib:inflate(Z, zlib:compress(<<"...">>))              -> [<<"...">>]
+#[test]
+fn streaming_results_are_iolists() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+
+    let payload = b"hello world hello world".to_vec();
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
+    let compressed = ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(payload.clone()),
+            atom_term("finish"),
+        ],
+    ));
+    // A proper list of exactly one binary, not a binary.
+    match compressed.view() {
+        ReprView::Cons(head, tail) => {
+            assert!(
+                matches!(head.view(), ReprView::Binary(b) if !b.is_empty()),
+                "deflate must yield a non-empty binary chunk, got {head:?}"
+            );
+            assert!(
+                matches!(tail.view(), ReprView::Nil),
+                "deflate output must be a proper list, got tail {tail:?}"
+            );
+        }
+        other => panic!("deflate must return an iolist, got {other:?}"),
+    }
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    let compressed_bytes = as_binary(&compressed);
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
+    let inflated =
+        ok_term(bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(compressed_bytes)]));
+    assert!(
+        matches!(inflated.view(), ReprView::Cons(_, _)),
+        "inflate must return an iolist, got {inflated:?}"
+    );
+    assert_eq!(as_binary(&inflated), payload);
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+}
+
+/// Corrupt or truncated one-shot input raises `data_error`; it never answers
+/// the bytes decoded so far. `zlib:uncompress/1` refuses anything under eight
+/// bytes outright, and both one-shots finish with `inflateEnd/1`, which raises
+/// unless the stream reached `Z_STREAM_END`. DREAM answered `<<>>`, which turns
+/// corrupt input into empty output -- indistinguishable from a legitimately
+/// empty payload.
+///
+/// OTP 29.0.5: every call below raises `error:data_error`.
+#[test]
+fn one_shot_decompress_refuses_incomplete_input() {
+    let bif = BifTable::new();
+    let uncompress_ref = bif
+        .lookup("zlib", "uncompress", 1)
+        .expect("zlib:uncompress/1");
+    let unzip_ref = bif.lookup("zlib", "unzip", 1).expect("zlib:unzip/1");
+
+    for bytes in [
+        vec![],
+        vec![120],
+        vec![120, 156],
+        vec![120, 156, 3],
+        vec![120, 156, 3, 0],
+        vec![171, 171, 171, 171, 171],
+        vec![0, 156, 3, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(
+            error_reason(
+                bif.dispatch(uncompress_ref, &[Term::binary(bytes.clone())]),
+                "uncompress",
+            ),
+            "data_error",
+            "uncompress({bytes:?})"
+        );
+    }
+    assert_eq!(
+        error_reason(
+            bif.dispatch(unzip_ref, &[Term::binary(Vec::new())]),
+            "unzip"
+        ),
+        "data_error",
+        "unzip(<<>>)"
+    );
+}
+
+/// Misuse is named rather than reported as a bare `badarg` or accepted.
+///
+/// OTP 29.0.5 (`zlib_nif.c` lines 619, 788 and the dictionary entry points):
+///   inflateInit on a live stream            -> error:already_initialized
+///   inflateSetDictionary out of sequence     -> error:stream_error
+///   deflateSetDictionary after input was fed -> error:stream_error
+#[test]
+fn stream_misuse_raises_the_named_reason() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_set_dict_ref = bif
+        .lookup("zlib", "inflateSetDictionary", 2)
+        .expect("zlib:inflateSetDictionary/2");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_set_dict_ref = bif
+        .lookup("zlib", "deflateSetDictionary", 2)
+        .expect("zlib:deflateSetDictionary/2");
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
+    assert_eq!(
+        error_reason(
+            bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)),
+            "second inflateInit",
+        ),
+        "already_initialized"
+    );
+    assert_eq!(
+        error_reason(
+            bif.dispatch(
+                inflate_set_dict_ref,
+                &[z.clone(), Term::binary(b"abc".to_vec())],
+            ),
+            "inflateSetDictionary out of sequence",
+        ),
+        "stream_error"
+    );
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z2)));
+    // Before any input the dictionary is accepted and answers its Adler-32.
+    assert!(matches!(
+        ok_term(bif.dispatch(
+            deflate_set_dict_ref,
+            &[z2.clone(), Term::binary(b"abc".to_vec())],
+        ))
+        .view(),
+        ReprView::Int(_)
+    ));
+    ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z2.clone(),
+            Term::binary(b"some input".to_vec()),
+            atom_term("none"),
+        ],
+    ));
+    assert_eq!(
+        error_reason(
+            bif.dispatch(
+                deflate_set_dict_ref,
+                &[z2.clone(), Term::binary(b"abc".to_vec())],
+            ),
+            "deflateSetDictionary after input",
+        ),
+        "stream_error"
+    );
+    assert_eq!(
+        error_reason(
+            bif.dispatch(deflate_init_ref, std::slice::from_ref(&z2)),
+            "second deflateInit",
+        ),
+        "already_initialized"
+    );
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 }

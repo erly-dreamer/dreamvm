@@ -112,9 +112,25 @@ fn ok_term(r: NativeOutcome) -> Term {
 }
 
 fn as_binary(t: &Term) -> Vec<u8> {
-    match t.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        other => panic!("expected binary, got {other:?}"),
+    // The streaming `zlib` calls answer an `iolist()` (`zlib:deflate/2,3`,
+    // `inflate/2,3`, `safeInflate/2`), the one-shots a binary. Accept either
+    // and flatten, which is what `iolist_to_binary/1` does in every OTP
+    // example of these functions.
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            ReprView::Binary(b) => {
+                out.extend_from_slice(b);
+                return out;
+            }
+            ReprView::Nil => return out,
+            ReprView::Cons(head, tail) => {
+                out.extend_from_slice(&as_binary(head));
+                cur = tail.clone();
+            }
+            other => panic!("expected binary or iolist, got {other:?}"),
+        }
     }
 }
 
