@@ -493,6 +493,27 @@ fn charlist_bytes(t: &Term) -> Vec<i64> {
     }
 }
 
+/// A non-ASCII atom contributes one codepoint per CHARACTER, not per UTF-8 byte.
+///
+/// `thing_to_list(X) when is_atom(X) -> atom_to_list(X)`, and `atom_to_list/1`
+/// yields codepoints. Measured on the pinned OTP 29.0.5:
+/// `lists:concat(['ätöm'])` is `[228,116,246,109]` — four elements. Iterating
+/// the name's UTF-8 bytes gave `[195,164,116,195,182,109]`, six elements, so
+/// the result had the wrong length as well as the wrong contents.
+///
+/// Found by PropEr through `lists_property_test_SUITE:concat_case`, shrunk to
+/// `lists:concat([-2.0, -2, 'ätöm'])`.
+#[test]
+fn concat_renders_a_non_ascii_atom_as_codepoints_not_utf8_bytes() {
+    let got = call("concat", &[list(vec![atom("ätöm")])]).expect("concat accepts an atom");
+    assert_eq!(charlist_bytes(&got), vec![228, 116, 246, 109]);
+
+    // Beyond Latin-1 too: a codepoint that is three UTF-8 bytes stays one
+    // element.
+    let got = call("concat", &[list(vec![atom("原")])]).expect("concat accepts an atom");
+    assert_eq!(charlist_bytes(&got), vec![21407]);
+}
+
 #[test]
 fn concat_positive_bignum_renders_as_decimal() {
     let n = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());

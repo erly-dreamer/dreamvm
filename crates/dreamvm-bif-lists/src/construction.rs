@@ -486,8 +486,9 @@ fn append_1_inner(term: Term) -> Result<Term, Exception> {
 /// charlist.
 ///
 /// Equivalent to `flatmap(fun thing_to_list/1, List)`. `thing_to_list/1`
-/// converts an integer to its decimal digits, an atom to its UTF-8 codepoints,
-/// and a list is passed through as-is (assumed to be a string).
+/// converts an integer to its decimal digits, an atom to the codepoints of its
+/// name (`atom_to_list/1`, one integer per character), and a list is passed
+/// through as-is (assumed to be a string).
 ///
 /// Returns a charlist (a list of integer codepoints), not an atom. For example,
 /// `concat([doc, '/', file])` yields `[100,111,99,47,102,105,108,101]` (the
@@ -515,16 +516,24 @@ pub fn bif_concat_1(things: Term) -> Result<Term, Exception> {
 /// `thing_to_list/1` helper, mirroring OTP's conversion guards.
 ///
 /// Converts one element to its codepoint sequence and appends to `out`:
-/// an integer yields its decimal representation, an atom yields the UTF-8
-/// codepoints of its name, and a list is appended as-is (string passthrough).
+/// an integer yields its decimal representation, an atom yields one codepoint
+/// per character of its name, and a list is appended as-is (string
+/// passthrough).
 /// Raises `function_clause` on an unsupported type. An improper list remains
 /// a list under OTP 29's shallow `is_list/1` test, but fails with `badarg`
 /// when `flatmap/2` tries to append it.
 fn thing_to_list(elem: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
     match elem.into_repr_owned() {
         ReprOwned::Atom(a) => {
-            for byte in a.atom().as_str().bytes() {
-                out.push(Term::from(byte as i64));
+            // CODEPOINTS, not UTF-8 bytes. `thing_to_list(X) when is_atom(X)`
+            // is `atom_to_list/1`, which yields one integer per character:
+            // `lists:concat(['ätöm'])` is `[228,116,246,109]` on OTP 29.0.5,
+            // four elements, not the six bytes of its UTF-8 encoding. Iterating
+            // `.bytes()` produced `[195,164,116,195,182,109]` and so a list of
+            // the wrong LENGTH as well as the wrong contents, which `length/1`
+            // and every pattern match downstream can see.
+            for ch in a.atom().as_str().chars() {
+                out.push(Term::from(ch as i64));
             }
             Ok(())
         }
