@@ -420,7 +420,16 @@ fn run_suite(
     // compiles. Without either it returns `{skip, ...}` for the whole suite --
     // symmetrically, on both engines, so nothing in the comparison notices.
     let needs_property_tool = suite_needs_property_tool(&source);
-    copy_suite_inputs(&suite_dir, module, &work, needs_property_tool)?;
+    // The manifest's other corpus paths, for the helpers upstream shares across
+    // applications.
+    let helper_dirs: Vec<PathBuf> = corpus_entry
+        .paths
+        .iter()
+        .map(|path| corpus.join(path))
+        .filter(|dir| *dir != suite_dir && dir.is_dir())
+        .collect();
+    let shared_helpers =
+        copy_suite_inputs(&suite_dir, &helper_dirs, module, &work, needs_property_tool)?;
     // `ts_install_cth` is OTP's own test-framework hook, declared by most
     // suites in `suite/0`. Without it CT refuses to start the suite at all.
     let ts_hook = corpus.join("lib/common_test/test_server/ts_install_cth.erl");
@@ -471,7 +480,14 @@ fn run_suite(
     // that need one. Sharing the host's epmd would let two corpus runs -- or a
     // corpus run and an unrelated node -- collide on a registered name. The
     // recipe is the one `dream_ct_peer_diff` already proves works.
-    let needs_distribution = suite_needs_distribution(&source);
+    let needs_distribution = suite_needs_distribution(&source)
+        || shared_helpers.iter().any(|helper| {
+            // A shared helper can be the only thing that reaches for a peer:
+            // `io_proto_SUITE` never names one, and every case it has runs
+            // through `rtnode:run/1`, which opens with `?CT_PEER`. Without this
+            // those cases fail `{not_alive, ...}` on the ORACLE.
+            suite_needs_distribution(helper)
+        });
     let epmd = if needs_distribution {
         // Retries its port: several suites harvesting at once can be handed the
         // same "free" port between choosing it and binding it.
@@ -627,6 +643,12 @@ fn split_at_test_root(corpus: &Path, file: &Path) -> Option<(PathBuf, String)> {
 ///
 /// The wedge itself is a DREAM defect and is recorded as one; this only stops
 /// the harness provoking it where the suite never asked for distribution.
+///
+/// Applied to the suite and to the helpers it reaches for across applications,
+/// and deliberately not to every sibling helper beside it. `kernel_test_lib`
+/// carries `test_server:start_node` and is dragged in by nearly every
+/// `lib/kernel/test` suite, so scanning siblings too would start a node for 33
+/// suites whose cases never ask for one, on the back of code they never call.
 fn suite_needs_distribution(source: &str) -> bool {
     const MARKERS: [&str; 5] = [
         "?CT_PEER",
@@ -1077,22 +1099,6 @@ pub(crate) fn dream_binary(root: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-/// Copy the suite, its `_data` directory, its headers, and the transitive
-/// closure of the sibling modules it references.
-///
-/// Headers are copied unconditionally. They are consumed only by `-include`,
-/// so an unused one costs nothing, where a *missing* one fails `erlc` before
-/// Common Test ever starts — `kernel_test_lib.erl` includes
-/// `kernel_test_lib.hrl`, which is why no `lib/kernel/test` suite could run.
-///
-/// Modules are resolved by a transitive identifier scan rather than by a naming
-/// convention. The previous `_lib`-suffix rule was fitted to `lists_SUITE`'s
-/// `error_info_lib` and misses the helpers most suites actually use
-/// (`erts_test_utils`, `trace_sessions`, `socket_test_evaluator`, `binref`,
-/// `random_iolist`). A plain identifier scan rather than a `mod:fun` call
-/// pattern, because several helpers are reached through a macro — `?SEV:foo()`
-/// where a header carries `-define(SEV, socket_test_evaluator)` — so the module
-/// name appears as a bare token and never before a colon.
 /// A private tmux socket directory for one suite run, kept SHORT on purpose.
 ///
 /// A tmux socket is a UNIX domain socket, so its whole path has to fit in
@@ -1124,12 +1130,50 @@ fn dirs_next_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+/// Copy the suite, its `_data` directory, its headers, and the transitive
+/// closure of the sibling modules it references.
+///
+/// Headers are copied unconditionally. They are consumed only by `-include`,
+/// so an unused one costs nothing, where a *missing* one fails `erlc` before
+/// Common Test ever starts — `kernel_test_lib.erl` includes
+/// `kernel_test_lib.hrl`, which is why no `lib/kernel/test` suite could run.
+///
+/// Modules are resolved by a transitive identifier scan rather than by a naming
+/// convention. The previous `_lib`-suffix rule was fitted to `lists_SUITE`'s
+/// `error_info_lib` and misses the helpers most suites actually use
+/// (`erts_test_utils`, `trace_sessions`, `socket_test_evaluator`, `binref`,
+/// `random_iolist`). A plain identifier scan rather than a `mod:fun` call
+/// pattern, because several helpers are reached through a macro — `?SEV:foo()`
+/// where a header carries `-define(SEV, socket_test_evaluator)` — so the module
+/// name appears as a bare token and never before a colon.
+///
+/// `helper_dirs` are the manifest's other corpus paths, because upstream shares
+/// some helpers across applications: `lib/stdlib/test/io_proto_SUITE` calls
+/// `rtnode` and `io_ansi_SUITE` calls `shell_test_lib`, both of which live in
+/// `lib/kernel/test`. A suite that never receives such a helper fails in
+/// `init_per_suite` on BOTH engines, which records no divergence and reads on
+/// the status page as silence rather than as a gap.
+///
+/// Resolution there is deliberately narrower than the sibling scan: only a
+/// qualified `module:function` reference in code counts, per
+/// [`qualified_modules`]. A plain identifier scan is safe inside one directory
+/// and is not safe across five: `ts`, `dummy`, `cleanup` and `ch` are all
+/// ordinary atoms in suite prose and all name a helper module somewhere in the
+/// corpus, and `ts.erl` would in turn drag in the whole `ts_*` family — which
+/// changes what `ts_install_cth` does at runtime for every suite in the corpus.
+/// Measured against the pinned commit, the qualified rule resolves four helpers
+/// across eight suites and nothing else.
+///
+/// Returns the source of every shared helper copied from another application,
+/// because what such a helper does decides part of the suite's own setup: see
+/// [`suite_needs_distribution`].
 fn copy_suite_inputs(
     suite_dir: &Path,
+    helper_dirs: &[PathBuf],
     suite: &str,
     work: &Path,
     property_tests: bool,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let suite_source = suite_dir.join(format!("{suite}.erl"));
     copy_into(&suite_source, work)?;
     let data = suite_dir.join(format!("{suite}_data"));
@@ -1171,6 +1215,33 @@ fn copy_suite_inputs(
         }
     }
 
+    // Helpers upstream shares across applications. Keyed by module name, first
+    // manifest path wins, and a name the suite's own directory already supplies
+    // never reaches here -- `random_iolist` and `ignore_cores` each exist in two
+    // corpus paths, and the copy beside the suite is the one it was written
+    // against.
+    let mut shared: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in helper_dirs {
+        for entry in std::fs::read_dir(dir)
+            .map_err(|e| format!("reading {}: {e}", dir.display()))?
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if path.extension().and_then(|ext| ext.to_str()) != Some("erl")
+                || stem == suite
+                || stem.ends_with("_SUITE")
+                || siblings.contains_key(stem)
+            {
+                continue;
+            }
+            shared.entry(stem.to_owned()).or_insert(path);
+        }
+    }
+
+    let mut shared_sources: Vec<String> = Vec::new();
     let mut copied: BTreeSet<String> = BTreeSet::new();
     while let Some(text) = texts.pop() {
         for ident in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
@@ -1182,8 +1253,131 @@ fn copy_suite_inputs(
                 texts.push(read_source(path)?);
             }
         }
+        for module in qualified_modules(&text) {
+            let Some(path) = shared.get(&module) else {
+                continue;
+            };
+            if !copied.insert(module) {
+                continue;
+            }
+            copy_into(path, work)?;
+            let helper = read_source(path)?;
+            shared_sources.push(helper.clone());
+            // A shared helper's own headers come with it. Only the ones it
+            // includes: the directory it lives in belongs to another
+            // application's suites, and copying every header there would put
+            // names in the work tree that this suite never asked for.
+            // `shell_test_lib` includes `shell_test_lib.hrl`, and without it
+            // `erlc` fails before Common Test starts.
+            let dir = path.parent().unwrap_or(suite_dir);
+            for header in included_headers(&helper) {
+                let header = dir.join(header);
+                if header.is_file() {
+                    copy_into(&header, work)?;
+                    texts.push(read_source(&header)?);
+                }
+            }
+            texts.push(helper);
+        }
     }
-    Ok(())
+    Ok(shared_sources)
+}
+
+/// The module names `text` references as a qualified call, `module:function`.
+///
+/// Comments and literals are removed first, because the bare-token scan this
+/// backstops is only defensible within one directory. `ct:log("~ts: ~s", ...)`
+/// in `rtnode` puts `ts` immediately before a colon inside a format string, and
+/// resolving that would pull `lib/common_test/test_server/ts.erl` and its whole
+/// `ts_*` closure into a suite that references none of it.
+///
+/// `::` and `:=` are excluded: a type annotation and a map update are not
+/// calls, and both put a lowercase name immediately before a colon.
+fn qualified_modules(text: &str) -> BTreeSet<String> {
+    let code = strip_comments_and_literals(text);
+    let bytes = code.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'@';
+    let mut modules = BTreeSet::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !ident(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && ident(bytes[at]) {
+            at += 1;
+        }
+        // An unquoted atom, which is what a module name in a call is.
+        if !bytes[start].is_ascii_lowercase() || bytes.get(at) != Some(&b':') {
+            continue;
+        }
+        if matches!(bytes.get(at + 1), Some(b':' | b'=')) {
+            continue;
+        }
+        modules.insert(code[start..at].to_owned());
+    }
+    modules
+}
+
+/// Erlang source with `%` comments, strings, quoted atoms and character
+/// literals replaced by whitespace, so a scan sees code and not prose.
+fn strip_comments_and_literals(text: &str) -> String {
+    let mut code = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        code.push('\n');
+                        break;
+                    }
+                }
+            }
+            '"' | '\'' => {
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
+                        chars.next();
+                    } else if inner == c {
+                        break;
+                    }
+                }
+                code.push(' ');
+            }
+            // A character literal: `$a`, `$\n`, and `$"` -- which would
+            // otherwise open a string that swallows the rest of the file.
+            '$' => {
+                if let Some('\\') = chars.clone().next() {
+                    chars.next();
+                }
+                chars.next();
+                code.push(' ');
+            }
+            _ => code.push(c),
+        }
+    }
+    code
+}
+
+/// The file names an Erlang source includes with `-include("...")`.
+///
+/// `-include_lib` is deliberately not resolved: it names an application on the
+/// code path, which the pinned OTP already supplies.
+fn included_headers(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix("-include(\"")?;
+            let name = rest.split('"').next()?;
+            // Upstream writes a bare name, but a path would escape the work
+            // tree, so only the file name is honoured.
+            Path::new(name)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// Read a corpus source file. Upstream suites are not all UTF-8 clean, and a
@@ -2443,7 +2637,7 @@ fn default_jobs() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{SuiteId, toml_multiline};
+    use super::{SuiteId, included_headers, qualified_modules, toml_multiline};
 
     /// A classification note quotes what DREAM actually did, which is often a
     /// regex or an escape, so a backslash in a note is routine. Writing one
@@ -2505,6 +2699,58 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-')
         );
+    }
+
+    /// A helper shared across applications is resolved from a real call. This
+    /// is `io_proto_SUITE`'s reference to `rtnode`, which lives in
+    /// `lib/kernel/test` and without which 29 of its 30 cases never run.
+    #[test]
+    fn a_call_names_the_module_it_calls() {
+        let modules = qualified_modules("check() ->\n    rtnode:run(Commands).\n");
+        assert!(modules.contains("rtnode"));
+    }
+
+    /// Prose is not a call. `ct:log("~ts: ~s", ...)` inside `rtnode` puts `ts`
+    /// immediately before a colon, and `ts` names a module in
+    /// `lib/common_test/test_server` whose closure is the whole `ts_*` family.
+    #[test]
+    fn prose_and_format_strings_name_nothing() {
+        let modules = qualified_modules(
+            "%% rtnode:run is described here\nlog() ->\n    ct:log(\"~ts: ~s\", [F, D]).\n",
+        );
+        assert_eq!(
+            modules,
+            ["ct"].iter().map(|m| (*m).to_owned()).collect(),
+            "only the real call survives"
+        );
+    }
+
+    /// A type annotation and a map update both put a lowercase name
+    /// immediately before a colon, and neither is a call.
+    #[test]
+    fn annotations_and_map_updates_are_not_calls() {
+        assert!(qualified_modules("-type t() :: dummy:t().").contains("dummy"));
+        assert!(!qualified_modules("-spec f(cleanup::atom()) -> ok.").contains("cleanup"));
+        assert!(!qualified_modules("M = Map#{cleanup := true}.").contains("cleanup"));
+    }
+
+    /// A `$"` character literal must not open a string: swallowing the rest of
+    /// the file would silently drop every call after it.
+    #[test]
+    fn a_quote_character_literal_does_not_open_a_string() {
+        let modules = qualified_modules("f() ->\n    Q = $\",\n    rtnode:run(Q).\n");
+        assert!(modules.contains("rtnode"));
+    }
+
+    /// A shared helper's own header comes with it: `shell_test_lib` includes
+    /// `shell_test_lib.hrl`, and `erlc` fails without it before Common Test
+    /// starts. `-include_lib` names an application on the code path and is left
+    /// to the pinned OTP.
+    #[test]
+    fn only_local_includes_are_resolved() {
+        let source =
+            "-include(\"shell_test_lib.hrl\").\n-include_lib(\"common_test/include/ct.hrl\").\n";
+        assert_eq!(included_headers(source), vec!["shell_test_lib.hrl"]);
     }
 
     #[test]

@@ -35,14 +35,14 @@ budget_secs = 120
 name = "io_ansi_SUITE.erl"
 
 [suite.otp]
-"doctests" = "skipped"
-"enabled" = "skipped"
-"end_per_suite" = "skipped"
-"format_color_option" = "skipped"
-"format_no_color_env" = "skipped"
-"fwrite" = "skipped"
-"init_per_suite" = "failed"
-"scan" = "skipped"
+"doctests" = "ok"
+"enabled" = "ok"
+"end_per_suite" = "ok"
+"format_color_option" = "ok"
+"format_no_color_env" = "ok"
+"fwrite" = "ok"
+"init_per_suite" = "ok"
+"scan" = "ok"
 
 [suite.dream]
 "doctests" = "skipped"
@@ -53,3 +53,78 @@ name = "io_ansi_SUITE.erl"
 "fwrite" = "skipped"
 "init_per_suite" = "failed"
 "scan" = "skipped"
+
+# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
+# `absent` means that engine never ran the case at all.
+
+[[suite.divergence]]
+case = "doctests"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "enabled"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "end_per_suite"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "format_color_option"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "format_no_color_env"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "fwrite"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "init_per_suite"
+otp = "ok"
+dream = "failed"
+classification = "UNCLASSIFIED"
+note = """
+
+"""
+
+[[suite.divergence]]
+case = "scan"
+otp = "ok"
+dream = "skipped"
+classification = "UNCLASSIFIED"
+note = """
+
+"""

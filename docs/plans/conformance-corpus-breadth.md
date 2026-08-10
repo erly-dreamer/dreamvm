@@ -447,29 +447,58 @@ for months without it.
 
 ## Known blockers found while harvesting
 
-- **A suite whose helper module lives in another application's test directory
-  never gets that helper, so it fails in `init_per_suite` on BOTH engines.**
-  `copy_suite_inputs` resolves siblings by reading the suite's own directory
-  only. That is right for the common case and wrong whenever upstream shares a
-  helper across applications. Two confirmed instances, and they are the two
-  largest `Unknown` blocks the OTP page carries that are not environmental:
-  `lib/stdlib/test/io_proto_SUITE` needs `rtnode` from `lib/kernel/test`
-  (29 of its 30 cases), and `lib/stdlib/test/io_ansi_SUITE` needs
-  `shell_test_lib` from the same place (7 of 8). Both record `init_per_suite`
-  as failed on the oracle as well as on DREAM, so they contribute no divergence
-  and read on the page as silence rather than as a gap.
+- **RESOLVED: a suite whose helper module lives in another application's test
+  directory now gets that helper.** `copy_suite_inputs` resolved siblings by
+  reading the suite's own directory only. That is right for the common case and
+  wrong whenever upstream shares a helper across applications, and it cost the
+  two largest non-environmental `Unknown` blocks the OTP page carried:
+  `lib/stdlib/test/io_proto_SUITE` needs `rtnode` from `lib/kernel/test` (29 of
+  its 30 cases), and `lib/stdlib/test/io_ansi_SUITE` needs `shell_test_lib` from
+  the same place (7 of 8). Both recorded `init_per_suite` as failed on the
+  oracle as well as on DREAM, so they contributed no divergence and read on the
+  page as silence rather than as a gap.
 
   This is the sharp edge of the tier's otherwise sound property that
   inapplicable tests cost nothing: a symmetric failure is only free when the
-  symmetry is genuinely environmental. Here it is caused by setup the harness
-  declines to perform, which converts real coverage into silence. Note that
-  `run_erl` and `to_erl` are both present on the pinned toolchain and on PATH,
-  so the capability these suites want is available; only the helper is missing.
+  symmetry is genuinely environmental. Here it was caused by setup the harness
+  declined to perform, which converts real coverage into silence. `run_erl` and
+  `to_erl` are both present on the pinned toolchain and on PATH, so the
+  capability these suites want was available all along; only the helper was
+  missing.
 
-  The fix is to resolve a helper across the manifest's `paths` rather than
-  within one directory, keeping the existing rule that other `_SUITE` modules
-  are never dragged in. `logger_stress_SUITE` skips 14 of 15 for a different
-  reason and is not covered by this.
+  A helper is now resolved across the manifest's `paths`, with the existing rule
+  that other `_SUITE` modules are never dragged in. Cross-directory resolution
+  is deliberately narrower than the sibling scan: only a qualified
+  `module:function` reference in code counts, with comments and literals
+  stripped first. A bare-token scan is safe inside one directory and is not safe
+  across five, because `ts`, `dummy`, `cleanup` and `ch` are all ordinary atoms
+  in suite prose and all name a helper module somewhere in the corpus, and
+  `ts.erl` would in turn pull the whole `ts_*` family into every suite and change
+  what `ts_install_cth` does at runtime. Measured against the pinned commit the
+  qualified rule resolves four helpers across eight suites and nothing else:
+  `rtnode` into `io_proto_SUITE` and `shell_SUITE`, `shell_test_lib` into
+  `io_ansi_SUITE`, `erts_test_utils` into `ets_SUITE` and `erl_print_SUITE`, and
+  `error_info_lib` into `code_coverage_SUITE`, `os_SUITE` and
+  `trace_session_SUITE`. Only the first two of those eight had a baseline, so
+  the other six gain their helper the first time anyone records them.
+
+  A second harness defect surfaced immediately behind the first, and had to be
+  fixed with it. `suite_needs_distribution` reads the suite source, and
+  `io_proto_SUITE` never names a peer: every case it has reaches one through
+  `rtnode:run/1`, which opens with `?CT_PEER`. With the helper present and
+  distribution still off, six of the newly running cases failed
+  `{not_alive, ...}` on the ORACLE and two more lost their shell to it. The
+  marker scan now covers the suite plus the helpers it reaches
+  for across applications, and deliberately not every sibling helper beside it:
+  `kernel_test_lib` carries `test_server:start_node` and is dragged in by nearly
+  every `lib/kernel/test` suite, so scanning siblings too would start a node for
+  33 suites whose cases never ask for one, on the back of code they never call.
+
+  A sweep of every committed baseline finds four suites whose `init_per_suite`
+  failed on the oracle, and the other two are genuinely free:
+  `erts/emulator/test/mtx_SUITE` calls `erlang:load_nif/2` on a C library that
+  the corpus never builds (23 of 24 cases), and `lib/kernel/test/logger_stress_SUITE`
+  skips 14 of 15 for a different reason that this change does not touch.
 
 - **`io_SUITE` cannot be recorded at all, so it has no baseline to hold its own
   findings.** With the io-device hang fixed the suite gets much further, but
