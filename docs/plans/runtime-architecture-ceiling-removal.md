@@ -308,14 +308,27 @@ RegionSet convergence uses these review boundaries:
   aliases, source authority, original roots, and exact record-drop prefixes.
   This closes only the expanded typed subset, not the production holder or
   unrestricted family cut.
+- [x] Add the ordinary-binary B5 prerequisite and the reusable binary-vheap
+  transition kernel. B5 now separates one owner-local qualified `BinaryLease`
+  identity from its shared `Arc<[u8]>` payload, admits inline and leased binary
+  and bit-binary windows plus typed match contexts, scans each reachable lease
+  slot once, and preserves the slot bijection across rollback-safe relocation.
+  External native-resource storage has a typed dependency rejection. The GC
+  kernel now preserves VM-local heap-table rounding, spawn initialization,
+  runtime floor-only updates, strict young and equality old pressure, minor
+  promotion with a stable old limit, and full-sweep resizing from pre-sweep
+  young overhead. This is a private prerequisite, not `ProcessHeap` usage or
+  closure of the production five-word policy.
 - [ ] Complete unrestricted valid-graph and DAG admission, collection, the
   callable-generation and code lease for funs, concrete magic and resource
-  manifest carriers, `PersistentMapStore` HAMT join, binary, bit-binary, and
-  match-context descriptors, and all five binary-vheap policy laws. The
-  maintained 112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte heap-policy
-  model are current layout baselines, not a claim that this precursor implements
-  those laws. Rerun allocator, 10K, and 100K density after the laws and
-  production owner are complete.
+  manifest carriers, and the `PersistentMapStore` HAMT join. Close the binary
+  family with an external native-resource lease core, cross-owner destination
+  lease minting, Fragment and message transfer, alias-sensitive introspection,
+  and authoritative B5-to-`ProcessHeap` usage accounting for all five policy
+  words. The maintained 112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte
+  heap-policy model are current layout baselines, not a claim that production
+  implements those laws. Rerun allocator, 10K, and 100K density after the laws
+  and production owner are complete.
 - [ ] Delete B4 source, feature, selector, candidate report and session, hot
   ledger, observation, quarantine, attachment-initialization, fault, and
   tournament scaffolding before production authorization. Retain only the safe

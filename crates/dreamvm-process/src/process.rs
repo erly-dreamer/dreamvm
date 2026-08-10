@@ -4651,21 +4651,24 @@ impl Process {
         let effective_fsa = opts.fullsweep_after.or_else(|| {
             (defaults.fullsweep_after != u16::MAX as u32).then_some(defaults.fullsweep_after)
         });
-        let mut heap = ProcessHeap::with_capacity(initial_heap);
+        // Per-spawn min_bin_vheap_size takes precedence over the VM-wide
+        // default. OTP rounds the selected value before initializing both the
+        // configured floor and the fresh young and old limits.
+        let requested_min_bin_vheap_size = opts
+            .min_bin_vheap_size
+            .unwrap_or(defaults.min_bin_vheap_size);
+        let min_bin_vheap_size = dreamvm_gc::next_bin_vheap_size_with_floor(
+            requested_min_bin_vheap_size,
+            defaults.min_bin_vheap_size,
+        );
+        let mut heap = ProcessHeap::with_capacity_and_min_bin_vheap_size(
+            initial_heap,
+            requested_min_bin_vheap_size,
+            defaults.min_bin_vheap_size,
+        );
         if let Some(fsa) = effective_fsa {
             heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
         }
-        // Per-spawn min_bin_vheap_size takes precedence over the VM-wide
-        // default. The heap owns the live virtual-heap limits, so the floor has
-        // to reach it here or a process spawned with a raised minimum would
-        // collect at the default one until its first collection resized.
-        let min_bin_vheap_size = opts
-            .min_bin_vheap_size
-            .unwrap_or(defaults.min_bin_vheap_size);
-        // The heap's floor is a real GC limit, so it takes the OTP-rounded
-        // value (`erts_next_heap_size`, floored at `BIN_VH_MIN_SIZE`) even
-        // where the `spawn_opt` read-back stores what the caller asked for.
-        heap.set_min_bin_vheap_size(dreamvm_gc::next_bin_vheap_size(min_bin_vheap_size));
         Self {
             pid,
             identity_domain: identity_domain.clone(),
@@ -5762,6 +5765,40 @@ mod tests {
         };
         let p = make_process(opts);
         assert_eq!(p.flags.min_heap_size, 512);
+    }
+
+    #[test]
+    fn spawn_opts_min_bin_vheap_size_rounds_and_initializes_both_limits() {
+        let opts = SpawnOpts {
+            min_bin_vheap_size: Some(50_000),
+            ..Default::default()
+        };
+        let p = make_process(opts);
+        assert_eq!(p.flags.min_bin_vheap_size, 75_113);
+        assert_eq!(p.heap.bin_vheap_size(), 75_113);
+        assert_eq!(p.heap.bin_old_vheap_size(), 75_113);
+    }
+
+    #[test]
+    fn spawn_min_bin_vheap_size_uses_the_vm_local_floor() {
+        let defaults = SpawnDefaults {
+            min_bin_vheap_size: 376,
+            ..SpawnDefaults::default()
+        };
+
+        let inherited = make_process_with_defaults(SpawnOpts::default(), &defaults);
+        assert_eq!(inherited.flags.min_bin_vheap_size, 376);
+        assert_eq!(inherited.heap.bin_vheap_size(), 376);
+        assert_eq!(inherited.heap.bin_old_vheap_size(), 376);
+
+        let clamped = make_process_with_defaults(
+            SpawnOpts {
+                min_bin_vheap_size: Some(100),
+                ..SpawnOpts::default()
+            },
+            &defaults,
+        );
+        assert_eq!(clamped.flags.min_bin_vheap_size, 376);
     }
 
     #[test]

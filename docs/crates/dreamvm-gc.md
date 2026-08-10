@@ -333,12 +333,31 @@ the young generation and `bin_old_vheap` the promoted one. Passing the young
 limit makes a collection desired at the next slot boundary; reaching the
 promoted limit escalates the next minor to a major, because only a full sweep
 releases promoted payload. Both limits are floored at `min_bin_vheap_size`,
-which spawn options and `process_flag/2` apply to the heap directly. The
-snapshot collector charges whole values as they are allocated; the arena
+but the floor and live limits have distinct update authority. Spawn and spawn
+options initialize the rounded floor and both limits together. A runtime
+`process_flag/2` changes only the floor; the current limits remain observable
+until their owning collection transition. `system_flag/2` replaces the
+VM-local floor with the heap-table ceiling of its request, so it may lower the
+boot default as well as raise it. Young pressure is strict `usage > limit`,
+while old pressure escalates at equality. A minor resets young usage, adds
+survivors to old usage, resizes only the young limit, and leaves the old limit
+unchanged. A full sweep resets old usage, resizes the old limit from pre-sweep
+young overhead, and resizes young from its survivors. These transitions follow
+OTP 29.0.5 `bif.c::process_flag_2`, `bif.c::system_flag_2`,
+`erl_process.c` process initialization, and `erl_gc.c::sweep_off_heap` plus
+`do_next_vheap_size`.
+
+The snapshot collector charges whole values as they are allocated; the arena
 classifies each box at its allocation point and carries the figure in the
 region's allocation ledger, so promotion and reclamation move it for free.
-`process_info(Pid, garbage_collection_info)` reports both generations and both
-limits.
+Those legacy holders express exact usage only for alias-free refcounted-binary
+graphs: they have shared payload identity but no separate owner-local BinRef
+identity. The private B5 precursor in `dreamvm-term` now distinguishes one
+qualified lease from its shared payload and scans it once, but no production
+`ProcessHeap` consumes that report yet. Exact alias accounting, cross-owner
+lease minting, Fragment and message transfer, and external-resource binary
+leases remain 5b dependencies. `process_info(Pid,
+garbage_collection_info)` reports both generations and both live limits.
 
 Limits are logical collection thresholds rather than Rust allocation
 capacities. The arena uses BEAM heap words throughout: two words per cons cell

@@ -1345,8 +1345,9 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 ///   Returns the previous integer value.
 ///
 /// - `min_bin_vheap_size` -- VM-wide default binary virtual heap minimum.
-///   Stored in `SpawnDefaults`; affects subsequently spawned processes.
-///   Returns the previous integer value.
+///   Rounded through OTP's heap-size table, stored in `SpawnDefaults`, and
+///   applied to subsequently spawned processes. Returns the previous rounded
+///   integer value.
 ///
 /// - `backtrace_depth` -- maximum stacktrace frames in exception stacktraces.
 ///   Stored in `SpawnDefaults`. Capped at 128 (OTP's `MAX_BACKTRACE_SIZE`).
@@ -1448,9 +1449,10 @@ pub fn bif_system_flag_2(
 
                 "min_bin_vheap_size" => {
                     let n = term_to_non_neg_integer(&value)?;
+                    let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(n as usize, 0);
                     let prev = table.spawn_defaults().with_mut(|d| {
                         let old = d.min_bin_vheap_size;
-                        d.min_bin_vheap_size = n as usize;
+                        d.min_bin_vheap_size = rounded;
                         old
                     });
                     Ok(Term::from(prev as i64))
@@ -8929,9 +8931,16 @@ mod phase4_iter_tests {
             Term::int(original as i64),
             "prior must equal original"
         );
+        assert_eq!(store.get().min_bin_vheap_size, 376);
 
-        let prior2 = sysflag_on(store, a.clone(), Term::int(512)).unwrap();
-        assert_eq!(prior2, Term::int(256), "prior must be 256 after first set");
+        let prior2 =
+            sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(50_000)).unwrap();
+        assert_eq!(
+            prior2,
+            Term::int(376),
+            "the prior is the heap-table ceiling after the first set",
+        );
+        assert_eq!(store.get().min_bin_vheap_size, 75_113);
     }
 
     #[test]

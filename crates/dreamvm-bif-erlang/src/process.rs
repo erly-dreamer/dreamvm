@@ -4655,6 +4655,9 @@ fn bif_erts_internal_flush_monitor_messages(
 ///   a `normal` one under contention.
 /// - `min_heap_size` / `min_bin_vheap_size` / `max_heap_size` /
 ///   `fullsweep_after` -- GC heap policy; stored and wired to the heap.
+///   Updating `min_bin_vheap_size` changes the rounded floor but leaves both
+///   current binary-vheap limits unchanged until their owning collection
+///   transitions, matching OTP.
 /// - `message_queue_data` -- `on_heap | off_heap`; stored (returns old) and
 ///   honored for its two OTP-observable effects (`process_info(message_queue_
 ///   data)` reports the mode; an off_heap mailbox is uncounted by
@@ -4684,6 +4687,7 @@ fn bif_process_flag(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let caller_erl = local_pid_key(caller, table)?;
+    let vm_min_bin_vheap_size = table.spawn_defaults().get().min_bin_vheap_size;
     let proc = table
         .get_mut(&caller_erl)
         .ok_or_else(Exception::badarg_no_interner)?;
@@ -4938,9 +4942,9 @@ fn bif_process_flag(
         // In BEAM the binary vheap is separate from the process heap, and so it
         // is in DREAM: binaries above OTP's on-heap threshold are
         // `Arc<[u8]>`-backed off-heap payload charged to `ProcessHeap`'s binary
-        // virtual heap. This flag is that heap's FLOOR, so it is applied to the
-        // heap here as well as stored for read-back -- raising it must raise the
-        // live limits immediately, not wait for the next collection.
+        // virtual heap. This flag is that heap's floor, so it is stored in both
+        // process policy views. OTP leaves the current young and old limits
+        // unchanged; their next collection transitions apply the new floor.
         //
         // OTP clamps any requested value below `BIN_VH_MIN_SIZE` to that floor
         // and rounds values >= the floor up via `erts_next_heap_size`.
@@ -4956,8 +4960,9 @@ fn bif_process_flag(
         let prev = proc.flags.min_bin_vheap_size;
         // OTP floors at BIN_VH_MIN_SIZE then rounds UP to the next heap-size
         // table entry via `erts_next_heap_size(i, 0)` (NOT a raw store): e.g.
-        // 50000 -> 75113. `next_bin_vheap_size` does both.
-        let rounded = dreamvm_gc::next_bin_vheap_size(n);
+        // 50000 -> 75113. The floor is the current VM-local default because
+        // OTP permits `system_flag/2` to replace `BIN_VH_MIN_SIZE`.
+        let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(n, vm_min_bin_vheap_size);
         proc.flags.min_bin_vheap_size = rounded;
         proc.heap.set_min_bin_vheap_size(rounded);
         Ok(Term::from(prev as i64))

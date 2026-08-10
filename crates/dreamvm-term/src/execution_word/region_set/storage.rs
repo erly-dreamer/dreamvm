@@ -6,9 +6,10 @@
 //! The packet closes fresh allocation, checked spare capacity, qualified
 //! cold-record projection, stopped growth and relocation for tuple, cons, and
 //! the exact typed big-int, float, ref, port, pid, flat-map, and native-record
-//! descriptor subset, pre-swap rollback, and terminal teardown. It deliberately
-//! does not claim collection, attachment, unrestricted graph admission, or
-//! complete term-family coverage.
+//! descriptor subset, plus ordinary binary leases, windows, and match contexts,
+//! pre-swap rollback, and terminal teardown. It deliberately does not claim
+//! collection, attachment, unrestricted graph admission, or complete
+//! term-family coverage.
 
 #![allow(
     dead_code,
@@ -21,6 +22,7 @@ use core::num::NonZeroU64;
 use core::ptr::NonNull;
 use std::alloc::{Layout, alloc, dealloc};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use crate::{AtomIndex, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port, Ref};
 
@@ -38,6 +40,11 @@ const B5_FORMAT_TAG_MASK: u64 = 0b111;
 const DESCRIPTOR_KIND_SHIFT: u32 = 56;
 const DESCRIPTOR_WORD_OFFSET_MASK: u64 = (1_u64 << DESCRIPTOR_KIND_SHIFT) - 1;
 const STARTS_PER_BYTE: usize = 4;
+const BINARY_INLINE_BITS_LIMIT: u64 = 512;
+const BINARY_MAX_BITS: u64 = 1_u64 << 48;
+const BINARY_WINDOW_INLINE: u64 = 0x4249_4e41_5259_0001;
+const BINARY_WINDOW_LEASED: u64 = 0x4249_4e41_5259_0002;
+const BEAM_WORD_BYTES: usize = size_of::<u64>();
 
 /// The third nonzero, nonwrapping clock in the 5b RegionSet contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +171,106 @@ struct ResidentPidDescriptor {
     identity: Pid,
 }
 
+/// Collection generation owned by one BinRef-equivalent lease.
+///
+/// This belongs to the lease rather than to any window. A young window may
+/// alias an old lease, just as an ErlSubBits created from an old BinRef does in
+/// OTP. The future collector moves this value only when it moves the lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum BinaryLeaseGeneration {
+    Young = 1,
+    Old = 2,
+}
+
+/// Closed storage classes considered by the B5 binary lease constructor.
+enum BinaryLeaseSource {
+    Ordinary(Arc<[u8]>),
+    ExternalNativeResource,
+}
+
+/// Exact owner-local equivalent of one OTP BinRef.
+///
+/// The containing qualified cold slot is the lease identity. `bytes` is only
+/// shared immutable payload and is deliberately not used as identity: two
+/// records may clone the same Arc and must still be charged independently.
+#[repr(C)]
+struct ResidentBinaryLeaseDescriptor {
+    bytes: Arc<[u8]>,
+    generation: BinaryLeaseGeneration,
+}
+
+impl ResidentBinaryLeaseDescriptor {
+    fn new(
+        generation: BinaryLeaseGeneration,
+        source: BinaryLeaseSource,
+    ) -> Result<Self, DescriptorInputRejection> {
+        let BinaryLeaseSource::Ordinary(bytes) = source else {
+            return Err(DescriptorInputRejection::NativeResourceBinaryLeaseRequired);
+        };
+        let descriptor = Self { bytes, generation };
+        descriptor
+            .validate()
+            .map_err(DescriptorInputRejection::BinaryLease)?;
+        Ok(descriptor)
+    }
+
+    fn validate(&self) -> Result<(), BinaryLeasePayloadRejection> {
+        let bits = u64::try_from(self.bytes.len())
+            .ok()
+            .and_then(|bytes| bytes.checked_mul(8))
+            .ok_or(BinaryLeasePayloadRejection::BitExtentOverflow)?;
+        if bits <= BINARY_INLINE_BITS_LIMIT {
+            return Err(BinaryLeasePayloadRejection::InlineSizedPayload);
+        }
+        if bits > BINARY_MAX_BITS {
+            return Err(BinaryLeasePayloadRejection::BitExtentLimit);
+        }
+        Ok(())
+    }
+
+    fn retained_words(&self) -> usize {
+        self.bytes.len() / BEAM_WORD_BYTES
+    }
+}
+
+/// Exact mutable cursor owner for one admitted B5 match context.
+///
+/// `source` must resolve to a direct Binary or BitBinary window in the same
+/// owner. The scanner validates that typed edge and rewrites it during stopped
+/// relocation. No raw pointer or owning legacy Term survives in this record.
+#[repr(C)]
+struct ResidentMatchContextDescriptor {
+    source: ExecutionWord,
+    bit_position: u64,
+    bit_end: u64,
+}
+
+impl ResidentMatchContextDescriptor {
+    fn new(
+        source: ExecutionWord,
+        bit_position: u64,
+        bit_end: u64,
+    ) -> Result<Self, DescriptorInputRejection> {
+        let descriptor = Self {
+            source,
+            bit_position,
+            bit_end,
+        };
+        descriptor
+            .validate_cursor()
+            .map_err(DescriptorInputRejection::MatchContext)?;
+        Ok(descriptor)
+    }
+
+    fn validate_cursor(&self) -> Result<(), MatchContextPayloadRejection> {
+        if self.bit_position > self.bit_end {
+            return Err(MatchContextPayloadRejection::CursorPastEnd);
+        }
+        Ok(())
+    }
+}
+
 /// Physical order retained by a resident flat map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -272,6 +379,8 @@ enum ResidentDescriptorInput {
     Port(ResidentPortDescriptor),
     Pid(ResidentPidDescriptor),
     FlatMap(ResidentFlatMapDescriptor),
+    BinaryLease(ResidentBinaryLeaseDescriptor),
+    MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
 }
 
@@ -284,6 +393,8 @@ impl ResidentDescriptorInput {
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
             Self::Pid(_) => DescriptorRecordKind::ResidentPid,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
+            Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
+            Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
         }
     }
@@ -302,17 +413,21 @@ enum DescriptorRecordKind {
     ResidentPort = 0x86,
     ResidentPid = 0x88,
     ResidentFlatMap = 0x8a,
+    ResidentBinaryLease = 0x8c,
+    ResidentMatchContext = 0x8e,
     ResidentNativeRecord = 0x8f,
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::ResidentBigInt,
         Self::ResidentFloat,
         Self::ResidentRef,
         Self::ResidentPort,
         Self::ResidentPid,
         Self::ResidentFlatMap,
+        Self::ResidentBinaryLease,
+        Self::ResidentMatchContext,
         Self::ResidentNativeRecord,
     ];
 
@@ -335,6 +450,8 @@ impl DescriptorRecordKind {
             Self::ResidentPort => Layout::new::<ResidentPortDescriptor>(),
             Self::ResidentPid => Layout::new::<ResidentPidDescriptor>(),
             Self::ResidentFlatMap => Layout::new::<ResidentFlatMapDescriptor>(),
+            Self::ResidentBinaryLease => Layout::new::<ResidentBinaryLeaseDescriptor>(),
+            Self::ResidentMatchContext => Layout::new::<ResidentMatchContextDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
         }
     }
@@ -347,8 +464,6 @@ enum DeferredFamilyDependency {
     CallableGenerationCodeLease,
     ConcreteResourceManifestCarrier,
     PersistentMapStore,
-    BinaryManifestAndVHeapLaws,
-    PinnedMatchContextAndVHeapLaws,
 }
 
 /// Closed B5 placement decision for every current term family.
@@ -357,6 +472,7 @@ enum B5FamilyAdmission {
     Immediate,
     DirectCons,
     DirectTuple,
+    DirectBinaryWindow,
     ResidentDescriptor(DescriptorRecordKind),
     Deferred(DeferredFamilyDependency),
 }
@@ -397,10 +513,10 @@ const fn b5_family_admission(family: MigrationTermFamily) -> B5FamilyAdmission {
             B5FamilyAdmission::Deferred(DeferredFamilyDependency::PersistentMapStore)
         }
         MigrationTermFamily::Binary | MigrationTermFamily::BitBinary => {
-            B5FamilyAdmission::Deferred(DeferredFamilyDependency::BinaryManifestAndVHeapLaws)
+            B5FamilyAdmission::DirectBinaryWindow
         }
         MigrationTermFamily::MatchContext => {
-            B5FamilyAdmission::Deferred(DeferredFamilyDependency::PinnedMatchContextAndVHeapLaws)
+            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMatchContext)
         }
         MigrationTermFamily::NativeRecord => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentNativeRecord)
@@ -487,6 +603,13 @@ const _: () = {
         DescriptorRecordKind::ResidentFlatMap as u8 == OwnerDescriptorFamilyCode::FlatMap as u8
     );
     assert!(
+        DescriptorRecordKind::ResidentBinaryLease as u8 == OwnerDescriptorFamilyCode::Binary as u8
+    );
+    assert!(
+        DescriptorRecordKind::ResidentMatchContext as u8
+            == OwnerDescriptorFamilyCode::MatchContext as u8
+    );
+    assert!(
         DescriptorRecordKind::ResidentNativeRecord as u8
             == OwnerDescriptorFamilyCode::NativeRecord as u8
     );
@@ -501,6 +624,8 @@ const _: () = {
     assert!(size_of::<ResidentPortDescriptor>() == 24);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
+    assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 24);
+    assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
     assert!(size_of::<ResidentNativeRecordDescriptor>() == 88);
 };
 
@@ -600,6 +725,17 @@ struct B5RelocationReport {
     direct_references_rewritten: usize,
     cold_references_validated: usize,
     region_set_allocations_live_before_swap: usize,
+}
+
+/// Exact reachable BinRef-equivalent totals produced by the private B5
+/// scanner. This is a reusable input to the later ProcessHeap holder cut; it
+/// is not wired to the legacy production counters in this precursor packet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct B5BinaryVHeapScan {
+    young_words: usize,
+    old_words: usize,
+    young_leases: usize,
+    old_leases: usize,
 }
 
 #[derive(Default)]
@@ -1211,11 +1347,290 @@ impl<'owner> LiveB5Source<'owner> {
                 // the concrete initialized payload.
                 unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() }.validate()?;
             }
+            DescriptorRecordKind::ResidentBinaryLease => {
+                return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
+            }
+            DescriptorRecordKind::ResidentMatchContext => {
+                // SAFETY: the trusted slot kind and exact plan select this
+                // complete typed cursor record.
+                unsafe { &*record.cast::<ResidentMatchContextDescriptor>().as_ptr() }
+                    .validate_cursor()
+                    .map_err(DescriptorPayloadRejection::MatchContext)?;
+            }
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // the concrete initialized payload.
                 unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() }.validate()?;
             }
+        }
+        Ok(())
+    }
+
+    fn validate_binary_window(
+        &self,
+        space: DirectSpace,
+        index: usize,
+        header: super::super::ObjectHeader,
+    ) -> Result<ValidatedBinaryWindow, B5RelocationRejection> {
+        let kind = header.kind();
+        if !matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary) {
+            return Err(DescriptorPayloadRejection::BinaryWindow(
+                BinaryWindowPayloadRejection::NoncanonicalFamilyLength,
+            )
+            .into());
+        }
+        let payload_words = usize::try_from(header.payload_words()).map_err(|_| {
+            DescriptorPayloadRejection::BinaryWindow(
+                BinaryWindowPayloadRejection::WrongPayloadWords,
+            )
+        })?;
+        let end = index
+            .checked_add(1)
+            .and_then(|start| start.checked_add(payload_words))
+            .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
+        let live_len = match space {
+            DirectSpace::Young => self.descriptor.young_len,
+            DirectSpace::Old => self.descriptor.old_len,
+        };
+        if end > live_len {
+            return Err(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index });
+        }
+        for field_index in index + 1..end {
+            let observed = self.start(space, field_index)?;
+            if observed != DirectStartShape::Interior {
+                return Err(B5RelocationRejection::InvalidDirectStart {
+                    space,
+                    index: field_index,
+                    observed,
+                });
+            }
+        }
+        if payload_words < 2 {
+            return Err(DescriptorPayloadRejection::BinaryWindow(
+                BinaryWindowPayloadRejection::WrongPayloadWords,
+            )
+            .into());
+        }
+        let mode = self.word(space, index + 1)?.raw();
+        let bit_len = self.word(space, index + 2)?.raw();
+        let canonical_family = match kind {
+            ObjectKind::Binary => bit_len.is_multiple_of(8),
+            ObjectKind::BitBinary => !bit_len.is_multiple_of(8),
+            _ => unreachable!("the binary family was checked above"),
+        };
+        if !canonical_family {
+            return Err(DescriptorPayloadRejection::BinaryWindow(
+                BinaryWindowPayloadRejection::NoncanonicalFamilyLength,
+            )
+            .into());
+        }
+
+        match mode {
+            BINARY_WINDOW_INLINE => {
+                if bit_len > BINARY_INLINE_BITS_LIMIT {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::InlineLengthLimit,
+                    )
+                    .into());
+                }
+                let data_words = usize::try_from(bit_len.div_ceil(64)).map_err(|_| {
+                    DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::WrongPayloadWords,
+                    )
+                })?;
+                if payload_words != 2 + data_words {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::WrongPayloadWords,
+                    )
+                    .into());
+                }
+                let tail = bit_len % 64;
+                if tail != 0 {
+                    let last = self.word(space, end - 1)?.raw();
+                    let significant = u64::MAX << (64 - tail);
+                    if last & !significant != 0 {
+                        return Err(DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::InlinePadding,
+                        )
+                        .into());
+                    }
+                }
+                Ok(ValidatedBinaryWindow {
+                    bit_len,
+                    lease: None,
+                })
+            }
+            BINARY_WINDOW_LEASED => {
+                if bit_len <= BINARY_INLINE_BITS_LIMIT {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::LeasedLengthThreshold,
+                    )
+                    .into());
+                }
+                if payload_words != 5 {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::WrongPayloadWords,
+                    )
+                    .into());
+                }
+                let bit_start = self.word(space, index + 3)?.raw();
+                if kind == ObjectKind::Binary && !bit_start.is_multiple_of(8) {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::NoncanonicalFamilyLength,
+                    )
+                    .into());
+                }
+                let location = RelocationWordLocation::Direct {
+                    space,
+                    index: index + 4,
+                };
+                let reference_word =
+                    self.word(space, index + 4)?
+                        .decode_execution()
+                        .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                            location,
+                            error,
+                        })?;
+                let DecodedExecutionWord::External(reference) =
+                    reference_word.decode().map_err(|error| {
+                        B5RelocationRejection::InvalidExecutionWord { location, error }
+                    })?
+                else {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::LeaseReferenceShape,
+                    )
+                    .into());
+                };
+                if reference.kind() != ExternalKind::Boxed {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::LeaseReferenceShape,
+                    )
+                    .into());
+                }
+                if reference.word_offset() != 0 {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::LeaseReferenceOffset(reference.word_offset()),
+                    )
+                    .into());
+                }
+                let slot_index = usize::try_from(reference.owner_slot() - 1).map_err(|_| {
+                    DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::LeaseSlotOutOfBounds,
+                    )
+                })?;
+                let expected_generation = DescriptorSlotGeneration(
+                    NonZeroU64::new(self.word(space, index + 5)?.raw()).ok_or(
+                        DescriptorPayloadRejection::BinaryWindow(
+                            BinaryWindowPayloadRejection::LeaseSlotGeneration,
+                        ),
+                    )?,
+                );
+                let (slot, plan, record) =
+                    self.record_pointer(slot_index)
+                        .map_err(|error| match error {
+                            B5RelocationRejection::Source(
+                                B5ProjectionRejection::SlotOutOfBounds,
+                            ) => DescriptorPayloadRejection::BinaryWindow(
+                                BinaryWindowPayloadRejection::LeaseSlotOutOfBounds,
+                            )
+                            .into(),
+                            other => other,
+                        })?;
+                if plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::LeaseRecordKind(plan.kind),
+                    )
+                    .into());
+                }
+                if slot.generation != expected_generation {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::LeaseSlotGeneration,
+                    )
+                    .into());
+                }
+                // SAFETY: the checked slot kind and record plan select this
+                // complete ordinary lease record.
+                let lease = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+                lease
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                let lease_bits = u64::try_from(lease.bytes.len())
+                    .ok()
+                    .and_then(|bytes| bytes.checked_mul(8))
+                    .ok_or(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::BitExtentOverflow,
+                    ))?;
+                let bit_end = bit_start.checked_add(bit_len).ok_or(
+                    DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::BitExtentOverflow,
+                    ),
+                )?;
+                if bit_end > lease_bits {
+                    return Err(DescriptorPayloadRejection::BinaryWindow(
+                        BinaryWindowPayloadRejection::WindowOutsideLease,
+                    )
+                    .into());
+                }
+                Ok(ValidatedBinaryWindow {
+                    bit_len,
+                    lease: Some(ValidatedBinaryLease {
+                        slot_index,
+                        retained_words: lease.retained_words(),
+                        generation: lease.generation,
+                    }),
+                })
+            }
+            other => Err(DescriptorPayloadRejection::BinaryWindow(
+                BinaryWindowPayloadRejection::UnknownStorageMode(other),
+            )
+            .into()),
+        }
+    }
+
+    fn validate_match_context_source(
+        &self,
+        context: &ResidentMatchContextDescriptor,
+        location: RelocationWordLocation,
+    ) -> Result<(), B5RelocationRejection> {
+        context
+            .validate_cursor()
+            .map_err(DescriptorPayloadRejection::MatchContext)?;
+        let decoded = context
+            .source
+            .decode()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?;
+        let DecodedExecutionWord::Direct(reference) = decoded else {
+            return Err(DescriptorPayloadRejection::MatchContext(
+                MatchContextPayloadRejection::SourceNotDirectBinary,
+            )
+            .into());
+        };
+        let (space, index, kind) = self.direct_coordinate(reference, location)?;
+        if kind != DirectKind::Boxed {
+            return Err(DescriptorPayloadRejection::MatchContext(
+                MatchContextPayloadRejection::SourceNotDirectBinary,
+            )
+            .into());
+        }
+        let header = match self.word(space, index)?.decode_control() {
+            Ok(ObjectStorageControl::Header(header))
+                if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+            {
+                header
+            }
+            _ => {
+                return Err(DescriptorPayloadRejection::MatchContext(
+                    MatchContextPayloadRejection::SourceNotDirectBinary,
+                )
+                .into());
+            }
+        };
+        let source = self.validate_binary_window(space, index, header)?;
+        if context.bit_end > source.bit_len {
+            return Err(DescriptorPayloadRejection::MatchContext(
+                MatchContextPayloadRejection::EndOutsideSource,
+            )
+            .into());
         }
         Ok(())
     }
@@ -1419,6 +1834,9 @@ enum DescriptorInputRejection {
     BigInt(BigIntPayloadRejection),
     Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
+    BinaryLease(BinaryLeasePayloadRejection),
+    MatchContext(MatchContextPayloadRejection),
+    NativeResourceBinaryLeaseRequired,
     NativeRecordChildCount { field_names: usize, children: usize },
 }
 
@@ -1428,7 +1846,41 @@ enum DescriptorPayloadRejection {
     BigInt(BigIntPayloadRejection),
     Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
+    BinaryLease(BinaryLeasePayloadRejection),
+    BinaryWindow(BinaryWindowPayloadRejection),
+    MatchContext(MatchContextPayloadRejection),
     NativeRecordChildCount { field_names: usize, children: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryLeasePayloadRejection {
+    InlineSizedPayload,
+    BitExtentOverflow,
+    BitExtentLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryWindowPayloadRejection {
+    WrongPayloadWords,
+    UnknownStorageMode(u64),
+    NoncanonicalFamilyLength,
+    InlineLengthLimit,
+    InlinePadding,
+    LeasedLengthThreshold,
+    LeaseReferenceShape,
+    LeaseReferenceOffset(u64),
+    LeaseSlotOutOfBounds,
+    LeaseRecordKind(DescriptorRecordKind),
+    LeaseSlotGeneration,
+    BitExtentOverflow,
+    WindowOutsideLease,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchContextPayloadRejection {
+    CursorPastEnd,
+    SourceNotDirectBinary,
+    EndOutsideSource,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1566,6 +2018,11 @@ enum B5RelocationRejection {
         requested: usize,
     },
     NoCapacityGrowth,
+    TraversalAllocationFailure,
+    TraversalBoundExceeded,
+    BinaryVHeapAccountingOverflow {
+        generation: BinaryLeaseGeneration,
+    },
     DirectFamilyRequiresDescriptor {
         space: DirectSpace,
         index: usize,
@@ -1599,6 +2056,9 @@ enum B5RelocationRejection {
     InvalidExecutionWord {
         location: RelocationWordLocation,
         error: ExecutionWordError,
+    },
+    BinaryLeaseEscaped {
+        location: RelocationWordLocation,
     },
     DirectOutsideOwner {
         location: RelocationWordLocation,
@@ -2512,6 +2972,25 @@ impl B5Owner {
                 descriptor.validate()?;
                 Ok(ResidentDescriptorView::FlatMap(descriptor))
             }
+            DescriptorRecordKind::ResidentBinaryLease => {
+                // SAFETY: the qualified slot kind and checked record extent
+                // select one concrete ordinary lease.
+                let descriptor =
+                    unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+                descriptor
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                Ok(ResidentDescriptorView::BinaryLease(descriptor))
+            }
+            DescriptorRecordKind::ResidentMatchContext => {
+                // SAFETY: same qualified concrete-record premise.
+                let descriptor =
+                    unsafe { &*record.cast::<ResidentMatchContextDescriptor>().as_ptr() };
+                descriptor
+                    .validate_cursor()
+                    .map_err(DescriptorPayloadRejection::MatchContext)?;
+                Ok(ResidentDescriptorView::MatchContext(descriptor))
+            }
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: the qualified slot kind, exact checked record start,
                 // alignment, and complete extent select this concrete type.
@@ -2521,6 +3000,14 @@ impl B5Owner {
                 Ok(ResidentDescriptorView::NativeRecord(descriptor))
             }
         }
+    }
+
+    fn scan_binary_vheap(
+        &self,
+        roots: &[ExecutionWord],
+    ) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
+        let source = LiveB5Source::open(self)?;
+        scan_reachable_binary_leases(&source, roots)
     }
 
     fn validated_descriptor_locus(
@@ -2784,7 +3271,8 @@ impl B5Owner {
             | DescriptorRecordKind::ResidentFloat
             | DescriptorRecordKind::ResidentRef
             | DescriptorRecordKind::ResidentPort
-            | DescriptorRecordKind::ResidentPid => {
+            | DescriptorRecordKind::ResidentPid
+            | DescriptorRecordKind::ResidentBinaryLease => {
                 return Err(B5ProjectionRejection::IndexOutOfBounds);
             }
             DescriptorRecordKind::ResidentFlatMap => {
@@ -2803,6 +3291,17 @@ impl B5Owner {
                         .children
                         .slots
                 }
+            }
+            DescriptorRecordKind::ResidentMatchContext => {
+                if index != 0 {
+                    return Err(B5ProjectionRejection::IndexOutOfBounds);
+                }
+                // SAFETY: the validated locus selects this concrete record and
+                // exclusive owner access permits replacing its typed source.
+                unsafe {
+                    (*record.cast::<ResidentMatchContextDescriptor>().as_ptr()).source = word;
+                }
+                return Ok(());
             }
         };
         let child = children
@@ -2900,6 +3399,19 @@ struct DescriptorReference {
     kind: DescriptorRecordKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedBinaryLease {
+    slot_index: usize,
+    retained_words: usize,
+    generation: BinaryLeaseGeneration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValidatedBinaryWindow {
+    bit_len: u64,
+    lease: Option<ValidatedBinaryLease>,
+}
+
 enum ResidentDescriptorView<'owner> {
     BigInt(&'owner ResidentBigIntDescriptor),
     Float(&'owner ResidentFloatDescriptor),
@@ -2907,6 +3419,8 @@ enum ResidentDescriptorView<'owner> {
     Port(&'owner ResidentPortDescriptor),
     Pid(&'owner ResidentPidDescriptor),
     FlatMap(&'owner ResidentFlatMapDescriptor),
+    BinaryLease(&'owner ResidentBinaryLeaseDescriptor),
+    MatchContext(&'owner ResidentMatchContextDescriptor),
     NativeRecord(&'owner ResidentNativeRecordDescriptor),
 }
 
@@ -2966,8 +3480,11 @@ fn initialize_relocated_direct_space(
                     }
                 };
                 let family = object_family(header.kind());
-                match b5_family_admission(family) {
-                    B5FamilyAdmission::DirectTuple => {}
+                let binary_window = match b5_family_admission(family) {
+                    B5FamilyAdmission::DirectTuple => None,
+                    B5FamilyAdmission::DirectBinaryWindow => {
+                        Some(source.validate_binary_window(space, index, header)?)
+                    }
                     B5FamilyAdmission::ResidentDescriptor(descriptor) => {
                         return Err(B5RelocationRejection::DirectFamilyRequiresDescriptor {
                             space,
@@ -2987,7 +3504,7 @@ fn initialize_relocated_direct_space(
                     B5FamilyAdmission::Immediate | B5FamilyAdmission::DirectCons => {
                         unreachable!("a header kind cannot classify as an immediate or cons")
                     }
-                }
+                };
                 let end = usize::try_from(
                     header
                         .checked_end_word(index as u64, live_len as u64)
@@ -3008,33 +3525,52 @@ fn initialize_relocated_direct_space(
                             observed: source.start(space, field_index)?,
                         });
                     }
-                    let location = RelocationWordLocation::Direct {
-                        space,
-                        index: field_index,
-                    };
-                    let execution = source
-                        .word(space, field_index)?
-                        .decode_execution()
-                        .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                    if binary_window.is_some() {
+                        // Binary metadata and inline payload are typed raw
+                        // fields. The lease edge was validated above and the
+                        // stable slot bijection preserves its identity.
+                        write_relocated_direct_word(
+                            draft,
+                            space,
+                            field_index,
+                            source.word(space, field_index)?,
+                            faults,
+                        )?;
+                    } else {
+                        let location = RelocationWordLocation::Direct {
+                            space,
+                            index: field_index,
+                        };
+                        let execution = source
+                            .word(space, field_index)?
+                            .decode_execution()
+                            .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                                location,
+                                error,
+                            })?;
+                        let rewritten = source.rewrite_execution_word(
+                            execution,
                             location,
-                            error,
-                        })?;
-                    let rewritten = source.rewrite_execution_word(
-                        execution,
-                        location,
-                        draft.base(),
-                        destination,
-                        work,
-                    )?;
-                    write_relocated_direct_word(
-                        draft,
-                        space,
-                        field_index,
-                        ObjectStorageWord::execution(rewritten),
-                        faults,
-                    )?;
+                            draft.base(),
+                            destination,
+                            work,
+                        )?;
+                        write_relocated_direct_word(
+                            draft,
+                            space,
+                            field_index,
+                            ObjectStorageWord::execution(rewritten),
+                            faults,
+                        )?;
+                    }
                     work.interior_words_rewritten = work
                         .interior_words_rewritten
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                }
+                if binary_window.and_then(|window| window.lease).is_some() {
+                    work.cold_references_validated = work
+                        .cold_references_validated
                         .checked_add(1)
                         .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
                 }
@@ -3349,6 +3885,65 @@ fn initialize_relocated_descriptors(
                     order: source_descriptor.order,
                 })
             }
+            DescriptorRecordKind::ResidentBinaryLease => {
+                // SAFETY: the validated source plan selects this complete
+                // concrete lease for the source borrow.
+                let source_descriptor = unsafe {
+                    &*source_record
+                        .cast::<ResidentBinaryLeaseDescriptor>()
+                        .as_ptr()
+                };
+                source_descriptor
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor {
+                    bytes: Arc::clone(&source_descriptor.bytes),
+                    generation: source_descriptor.generation,
+                })
+            }
+            DescriptorRecordKind::ResidentMatchContext => {
+                // SAFETY: the validated source plan selects this complete
+                // concrete match cursor for the source borrow.
+                let source_descriptor = unsafe {
+                    &*source_record
+                        .cast::<ResidentMatchContextDescriptor>()
+                        .as_ptr()
+                };
+                source_descriptor
+                    .validate_cursor()
+                    .map_err(DescriptorPayloadRejection::MatchContext)?;
+                source.validate_match_context_source(
+                    source_descriptor,
+                    RelocationWordLocation::DescriptorChild {
+                        one_based_slot,
+                        index: 0,
+                    },
+                )?;
+                let location = RelocationWordLocation::DescriptorChild {
+                    one_based_slot,
+                    index: 0,
+                };
+                let rewritten = source.rewrite_execution_word(
+                    source_descriptor.source,
+                    location,
+                    draft.base(),
+                    destination,
+                    work,
+                )?;
+                work.interior_words_rewritten = work
+                    .interior_words_rewritten
+                    .checked_add(1)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                faults.check(RelocationFaultPoint::AfterDescriptorChildRewrite {
+                    one_based_slot: one_based_slot.get() as usize,
+                    completed: 1,
+                })?;
+                ResidentDescriptorInput::MatchContext(ResidentMatchContextDescriptor {
+                    source: rewritten,
+                    bit_position: source_descriptor.bit_position,
+                    bit_end: source_descriptor.bit_end,
+                })
+            }
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: the validated source plan selects this complete
                 // concrete record for the duration of the source borrow.
@@ -3459,6 +4054,442 @@ fn rewrite_descriptor_children(
         })?;
     }
     Ok(rewritten.into_boxed_slice())
+}
+
+fn scan_reachable_binary_leases(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
+    let traversal_bound = binary_scan_traversal_bound(source, roots.len())?;
+    let mut pending = Vec::new();
+    pending
+        .try_reserve_exact(traversal_bound)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    for (index, word) in roots.iter().copied().enumerate() {
+        push_binary_scan_work(
+            &mut pending,
+            traversal_bound,
+            (word, RelocationWordLocation::Root(index)),
+        )?;
+    }
+
+    let mut young_visited = zeroed_scan_marks(source.descriptor.young_len)?;
+    let mut old_visited = zeroed_scan_marks(source.descriptor.old_len)?;
+    let mut descriptor_visited = zeroed_scan_marks(source.descriptor.cold_len)?;
+    let mut report = B5BinaryVHeapScan::default();
+    let mut cursor = 0_usize;
+
+    while cursor < pending.len() {
+        let (word, location) = pending[cursor];
+        cursor += 1;
+        match word
+            .decode()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+        {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::NonValue => {}
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, index, kind) = source.direct_coordinate(reference, location)?;
+                let visited = match space {
+                    DirectSpace::Young => &mut young_visited,
+                    DirectSpace::Old => &mut old_visited,
+                };
+                if std::mem::replace(&mut visited[index], 1) != 0 {
+                    continue;
+                }
+                match kind {
+                    DirectKind::Cons => {
+                        let end = index.checked_add(2).filter(|end| {
+                            *end <= match space {
+                                DirectSpace::Young => source.descriptor.young_len,
+                                DirectSpace::Old => source.descriptor.old_len,
+                            }
+                        });
+                        let end =
+                            end.ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent {
+                                space,
+                                index,
+                            })?;
+                        for field_index in index..end {
+                            let expected = if field_index == index {
+                                DirectStartShape::Cons
+                            } else {
+                                DirectStartShape::Interior
+                            };
+                            let observed = source.start(space, field_index)?;
+                            if observed != expected {
+                                return Err(B5RelocationRejection::InvalidDirectStart {
+                                    space,
+                                    index: field_index,
+                                    observed,
+                                });
+                            }
+                            let field_location = RelocationWordLocation::Direct {
+                                space,
+                                index: field_index,
+                            };
+                            let child = source
+                                .word(space, field_index)?
+                                .decode_execution()
+                                .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                                    location: field_location,
+                                    error,
+                                })?;
+                            push_binary_scan_work(
+                                &mut pending,
+                                traversal_bound,
+                                (child, field_location),
+                            )?;
+                        }
+                    }
+                    DirectKind::Boxed => {
+                        let stored = source.word(space, index)?;
+                        let header = match stored.decode_control() {
+                            Ok(ObjectStorageControl::Header(header)) => header,
+                            Err(error) => {
+                                return Err(B5RelocationRejection::InvalidObjectStorage {
+                                    space,
+                                    index,
+                                    error,
+                                });
+                            }
+                            Ok(_) => {
+                                return Err(B5RelocationRejection::InvalidDirectStart {
+                                    space,
+                                    index,
+                                    observed: DirectStartShape::Boxed,
+                                });
+                            }
+                        };
+                        let family = object_family(header.kind());
+                        match b5_family_admission(family) {
+                            B5FamilyAdmission::DirectTuple => {
+                                let end = usize::try_from(
+                                    header
+                                        .checked_end_word(
+                                            index as u64,
+                                            match space {
+                                                DirectSpace::Young => {
+                                                    source.descriptor.young_len as u64
+                                                }
+                                                DirectSpace::Old => {
+                                                    source.descriptor.old_len as u64
+                                                }
+                                            },
+                                        )
+                                        .map_err(|_| {
+                                            B5RelocationRejection::DirectObjectOutsideLiveExtent {
+                                                space,
+                                                index,
+                                            }
+                                        })?,
+                                )
+                                .map_err(|_| {
+                                    B5RelocationRejection::DirectObjectOutsideLiveExtent {
+                                        space,
+                                        index,
+                                    }
+                                })?;
+                                for field_index in index + 1..end {
+                                    let observed = source.start(space, field_index)?;
+                                    if observed != DirectStartShape::Interior {
+                                        return Err(B5RelocationRejection::InvalidDirectStart {
+                                            space,
+                                            index: field_index,
+                                            observed,
+                                        });
+                                    }
+                                    let field_location = RelocationWordLocation::Direct {
+                                        space,
+                                        index: field_index,
+                                    };
+                                    let child = source
+                                        .word(space, field_index)?
+                                        .decode_execution()
+                                        .map_err(|error| {
+                                            B5RelocationRejection::InvalidExecutionWord {
+                                                location: field_location,
+                                                error,
+                                            }
+                                        })?;
+                                    push_binary_scan_work(
+                                        &mut pending,
+                                        traversal_bound,
+                                        (child, field_location),
+                                    )?;
+                                }
+                            }
+                            B5FamilyAdmission::DirectBinaryWindow => {
+                                let window = source.validate_binary_window(space, index, header)?;
+                                if let Some(lease) = window.lease {
+                                    mark_reachable_binary_lease(
+                                        lease,
+                                        &mut descriptor_visited,
+                                        &mut report,
+                                    )?;
+                                }
+                            }
+                            B5FamilyAdmission::ResidentDescriptor(descriptor) => {
+                                return Err(
+                                    B5RelocationRejection::DirectFamilyRequiresDescriptor {
+                                        space,
+                                        index,
+                                        family,
+                                        descriptor,
+                                    },
+                                );
+                            }
+                            B5FamilyAdmission::Deferred(dependency) => {
+                                return Err(B5RelocationRejection::DeferredFamily {
+                                    space,
+                                    index,
+                                    family,
+                                    dependency,
+                                });
+                            }
+                            B5FamilyAdmission::Immediate | B5FamilyAdmission::DirectCons => {
+                                unreachable!("a boxed header cannot classify as immediate or cons")
+                            }
+                        }
+                    }
+                }
+            }
+            DecodedExecutionWord::External(reference) => {
+                if reference.kind() != ExternalKind::Boxed {
+                    return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+                }
+                if reference.word_offset() != 0 {
+                    return Err(B5RelocationRejection::ExternalOffsetNotRoot {
+                        location,
+                        offset: reference.word_offset(),
+                    });
+                }
+                let index = usize::try_from(reference.owner_slot() - 1)
+                    .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+                if index >= source.descriptor.cold_len {
+                    return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+                }
+                let (_, plan, record) = source.record_pointer(index)?;
+                if plan.kind == DescriptorRecordKind::ResidentBinaryLease {
+                    return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
+                }
+                if std::mem::replace(&mut descriptor_visited[index], 1) != 0 {
+                    continue;
+                }
+                let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                    .expect("an external reference has a nonzero slot");
+                match plan.kind {
+                    DescriptorRecordKind::ResidentBigInt => {
+                        // SAFETY: checked record kind and extent select this
+                        // complete initialized payload.
+                        unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() }
+                            .validate()
+                            .map_err(DescriptorPayloadRejection::BigInt)?;
+                    }
+                    DescriptorRecordKind::ResidentFloat => {
+                        // SAFETY: same checked concrete-record premise.
+                        unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() }
+                            .validate()
+                            .map_err(DescriptorPayloadRejection::Float)?;
+                    }
+                    DescriptorRecordKind::ResidentRef
+                    | DescriptorRecordKind::ResidentPort
+                    | DescriptorRecordKind::ResidentPid => {}
+                    DescriptorRecordKind::ResidentFlatMap => {
+                        // SAFETY: same checked concrete-record premise.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+                        descriptor.validate()?;
+                        for (child_index, child) in
+                            descriptor.children.slots.iter().copied().enumerate()
+                        {
+                            push_binary_scan_work(
+                                &mut pending,
+                                traversal_bound,
+                                (
+                                    child,
+                                    RelocationWordLocation::DescriptorChild {
+                                        one_based_slot,
+                                        index: child_index,
+                                    },
+                                ),
+                            )?;
+                        }
+                    }
+                    DescriptorRecordKind::ResidentBinaryLease => {
+                        unreachable!("support-only leases are rejected before visitation")
+                    }
+                    DescriptorRecordKind::ResidentMatchContext => {
+                        // SAFETY: same checked concrete-record premise.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentMatchContextDescriptor>().as_ptr() };
+                        let source_location = RelocationWordLocation::DescriptorChild {
+                            one_based_slot,
+                            index: 0,
+                        };
+                        source.validate_match_context_source(descriptor, source_location)?;
+                        push_binary_scan_work(
+                            &mut pending,
+                            traversal_bound,
+                            (descriptor.source, source_location),
+                        )?;
+                    }
+                    DescriptorRecordKind::ResidentNativeRecord => {
+                        // SAFETY: same checked concrete-record premise.
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() };
+                        descriptor.validate()?;
+                        for (child_index, child) in
+                            descriptor.children.slots.iter().copied().enumerate()
+                        {
+                            push_binary_scan_work(
+                                &mut pending,
+                                traversal_bound,
+                                (
+                                    child,
+                                    RelocationWordLocation::DescriptorChild {
+                                        one_based_slot,
+                                        index: child_index,
+                                    },
+                                ),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn binary_scan_traversal_bound(
+    source: &LiveB5Source<'_>,
+    root_count: usize,
+) -> Result<usize, B5RelocationRejection> {
+    let mut bound = root_count
+        .checked_add(source.descriptor.young_len)
+        .and_then(|bound| bound.checked_add(source.descriptor.old_len))
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    for index in 0..source.descriptor.cold_len {
+        let (_, plan, record) = source.record_pointer(index)?;
+        let children = match plan.kind {
+            DescriptorRecordKind::ResidentBigInt => {
+                // SAFETY: checked concrete-record premise.
+                unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() }
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BigInt)?;
+                0
+            }
+            DescriptorRecordKind::ResidentFloat => {
+                // SAFETY: checked concrete-record premise.
+                unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() }
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::Float)?;
+                0
+            }
+            DescriptorRecordKind::ResidentRef
+            | DescriptorRecordKind::ResidentPort
+            | DescriptorRecordKind::ResidentPid => 0,
+            DescriptorRecordKind::ResidentFlatMap => {
+                // SAFETY: checked concrete-record premise.
+                let descriptor = unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+                descriptor.validate()?;
+                descriptor.children.len()
+            }
+            DescriptorRecordKind::ResidentBinaryLease => {
+                // SAFETY: checked concrete-record premise.
+                unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() }
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                0
+            }
+            DescriptorRecordKind::ResidentMatchContext => {
+                // SAFETY: checked concrete-record premise.
+                unsafe { &*record.cast::<ResidentMatchContextDescriptor>().as_ptr() }
+                    .validate_cursor()
+                    .map_err(DescriptorPayloadRejection::MatchContext)?;
+                1
+            }
+            DescriptorRecordKind::ResidentNativeRecord => {
+                // SAFETY: checked concrete-record premise.
+                let descriptor =
+                    unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() };
+                descriptor.validate()?;
+                descriptor.children.len()
+            }
+        };
+        bound = bound
+            .checked_add(children)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    }
+    Ok(bound)
+}
+
+fn zeroed_scan_marks(len: usize) -> Result<Vec<u8>, B5RelocationRejection> {
+    let mut marks = Vec::new();
+    marks
+        .try_reserve_exact(len)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    marks.resize(len, 0);
+    Ok(marks)
+}
+
+fn push_binary_scan_work(
+    pending: &mut Vec<(ExecutionWord, RelocationWordLocation)>,
+    bound: usize,
+    work: (ExecutionWord, RelocationWordLocation),
+) -> Result<(), B5RelocationRejection> {
+    if pending.len() >= bound {
+        return Err(B5RelocationRejection::TraversalBoundExceeded);
+    }
+    pending.push(work);
+    Ok(())
+}
+
+fn mark_reachable_binary_lease(
+    lease: ValidatedBinaryLease,
+    descriptor_visited: &mut [u8],
+    report: &mut B5BinaryVHeapScan,
+) -> Result<(), B5RelocationRejection> {
+    let visited = descriptor_visited
+        .get_mut(lease.slot_index)
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    if std::mem::replace(visited, 1) != 0 {
+        return Ok(());
+    }
+    match lease.generation {
+        BinaryLeaseGeneration::Young => {
+            let words = report.young_words.checked_add(lease.retained_words).ok_or(
+                B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: lease.generation,
+                },
+            )?;
+            let leases = report.young_leases.checked_add(1).ok_or(
+                B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: lease.generation,
+                },
+            )?;
+            report.young_words = words;
+            report.young_leases = leases;
+        }
+        BinaryLeaseGeneration::Old => {
+            let words = report.old_words.checked_add(lease.retained_words).ok_or(
+                B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: lease.generation,
+                },
+            )?;
+            let leases = report.old_leases.checked_add(1).ok_or(
+                B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: lease.generation,
+                },
+            )?;
+            report.old_words = words;
+            report.old_leases = leases;
+        }
+    }
+    Ok(())
 }
 
 fn initialize_direct_words(
@@ -3676,6 +4707,25 @@ unsafe fn write_descriptor_record(
                     .write(record);
             }
         }
+        ResidentDescriptorInput::BinaryLease(record) => {
+            // SAFETY: caller validated the concrete kind, exact offset,
+            // alignment, extent, and one-time initialization.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentBinaryLeaseDescriptor>()
+                    .write(record);
+            }
+        }
+        ResidentDescriptorInput::MatchContext(record) => {
+            // SAFETY: same checked concrete-record premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentMatchContextDescriptor>()
+                    .write(record);
+            }
+        }
         ResidentDescriptorInput::NativeRecord(record) => {
             // SAFETY: caller validated the concrete kind, exact offset,
             // alignment, extent, and one-time initialization.
@@ -3744,6 +4794,25 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
                 base.as_ptr()
                     .add(plan.offset)
                     .cast::<ResidentFlatMapDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentBinaryLease => {
+            // SAFETY: caller's exact initialized prefix proves this concrete
+            // lease remains live at the checked record start.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentBinaryLeaseDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentMatchContext => {
+            // SAFETY: same exact initialized-prefix premise.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentMatchContextDescriptor>()
                     .drop_in_place();
             }
         }
@@ -3940,6 +5009,67 @@ mod tests {
         }
     }
 
+    fn append_direct_object(
+        input: &mut FreshDirectInput,
+        words: impl IntoIterator<Item = ObjectStorageWord>,
+    ) -> usize {
+        let mut existing_words = input.words.to_vec();
+        let mut existing_starts = input.starts.to_vec();
+        let start = existing_words.len();
+        for (offset, word) in words.into_iter().enumerate() {
+            existing_words.push(word);
+            existing_starts.push(if offset == 0 {
+                DirectStartShape::Boxed
+            } else {
+                DirectStartShape::Interior
+            });
+        }
+        input.words = existing_words.into_boxed_slice();
+        input.starts = existing_starts.into_boxed_slice();
+        input.capacity = input.capacity.max(input.words.len());
+        start
+    }
+
+    fn inline_binary_words(kind: ObjectKind, bit_len: u64, data: &[u64]) -> Vec<ObjectStorageWord> {
+        assert!(matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary));
+        assert_eq!(data.len(), bit_len.div_ceil(64) as usize);
+        let mut words = Vec::with_capacity(3 + data.len());
+        words.push(
+            ObjectStorageWord::header(kind, (2 + data.len()) as u64).expect("small binary header"),
+        );
+        words.push(ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE));
+        words.push(ObjectStorageWord::from_raw(bit_len));
+        words.extend(data.iter().copied().map(ObjectStorageWord::from_raw));
+        words
+    }
+
+    fn leased_binary_words(
+        kind: ObjectKind,
+        bit_start: u64,
+        bit_len: u64,
+        one_based_lease_slot: u32,
+        slot_generation: DescriptorSlotGeneration,
+    ) -> Vec<ObjectStorageWord> {
+        vec![
+            ObjectStorageWord::header(kind, 5).expect("leased binary header"),
+            ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+            ObjectStorageWord::from_raw(bit_len),
+            ObjectStorageWord::from_raw(bit_start),
+            ObjectStorageWord::execution(external_word(one_based_lease_slot)),
+            ObjectStorageWord::from_raw(slot_generation.get()),
+        ]
+    }
+
+    fn binary_lease(
+        generation: BinaryLeaseGeneration,
+        bytes: Arc<[u8]>,
+    ) -> ResidentDescriptorInput {
+        ResidentDescriptorInput::BinaryLease(
+            ResidentBinaryLeaseDescriptor::new(generation, BinaryLeaseSource::Ordinary(bytes))
+                .unwrap(),
+        )
+    }
+
     fn flat_map(pair_count: usize) -> ResidentDescriptorInput {
         let children = vec![nil_word(); pair_count * 2].into_boxed_slice();
         ResidentDescriptorInput::FlatMap(
@@ -3980,8 +5110,11 @@ mod tests {
     }
 
     fn all_admitted_input(domain: &Domain) -> FreshB5Input {
+        let mut young = direct_input_with_capacity(4, 6, DirectStartShape::Boxed);
+        append_direct_object(&mut young, inline_binary_words(ObjectKind::Binary, 0, &[]));
+        young.capacity = 9;
         FreshB5Input {
-            young: direct_input_with_capacity(4, 6, DirectStartShape::Boxed),
+            young,
             old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
             descriptors: vec![
                 Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
@@ -3990,10 +5123,17 @@ mod tests {
                 Some(port(domain, 13)),
                 Some(pid(domain, 17, 19)),
                 Some(flat_map(2)),
+                Some(binary_lease(
+                    BinaryLeaseGeneration::Young,
+                    Arc::from(vec![0x5a; 1024]),
+                )),
+                Some(ResidentDescriptorInput::MatchContext(
+                    ResidentMatchContextDescriptor::new(nil_word(), 0, 0).unwrap(),
+                )),
                 Some(native_record(2)),
             ]
             .into_boxed_slice(),
-            descriptor_capacity: 9,
+            descriptor_capacity: 11,
         }
     }
 
@@ -4004,9 +5144,9 @@ mod tests {
     };
 
     const ALL_ADMITTED_GROWTH: B5Growth = B5Growth {
-        young_capacity: 10,
+        young_capacity: 13,
         old_capacity: 8,
-        cold_capacity: 12,
+        cold_capacity: 14,
     };
 
     fn external_word(one_based_slot: u32) -> ExecutionWord {
@@ -4091,7 +5231,11 @@ mod tests {
         let port = external_word(4);
         let pid = external_word(5);
         let flat_map = external_word(6);
-        let native_record = external_word(7);
+        let binary = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
+            .unwrap();
+        let match_context = external_word(8);
+        let native_record = external_word(9);
 
         owner
             .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
@@ -4121,10 +5265,13 @@ mod tests {
             .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 3, flat_map)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 0, young)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(8).unwrap(), 0, binary)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 1, flat_map)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 0, young)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 1, flat_map)
             .unwrap();
 
         let roots = vec![
@@ -4137,11 +5284,155 @@ mod tests {
             port,
             pid,
             flat_map,
+            binary,
+            match_context,
             native_record,
             big_int,
         ]
         .into_boxed_slice();
         (owner, roots)
+    }
+
+    struct BinaryGraphFixture {
+        owner: B5Owner,
+        roots: Box<[ExecutionWord]>,
+        payload: Arc<[u8]>,
+        young_binary_index: usize,
+        young_bit_binary_index: usize,
+        young_inline_index: usize,
+        old_binary_index: usize,
+    }
+
+    fn binary_graph_fixture(domain: &Domain) -> BinaryGraphFixture {
+        let payload: Arc<[u8]> = Arc::from(vec![0x5a; 1024]);
+        let mut young = direct_input_with_capacity(5, 5, DirectStartShape::Boxed);
+        let young_binary_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                1024,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let young_bit_binary_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::BitBinary,
+                3,
+                701,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let young_inline_index = append_direct_object(
+            &mut young,
+            inline_binary_words(ObjectKind::BitBinary, 9, &[0xff80_0000_0000_0000]),
+        );
+        young.capacity += 2;
+
+        let mut old = FreshDirectInput::empty();
+        let old_binary_index = append_direct_object(
+            &mut old,
+            leased_binary_words(
+                ObjectKind::Binary,
+                8,
+                2048,
+                2,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        old.capacity += 2;
+
+        let input = FreshB5Input {
+            young,
+            old,
+            descriptors: vec![
+                Some(binary_lease(
+                    BinaryLeaseGeneration::Young,
+                    Arc::clone(&payload),
+                )),
+                Some(binary_lease(
+                    BinaryLeaseGeneration::Old,
+                    Arc::clone(&payload),
+                )),
+                Some(ResidentDescriptorInput::MatchContext(
+                    ResidentMatchContextDescriptor::new(nil_word(), 17, 701).unwrap(),
+                )),
+                Some(flat_map(2)),
+            ]
+            .into_boxed_slice(),
+            descriptor_capacity: 6,
+        };
+        let mut owner = B5Owner::build(&domain.lease, input).unwrap();
+        let tuple = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let young_binary = owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                young_binary_index,
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        let young_bit_binary = owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                young_bit_binary_index,
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        let young_inline = owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                young_inline_index,
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        let old_binary = owner
+            .direct_execution_word_for_test(DirectSpace::Old, old_binary_index, DirectKind::Boxed)
+            .unwrap();
+        let match_context = external_word(3);
+        let flat_map = external_word(4);
+
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 1, young_binary)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 2, young_bit_binary)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 3, match_context)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 4, flat_map)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(3).unwrap(), 0, young_bit_binary)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(4).unwrap(), 0, tuple)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(4).unwrap(), 1, young_binary)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(4).unwrap(), 2, old_binary)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(4).unwrap(), 3, flat_map)
+            .unwrap();
+
+        BinaryGraphFixture {
+            owner,
+            roots: vec![tuple, tuple, match_context, old_binary, young_inline].into_boxed_slice(),
+            payload,
+            young_binary_index,
+            young_bit_binary_index,
+            young_inline_index,
+            old_binary_index,
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -4172,6 +5463,18 @@ mod tests {
             pair_count: usize,
             order: FlatMapPhysicalOrder,
             children: Box<[ExecutionWord]>,
+        },
+        BinaryLease {
+            reference: DescriptorReference,
+            payload_address: usize,
+            retained_bytes: usize,
+            generation: BinaryLeaseGeneration,
+        },
+        MatchContext {
+            reference: DescriptorReference,
+            source: ExecutionWord,
+            bit_position: u64,
+            bit_end: u64,
         },
         NativeRecord {
             reference: DescriptorReference,
@@ -4242,6 +5545,22 @@ mod tests {
                     order: descriptor.order,
                     children: descriptor.children.slots.clone(),
                 },
+                ResidentDescriptorView::BinaryLease(descriptor) => {
+                    DescriptorProjectionState::BinaryLease {
+                        reference,
+                        payload_address: descriptor.bytes.as_ptr().addr(),
+                        retained_bytes: descriptor.bytes.len(),
+                        generation: descriptor.generation,
+                    }
+                }
+                ResidentDescriptorView::MatchContext(descriptor) => {
+                    DescriptorProjectionState::MatchContext {
+                        reference,
+                        source: descriptor.source,
+                        bit_position: descriptor.bit_position,
+                        bit_end: descriptor.bit_end,
+                    }
+                }
                 ResidentDescriptorView::NativeRecord(descriptor) => {
                     DescriptorProjectionState::NativeRecord {
                         reference,
@@ -4361,17 +5680,15 @@ mod tests {
                 B5FamilyAdmission::DirectTuple,
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap),
                 B5FamilyAdmission::Deferred(DeferredFamilyDependency::PersistentMapStore),
-                B5FamilyAdmission::Deferred(DeferredFamilyDependency::BinaryManifestAndVHeapLaws,),
-                B5FamilyAdmission::Deferred(DeferredFamilyDependency::BinaryManifestAndVHeapLaws,),
-                B5FamilyAdmission::Deferred(
-                    DeferredFamilyDependency::PinnedMatchContextAndVHeapLaws,
-                ),
+                B5FamilyAdmission::DirectBinaryWindow,
+                B5FamilyAdmission::DirectBinaryWindow,
+                B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMatchContext,),
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentNativeRecord,),
             ]
         );
         assert_eq!(
             DescriptorRecordKind::ALL.map(DescriptorRecordKind::code),
-            [0x81, 0x82, 0x83, 0x86, 0x88, 0x8a, 0x8f]
+            [0x81, 0x82, 0x83, 0x86, 0x88, 0x8a, 0x8c, 0x8e, 0x8f]
         );
 
         let domain = Domain::new();
@@ -4547,7 +5864,9 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(native_record_reference).unwrap() {
             ResidentDescriptorView::NativeRecord(descriptor) => {
@@ -4558,7 +5877,9 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
 
         let relocated = LiveB5Source::open(&owner).unwrap();
@@ -4611,8 +5932,9 @@ mod tests {
         let before = owner_projection_state(&owner);
         let original_base = before.base_address;
         let original_roots_address = roots.as_ptr().addr();
-        let original_external_roots = roots[3..].to_vec();
-        let references = (1..=7)
+        let original_external_roots =
+            [3, 4, 5, 6, 7, 8, 10, 11, 12].map(|index| (index, roots[index]));
+        let references = (1..=9)
             .map(|slot| {
                 owner
                     .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -4634,7 +5956,9 @@ mod tests {
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
         assert_eq!(&after.descriptors[..5], &before.descriptors[..5]);
         assert_eq!(roots[0], roots[1]);
-        assert_eq!(&roots[3..], original_external_roots);
+        for (index, original) in original_external_roots {
+            assert_eq!(roots[index], original);
+        }
 
         let young = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -4644,7 +5968,11 @@ mod tests {
             .unwrap();
         let big_int = external_word(1);
         let flat_map = external_word(6);
-        let native_record = external_word(7);
+        let binary = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
+            .unwrap();
+        let match_context = external_word(8);
+        let native_record = external_word(9);
         assert_eq!(roots[0], young);
         assert_eq!(roots[2], old);
         assert_eq!(execution_at(&owner, DirectSpace::Young, 1), old);
@@ -4652,6 +5980,8 @@ mod tests {
         assert_eq!(execution_at(&owner, DirectSpace::Young, 3), young);
         assert_eq!(execution_at(&owner, DirectSpace::Old, 0), young);
         assert_eq!(execution_at(&owner, DirectSpace::Old, 1), native_record);
+        assert_eq!(roots[9], binary);
+        assert_eq!(roots[10], match_context);
 
         match owner.project_descriptor(references[0]).unwrap() {
             ResidentDescriptorView::BigInt(descriptor) => {
@@ -4663,7 +5993,9 @@ mod tests {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(references[1]).unwrap() {
             ResidentDescriptorView::Float(descriptor) => {
@@ -4674,7 +6006,9 @@ mod tests {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(references[2]).unwrap() {
             ResidentDescriptorView::Ref(descriptor) => {
@@ -4688,7 +6022,9 @@ mod tests {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(references[3]).unwrap() {
             ResidentDescriptorView::Port(descriptor) => {
@@ -4699,7 +6035,9 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Pid(_)
             | ResidentDescriptorView::FlatMap(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(references[4]).unwrap() {
             ResidentDescriptorView::Pid(descriptor) => {
@@ -4710,7 +6048,9 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::FlatMap(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(references[5]).unwrap() {
             ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
@@ -4722,9 +6062,40 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         match owner.project_descriptor(references[6]).unwrap() {
+            ResidentDescriptorView::BinaryLease(descriptor) => {
+                assert_eq!(descriptor.bytes.len(), 1024);
+                assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[7]).unwrap() {
+            ResidentDescriptorView::MatchContext(descriptor) => {
+                assert_eq!(descriptor.source, binary);
+                assert_eq!(descriptor.bit_position, 0);
+                assert_eq!(descriptor.bit_end, 0);
+            }
+            ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+        }
+        match owner.project_descriptor(references[8]).unwrap() {
             ResidentDescriptorView::NativeRecord(descriptor) => {
                 assert_eq!(descriptor.children.slots.as_ref(), [young, flat_map]);
             }
@@ -4733,26 +6104,355 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
 
-        assert_eq!(report.roots_rewritten, 11);
-        assert_eq!(report.interior_words_rewritten, 11);
-        assert_eq!(report.direct_references_rewritten, 8);
-        assert_eq!(report.cold_references_validated, 14);
+        assert_eq!(report.roots_rewritten, 13);
+        assert_eq!(report.interior_words_rewritten, 14);
+        assert_eq!(report.direct_references_rewritten, 10);
+        assert_eq!(report.cold_references_validated, 15);
         assert_eq!(report.region_set_allocations_live_before_swap, 2);
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.allocation_attempts, 1);
         assert_eq!(snapshot.allocations, 1);
         assert_eq!(snapshot.deallocations, 1);
-        assert_eq!(snapshot.initialized_records_dropped, 7);
+        assert_eq!(snapshot.initialized_records_dropped, 9);
         assert_eq!(snapshot.relocation_attempts, 1);
         assert_eq!(snapshot.relocation_commits, 1);
         owner.close();
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.deallocations, 2);
-        assert_eq!(snapshot.initialized_records_dropped, 14);
+        assert_eq!(snapshot.initialized_records_dropped, 18);
         assert_eq!(snapshot.close_terminalizations, 1);
+    }
+
+    #[test]
+    fn b5_miri_binary_lease_scan_distinguishes_aliases_from_shared_payload() {
+        let domain = Domain::new();
+        let fixture = binary_graph_fixture(&domain);
+        assert_eq!(Arc::strong_count(&fixture.payload), 3);
+
+        let report = fixture.owner.scan_binary_vheap(&fixture.roots).unwrap();
+        assert_eq!(
+            report,
+            B5BinaryVHeapScan {
+                young_words: 128,
+                old_words: 128,
+                young_leases: 1,
+                old_leases: 1,
+            }
+        );
+
+        let young_binary = fixture
+            .owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                fixture.young_binary_index,
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        let young_bit_binary = fixture
+            .owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                fixture.young_bit_binary_index,
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        assert_eq!(
+            fixture
+                .owner
+                .scan_binary_vheap(&[young_binary, young_bit_binary])
+                .unwrap(),
+            B5BinaryVHeapScan {
+                young_words: 128,
+                old_words: 0,
+                young_leases: 1,
+                old_leases: 0,
+            },
+            "two windows over one qualified lease charge once",
+        );
+
+        let inline = fixture
+            .owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                fixture.young_inline_index,
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        assert_eq!(
+            fixture.owner.scan_binary_vheap(&[inline]).unwrap(),
+            B5BinaryVHeapScan::default(),
+            "an inline value through 512 bits has no binary lease charge",
+        );
+
+        let escaped = fixture
+            .owner
+            .scan_binary_vheap(&[external_word(1)])
+            .expect_err("a support-only BinaryLease is not a BEAM term root");
+        assert!(matches!(
+            escaped,
+            B5RelocationRejection::BinaryLeaseEscaped {
+                location: RelocationWordLocation::Root(0)
+            }
+        ));
+
+        assert!(matches!(
+            ResidentBinaryLeaseDescriptor::new(
+                BinaryLeaseGeneration::Young,
+                BinaryLeaseSource::ExternalNativeResource,
+            ),
+            Err(DescriptorInputRejection::NativeResourceBinaryLeaseRequired)
+        ));
+        fixture.owner.close();
+        assert_eq!(Arc::strong_count(&fixture.payload), 1);
+    }
+
+    #[test]
+    fn b5_binary_lease_scan_rejects_inexact_generation_totals() {
+        for generation in [BinaryLeaseGeneration::Young, BinaryLeaseGeneration::Old] {
+            let mut visited = [0];
+            let mut report = match generation {
+                BinaryLeaseGeneration::Young => B5BinaryVHeapScan {
+                    young_words: 1,
+                    ..B5BinaryVHeapScan::default()
+                },
+                BinaryLeaseGeneration::Old => B5BinaryVHeapScan {
+                    old_words: 1,
+                    ..B5BinaryVHeapScan::default()
+                },
+            };
+            let before = report;
+            assert!(matches!(
+                mark_reachable_binary_lease(
+                    ValidatedBinaryLease {
+                        slot_index: 0,
+                        retained_words: usize::MAX,
+                        generation,
+                    },
+                    &mut visited,
+                    &mut report,
+                ),
+                Err(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: observed,
+                }) if observed == generation,
+            ));
+            assert_eq!(report, before, "overflow must not publish a partial total");
+        }
+    }
+
+    #[test]
+    fn b5_miri_binary_match_context_only_root_retains_exact_lease() {
+        let domain = Domain::new();
+        let fixture = binary_graph_fixture(&domain);
+        let report = fixture
+            .owner
+            .scan_binary_vheap(&[external_word(3)])
+            .unwrap();
+        assert_eq!(
+            report,
+            B5BinaryVHeapScan {
+                young_words: 128,
+                old_words: 0,
+                young_leases: 1,
+                old_leases: 0,
+            },
+            "the typed cursor source edge keeps its sole lease visible",
+        );
+        fixture.owner.close();
+    }
+
+    #[test]
+    fn b5_binary_scanners_reject_stale_windows_and_invalid_cursors() {
+        let domain = Domain::new();
+        let scan_window = |bit_start, bit_len, generation| {
+            let mut young = FreshDirectInput::empty();
+            let binary_index = append_direct_object(
+                &mut young,
+                leased_binary_words(ObjectKind::Binary, bit_start, bit_len, 1, generation),
+            );
+            let owner = B5Owner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young,
+                    old: FreshDirectInput::empty(),
+                    descriptors: vec![Some(binary_lease(
+                        BinaryLeaseGeneration::Young,
+                        Arc::from(vec![0x5a; 65]),
+                    ))]
+                    .into_boxed_slice(),
+                    descriptor_capacity: 1,
+                },
+            )
+            .unwrap();
+            let root = owner
+                .direct_execution_word_for_test(DirectSpace::Young, binary_index, DirectKind::Boxed)
+                .unwrap();
+            let rejection = owner
+                .scan_binary_vheap(&[root])
+                .expect_err("the malformed window must be rejected");
+            owner.close();
+            rejection
+        };
+
+        assert!(matches!(
+            scan_window(
+                0,
+                520,
+                DescriptorSlotGeneration::INITIAL.successor().unwrap(),
+            ),
+            B5RelocationRejection::Source(B5ProjectionRejection::DescriptorPayload(
+                DescriptorPayloadRejection::BinaryWindow(
+                    BinaryWindowPayloadRejection::LeaseSlotGeneration
+                )
+            ))
+        ));
+        assert!(matches!(
+            scan_window(8, 520, DescriptorSlotGeneration::INITIAL),
+            B5RelocationRejection::Source(B5ProjectionRejection::DescriptorPayload(
+                DescriptorPayloadRejection::BinaryWindow(
+                    BinaryWindowPayloadRejection::WindowOutsideLease
+                )
+            ))
+        ));
+
+        let mut young = FreshDirectInput::empty();
+        let binary_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let mut owner = B5Owner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                descriptors: vec![
+                    Some(binary_lease(
+                        BinaryLeaseGeneration::Young,
+                        Arc::from(vec![0x5a; 65]),
+                    )),
+                    Some(ResidentDescriptorInput::MatchContext(
+                        ResidentMatchContextDescriptor::new(nil_word(), 0, 521).unwrap(),
+                    )),
+                ]
+                .into_boxed_slice(),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let binary = owner
+            .direct_execution_word_for_test(DirectSpace::Young, binary_index, DirectKind::Boxed)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 0, binary)
+            .unwrap();
+        assert!(matches!(
+            owner.scan_binary_vheap(&[external_word(2)]),
+            Err(B5RelocationRejection::Source(
+                B5ProjectionRejection::DescriptorPayload(DescriptorPayloadRejection::MatchContext(
+                    MatchContextPayloadRejection::EndOutsideSource
+                ))
+            ))
+        ));
+        owner.close();
+    }
+
+    #[test]
+    fn b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority() {
+        let domain = Domain::new();
+        let fixture = binary_graph_fixture(&domain);
+        let before = owner_projection_state(&fixture.owner);
+        let original_roots = fixture.roots.clone();
+        let original_roots_address = fixture.roots.as_ptr().addr();
+        assert_eq!(Arc::strong_count(&fixture.payload), 3);
+        reset_test_lifecycle();
+
+        let B5RelocationFailure {
+            owner,
+            roots,
+            rejection,
+        } = fixture
+            .owner
+            .grow_stopped_with_fault(
+                fixture.roots,
+                B5Growth {
+                    young_capacity: 27,
+                    old_capacity: 12,
+                    cold_capacity: 9,
+                },
+                RelocationFaultPoint::AfterDescriptorPayloadClone(1),
+            )
+            .err()
+            .expect("a cloned candidate lease remains pre-swap fallible");
+        assert!(matches!(
+            rejection,
+            B5RelocationRejection::Injected(RelocationFaultPoint::AfterDescriptorPayloadClone(1))
+        ));
+        assert_eq!(roots, original_roots);
+        assert_eq!(roots.as_ptr().addr(), original_roots_address);
+        assert_eq!(owner_projection_state(&owner), before);
+        assert_eq!(Arc::strong_count(&fixture.payload), 3);
+        let fault_snapshot = test_lifecycle();
+        assert_eq!(fault_snapshot.allocations, 1);
+        assert_eq!(fault_snapshot.deallocations, 1);
+        assert_eq!(fault_snapshot.initialized_records_dropped, 0);
+        assert_eq!(fault_snapshot.relocation_commits, 0);
+
+        let source_lease = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        reset_test_lifecycle();
+        let success = owner
+            .grow_stopped(
+                roots,
+                B5Growth {
+                    young_capacity: 27,
+                    old_capacity: 12,
+                    cold_capacity: 9,
+                },
+            )
+            .unwrap_or_else(|_| panic!("the validated binary graph commits atomically"));
+        assert_eq!(Arc::strong_count(&fixture.payload), 3);
+        assert_ne!(success.roots.as_ptr().addr(), original_roots_address);
+        assert_eq!(
+            success
+                .owner
+                .scan_binary_vheap(&success.roots)
+                .unwrap()
+                .young_words,
+            128
+        );
+        assert_eq!(
+            success
+                .owner
+                .scan_binary_vheap(&success.roots)
+                .unwrap()
+                .old_words,
+            128
+        );
+        match success.owner.project_descriptor(source_lease).unwrap() {
+            ResidentDescriptorView::BinaryLease(descriptor) => {
+                assert!(Arc::ptr_eq(&descriptor.bytes, &fixture.payload));
+                assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+            }
+            _ => panic!("qualified source lease must keep its typed slot identity"),
+        }
+        let success_snapshot = test_lifecycle();
+        assert_eq!(success_snapshot.allocations, 1);
+        assert_eq!(success_snapshot.deallocations, 1);
+        assert_eq!(success_snapshot.initialized_records_dropped, 4);
+        assert_eq!(success_snapshot.relocation_commits, 1);
+        success.owner.close();
+        assert_eq!(Arc::strong_count(&fixture.payload), 1);
     }
 
     #[test]
@@ -5221,6 +6921,11 @@ mod tests {
                 DescriptorRecordKind::ResidentFlatMap,
             ),
             (
+                ObjectKind::MatchContext,
+                MigrationTermFamily::MatchContext,
+                DescriptorRecordKind::ResidentMatchContext,
+            ),
+            (
                 ObjectKind::NativeRecord,
                 MigrationTermFamily::NativeRecord,
                 DescriptorRecordKind::ResidentNativeRecord,
@@ -5270,21 +6975,6 @@ mod tests {
                 ObjectKind::HamtMap,
                 MigrationTermFamily::HamtMap,
                 DeferredFamilyDependency::PersistentMapStore,
-            ),
-            (
-                ObjectKind::Binary,
-                MigrationTermFamily::Binary,
-                DeferredFamilyDependency::BinaryManifestAndVHeapLaws,
-            ),
-            (
-                ObjectKind::BitBinary,
-                MigrationTermFamily::BitBinary,
-                DeferredFamilyDependency::BinaryManifestAndVHeapLaws,
-            ),
-            (
-                ObjectKind::MatchContext,
-                MigrationTermFamily::MatchContext,
-                DeferredFamilyDependency::PinnedMatchContextAndVHeapLaws,
             ),
         ] {
             let owner = B5Owner::build(&domain.lease, input_for(kind)).unwrap();
@@ -5411,7 +7101,7 @@ mod tests {
     fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=7 {
+        for one_based_slot in 1..=9 {
             faults.push((
                 RelocationFaultPoint::BeforeDescriptorAllocation(one_based_slot),
                 one_based_slot - 1,
@@ -5468,7 +7158,7 @@ mod tests {
             assert_eq!(snapshot.deallocations, 2);
             assert_eq!(
                 snapshot.initialized_records_dropped,
-                expected_candidate_drops + 7
+                expected_candidate_drops + 9
             );
             assert_eq!(snapshot.close_terminalizations, 1);
         }
@@ -5478,7 +7168,7 @@ mod tests {
     fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=7 {
+        for one_based_slot in 1..=9 {
             faults.push((
                 BuildFaultPoint::AfterDescriptorRecord(one_based_slot),
                 one_based_slot,
@@ -5488,7 +7178,7 @@ mod tests {
                 one_based_slot,
             ));
         }
-        faults.push((BuildFaultPoint::BeforePublication, 7));
+        faults.push((BuildFaultPoint::BeforePublication, 9));
 
         for (fault, expected_drops) in faults {
             reset_test_lifecycle();
@@ -5527,7 +7217,9 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::NativeRecord(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
 
         let stale = DescriptorReference {
@@ -5581,7 +7273,9 @@ mod tests {
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_) => panic!("wrong concrete descriptor"),
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
         owner.close();
     }
@@ -5777,7 +7471,9 @@ mod tests {
                     | ResidentDescriptorView::Ref(_)
                     | ResidentDescriptorView::Port(_)
                     | ResidentDescriptorView::Pid(_)
-                    | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
+                    | ResidentDescriptorView::NativeRecord(_)
+                    | ResidentDescriptorView::BinaryLease(_)
+                    | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
                 }
             }
             owner.close();
@@ -5886,7 +7582,9 @@ mod tests {
                     | ResidentDescriptorView::Ref(_)
                     | ResidentDescriptorView::Port(_)
                     | ResidentDescriptorView::Pid(_)
-                    | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
+                    | ResidentDescriptorView::NativeRecord(_)
+                    | ResidentDescriptorView::BinaryLease(_)
+                    | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
                 }
             }
             success.owner.close();
@@ -5911,7 +7609,7 @@ mod tests {
             let mut input = all_admitted_input(&domain);
             input.descriptors[0] = Some(big_int(sign, &limbs));
             input.descriptors[1] = Some(float(f64::from_bits(float_bits)));
-            let owner = B5Owner::build(&domain.lease, input).unwrap();
+            let mut owner = B5Owner::build(&domain.lease, input).unwrap();
             let young = owner
                 .direct_execution_word_for_test(
                     DirectSpace::Young,
@@ -5919,10 +7617,33 @@ mod tests {
                     DirectKind::Boxed,
                 )
                 .unwrap();
-            let roots = std::iter::once(young)
-                .chain((1..=7).map(external_word))
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
+            let binary = owner
+                .direct_execution_word_for_test(
+                    DirectSpace::Young,
+                    4,
+                    DirectKind::Boxed,
+                )
+                .unwrap();
+            owner
+                .overwrite_descriptor_child_for_test(
+                    NonZeroU32::new(8).unwrap(),
+                    0,
+                    binary,
+                )
+                .unwrap();
+            let roots = vec![
+                young,
+                external_word(1),
+                external_word(2),
+                external_word(3),
+                external_word(4),
+                external_word(5),
+                external_word(6),
+                binary,
+                external_word(8),
+                external_word(9),
+            ]
+            .into_boxed_slice();
             let success = owner
                 .grow_stopped(roots, ALL_ADMITTED_GROWTH)
                 .ok()
@@ -5942,7 +7663,9 @@ mod tests {
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)
-                | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
+                | ResidentDescriptorView::NativeRecord(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
             }
             let float_reference = success
                 .owner
@@ -5957,9 +7680,118 @@ mod tests {
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::NativeRecord(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
+            }
+            success.owner.close();
+        }
+
+        #[test]
+        fn b5_binary_windows_preserve_one_qualified_lease_across_relocation(
+            payload_len in 194_usize..2048,
+            start_byte in 0_u64..64,
+            window_bytes in 65_u64..129,
+            bit_start in 1_u64..8,
+        ) {
+            let domain = Domain::new();
+            let payload: Arc<[u8]> = Arc::from(vec![0x5a; payload_len]);
+            let mut young = FreshDirectInput::empty();
+            let binary_index = append_direct_object(
+                &mut young,
+                leased_binary_words(
+                    ObjectKind::Binary,
+                    start_byte * 8,
+                    window_bytes * 8,
+                    1,
+                    DescriptorSlotGeneration::INITIAL,
+                ),
+            );
+            let bit_binary_index = append_direct_object(
+                &mut young,
+                leased_binary_words(
+                    ObjectKind::BitBinary,
+                    bit_start,
+                    513,
+                    1,
+                    DescriptorSlotGeneration::INITIAL,
+                ),
+            );
+            let inline_index = append_direct_object(
+                &mut young,
+                inline_binary_words(
+                    ObjectKind::BitBinary,
+                    7,
+                    &[0xfe00_0000_0000_0000],
+                ),
+            );
+            let source_young_capacity = young.capacity;
+            let owner = B5Owner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young,
+                    old: FreshDirectInput::empty(),
+                    descriptors: vec![Some(binary_lease(
+                        BinaryLeaseGeneration::Young,
+                        Arc::clone(&payload),
+                    ))]
+                    .into_boxed_slice(),
+                    descriptor_capacity: 2,
+                },
+            )
+            .unwrap();
+            let roots = [binary_index, bit_binary_index, inline_index]
+                .map(|index| {
+                    owner
+                        .direct_execution_word_for_test(
+                            DirectSpace::Young,
+                            index,
+                            DirectKind::Boxed,
+                        )
+                        .unwrap()
+                })
+                .into_iter()
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let expected = B5BinaryVHeapScan {
+                young_words: payload_len / BEAM_WORD_BYTES,
+                old_words: 0,
+                young_leases: 1,
+                old_leases: 0,
+            };
+            prop_assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), expected);
+
+            let source_lease = owner
+                .descriptor_reference(NonZeroU32::new(1).unwrap())
+                .unwrap();
+            let success = owner
+                .grow_stopped(
+                    roots,
+                    B5Growth {
+                        young_capacity: source_young_capacity + 3,
+                        old_capacity: 2,
+                        cold_capacity: 3,
+                    },
+                )
+                .ok()
+                .expect("every admitted ordinary binary graph relocates");
+            prop_assert_eq!(success.owner.scan_binary_vheap(&success.roots).unwrap(), expected);
+            match success.owner.project_descriptor(source_lease).unwrap() {
+                ResidentDescriptorView::BinaryLease(descriptor) => {
+                    prop_assert!(Arc::ptr_eq(&descriptor.bytes, &payload));
+                    prop_assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
+                }
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::MatchContext(_)
                 | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
             }
             success.owner.close();
+            prop_assert_eq!(Arc::strong_count(&payload), 1);
         }
     }
 

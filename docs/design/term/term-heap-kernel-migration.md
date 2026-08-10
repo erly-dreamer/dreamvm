@@ -599,13 +599,33 @@ Big-int digits and native-record field names clone fallibly before
 publication; identity records clone the concrete identity value and therefore
 retain its exact VM or external-node lease without lookup. The scanner table
 is exhaustive across `MigrationTermFamily::ALL`. It admits tuple and cons
-direct storage, admits only those concrete descriptor records, and returns a
-typed dependency rejection for every other family. Fun remains deferred until
-the final callable-generation and code lease exists; magic refs and resources
-need concrete manifest carriers; HAMTs need `PersistentMapStore`; and binary,
-bit-binary, and match-context admission remains joined to the five binary-vheap
-policy laws. This is current private implementation evidence, not a production
-constructor, holder cutover, or claim of unrestricted family closure.
+direct storage and those concrete descriptor records. The ordinary-binary
+prerequisite additionally gives binary and bit-binary direct storage two exact
+forms. Values through 512 bits are inline and have no lease charge. Larger
+windows name a concrete `BinaryLease` by its qualified cold slot. That slot is
+owner-local BinRef identity; its `Arc<[u8]>` is only the potentially shared
+payload. Two windows naming one slot charge once, while two slots over one Arc
+charge twice. Cross-owner copy must mint a destination slot even when it shares
+the payload. A typed match-context descriptor exposes one direct binary source
+and its checked cursor, so a cursor-only root retains the exact lease.
+
+The bounded nonrecursive scan is cycle and DAG safe, validates exact starts and
+every typed edge, and reports one charge per reachable lease slot by its young
+or old generation. Traversal bounds, scratch allocation, and generation totals
+are checked and reject without changing source authority. Stopped relocation
+clones each source lease once through the stable descriptor-slot bijection and
+does not use Arc pointer identity. Ordinary payloads are admitted; an external
+resource-backed payload returns `NativeResourceBinaryLeaseRequired`. The
+concrete native-resource binary lease core is a later cross-crate dependency
+and is not an `Any`, callback, or renamed opaque wrapper in this packet.
+
+Fun remains deferred until the final callable-generation and code lease exists;
+magic refs and resources need concrete manifest carriers, and HAMTs need
+`PersistentMapStore`. This is current private implementation evidence, not a
+production constructor, holder cutover, external-resource lease, or claim of
+unrestricted family closure. Production usage accounting, cross-owner minting,
+Fragment and message transfer, alias-sensitive introspection, and complete
+five-word binary-vheap adoption remain joined to the holder cut.
 
 Every field in a migrated cons or tuple can contain any BEAM term, so every
 deferred family must have its descriptor before the first constructor changes.
@@ -1758,7 +1778,10 @@ handle gives a 72-byte heap and 784-byte process in both controls; model
 48-byte and 64-byte inline owners give 112-byte and 128-byte heaps and 824-byte
 and 840-byte processes. These figures prove replacement cost, not additive
 sidecar cost. They do not freeze the final owner layout or claim that the
-current B5 precursor already implements the five binary-vheap laws.
+current B5 precursor already implements production use of the five binary-
+vheap words. The reusable GC transition kernel and private B5 qualified-lease
+scan now prove the separate policy and identity prerequisites. Exact production
+usage remains open until the 5b holder makes the B5 scan authoritative.
 
 Before the independent Slice 5c mailbox integration, measure an empty owner, a
 single-root backing, a tiny cons and tuple backing, the first attachment and
@@ -2044,9 +2067,11 @@ work.
   nested values can cross. Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity
-  leases. Production binary, resource, magic, identity, literal, and other
-  deferred-family adapters still have not joined Fragment storage and the
-  consuming manifest nucleus.
+  leases. Private ordinary binary windows, match contexts, and qualified lease
+  accounting are also implemented, but cross-owner minting, production usage,
+  external-resource binary leases, resource, magic, identity, literal, and
+  other deferred-family adapters still have not joined Fragment storage and
+  the consuming manifest nucleus.
 - Every arbitrary-term interpreter holder named in the
   [holder inventory](execution-word-holder-inventory.md) must be ready to
   change in the same 5b holder slice.

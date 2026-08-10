@@ -64,6 +64,16 @@ pub fn binary_overhead_words(term: &Term) -> usize {
     words
 }
 
+#[inline]
+fn young_binary_vheap_is_full(used: usize, limit: usize) -> bool {
+    used > limit
+}
+
+#[inline]
+fn old_binary_vheap_is_full(used: usize, limit: usize) -> bool {
+    used >= limit
+}
+
 /// Resize a binary virtual heap after a collection has measured what survived.
 ///
 /// This is OTP's `do_next_vheap_size`, a three-band hysteresis rather than the
@@ -90,7 +100,7 @@ fn do_next_bin_vheap_size(vheap: usize, vheap_sz: usize) -> usize {
             // OTP performs this in `double` and truncates back, so the same
             // rounding has to happen here for the reported block sizes to match.
             let grown = (vheap_sz as f64 * 1.618) as usize;
-            if grown < vheap_sz {
+            if grown <= vheap_sz {
                 return vheap_sz;
             }
             vheap_sz = grown;
@@ -203,27 +213,39 @@ pub fn heap_sizes_slice() -> &'static [usize] {
 /// Round a requested `min_bin_vheap_size` to OTP's stored value: floor at
 /// [`BIN_VH_MIN_SIZE`], then round UP to the next heap-size table entry.
 ///
-/// `process_flag(min_bin_vheap_size, N)` does not store `N` verbatim. OTP runs
-/// the requested value through `erts_next_heap_size`, which returns the
-/// smallest internal heap-size table entry `>= N`: the same Fibonacci/20%
-/// growth table that backs `system_info(heap_sizes)`. Combined with the
-/// `BIN_VH_MIN_SIZE` floor (itself a table entry, `46422`), the stored value
-/// is the smallest table entry `>= max(N, BIN_VH_MIN_SIZE)`.
+/// This convenience uses the boot default. VM-local control paths whose
+/// `system_flag/2` floor may have changed use
+/// [`next_bin_vheap_size_with_floor`] instead. OTP runs the requested value
+/// through `erts_next_heap_size`, which returns the smallest internal heap-size
+/// table entry `>= N`: the same Fibonacci/20% growth table that backs
+/// `system_info(heap_sizes)`. Combined with the boot `BIN_VH_MIN_SIZE` floor
+/// (itself a table entry, `46422`), the stored value is the smallest table entry
+/// `>= max(N, BIN_VH_MIN_SIZE)`.
 ///
 /// Differential oracle (OTP 29): `process_flag(min_bin_vheap_size, 50000)`
 /// stores `75113` (50000 falls between the `46422` and `75113` entries);
 /// `46422` stays `46422`; any value below the floor stores `46422`.
 ///
-/// For a requested value larger than every table entry, this returns the
-/// floored value unchanged; OTP would continue the 20% growth, but the case
-/// has no consumer.
+/// Requests larger than every bounded table entry saturate at the last entry.
+/// C BEAM terminates when `erts_next_heap_size` cannot find a successor;
+/// DREAM uses the same fail-closed saturation as its generation sizing rather
+/// than publishing a value outside the supported heap geometry.
 pub fn next_bin_vheap_size(requested: usize) -> usize {
-    let floored = requested.max(BIN_VH_MIN_SIZE);
-    HEAP_SIZES
-        .iter()
-        .copied()
-        .find(|&s| s >= floored)
-        .unwrap_or(floored)
+    next_bin_vheap_size_with_floor(requested, BIN_VH_MIN_SIZE)
+}
+
+/// Round a binary-vheap request against an explicit VM-local floor.
+///
+/// OTP's mutable `BIN_VH_MIN_SIZE` is the floor for process and spawn options,
+/// while `system_flag(min_bin_vheap_size, N)` replaces that global with the
+/// heap-table ceiling of `N` itself. Passing zero as `floor` models the system
+/// flag; passing the current VM default models a process-local update.
+///
+/// OTP 29.0.5 source: `erts/emulator/beam/bif.c`, the
+/// `am_min_bin_vheap_size` arms of `process_flag_2` and `system_flag_2`.
+pub fn next_bin_vheap_size_with_floor(requested: usize, floor: usize) -> usize {
+    let floored = requested.max(floor);
+    next_heap_size(floored, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +420,28 @@ impl ProcessHeap {
     /// limit remains the value reported through process introspection; it is not
     /// a Rust allocation capacity.
     pub fn with_capacity(initial_young: usize) -> Self {
+        Self::with_capacity_and_min_bin_vheap_size(initial_young, BIN_VH_MIN_SIZE, BIN_VH_MIN_SIZE)
+    }
+
+    /// Create a fresh heap with a requested binary virtual-heap floor.
+    ///
+    /// OTP rounds the spawn option through its heap-size table after applying
+    /// the current VM-local floor, then initializes `min_vheap_size`,
+    /// `bin_vheap_sz`, and `bin_old_vheap_sz` to that same value. Runtime
+    /// `process_flag/2` updates use
+    /// [`set_min_bin_vheap_size`][Self::set_min_bin_vheap_size] instead and do
+    /// not rewrite the two live limits.
+    ///
+    /// OTP 29.0.5 source: `erts/emulator/beam/erl_process.c`, process
+    /// initialization of `min_vheap_size`, `bin_vheap_sz`, and
+    /// `bin_old_vheap_sz`.
+    pub fn with_capacity_and_min_bin_vheap_size(
+        initial_young: usize,
+        requested_min_bin_vheap_size: usize,
+        vm_min_bin_vheap_size: usize,
+    ) -> Self {
+        let min_bin_vheap_size =
+            next_bin_vheap_size_with_floor(requested_min_bin_vheap_size, vm_min_bin_vheap_size);
         Self {
             young: Vec::new(),
             old: Vec::new(),
@@ -409,10 +453,10 @@ impl ProcessHeap {
             // Both virtual heaps start empty at the OTP floor. A process that
             // never touches an off-heap binary never moves these.
             bin_vheap: 0,
-            bin_vheap_sz: BIN_VH_MIN_SIZE,
+            bin_vheap_sz: min_bin_vheap_size,
             bin_old_vheap: 0,
-            bin_old_vheap_sz: BIN_VH_MIN_SIZE,
-            min_bin_vheap_size: BIN_VH_MIN_SIZE,
+            bin_old_vheap_sz: min_bin_vheap_size,
+            min_bin_vheap_size,
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
             // Fresh regions share one box so their scheduler-visible addresses
@@ -629,7 +673,7 @@ impl ProcessHeap {
     /// `off_heap.overhead > bin_vheap_sz` into `ERTS_IS_GC_DESIRED_INTERNAL`.
     /// Strict comparison matches OTP.
     pub fn binary_vheap_full(&self) -> bool {
-        self.bin_vheap() > self.bin_vheap_sz
+        young_binary_vheap_is_full(self.bin_vheap(), self.bin_vheap_sz)
     }
 
     /// Whether promoted binary payload has reached its limit, forcing the next
@@ -639,7 +683,7 @@ impl ProcessHeap {
     /// minor-collection condition; a minor cannot reclaim promoted payload, so
     /// once the old virtual heap is full only a fullsweep frees it.
     pub fn binary_old_vheap_full(&self) -> bool {
-        self.bin_old_vheap() >= self.bin_old_vheap_sz
+        old_binary_vheap_is_full(self.bin_old_vheap(), self.bin_old_vheap_sz)
     }
 
     /// Accumulated young off-heap binary payload, in words (`bin_vheap_size`).
@@ -689,35 +733,51 @@ impl ProcessHeap {
 
     /// Apply the process's `min_bin_vheap_size` floor.
     ///
-    /// Raising the floor raises both live limits immediately, so a process that
-    /// asks for a larger virtual heap gets it without waiting for a collection
-    /// to resize. `process_flag(min_bin_vheap_size, N)` has already rounded `N`
-    /// through [`next_bin_vheap_size`].
+    /// This changes only the floor used by later collection transitions.
+    /// `process_flag(min_bin_vheap_size, N)` has already rounded `N` through
+    /// [`next_bin_vheap_size`]. OTP does not rewrite either live limit in the
+    /// flag BIF; the next minor or full sweep applies the new floor while
+    /// resizing the corresponding limit.
+    ///
+    /// OTP 29.0.5 source: `erts/emulator/beam/bif.c`, the
+    /// `am_min_bin_vheap_size` arm of `process_flag_2`.
     pub fn set_min_bin_vheap_size(&mut self, words: usize) {
         self.min_bin_vheap_size = words;
-        self.bin_vheap_sz = self.bin_vheap_sz.max(words);
-        self.bin_old_vheap_sz = self.bin_old_vheap_sz.max(words);
     }
 
-    /// Resize the virtual heaps after a collection has recomputed the surviving
-    /// payload, mirroring OTP's post-collection
-    /// `bin_vheap_sz = next_vheap_size(p, bin_vheap, bin_vheap_sz)`.
+    /// Apply the binary-vheap transition after a minor collection.
     ///
-    /// `surviving_young` and `promoted` are the payload sums the collector
-    /// measured over the terms it kept. A major collection discards the old
-    /// generation, so it passes `promoted = 0` and the old virtual heap resets
-    /// with it.
-    /// The resize is by ratio ([`do_next_bin_vheap_size`]), not by the
-    /// heap-size table: OTP applies the table only when rounding a
-    /// user-requested `min_bin_vheap_size`, and applying it here reports block
-    /// sizes one table entry away from OTP's.
-    fn resize_binary_vheaps(&mut self, surviving_young: usize, promoted: usize) {
-        self.bin_vheap = surviving_young;
+    /// Every surviving young BinRef becomes old, so the young usage resets and
+    /// promoted usage accumulates. The young limit follows the ratio policy.
+    /// OTP deliberately leaves `bin_old_vheap_sz` unchanged between full
+    /// sweeps.
+    ///
+    /// OTP 29.0.5 source: `erts/emulator/beam/erl_gc.c`,
+    /// `minor_collection` and `sweep_off_heap`.
+    fn binary_vheaps_after_minor(&mut self, promoted: usize) {
+        self.bin_vheap = 0;
         self.bin_old_vheap = promoted;
         self.bin_vheap_sz =
+            do_next_bin_vheap_size(0, self.bin_vheap_sz).max(self.min_bin_vheap_size);
+    }
+
+    /// Apply the binary-vheap transition after a full sweep.
+    ///
+    /// `young_before` is the process's young off-heap overhead before sweeping.
+    /// OTP uses that value to resize the old limit, then resets old usage and
+    /// sizes the young limit from the surviving BinRefs. Keeping these inputs
+    /// distinct is observable through `garbage_collection_info`.
+    ///
+    /// OTP 29.0.5 source: `erts/emulator/beam/erl_gc.c`,
+    /// `major_collection` around the `do_next_vheap_size` calls, and
+    /// `sweep_off_heap`.
+    fn binary_vheaps_after_full_sweep(&mut self, young_before: usize, surviving_young: usize) {
+        self.bin_old_vheap_sz = do_next_bin_vheap_size(young_before, self.bin_old_vheap_sz)
+            .max(self.min_bin_vheap_size);
+        self.bin_old_vheap = 0;
+        self.bin_vheap = surviving_young;
+        self.bin_vheap_sz =
             do_next_bin_vheap_size(surviving_young, self.bin_vheap_sz).max(self.min_bin_vheap_size);
-        self.bin_old_vheap_sz =
-            do_next_bin_vheap_size(promoted, self.bin_old_vheap_sz).max(self.min_bin_vheap_size);
     }
 
     /// Whether the old generation has reached its current size limit.
@@ -993,7 +1053,7 @@ impl ProcessHeap {
             old_before,
             old_after,
         );
-        self.resize_binary_vheaps(0, promoted_total);
+        self.binary_vheaps_after_minor(promoted_total);
         debug_assert_eq!(
             self.bin_vheap,
             self.regions.young.boxed_binary_words(),
@@ -1077,7 +1137,7 @@ impl ProcessHeap {
         // `self.old` only grows across minors, so accumulating is exact and
         // costs one pass over the survivors rather than a rescan of old space.
         let promoted_total = self.bin_old_vheap.saturating_add(promoted_binary_words);
-        self.resize_binary_vheaps(0, promoted_total);
+        self.binary_vheaps_after_minor(promoted_total);
 
         size_limits_after_minor(
             young_before,
@@ -1166,6 +1226,7 @@ impl ProcessHeap {
     ) -> GcStats {
         use dreamvm_term::arena_kernel::Region;
 
+        let binary_young_before = self.bin_vheap();
         let regions = self.regions.as_mut();
         let young_before = regions.young.word_len();
         let old_before = regions.old.word_len();
@@ -1231,7 +1292,7 @@ impl ProcessHeap {
         // young (new) heap to the survivors -- shared with the snapshot major path.
         self.old_limit = 0;
         self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.word_len());
-        self.resize_binary_vheaps(surviving_binary, 0);
+        self.binary_vheaps_after_full_sweep(binary_young_before, surviving_binary);
         debug_assert_eq!(
             self.bin_vheap,
             self.regions.young.boxed_binary_words(),
@@ -1261,6 +1322,7 @@ impl ProcessHeap {
 
     /// Inner major-GC logic (no timing), over borrowed root references.
     fn gc_major_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
+        let binary_young_before = self.bin_vheap();
         let young_before = self.young.len();
         let old_before = self.old.len();
 
@@ -1308,7 +1370,7 @@ impl ProcessHeap {
             }
         }
 
-        self.resize_binary_vheaps(surviving_binary_words, 0);
+        self.binary_vheaps_after_full_sweep(binary_young_before, surviving_binary_words);
 
         // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): all
         // survivors -- young and old alike -- land in a single fresh young heap;
@@ -2827,6 +2889,14 @@ mod tests {
         assert_eq!(next_bin_vheap_size(75113), 75113);
         // Just past an entry -> the following entry.
         assert_eq!(next_bin_vheap_size(75114), 121536);
+        // The VM-wide system flag replaces the mutable floor and therefore
+        // rounds without the default 46422-word floor.
+        assert_eq!(next_bin_vheap_size_with_floor(256, 0), 376);
+        assert_eq!(next_bin_vheap_size_with_floor(100, 376), 376);
+        assert_eq!(
+            next_bin_vheap_size_with_floor(usize::MAX, 0),
+            HEAP_SIZES[NUM_HEAP_SIZES - 1],
+        );
     }
 
     /// The bug this budget exists to prevent: binary payload is invisible to
@@ -3020,16 +3090,102 @@ mod tests {
         assert!(!heap.binary_vheap_full());
     }
 
-    /// Raising `min_bin_vheap_size` raises the live limits immediately, so a
-    /// process that asks for a larger virtual heap gets it without first
-    /// having to collect.
+    /// A runtime floor update leaves both live limits authoritative until the
+    /// collections that own their transitions.
+    ///
+    /// OTP 29.0.5 `bif.c::process_flag_2` changes only `min_vheap_size`.
+    /// `erl_gc.c::sweep_off_heap` applies that floor to the young limit on the
+    /// next minor and to both limits on the next full sweep.
     #[test]
-    fn raising_the_minimum_raises_the_live_limits() {
+    fn runtime_minimum_waits_for_the_owning_collection_transitions() {
         let mut heap = ProcessHeap::new();
         let raised = next_bin_vheap_size(200_000);
         heap.set_min_bin_vheap_size(raised);
+        assert_eq!(heap.min_bin_vheap_size, raised);
+        assert_eq!(heap.bin_vheap_size(), BIN_VH_MIN_SIZE);
+        assert_eq!(heap.bin_old_vheap_size(), BIN_VH_MIN_SIZE);
+
+        heap.binary_vheaps_after_minor(17);
+        assert_eq!(heap.bin_vheap_size(), raised);
+        assert_eq!(heap.bin_old_vheap_size(), BIN_VH_MIN_SIZE);
+        // The transition kernel publishes to the five policy words. Arena
+        // accessors read the live Region ledgers instead, which agree after an
+        // actual collection and deliberately remain empty in this direct
+        // kernel test.
+        assert_eq!(heap.bin_old_vheap, 17);
+
+        heap.binary_vheaps_after_full_sweep(0, 0);
         assert_eq!(heap.bin_vheap_size(), raised);
         assert_eq!(heap.bin_old_vheap_size(), raised);
+        assert_eq!(heap.bin_vheap(), 0);
+        assert_eq!(heap.bin_old_vheap(), 0);
+    }
+
+    /// Spawn-time configuration initializes the floor and both live limits as
+    /// one transition, after heap-table rounding.
+    #[test]
+    fn fresh_minimum_initializes_both_live_limits() {
+        let heap = ProcessHeap::with_capacity_and_min_bin_vheap_size(233, 50_000, BIN_VH_MIN_SIZE);
+        assert_eq!(heap.min_bin_vheap_size, 75_113);
+        assert_eq!(heap.bin_vheap_size(), 75_113);
+        assert_eq!(heap.bin_old_vheap_size(), 75_113);
+        assert_eq!(heap.bin_vheap(), 0);
+        assert_eq!(heap.bin_old_vheap(), 0);
+    }
+
+    /// A minor replaces young usage with zero, publishes the caller's exact
+    /// promoted total, resizes only the young limit, and keeps the old limit.
+    #[test]
+    fn minor_binary_vheap_transition_keeps_the_old_limit() {
+        let mut heap = ProcessHeap::new();
+        heap.bin_vheap = 50_000;
+        heap.bin_vheap_sz = 100_000;
+        heap.bin_old_vheap = 7_000;
+        heap.bin_old_vheap_sz = 121_527;
+
+        heap.binary_vheaps_after_minor(19_000);
+
+        assert_eq!(heap.bin_vheap(), 0);
+        assert_eq!(heap.bin_vheap_size(), 50_000);
+        assert_eq!(heap.bin_old_vheap, 19_000);
+        assert_eq!(heap.bin_old_vheap_size(), 121_527);
+    }
+
+    /// A full sweep resizes the old limit from pre-sweep young overhead, not
+    /// from the surviving count, then resets old usage and sizes young from
+    /// the survivors.
+    #[test]
+    fn full_sweep_binary_vheap_transition_uses_pre_sweep_young_overhead() {
+        let mut heap = ProcessHeap::new();
+        heap.bin_vheap = 50_000;
+        heap.bin_old_vheap = 11_000;
+
+        heap.binary_vheaps_after_full_sweep(50_000, 1_000);
+
+        assert_eq!(heap.bin_old_vheap_size(), 75_110);
+        assert_eq!(heap.bin_old_vheap, 0);
+        assert_eq!(heap.bin_vheap, 1_000);
+        assert_eq!(heap.bin_vheap_size(), BIN_VH_MIN_SIZE);
+    }
+
+    /// Young collection pressure is strict while old-generation pressure
+    /// escalates at equality, matching OTP's two different predicates.
+    #[test]
+    fn binary_vheap_pressure_preserves_young_and_old_equality_semantics() {
+        assert!(!young_binary_vheap_is_full(
+            BIN_VH_MIN_SIZE,
+            BIN_VH_MIN_SIZE,
+        ));
+        assert!(young_binary_vheap_is_full(
+            BIN_VH_MIN_SIZE + 1,
+            BIN_VH_MIN_SIZE,
+        ));
+
+        assert!(!old_binary_vheap_is_full(
+            BIN_VH_MIN_SIZE - 1,
+            BIN_VH_MIN_SIZE,
+        ));
+        assert!(old_binary_vheap_is_full(BIN_VH_MIN_SIZE, BIN_VH_MIN_SIZE,));
     }
 
     /// The post-collection resize is a ratio band, not the heap-size table.
@@ -3065,6 +3221,11 @@ mod tests {
             grown / 4 >= 1_000_000 / 3,
             "grow must continue until occupancy is back inside the band, got {grown}",
         );
+        // A malformed zero limit is not reachable from ProcessHeap, but the
+        // reusable transition is total and must not spin when multiplication
+        // cannot increase its candidate.
+        assert_eq!(do_next_bin_vheap_size(3, 0), 0);
+        assert_eq!(do_next_bin_vheap_size(usize::MAX, usize::MAX), usize::MAX);
     }
 
     #[test]

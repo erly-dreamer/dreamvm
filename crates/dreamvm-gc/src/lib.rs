@@ -61,8 +61,9 @@
 //!   accounting.
 //! - [`ResourceDropHook`] and [`ForceCloseResourceDropHook`]: resource cleanup
 //!   at collection time.
-//! - [`heap_sizes_slice`] and [`next_bin_vheap_size`]: OTP's heap-size growth
-//!   table and binary-vheap rounding.
+//! - [`heap_sizes_slice`], [`next_bin_vheap_size`], and
+//!   [`next_bin_vheap_size_with_floor`]: OTP's heap-size growth table and
+//!   binary-vheap rounding.
 //!
 //! # Related crates
 //!
@@ -135,7 +136,7 @@ pub use family_migration::{
 };
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, heap_sizes_slice,
-    next_bin_vheap_size,
+    next_bin_vheap_size, next_bin_vheap_size_with_floor,
 };
 
 /// Restores process-arena and allocation-pressure thread-local state on drop.

@@ -1558,6 +1558,47 @@ fn process_flag_min_bin_vheap_size_below_floor_clamps_to_bin_vh_min_size() {
     }
 }
 
+/// The floor used by `process_flag/2` is the VM-local default, which
+/// `system_flag/2` may lower as well as raise.
+///
+/// OTP 29.0.5 probe: after `system_flag(min_bin_vheap_size, 256)` stores the
+/// heap-table ceiling 376, `process_flag(min_bin_vheap_size, 0)` also stores
+/// 376 rather than the boot default 46422.
+#[test]
+fn process_flag_min_bin_vheap_size_uses_the_current_vm_floor() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    pt.spawn_defaults()
+        .with_mut(|defaults| defaults.min_bin_vheap_size = 376);
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let prior = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("min_bin_vheap_size"), int(0)],
+        &mut pt,
+    )
+    .expect("process_flag min_bin_vheap_size uses the VM floor");
+    assert_eq!(prior, int(376));
+
+    let current = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("min_bin_vheap_size")],
+        &mut pt,
+    )
+    .expect("process_info min_bin_vheap_size after the VM-floor clamp");
+    match current.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => assert_eq!(elems[1], int(376)),
+        other => panic!("expected {{min_bin_vheap_size, N}}, got {other:?}"),
+    }
+}
+
 /// Setting `min_bin_vheap_size` above the floor rounds UP to the next heap-size
 /// table entry (OTP's `erts_next_heap_size`), it does NOT store the raw value.
 ///
@@ -1575,6 +1616,23 @@ fn process_flag_min_bin_vheap_size_above_floor_rounds_up_to_next_heap_size() {
     let p = spawn_in(&mut pt);
     let p_term = Term::pid(p.clone());
 
+    let before_gc_info = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term.clone(), atom_term("garbage_collection_info")],
+        &mut pt,
+    )
+    .expect("process_info garbage_collection_info before flag");
+    let before_gc_info = match before_gc_info.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => proplist_pairs(&elems[1])
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(
+        ),
+        other => panic!("expected {{garbage_collection_info, List}}, got {other:?}"),
+    };
+
     // 50000 is above the 46422 floor but is not itself a heap-size table entry.
     call_proc(
         &bt,
@@ -1591,7 +1649,7 @@ fn process_flag_min_bin_vheap_size_above_floor_rounds_up_to_next_heap_size() {
         "process_info",
         2,
         &p,
-        &[p_term, atom_term("min_bin_vheap_size")],
+        &[p_term.clone(), atom_term("min_bin_vheap_size")],
         &mut pt,
     )
     .expect("process_info min_bin_vheap_size after setting 50000");
@@ -1608,6 +1666,31 @@ fn process_flag_min_bin_vheap_size_above_floor_rounds_up_to_next_heap_size() {
         }
         other => panic!("expected {{min_bin_vheap_size, N}}, got {other:?}"),
     }
+
+    let after_gc_info = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("garbage_collection_info")],
+        &mut pt,
+    )
+    .expect("process_info garbage_collection_info after flag");
+    let after_gc_info = match after_gc_info.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => proplist_pairs(&elems[1])
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(
+        ),
+        other => panic!("expected {{garbage_collection_info, List}}, got {other:?}"),
+    };
+    assert_eq!(
+        after_gc_info["bin_vheap_block_size"], before_gc_info["bin_vheap_block_size"],
+        "process_flag changes the floor, not the current young limit",
+    );
+    assert_eq!(
+        after_gc_info["bin_old_vheap_block_size"], before_gc_info["bin_old_vheap_block_size"],
+        "process_flag changes the floor, not the current old limit",
+    );
 }
 
 /// `garbage_collection` proplist `min_bin_vheap_size` entry must equal BIN_VH_MIN_SIZE.

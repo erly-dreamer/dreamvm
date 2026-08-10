@@ -301,6 +301,9 @@ jobs:
             execution_word::region_set::storage::tests::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases
             execution_word::region_set::storage::tests::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes
             execution_word::region_set::storage::tests::b5_miri_expanded_build_faults_drop_only_initialized_typed_records
+            execution_word::region_set::storage::tests::b5_miri_binary_lease_scan_distinguishes_aliases_from_shared_payload
+            execution_word::region_set::storage::tests::b5_miri_binary_match_context_only_root_retains_exact_lease
+            execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority
           )
           for test_name in "${b5_tests[@]}"; do
             cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
