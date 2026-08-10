@@ -517,6 +517,25 @@ fn run_suite(
         // launcher's name. Set it explicitly on both sides so any remaining
         // asymmetry is DREAM's.
         .env("PROGNAME", "erl")
+        // Give the suite its own tmux server, and cut its inherited link to the
+        // developer's.
+        //
+        // `shell_test_lib:start_tmux/1` (`lib/kernel/test`) opens with a bare
+        // `tmux kill-session`, no `-t`, through `os:cmd`. With no target tmux
+        // kills the CURRENT session, and `TMUX` inherited from whoever launched
+        // the harness is what makes "current" mean the terminal a developer is
+        // sitting in. It then creates a replacement detached session, so the
+        // visible result is one session dying and a differently-named one
+        // appearing. `interactive_shell_SUITE` and `io_ansi_SUITE` both reach
+        // it through `init_per_suite`.
+        //
+        // Unsetting `TMUX` alone is not enough: tmux would still resolve a bare
+        // `kill-session` against the default socket, which is the developer's
+        // server. `TMUX_TMPDIR` moves the socket itself, so the suite gets a
+        // private server whose only session is the one it created.
+        .env("TMUX_TMPDIR", private_tmux_tmpdir()?)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .current_dir(&work);
     let output = crate::run_command_bounded(&mut command, budget)
         .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;
@@ -1074,6 +1093,37 @@ pub(crate) fn dream_binary(root: &Path) -> Result<PathBuf, String> {
 /// pattern, because several helpers are reached through a macro — `?SEV:foo()`
 /// where a header carries `-define(SEV, socket_test_evaluator)` — so the module
 /// name appears as a bare token and never before a colon.
+/// A private tmux socket directory for one suite run, kept SHORT on purpose.
+///
+/// A tmux socket is a UNIX domain socket, so its whole path has to fit in
+/// `sockaddr_un.sun_path`: 108 bytes on Linux, and tmux appends
+/// `/tmux-<uid>/default` to whatever `TMUX_TMPDIR` names. A corpus work
+/// directory is nowhere near short enough once the corpus, suite and engine are
+/// all in the path, and an over-long socket fails with "File name too long"
+/// rather than anything a suite reports usefully: `start_tmux/1` would then
+/// badmatch its `"" = tmux("-u new-session ...")` and skip the suite. That
+/// trades one silent failure for another, which is the outcome the `Unknown`
+/// column exists to prevent.
+///
+/// Keyed by process id so two suites running in parallel cannot kill each
+/// other's sessions with the same untargeted `kill-session` that made this
+/// function necessary.
+fn private_tmux_tmpdir() -> Result<PathBuf, String> {
+    let dir = dirs_next_home()
+        .join(".cache")
+        .join("dvm-tmux")
+        .join(std::process::id().to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The home directory, without taking a dependency for one lookup.
+fn dirs_next_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 fn copy_suite_inputs(
     suite_dir: &Path,
     suite: &str,
@@ -1343,6 +1393,14 @@ fn run_elixir_suite(
         .args(["-r", &relative])
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
+        // Same tmux isolation the Erlang runner takes, for the same reason: an
+        // upstream suite that shells out to tmux must not be able to reach the
+        // developer's server. Applied here too rather than only where a suite
+        // is known to need it, because the protection is worthless if it has to
+        // be remembered per corpus.
+        .env("TMUX_TMPDIR", private_tmux_tmpdir()?)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .current_dir(&cwd);
     let output = crate::run_command_bounded(&mut command, budget)
         .map_err(|e| format!("running {suite} under {}: {e}", engine_label(engine)))?;

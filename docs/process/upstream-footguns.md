@@ -701,3 +701,72 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   footgun rather than as a socket regression. `erl_pp`-based probes are not
   exposed: they render a parsed abstract form in source order, never a map
   term.
+
+## Probing a binary accumulator through a fun
+
+### A binary-accumulator function reached via a fun stalls `erl -eval`
+
+- **Audit:** when a differential probe measures a
+  `<<Acc/binary, Chunk/binary>>` loop, does it call the accumulator function
+  directly, or hand it to a helper as a fun? On the pinned OTP the second
+  shape produces no output and never exits, which reads exactly like DREAM
+  hanging.
+- **What bit us:** a probe wrote `sizes(F, N) -> B = F(N, <<>>), byte_size(B).`
+  and called `sizes(fun local_app/2, 10)` from a function running under
+  `erl -noshell -eval`, where `local_app/2` is the ordinary tail-recursive
+  binary accumulator. Ten appends of sixteen bytes. Everything printed before
+  the call appears; nothing after it does, `halt/1` never runs, and the VM sits
+  at a few percent CPU until it is killed. A crash dump taken at that point
+  shows `init` back in `init:loop/1` with no process running user code. The
+  same call is instant when `local_app/2` is called directly, when the fun call
+  happens inside a spawned process, when the same source runs as an `escript`,
+  and when the accumulator builds a list instead of a binary. Reproduced on
+  every attempt against the `mise.toml`-pinned OTP 29.0.5.
+- **Mitigation:** in a probe, give each measured shape its own named function
+  and call it directly. Passing the function value is the only thing the
+  working and stalling versions differ by, and nothing about the measurement
+  needs it. Treat an `-eval` probe that stops printing partway as this before
+  suspecting the engine under test.
+- **Test:** the binary-append growth differential names each shape
+  (`local_app/2`, `exported_app/2`) and its own timing and size helpers, with
+  no fun anywhere, and its module doc carries the reason.
+
+## Running an upstream shell suite
+
+### `shell_test_lib:start_tmux/1` kills the tmux session it is launched from
+
+- **Audit:** when a harness runs an upstream suite that shells out, does the
+  child inherit the developer's `TMUX`? Two OTP suites drive a real terminal
+  through tmux (`interactive_shell_SUITE` and `io_ansi_SUITE`, both via
+  `shell_test_lib`), and one of them will take the terminal you are sitting in
+  with it.
+- **What bit us:** `shell_test_lib:start_tmux/1`
+  (`lib/kernel/test/shell_test_lib.erl:58`) opens with
+  `shell_test_lib:tmux("kill-session")`, which is `os:cmd(["tmux ",
+  "kill-session"])`: a bare `kill-session` with **no `-t` target**. With no
+  target tmux kills the CURRENT session, and `TMUX` inherited from whatever
+  launched the harness is what makes "current" mean the developer's terminal.
+  It then creates a replacement with `tmux -u new-session ... -d`, so the
+  visible symptom is the session dying and a differently-named one appearing in
+  its place. The same suite also runs
+  `ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null localhost
+  -p 8989 -l foo` (`:193`) and drives escape sequences and shell break
+  handling, so a bystander sees a password prompt for `foo@localhost` and
+  stray terminal control output before the session disappears. This killed a
+  development session three times before it was diagnosed, and it presented as
+  an out-of-memory kill: the process group dies at once, which looks exactly
+  like one.
+- **Mitigation:** give the child a private tmux server. Unsetting `TMUX` is
+  **not** sufficient, because a bare `kill-session` still resolves against the
+  default socket, which is the developer's server. Set `TMUX_TMPDIR` to a
+  dedicated directory so the socket itself moves, and clear `TMUX` and
+  `TMUX_PANE` as well. Keep that directory SHORT: a tmux socket is a UNIX
+  domain socket capped at 108 bytes including tmux's own
+  `/tmux-<uid>/default` suffix, and an over-long path fails with "File name too
+  long", which makes `start_tmux/1` badmatch and skip the suite, turning one
+  silent failure into another.
+- **Test:** the corpus runner sets `TMUX_TMPDIR` to `~/.cache/dvm-tmux/<pid>`
+  and removes `TMUX`/`TMUX_PANE` for both the Erlang and Elixir children.
+  Verified by creating a session on such a server, running the exact bare
+  `kill-session` the suite runs, and confirming the private server exits while
+  the developer's sessions remain.
