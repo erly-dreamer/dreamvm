@@ -81,79 +81,205 @@ name = "erl_link_SUITE.erl"
 case = "busy_dist_port_link"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "busy_dist_port_monitor"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "dist_links"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "dist_process_monitors"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "links"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "monitor_nodes"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "otp_17127_local_link_with_simultaneous_link_unlink"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "otp_17127_local_random"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """
 
 [[suite.divergence]]
 case = "process_monitors"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
 
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 """

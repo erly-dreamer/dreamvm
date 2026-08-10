@@ -129,241 +129,700 @@ name = "signal_SUITE.erl"
 case = "copy_literal_area_signal_basic"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "copy_literal_area_signal_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "copy_literal_area_signal_recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "copy_literal_area_signal_recv_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "copy_literal_area_signal_registers"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "dirty_schedule"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "dirty_signal_handling"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "monitor_named_order_local"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "monitor_named_order_remote"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "monitor_nodes_order"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "move_msgs_off_heap_signal_basic"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "move_msgs_off_heap_signal_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "move_msgs_off_heap_signal_recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "move_msgs_off_heap_signal_recv_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "parallel_signal_enqueue_race_1"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "parallel_signal_enqueue_race_2"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "priority_messages_alias_enable_disable"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "priority_messages_hopefull_encoding"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "priority_messages_link_enable_disable"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "priority_messages_monitor_enable_disable"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "priority_messages_old_nodes"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "priority_messages_order"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "simultaneous_signals_basic"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "simultaneous_signals_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "simultaneous_signals_recv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "simultaneous_signals_recv_exit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """
 
 [[suite.divergence]]
 case = "xm_sig_order"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
 
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 """

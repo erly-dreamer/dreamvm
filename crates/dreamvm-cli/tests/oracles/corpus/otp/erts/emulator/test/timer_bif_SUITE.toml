@@ -95,106 +95,226 @@ name = "timer_bif_SUITE.erl"
 case = "auto_cancel_yielding"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "cancel_timer_sync"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "cleanup"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "huge_timeout"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "multizero_timeout_in_timeout"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "read_timer"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "read_timer_async"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "registered_process"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "same_time_yielding"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "same_time_yielding_with_cancel"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "same_time_yielding_with_cancel_other"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """
 
 [[suite.divergence]]
 case = "suspended_scheduler_timeout"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
 
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 """

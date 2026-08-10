@@ -109,259 +109,636 @@ name = "erl_debugger_SUITE.erl"
 case = "end_per_group"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "init_per_group"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_all_functions_fail_with_undef"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_bps_work_with_a_huge_stack_depth_which_should_require_gc"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_bps_work_with_large_number_of_live_xregs"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_breakpoints_1_works"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_breakpoints_3_agrees_with_breakpoints_1"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_can_toggle_instrumentations"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_debugger_unregistered_when_dead"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_hitting_bp_avoids_blocking_debugger"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_hitting_bp_stops_and_notifies_debugger_process"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_peek_stack_frame_slot_works"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_peek_xreg_works"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_register_and_unregister_debugger"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_setting_bp_fails_on_module_loaded_without_line_bp_instrumentation"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_setting_bp_fails_on_module_not_found"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_setting_bp_fails_on_non_existent_line"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_setting_bp_fails_on_nonexecutable_line"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_setting_bp_fails_on_recently_deleted_module"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_setting_bp_fails_on_unsupported_lines"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_stack_frames_returns_breakpoint_frame"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_stack_frames_returns_catch"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_stack_frames_returns_frames"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_stack_frames_returns_running_if_not_suspended"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_stack_frames_returns_y_regs_controlled_by_size"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_stack_frames_works_with_hibernate"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_supported_returns_false"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_supported_returns_true"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """
 
 [[suite.divergence]]
 case = "test_toggle_instrumentations_validates_input"
 otp = "ok"
 dream = "skipped"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
 
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 """

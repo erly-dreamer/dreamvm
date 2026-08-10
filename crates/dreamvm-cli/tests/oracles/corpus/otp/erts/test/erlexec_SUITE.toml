@@ -73,79 +73,178 @@ name = "erlexec_SUITE.erl"
 case = "args_file"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "args_file_env"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "argument_too_large"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "argument_with_option"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "env"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "evil_args_file"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "long_path_env"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "missing_args_file"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """
 
 [[suite.divergence]]
 case = "unicode_args_file"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
 
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 """

@@ -77,88 +77,188 @@ name = "erl_prim_loader_SUITE.erl"
 case = "file_requests"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "get_file"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "get_modules"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "inet_coming_up"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "inet_disconnects"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "local_archive"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "primary_archive"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "remote_archive"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "set_path"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
 case = "virtual_dir_in_archive"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """

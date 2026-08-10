@@ -93,151 +93,321 @@ name = "erlc_SUITE.erl"
 case = "arg_overflow"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "compile_erl"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "compile_mib"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "compile_script"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "compile_yecc"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_all"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_atom_warnings"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_directives"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_disable"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_erlc_describe"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_erlc_unknown"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_include"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_load"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_macros"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "features_runtime"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
 
 [[suite.divergence]]
 case = "make_dep_options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
 
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 """
