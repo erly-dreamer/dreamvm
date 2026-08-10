@@ -5317,9 +5317,15 @@ impl Scheduler {
     ///
     /// Drives the scheduler, including spawned workers and wakeups, until
     /// `entry_pid` exits normally, then returns `X[0]` from that process as the
-    /// call result. It continues through runnable worker work, but returns once
-    /// the entry has exited and no process is currently runnable; parked workers
-    /// may outlive the entry process.
+    /// call result. Every other process is driven for as long as the entry
+    /// process is still running, and the entry's normal exit ends the call
+    /// immediately: processes it spawned do not have to finish, park, or even
+    /// stop being runnable first.
+    ///
+    /// That is where OTP ends an equivalent run. `escript:run/2`
+    /// (`lib/stdlib/src/escript.erl`) is `Module:main(Args), my_halt(0)`, so
+    /// the entry function returning halts the node and takes every process it
+    /// left behind with it.
     ///
     /// Worker processes that exit abnormally do not abort the call; their
     /// exception is silently consumed. This mirrors BEAM's default: a worker
@@ -5344,7 +5350,6 @@ impl Scheduler {
     /// unreachable."
     pub fn run_entry(&mut self, entry_pid: &DreamPid) -> Result<Term, InterpError> {
         let _vm_global_guard = self.install_vm_globals();
-        let mut entry_result: Option<Term> = None;
         // A node-down verdict enqueues `exit(Master, shutdown)` to the remaining
         // masters. Keep draining so the teardown trees run, then
         // surface the termination once the pool empties. The first reason wins.
@@ -5361,12 +5366,10 @@ impl Scheduler {
                     }
                     // Port/socket idle-poll gap fix: if alive tasks remain but
                     // no timer is pending, park waiting for port-data notification
-                    // (matching the same fix in `run()`). Only wait while the
-                    // entry hasn't yet exited -- once it has, return immediately
-                    // regardless of orphan workers (otherwise `ring(1, 0)` and
-                    // any flow that leaves workers parked on `receive` would hang).
-                    if node_termination.is_none() && entry_result.is_none() && !self.pool.is_empty()
-                    {
+                    // (matching the same fix in `run()`). The entry has not
+                    // exited here -- its exit returns directly -- so this only
+                    // waits for the work the entry itself is blocked on.
+                    if node_termination.is_none() && !self.pool.is_empty() {
                         self.park_for_io(10);
                         continue;
                     }
@@ -5377,20 +5380,40 @@ impl Scheduler {
                             reason,
                         )));
                     }
-                    // Pool exhausted with no pending timers. Return the entry
-                    // process's result if it exited. Reaching here without the
-                    // entry having exited is a scheduler invariant violation;
-                    // fail fast.
-                    return entry_result.ok_or(InterpError::UnsupportedInstruction {
+                    // The run queue and the timer wheel both drained without the
+                    // entry ever exiting: a scheduler invariant violation. Fail
+                    // fast.
+                    return Err(InterpError::UnsupportedInstruction {
                         opcode: 0,
                         name: "scheduler_drain_without_entry_exit",
                     });
                 }
                 RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry_pid => {
-                    // Entry process exited normally. Capture the result and keep
-                    // driving until the pool drains (workers may still be running).
-                    entry_result = Some(value);
-                    continue;
+                    // The entry process produced the call's result and nothing
+                    // that runs afterwards can change it, so return it here
+                    // rather than waiting for the rest of the node to quiesce.
+                    //
+                    // OTP ends the run at the same instant: `escript:run/2`
+                    // (`lib/stdlib/src/escript.erl`) is `Module:main(Args),
+                    // my_halt(0)`, so the entry function returning halts the
+                    // node and takes every orphan process with it. DREAM's own
+                    // production driver already matches that --
+                    // `BootExecutor::drive_until_exit` returns
+                    // `DriveOutcome::Returned(value)` on the target's normal
+                    // exit -- and `run_entry` was the outlier.
+                    //
+                    // Waiting for quiescence let any surviving process withhold
+                    // an answer that was already computed. A worker still in a
+                    // loop keeps the run queue non-empty, so `Drained` never
+                    // arrives; a worker parked in a long `receive ... after T`
+                    // keeps `park_until_next_timer` returning true. Neither is
+                    // bounded, and a persistent acceptor looping on `{error,
+                    // closed}` after its listen socket is closed -- which is
+                    // exactly what `ranch_acceptor:loop/4` guards against with
+                    // its own `{error, closed} -> exit(closed)` clause -- pinned
+                    // a scheduler thread at 100% CPU for as long as the caller
+                    // was willing to wait.
+                    return Ok(value);
                 }
                 // Worker or entry with abnormal exit reason (normal is handled above).
                 RunResult::Exited(_pid, _reason, _val) => {
