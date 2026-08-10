@@ -3238,34 +3238,55 @@ handler renders it. All four cases route the same emulator error through the
 tty and logfile handlers and then run `match_emulator_error/1` over the written
 text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
 
-ADDRESS, and the same defect the corpus already records for `logger` from the
-handler side: the emulator's own log event reaches the handler with the wrong
-shape, tagged as an `error_logger` report rather than as an emulator event, so
-whatever formats it downstream produces different text. Recorded here as well
-because these four cases test the FORMATTED OUTPUT rather than the event term,
-and a fix has to satisfy both.
+This note previously attributed the divergence to the event TERM: the emulator's
+own log event reaching the handler tagged as an `error_logger` report rather
+than as an emulator event. **That half is now fixed** (the emulator builds and
+enqueues its own `{log, error, Format, Args, Meta}` instead of routing through a
+helper running `error_logger:error_msg/2`), and closing it turned the fourth
+case of this group, `tty_truncated`, green.
+
+These three did not follow, which is the useful part: the event term is now
+right and the RENDERED TEXT still diverges. So the remaining work is in
+formatting, downstream of delivery, not in how the event is tagged. That is a
+narrowed problem rather than the original unbounded one. Isolate by comparing
+what `match_emulator_error/1` expects against DREAM's written bytes for the same
+event, now that both engines agree on the event itself.
 - **`logfile_truncated`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
 handler renders it. All four cases route the same emulator error through the
 tty and logfile handlers and then run `match_emulator_error/1` over the written
 text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
 
-ADDRESS, and the same defect the corpus already records for `logger` from the
-handler side: the emulator's own log event reaches the handler with the wrong
-shape, tagged as an `error_logger` report rather than as an emulator event, so
-whatever formats it downstream produces different text. Recorded here as well
-because these four cases test the FORMATTED OUTPUT rather than the event term,
-and a fix has to satisfy both.
+This note previously attributed the divergence to the event TERM: the emulator's
+own log event reaching the handler tagged as an `error_logger` report rather
+than as an emulator event. **That half is now fixed** (the emulator builds and
+enqueues its own `{log, error, Format, Args, Meta}` instead of routing through a
+helper running `error_logger:error_msg/2`), and closing it turned the fourth
+case of this group, `tty_truncated`, green.
+
+These three did not follow, which is the useful part: the event term is now
+right and the RENDERED TEXT still diverges. So the remaining work is in
+formatting, downstream of delivery, not in how the event is tagged. That is a
+narrowed problem rather than the original unbounded one. Isolate by comparing
+what `match_emulator_error/1` expects against DREAM's written bytes for the same
+event, now that both engines agree on the event itself.
 - **`tty`** — ADDRESS. An emulator-generated log event does not render the way `error_logger`'s own
 handler renders it. All four cases route the same emulator error through the
 tty and logfile handlers and then run `match_emulator_error/1` over the written
 text (`error_logger_h_SUITE.erl:251`); DREAM's text does not match.
 
-ADDRESS, and the same defect the corpus already records for `logger` from the
-handler side: the emulator's own log event reaches the handler with the wrong
-shape, tagged as an `error_logger` report rather than as an emulator event, so
-whatever formats it downstream produces different text. Recorded here as well
-because these four cases test the FORMATTED OUTPUT rather than the event term,
-and a fix has to satisfy both.
+This note previously attributed the divergence to the event TERM: the emulator's
+own log event reaching the handler tagged as an `error_logger` report rather
+than as an emulator event. **That half is now fixed** (the emulator builds and
+enqueues its own `{log, error, Format, Args, Meta}` instead of routing through a
+helper running `error_logger:error_msg/2`), and closing it turned the fourth
+case of this group, `tty_truncated`, green.
+
+These three did not follow, which is the useful part: the event term is now
+right and the RENDERED TEXT still diverges. So the remaining work is in
+formatting, downstream of delivery, not in how the event is tagged. That is a
+narrowed problem rather than the original unbounded one. Isolate by comparing
+what `match_emulator_error/1` expects against DREAM's written bytes for the same
+event, now that both engines agree on the event itself.
 
 ### `ets_tough_SUITE.erl`
 
