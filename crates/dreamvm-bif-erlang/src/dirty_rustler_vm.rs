@@ -338,21 +338,30 @@ pub(crate) fn bind_process_effects(
 /// worker. The work callback is higher-ranked over the VM borrow, preventing
 /// retention. There is deliberately no cancellation guard: after dirty
 /// admission Rustler/ERTS semantics require the body to run even if its caller
-/// exits and discards the completion.
+/// exits and discards the completion, so the token this submits is
+/// [`CancelToken::never`](dreamvm_resources::cancel::CancelToken::never) and no
+/// [`CancelOnDrop`](dreamvm_resources::cancel::CancelOnDrop) rides the trap.
+///
+/// The producer is the shared bounded blocking submitter, which publishes the
+/// body's result into a slot and fires the socket-delivery completion wake
+/// *before* the worker task finishes
+/// (`dreamvm_resources::native_trap::store_and_wake`). Both halves matter here.
+/// The wake is what tells an already-parked scheduler that the body is done;
+/// without it a completion waits out the park, which is a 10 ms backstop for
+/// `park_for_io` but runs to the nearest deadline for `park_until_next_timer`,
+/// the park the run loop prefers whenever ANY process holds a pending timer.
+/// Publishing before finishing is what makes that wake safe to act on: a
+/// scheduler that re-polls on the wake reads the slot rather than the worker
+/// handle, so it cannot observe "woken but still pending" and park again.
 #[doc(hidden)]
 pub fn run_admitted<F>(dispatch: RustlerDirtyDispatch<'_>, work: F) -> NativeOutcome
 where
     F: for<'call> FnOnce(RustlerDirtyVm<'call>) -> Result<Term, Exception> + Send + 'static,
 {
-    type WorkerCompletion = Result<Result<OffHeapTerm, OffHeapException>, ()>;
-    type WorkerFuture =
-        std::pin::Pin<Box<dyn std::future::Future<Output = WorkerCompletion> + Send + 'static>>;
-
     let vm = Arc::clone(dispatch.vm);
     let caller = dispatch.caller.cloned();
     let loaded_resource_call = dispatch.loaded_resource_call;
-    let blocking_pool = dreamvm_resources::blocking_pool::current();
-    let worker = move || {
+    let worker = move |_cancel: dreamvm_resources::cancel::CancelToken| {
         let _caught_dispatch = dreamvm_resources::CaughtDispatch::new();
         let call_vm = RustlerDirtyVm {
             vm: &vm,
@@ -365,41 +374,22 @@ where
         })
     };
 
-    let completion: WorkerFuture = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            let admission =
-                match dreamvm_resources::blocking_pool::admit_tokio(blocking_pool.clone()) {
-                    Ok(admission) => admission,
-                    Err(_) => return NativeOutcome::Except(Exception::system_limit()),
-                };
-            let join = handle.spawn_blocking(move || {
-                // The reservation belongs to the submitted work, not its
-                // completion future. Rustler dirty bodies are non-cancellable,
-                // so dropping a dead caller must not free queue capacity while
-                // this closure is still queued or running.
-                let _admission = admission;
-                dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), worker)
-            });
-            Box::pin(async move { tokio::task::unconstrained(join).await.map_err(|_| ()) })
-        }
-        Err(_) => {
-            let task = match dreamvm_resources::blocking_pool::spawn_fallback(
-                blocking_pool.as_deref(),
-                dreamvm_resources::cancel::CancelToken::never(),
-                worker,
-            ) {
-                Ok(task) => task,
-                Err(_) => return NativeOutcome::Except(Exception::system_limit()),
-            };
-            Box::pin(async move { task.await.map_err(|_| ()) })
-        }
+    let task = match dreamvm_resources::native_trap::submit_blocking_with(
+        dreamvm_resources::blocking_pool::current(),
+        dreamvm_resources::cancel::CancelToken::never(),
+        worker,
+    ) {
+        Ok(task) => task,
+        Err(_) => return NativeOutcome::Except(Exception::system_limit()),
     };
 
     NativeOutcome::Trap(Box::pin(async move {
-        match completion.await {
-            Ok(Ok(term)) => Ok(term.into_term()),
-            Ok(Err(exception)) => Err(exception.into_exception()),
-            Err(()) => Err(rust_panic_exception()),
+        // `None` is a worker that ended without publishing: the body panicked,
+        // which Rustler surfaces to the caller as `rust_panic`.
+        match tokio::task::unconstrained(task).await {
+            Some(Ok(term)) => Ok(term.into_term()),
+            Some(Err(exception)) => Err(exception.into_exception()),
+            None => Err(rust_panic_exception()),
         }
     }))
 }
@@ -420,4 +410,68 @@ pub fn run_unbound(work: impl FnOnce() -> Result<Term, Exception>) -> NativeOutc
 fn rust_panic_exception() -> Exception {
     let atom = Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom");
     Exception::error(Term::atom(atom))
+}
+
+#[cfg(test)]
+mod completion_wake_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use dreamvm_error::NativeOutcome;
+    use dreamvm_term::{Term, VmIdentityDomain};
+
+    /// An admitted Rustler dirty body must poke the socket-delivery waker when
+    /// it finishes.
+    ///
+    /// That poke is the only thing that tells an ALREADY-PARKED scheduler the
+    /// body is done. Without it the completion waits out the park, which is a
+    /// 10 ms backstop for `park_for_io` but runs to the nearest deadline for
+    /// `park_until_next_timer` -- the park the run loop prefers whenever any
+    /// process holds a pending timer, so an unrelated `receive ... after 5000`
+    /// elsewhere in the node would price a finished dirty NIF at five seconds.
+    ///
+    /// The assertion deliberately never polls the trap future: the poke must
+    /// come from the worker's own completion, not from someone already looking.
+    /// The body arms on this test thread, so `socket_delivery::waker()` shares
+    /// this thread's fallback registry callback list and the observer
+    /// registered on `current_or_fallback()` sees the fan-out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_dirty_body_completion_pokes_delivery_waker() {
+        let fired = Arc::new(AtomicBool::new(false));
+        let observer = Arc::clone(&fired);
+        dreamvm_resources::socket_delivery::current_or_fallback()
+            .register_waker(Arc::new(move || observer.store(true, Ordering::SeqCst)));
+
+        let blocking_pool = Arc::new(
+            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_known_pool_size(4),
+        );
+        dreamvm_resources::blocking_pool::set_current(Arc::clone(&blocking_pool));
+
+        let vm = super::bind(
+            Arc::new(dreamvm_atom_table::AtomTable::default()),
+            Arc::new(crate::ExportRegistry::new()),
+            VmIdentityDomain::new(),
+        );
+        let outcome = super::run_admitted(super::RustlerDirtyDispatch::new(&vm, None, None), |_| {
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(Term::int(7))
+        });
+        let _trap = match outcome {
+            NativeOutcome::Trap(future) => future,
+            other => panic!("an admitted dirty body must trap, got {other:?}"),
+        };
+
+        let start = Instant::now();
+        while !fired.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "a completing dirty Rustler body must poke the socket-delivery waker \
+             so a parked scheduler resumes it within one loop trip"
+        );
+
+        dreamvm_resources::blocking_pool::clear_current();
+    }
 }
