@@ -17176,7 +17176,7 @@ mod tests {
             Term::tuple(vec![atom("async_dist"), atom("true")]),
             Term::tuple(vec![atom("message_queue_data"), atom("off_heap")]),
             Term::tuple(vec![atom("fullsweep_after"), Term::int(5)]),
-            Term::tuple(vec![atom("min_bin_vheap_size"), Term::int(1024)]),
+            Term::tuple(vec![atom("min_bin_vheap_size"), Term::int(50_000)]),
             Term::tuple(vec![atom("max_heap_size"), Term::int(100_000)]),
         ]
         .into_iter()
@@ -17208,7 +17208,7 @@ mod tests {
         assert!(flags.async_dist, "{{async_dist, true}} reaches the child");
         assert!(flags.message_queue_data_off_heap);
         assert_eq!(flags.fullsweep_after, Some(5));
-        assert_eq!(flags.min_bin_vheap_size, 1024);
+        assert_eq!(flags.min_bin_vheap_size, 75_113);
         assert_eq!(flags.max_heap_size, Some(100_000));
     }
 
