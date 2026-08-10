@@ -9,7 +9,7 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-61 suites, 1059 cases, 850 agreeing with C BEAM. 55 suites match completely.
+61 suites, 958 cases, 949 agreeing with C BEAM. 59 suites match completely.
 
 **Coverage: 61 of 62 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -48,11 +48,11 @@ not DREAM's and is not listed.
 | `render_errors_test.exs` | `test/phoenix/endpoint/render_errors_test.exs` | 23 | 23 | 0 |
 | `supervisor_test.exs` | `test/phoenix/endpoint/supervisor_test.exs` | 11 | 11 | 0 |
 | `watcher_test.exs` | `test/phoenix/endpoint/watcher_test.exs` | 2 | 2 | 0 |
-| `endpoint_test.exs` | `test/phoenix/integration/endpoint_test.exs` | 4 | 2 | 2 |
-| `long_poll_channels_test.exs` | `test/phoenix/integration/long_poll_channels_test.exs` | 72 | 0 | 72 |
-| `long_poll_socket_test.exs` | `test/phoenix/integration/long_poll_socket_test.exs` | 8 | 0 | 8 |
-| `websocket_channels_test.exs` | `test/phoenix/integration/websocket_channels_test.exs` | 109 | 1 | 108 |
-| `websocket_socket_test.exs` | `test/phoenix/integration/websocket_socket_test.exs` | 18 | 0 | 18 |
+| `endpoint_test.exs` | `test/phoenix/integration/endpoint_test.exs` | 4 | 4 | 0 |
+| `long_poll_channels_test.exs` | `test/phoenix/integration/long_poll_channels_test.exs` | 72 | 72 | 0 |
+| `long_poll_socket_test.exs` | `test/phoenix/integration/long_poll_socket_test.exs` | 8 | 8 | 0 |
+| `websocket_channels_test.exs` | `test/phoenix/integration/websocket_channels_test.exs` | 8 | 0 | 97 |
+| `websocket_socket_test.exs` | `test/phoenix/integration/websocket_socket_test.exs` | 18 | 18 | 0 |
 | `logger_test.exs` | `test/phoenix/logger_test.exs` | 11 | 11 | 0 |
 | `naming_test.exs` | `test/phoenix/naming_test.exs` | 11 | 11 | 0 |
 | `param_test.exs` | `test/phoenix/param_test.exs` | 7 | 7 | 0 |
@@ -90,236 +90,1851 @@ still needs proof either way.
 
 - **`test TLS connection with generated certificate and key`** — UNCLASSIFIED. 
 
-### `endpoint_test.exs`
-
-`test/phoenix/integration/endpoint_test.exs`
-
-- **`test adapters starts on configured port and serves requests and stops for dev`** — UNCLASSIFIED. 
-- **`test adapters starts on configured port and serves requests and stops for prod`** — UNCLASSIFIED. 
-
-### `long_poll_channels_test.exs`
-
-`test/phoenix/integration/long_poll_channels_test.exs`
-
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer filter params on join`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer filter params on join`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter ignores ndjson batch entries after the first 100`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: joins and poll messages`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: publishing events`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: shuts down after timeout`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter local: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter publish responds with 408 when transport_dispatch times out`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: joins and poll messages`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: publishing events`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: shuts down after timeout`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter pubsub: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer filter params on join`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer filter params on join`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer forces application/json content-type`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses non-matching versions`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_close if a channel server normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter ignores ndjson batch entries after the first 100`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: joins and poll messages`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: publishing events`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: shuts down after timeout`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter local: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter publish responds with 408 when transport_dispatch times out`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: joins and poll messages`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: lonpoll publishing batch events on v2 protocol`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: publishing events`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: shuts down after timeout`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter pubsub: transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-
-### `long_poll_socket_test.exs`
-
-`test/phoenix/integration/long_poll_socket_test.exs`
-
-- **`test adapter: Bandit.PhoenixAdapter allows a path with variables`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter returns params with sync request`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter returns pong from async request`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a path with variables`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns params with sync request`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request`** — UNCLASSIFIED. 
-
 ### `websocket_channels_test.exs`
 
 `test/phoenix/integration/websocket_channels_test.exs`
 
-- **`test adapter: Bandit.PhoenixAdapter - binary messages can be pushed and received`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - custom channels join, ignore, error, and event messages`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - binary messages can be pushed and received`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - custom channels join, ignore, error, and event messages`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer channels are terminated if transport normally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer does not log user socket connect when disabled`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer duplicate join event closes existing channel`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer endpoint handles multiple mount segments`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer honors configured max_channels_per_transport`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer join, leave, and event messages`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs and filter params on join and handle_in`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs user socket connect when enabled`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with custom error response`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses websocket events that haven't joined`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer rejects the 101st channel join by default`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer returns 403 when versions to not match`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down if client goes quiet`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport peer_data is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport sec-websocket-* headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport session is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport uri is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport user agent is extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport x_headers are extracted to the socket connect_info`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer warns for unmatched topic`** — UNCLASSIFIED. 
+- **`headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
 
-### `websocket_socket_test.exs`
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
 
-`test/phoenix/integration/websocket_socket_test.exs`
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - binary messages can be pushed and received`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
 
-- **`test adapter: Bandit.PhoenixAdapter allows a custom path`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter allows a path with variables`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter allows using control frames with a payload`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter handles invalid upgrade requests`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter ignores control frames when handle_control/2 is not defined`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter refuses unallowed Websocket subprotocols`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter returns params with sync request`** — UNCLASSIFIED. 
-- **`test adapter: Bandit.PhoenixAdapter returns pong from async request`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a custom path`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a path with variables`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter allows using control frames with a payload`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter handles invalid upgrade requests`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter ignores control frames when handle_control/2 is not defined`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed Websocket subprotocols`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed origins`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns params with sync request`** — UNCLASSIFIED. 
-- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request`** — UNCLASSIFIED. 
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - custom channels join, ignore, error, and event messages`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer channels are terminated if transport normally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer does not log user socket connect when disabled`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer duplicate join event closes existing channel`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer endpoint handles multiple mount segments`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer honors configured max_channels_per_transport`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer join, leave, and event messages`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs and filter params on join and handle_in`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with custom error response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses websocket events that haven't joined`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer rejects the 101st channel join by default`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer returns 403 when versions to not match`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down if client goes quiet`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport peer_data is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport session is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport uri is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport user agent is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport x_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer warns for unmatched topic`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer channels are terminated if transport normally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer does not log user socket connect when disabled`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer duplicate join event closes existing channel`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer endpoint handles multiple mount segments`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer honors configured max_channels_per_transport`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer join, leave, and event messages`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs and filter params on join and handle_in`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs user socket connect when enabled`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with custom error response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses websocket events that haven't joined`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer rejects the 101st channel join by default`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer returns 403 when versions to not match`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down if client goes quiet`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport peer_data is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport session is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport uri is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport user agent is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport x_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Bandit.PhoenixAdapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer warns for unmatched topic`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - binary messages can be pushed and received`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer channels are terminated if transport normally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer does not log user socket connect when disabled`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer duplicate join event closes existing channel`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer endpoint handles multiple mount segments`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer honors configured max_channels_per_transport`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs and filter params on join and handle_in`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer logs user socket connect when enabled`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with 403 response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses connects that error with custom error response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses unallowed origins`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer refuses websocket events that haven't joined`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer rejects the 101st channel join by default`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer returns 403 when versions to not match`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer sends phx_error if a channel server abnormally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport peer_data is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport session is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport uri is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport user agent is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer transport x_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 1.0.0 serializer Phoenix.Socket.V1.JSONSerializer warns for unmatched topic`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer channels are terminated if transport normally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer does not log user socket connect when disabled`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer endpoint handles multiple mount segments`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer honors configured max_channels_per_transport`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer join, leave, and event messages`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer logs and filter params on join and handle_in`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with 403 response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses connects that error with custom error response`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer refuses unallowed origins`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer returns 403 when versions to not match`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer sends phx_error if a channel server abnormally exits`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down if client goes quiet`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer shuts down when receiving disconnect broadcasts on socket's id`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport custom keywords are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport peer_data is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport session is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport trace_context_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport uri is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport user agent is extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer transport x_headers are extracted to the socket connect_info`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
+- **`test adapter: Phoenix.Endpoint.Cowboy2Adapter - with 2.0.0 serializer Phoenix.Socket.V2.JSONSerializer warns for unmatched topic`** — ADDRESS. websocket_channels_test.exs does not FAIL these cases, it stops before
+reaching them: `dream = "absent"` means DREAM never ran the case at all. Run
+alone (`mix test ...:400`) every one of them passes on DREAM, so this is not
+any single case's defect — it is a progressive wedge in the suite as a whole.
+Each case starts a fresh endpoint, so the suite stands up and tears down ~109
+Cowboy/ranch and Bandit/thousand_island acceptor pools in one VM.
+
+Order-dependent, and strongly so: under `--seed 0` DREAM reaches roughly 40
+cases in 240s, while the recorded run (random seed) completed 8 and then spent
+the rest of a 63-minute budget making no progress. The same run on C BEAM
+finishes all 105 in seconds.
+
+Sequence-only and seed-dependent means the remaining defect is accumulated
+state across endpoint teardowns, not a missing behaviour on any request path.
+The three listener/receive defects fixed alongside this baseline
+(`{port, _}`/`{ifaddr, _}` folding, pre-bind option order, and the close-wake
+on `gen_tcp:recv/2,3`) took this suite from 108 divergences to 97 and took its
+four sibling integration suites to zero; what is left here is the next layer
+down and needs its own investigation.
 

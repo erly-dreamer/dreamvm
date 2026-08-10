@@ -42,27 +42,6 @@ name = "endpoint_test.exs"
 
 [suite.dream]
 "test adapters starts on configured port and inet6 for prod" = "ok"
-"test adapters starts on configured port and serves requests and stops for dev" = "failed"
-"test adapters starts on configured port and serves requests and stops for prod" = "failed"
+"test adapters starts on configured port and serves requests and stops for dev" = "ok"
+"test adapters starts on configured port and serves requests and stops for prod" = "ok"
 "test starts drainer in supervision tree if configured" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test adapters starts on configured port and serves requests and stops for dev"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapters starts on configured port and serves requests and stops for prod"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""

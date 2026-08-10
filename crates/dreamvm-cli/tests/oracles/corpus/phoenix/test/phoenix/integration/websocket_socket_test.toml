@@ -55,186 +55,21 @@ name = "websocket_socket_test.exs"
 "test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request" = "ok"
 
 [suite.dream]
-"test adapter: Bandit.PhoenixAdapter allows a custom path" = "failed"
-"test adapter: Bandit.PhoenixAdapter allows a path with variables" = "failed"
-"test adapter: Bandit.PhoenixAdapter allows using control frames with a payload" = "failed"
-"test adapter: Bandit.PhoenixAdapter handles invalid upgrade requests" = "failed"
-"test adapter: Bandit.PhoenixAdapter ignores control frames when handle_control/2 is not defined" = "failed"
-"test adapter: Bandit.PhoenixAdapter refuses unallowed Websocket subprotocols" = "failed"
-"test adapter: Bandit.PhoenixAdapter refuses unallowed origins" = "failed"
-"test adapter: Bandit.PhoenixAdapter returns params with sync request" = "failed"
-"test adapter: Bandit.PhoenixAdapter returns pong from async request" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a custom path" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a path with variables" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter allows using control frames with a payload" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter handles invalid upgrade requests" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter ignores control frames when handle_control/2 is not defined" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed Websocket subprotocols" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed origins" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter returns params with sync request" = "failed"
-"test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter allows a custom path"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter allows a path with variables"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter allows using control frames with a payload"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter handles invalid upgrade requests"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter ignores control frames when handle_control/2 is not defined"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter refuses unallowed Websocket subprotocols"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter refuses unallowed origins"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter returns params with sync request"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Bandit.PhoenixAdapter returns pong from async request"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a custom path"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a path with variables"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter allows using control frames with a payload"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter handles invalid upgrade requests"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter ignores control frames when handle_control/2 is not defined"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed Websocket subprotocols"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed origins"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter returns params with sync request"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"test adapter: Bandit.PhoenixAdapter allows a custom path" = "ok"
+"test adapter: Bandit.PhoenixAdapter allows a path with variables" = "ok"
+"test adapter: Bandit.PhoenixAdapter allows using control frames with a payload" = "ok"
+"test adapter: Bandit.PhoenixAdapter handles invalid upgrade requests" = "ok"
+"test adapter: Bandit.PhoenixAdapter ignores control frames when handle_control/2 is not defined" = "ok"
+"test adapter: Bandit.PhoenixAdapter refuses unallowed Websocket subprotocols" = "ok"
+"test adapter: Bandit.PhoenixAdapter refuses unallowed origins" = "ok"
+"test adapter: Bandit.PhoenixAdapter returns params with sync request" = "ok"
+"test adapter: Bandit.PhoenixAdapter returns pong from async request" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a custom path" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter allows a path with variables" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter allows using control frames with a payload" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter handles invalid upgrade requests" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter ignores control frames when handle_control/2 is not defined" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed Websocket subprotocols" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter refuses unallowed origins" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter returns params with sync request" = "ok"
+"test adapter: Phoenix.Endpoint.Cowboy2Adapter returns pong from async request" = "ok"
