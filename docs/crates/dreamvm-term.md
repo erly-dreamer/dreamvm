@@ -78,15 +78,44 @@ Whole-byte binaries keep their backing window private. `as_binary()` and the
 `ReprView` projections expose only value bytes; even `ReprViewMut::Binary` is a
 read-only slice because binaries and their offsets are immutable. Ordinary
 binaries retain the direct `Arc<[u8]>` path with no metadata allocation. A
-private cold backing path carries either one exact native-resource binary lease
-or canonical `Bytes` plus an ordinary or native retained root. The same storage
-abstraction is threaded through `BinaryData`, `BitBinary`, and
-`BinaryMatchContext`, so a large derived view cannot accidentally lose its root
-during matching or an unaligned repack. The outer `BinaryStorage` remains 16
-bytes and all three value records remain 32 bytes. The cold native path adds
-two requested allocations beyond a preexisting native allocation: 56 bytes for
-the binary lease and 64 bytes for the retained wrapper on the pinned toolchain.
-Those are allocator `Layout::size()` requests, not usable-size or RSS claims.
+private cold backing path carries one exact native-resource binary lease, one
+binary accumulator's allocation, or canonical `Bytes` plus an ordinary or
+native retained root. The same storage abstraction is threaded through
+`BinaryData`, `BitBinary`, and `BinaryMatchContext`, so a large derived view
+cannot accidentally lose its root during matching or an unaligned repack. The
+outer `BinaryStorage` remains 16 bytes and all three value records remain 32
+bytes. The cold native path adds two requested allocations beyond a preexisting
+native allocation: 56 bytes for the binary lease and 72 bytes for the retained
+wrapper on the pinned toolchain. Those are allocator `Layout::size()` requests,
+not usable-size or RSS claims.
+
+### Binary accumulators
+
+`Term::writable_binary` and `Term::append_writable_bitstring` model OTP's
+writable refc binary, the representation behind `bs_init_writable` and the
+`append` / `private_append` construction segments. The storage holds one
+allocation together with the bits of it the accumulator currently uses, which
+is OTP's `orig_size` and `apparent_size` pair. An append writes its bits into
+the room after the accumulated value, and takes a larger allocation on OTP's
+`GROW_PROC_BIN_SIZE` schedule only when that room runs out, so appending a
+fixed chunk N times copies bytes proportional to the finished value across a
+number of allocations proportional to its logarithm.
+
+Sole ownership of the allocation is the whole safety argument for writing into
+the room after a value, and it doubles as OTP's writable flag.
+`binary:referenced_byte_size/1` follows: an accumulator that owns its
+allocation alone reports the whole allocation, and one that does not reports
+its used bytes, which is what OTP reports on either side of the pin
+`erts_pin_writable_binary` performs when a copy escapes.
+
+The residual difference from C BEAM is an accumulator that stays reachable
+inside its own process. OTP's writable flag survives that, because only a
+cross-heap copy clears it, and OTP keeps growing the same allocation. DREAM
+cannot: writing past the end of an allocation another live value is reading is
+not expressible in safe Rust, so such an append takes OTP's copying branch
+instead. Values stay correct and the reported allocation differs. Closing it
+needs either `unsafe` interior mutability under a governing ADR or a
+representation that does not project a contiguous `&[u8]`.
 
 Use `Term::binary_subrange` for a checked byte view or
 `Term::bitstring_subrange` for a checked bit view. Both copy extracted values

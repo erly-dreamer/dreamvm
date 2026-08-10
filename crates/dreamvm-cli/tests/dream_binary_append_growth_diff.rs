@@ -83,23 +83,23 @@ a_bits() -> B = id(<<1:4>>), <<B/bitstring, 0:4>>.
 a_subbyte() -> B = id(<<1:4>>), <<B/bitstring, 0:1>>.
 
 main() ->
-    io:format("acc_private   -> ~p~n",
+    io:format("acc_private   -> ~0p~n",
               [[r(dream_binary_append_probe:private(N))
                 || N <- [0, 1, 2, 4, 8, 16, 17, 31, 32, 33, 64, 65, 100, 1000, 10000]]]),
-    io:format("acc_shared    -> ~p~n",
+    io:format("acc_shared    -> ~0p~n",
               [[r(dream_binary_append_probe:shared(N))
                 || N <- [0, 1, 2, 4, 8, 16, 17, 31, 32, 33, 64, 65, 100, 1000, 10000]]]),
-    io:format("growth_steps  -> ~p~n",
+    io:format("growth_steps  -> ~0p~n",
               [[dream_binary_append_probe:steps(N) || N <- [64, 256, 1024]]]),
-    io:format("no_append     -> ~p~n", [[r(id(<<1,2,3>>)), r(id(<<1,2,3,4,5>>))]]),
-    io:format("a_tiny        -> ~p~n", [r(a_tiny())]),
-    io:format("a_100         -> ~p~n", [r(a_100())]),
-    io:format("a_300         -> ~p~n", [r(a_300())]),
-    io:format("a_concat      -> ~p~n", [r(a_concat())]),
-    io:format("a_bits        -> ~p~n", [r(a_bits())]),
-    io:format("a_subbyte     -> ~p ~p~n", [bit_size(a_subbyte()), binary:referenced_byte_size(a_subbyte())]),
+    io:format("no_append     -> ~0p~n", [[r(id(<<1,2,3>>)), r(id(<<1,2,3,4,5>>))]]),
+    io:format("a_tiny        -> ~0p~n", [r(a_tiny())]),
+    io:format("a_100         -> ~0p~n", [r(a_100())]),
+    io:format("a_300         -> ~0p~n", [r(a_300())]),
+    io:format("a_concat      -> ~0p~n", [r(a_concat())]),
+    io:format("a_bits        -> ~0p~n", [r(a_bits())]),
+    io:format("a_subbyte     -> ~p ~0p~n", [bit_size(a_subbyte()), binary:referenced_byte_size(a_subbyte())]),
     %% The accumulated VALUE must be unaffected by the allocation schedule.
-    io:format("value         -> ~p~n",
+    io:format("value         -> ~0p~n",
               [begin
                    V = dream_binary_append_probe:private(700),
                    {byte_size(V), erlang:crc32(V), V =:= dream_binary_append_probe:shared(700)}

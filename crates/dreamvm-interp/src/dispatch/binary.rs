@@ -801,7 +801,7 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
     // construction can be appended to the accumulator's own allocation instead
     // of the accumulator being copied into a new buffer. That is what makes
     // `<<Acc/binary, Chunk>>` in a loop linear rather than quadratic.
-    let (accumulator, rest) = match segments.first() {
+    let (mut accumulator, moved_from, rest) = match segments.first() {
         Some(
             first @ BsConstructSegment::Append {
                 value,
@@ -809,13 +809,13 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
                 private,
                 ..
             },
-        ) => match take_append_accumulator(process, dst, value, *private, *unit)? {
-            Ok(term) => (Some(term), &segments[1..]),
+        ) => match take_append_accumulator(process, dst, &segments[1..], value, *private, *unit)? {
+            Ok((term, moved_from)) => (Some(term), moved_from, &segments[1..]),
             Err(build_err) => {
                 return finish_build_error(process, module, fail, first.seg() as usize, build_err);
             }
         },
-        _ => (None, segments),
+        _ => (None, None, segments),
     };
 
     for seg in rest {
@@ -831,6 +831,11 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
         match apply_segment(process, &mut builder, seg)? {
             Ok(bits) => copied_bits = copied_bits.saturating_add(bits),
             Err(build_err) => {
+                // This instruction is not going to write its destination, so
+                // put the accumulator back where it was read from.
+                if let (Some(reg), Some(source)) = (moved_from, accumulator.take()) {
+                    store_register(reg, source, process)?;
+                }
                 return finish_build_error(process, module, fail, seg.seg() as usize, build_err);
             }
         }
@@ -1545,31 +1550,39 @@ fn take_register<P: SchedulingPolicy>(
 /// The value is MOVED out of its register whenever moving it cannot be
 /// observed, because an accumulator that is still reachable from somewhere else
 /// cannot have bits written into the room after its end -- that room may be
-/// inside an allocation another value is reading. Two cases qualify:
+/// inside an allocation another value is reading. A register qualifies when
+/// nothing later in this same construction reads it, since
+/// `<<Acc/binary, Acc:N/binary>>` names one register twice, AND either
 ///
-/// * `private_append`, where OTP's alias and liveness analysis has already
-///   proven the source dies at this instruction (`beam_ssa_alias.erl`,
-///   `first_fragment_dies`); and
-/// * an `append` whose source register IS the destination register, the shape
-///   every accumulator loop compiles to. The instruction overwrites that
-///   register on the way out, so nothing can read the moved-from value.
+/// * the segment is `private_append`, where OTP's alias and liveness analysis
+///   has already proven the source dies at this instruction
+///   (`beam_ssa_alias.erl`, `first_fragment_dies`); or
+/// * the source register IS the destination register, the shape every
+///   accumulator loop compiles to. The instruction overwrites that register on
+///   the way out, so nothing can read the moved-from value.
 ///
 /// Any other operand is read by value, which leaves the accumulator reachable
 /// and sends the append down OTP's copying branch. Moving from a register never
 /// disturbs other holders of the same value: each holds its own reference, and
 /// a still-shared accumulator is exactly what makes the append copy.
 ///
-/// A rejected source is restored unless it was `private_append`'s
-/// proven-dead register, where OTP leaves nothing to restore either.
+/// A rejected source goes back where it came from, as does an accumulator whose
+/// construction then fails on a later segment: an instruction that does not
+/// write its destination must not have consumed its source either.
 fn take_append_accumulator<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     dst: Register,
+    rest: &[BsConstructSegment],
     value: &Operand,
     private: bool,
     unit: u32,
-) -> Result<Result<Term, SegmentFail>, InterpError> {
+) -> Result<Result<(Term, Option<Register>), SegmentFail>, InterpError> {
     let moved_from = match value {
-        Operand::Register(reg) if private || *reg == dst => Some(*reg),
+        Operand::Register(reg)
+            if (private || *reg == dst) && !rest.iter().any(|seg| segment_reads(seg, *reg)) =>
+        {
+            Some(*reg)
+        }
         _ => None,
     };
     let source = match moved_from {
@@ -1582,20 +1595,39 @@ fn take_append_accumulator<P: SchedulingPolicy>(
     // `unit`; any other non-bitstring source is `type`.
     let fail = match source.view() {
         ReprView::Binary(bytes) if bitstring_fits_unit((bytes.len() as u64) * 8, unit) => {
-            return Ok(Ok(source));
+            return Ok(Ok((source, moved_from)));
         }
         ReprView::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), unit) => {
-            return Ok(Ok(source));
+            return Ok(Ok((source, moved_from)));
         }
         ReprView::Binary(_) | ReprView::BitBinary(_) => ValueFail::Unit,
         _ => ValueFail::Type,
     };
-    if let Some(reg) = moved_from
-        && !private
-    {
+    if let Some(reg) = moved_from {
         store_register(reg, source.clone(), process)?;
     }
     Ok(Err(SegmentFail::from_value_fail(fail, "binary", source)))
+}
+
+/// Whether `seg` reads `reg` for either its value or its size.
+///
+/// `<<Acc/binary, Acc:N/binary>>` names the same register twice in one
+/// construction, so an accumulator that looks dead from the destination
+/// register alone can still be needed by a later segment.
+fn segment_reads(seg: &BsConstructSegment, reg: Register) -> bool {
+    let reads = |operand: &Operand| matches!(operand, Operand::Register(r) if *r == reg);
+    match seg {
+        BsConstructSegment::Integer { size, value, .. }
+        | BsConstructSegment::Float { size, value, .. } => reads(size) || reads(value),
+        BsConstructSegment::Binary { size, value, .. } => {
+            size.as_ref().is_some_and(&reads) || reads(value)
+        }
+        BsConstructSegment::Utf8 { value, .. }
+        | BsConstructSegment::Utf16 { value, .. }
+        | BsConstructSegment::Utf32 { value, .. }
+        | BsConstructSegment::Append { value, .. } => reads(value),
+        BsConstructSegment::String { .. } => false,
+    }
 }
 
 /// Whether a sub-byte source of `bit_len` bits may seed an `append` segment of
