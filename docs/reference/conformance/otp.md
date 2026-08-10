@@ -9,9 +9,9 @@ DREAM. A case only appears as a divergence when the two engines *disagree*: anyt
 that fails identically on both — a missing host capability, an absent C artifact — is
 not DREAM's and is not listed.
 
-108 suites, 2465 cases, 2280 agreeing with C BEAM. 62 suites match completely.
+109 suites, 2489 cases, 2304 agreeing with C BEAM. 63 suites match completely.
 
-**Coverage: 108 of 268 suites in the fetched corpus have a baseline; 160 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 109 of 268 suites in the fetched corpus have a baseline; 159 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 | Suite | In corpus | Cases | Agreeing | Divergent |
 |---|---|---:|---:|---:|
@@ -21,6 +21,7 @@ not DREAM's and is not listed.
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 7 | 1 |
 | `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 5 | 5 | 0 |
 | `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 10 | 1 |
+| `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 24 | 0 |
 | `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 3 | 4 |
 | `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 0 |
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 12 | 1 |
