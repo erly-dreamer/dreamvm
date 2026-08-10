@@ -2385,7 +2385,25 @@ fn default_jobs() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::SuiteId;
+    use super::{SuiteId, toml_multiline};
+
+    /// A classification note quotes what DREAM actually did, which is often a
+    /// regex or an escape, so a backslash in a note is routine. Writing one
+    /// unescaped into a TOML multi-line basic string produces a file nothing
+    /// can parse -- and because `write_baseline` reads the previous notes and
+    /// writes them back, the break lands on the NEXT re-record rather than on
+    /// the one that introduced it.
+    #[test]
+    fn a_note_with_a_backslash_survives_a_round_trip() {
+        let note = "`\\X` is `Invalid escape: \\X`, and \"\"\" ends a string";
+        let document = format!("note = \"\"\"\n{}\n\"\"\"\n", toml_multiline(note));
+
+        let parsed: toml::Value = toml::from_str(&document).expect("note must parse as TOML");
+        assert_eq!(
+            parsed["note"].as_str().expect("note is a string").trim(),
+            note
+        );
+    }
 
     /// A basename is not an identity, so the baseline path must not be built
     /// from one. Elixir ships two `supervisor_test.exs` files and OTP two

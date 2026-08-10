@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 331
+budget_secs = 137
 
 [[suite]]
 name = "umbrella_test.exs"
@@ -72,7 +72,7 @@ name = "umbrella_test.exs"
 "test compiles umbrella with protocol consolidation" = "ok"
 "test conflicts with umbrella sibling dependencies in :in_umbrella" = "ok"
 "test does not recompile after unchanged struct dependency and touched project files" = "ok"
-"test halts when sibling fails to compile" = "failed"
+"test halts when sibling fails to compile" = "ok"
 "test handles dependencies with cycles" = "ok"
 "test handles dependencies with cycles and overridden deps" = "failed"
 "test list deps for umbrella as dependency" = "ok"
@@ -81,28 +81,19 @@ name = "umbrella_test.exs"
 "test loads umbrella dependencies" = "ok"
 "test loads umbrella sibling dependencies with :in_umbrella" = "ok"
 "test recompiles after compile through runtime path dependency changes" = "ok"
-"test recompiles after struct path dependency changes" = "failed"
+"test recompiles after struct path dependency changes" = "ok"
 "test recompiles when compile-time path dependencies change" = "ok"
 "test reconsolidates after path dependency changes" = "failed"
 "test reconsolidates using umbrella child information on shared _build" = "ok"
 "test reconsolidates using umbrella parent information on shared _build" = "ok"
 "test recursively compiles umbrella with protocol consolidation" = "ok"
 "test reloads app in app cache if .app changes" = "ok"
-"test reverifies when path dependency is added" = "failed"
+"test reverifies when path dependency is added" = "ok"
 "test umbrella app dir and the app name defined in mix.exs should be equal" = "ok"
 "test uses dependency aliases" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test halts when sibling fails to compile"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
 
 [[suite.divergence]]
 case = "test handles dependencies with cycles and overridden deps"
@@ -125,15 +116,6 @@ build order is not only about how a value prints.
 """
 
 [[suite.divergence]]
-case = "test recompiles after struct path dependency changes"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
 case = "test reconsolidates after path dependency changes"
 otp = "ok"
 dream = "failed"
@@ -149,13 +131,4 @@ corpus, where `Protocol.consolidated?/1` answers `false` after `Mix.install/2`.
 Together they say consolidation is not completing rather than not being
 detected: this case looks at the FILE on disk rather than at the loaded
 module, and the file is absent.
-"""
-
-[[suite.divergence]]
-case = "test reverifies when path dependency is added"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
 """

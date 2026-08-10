@@ -94,7 +94,23 @@ still needs proof either way.
 
 `test/mix/tasks/phx.gen.cert_test.exs`
 
-- **`test TLS connection with generated certificate and key`** — UNCLASSIFIED. 
+- **`test TLS connection with generated certificate and key`** — ADDRESS. The TLS handshake fails with the certificate `mix phx.gen.cert` generates. The
+suite's other two cases pass, so the files are written; only the case that
+listens with them and completes a handshake fails.
+
+Narrowed by measurement rather than left as "TLS is broken": an ordinary
+self-signed RSA-2048 certificate produced by `openssl req -x509` drives the
+exact same sequence to completion on DREAM (`ssl:listen/2` with `certfile` and
+`keyfile`, `ssl:transport_accept/2`, `ssl:handshake/2`, and a
+`{verify, verify_none}` client), and `public_key:generate_key({rsa, 2048,
+65537})` answers an `'RSAPrivateKey'` here. So neither self-signed TLS nor RSA
+key generation is the gap.
+
+ADDRESS, not yet isolated. What is left is the certificate this task builds
+itself through `public_key`: its extension set, its signature algorithm, or
+its encoding. The comparison to make is that certificate against the openssl
+one, which is a `public_key:pkix_decode_cert/2` diff rather than a TLS
+investigation.
 
 ### `websocket_channels_test.exs`
 

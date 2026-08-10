@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 406
+budget_secs = 298
 
 [[suite]]
 name = "xref_test.exs"
@@ -111,12 +111,12 @@ name = "xref_test.exs"
 "test calls/1 returns all function calls" = "ok"
 "test calls/1 returns function call inside expanded macro" = "ok"
 "test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec" = "ok"
-"test mix xref callers MODULE filter by compile-connected label with fail-above" = "failed"
+"test mix xref callers MODULE filter by compile-connected label with fail-above" = "ok"
 "test mix xref callers MODULE gives nice error for unquotable callers spec" = "ok"
-"test mix xref callers MODULE handles aliases" = "failed"
-"test mix xref callers MODULE handles imports" = "failed"
+"test mix xref callers MODULE handles aliases" = "ok"
+"test mix xref callers MODULE handles imports" = "ok"
 "test mix xref callers MODULE no argument gives error" = "ok"
-"test mix xref callers MODULE prints callers of specified Module" = "failed"
+"test mix xref callers MODULE prints callers of specified Module" = "ok"
 "test mix xref graph bad min_cycle_label" = "ok"
 "test mix xref graph basic usage" = "ok"
 "test mix xref graph cycles" = "ok"
@@ -173,102 +173,9 @@ name = "xref_test.exs"
 "test mix xref graph with export to a custom file" = "ok"
 "test mix xref graph with export to stdout" = "ok"
 "test mix xref graph with mixed cyclic dependencies" = "ok"
-"test mix xref trace FILE fails if above limit per label" = "failed"
-"test mix xref trace FILE filters per label" = "failed"
-"test mix xref trace FILE ignores dependencies from patterns and guards" = "failed"
-"test mix xref trace FILE shows labelled traces" = "failed"
-"test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`" = "failed"
-"test mix xref trace FILE shows traces for module callbacks" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test mix xref callers MODULE filter by compile-connected label with fail-above"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref callers MODULE handles aliases"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref callers MODULE handles imports"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref callers MODULE prints callers of specified Module"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref trace FILE fails if above limit per label"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref trace FILE filters per label"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref trace FILE ignores dependencies from patterns and guards"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref trace FILE shows labelled traces"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test mix xref trace FILE shows traces for module callbacks"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"test mix xref trace FILE fails if above limit per label" = "ok"
+"test mix xref trace FILE filters per label" = "ok"
+"test mix xref trace FILE ignores dependencies from patterns and guards" = "ok"
+"test mix xref trace FILE shows labelled traces" = "ok"
+"test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1`" = "ok"
+"test mix xref trace FILE shows traces for module callbacks" = "ok"
