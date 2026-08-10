@@ -453,10 +453,11 @@ mod completion_wake_tests {
             Arc::new(crate::ExportRegistry::new()),
             VmIdentityDomain::new(),
         );
-        let outcome = super::run_admitted(super::RustlerDirtyDispatch::new(&vm, None, None), |_| {
-            std::thread::sleep(Duration::from_millis(20));
-            Ok(Term::int(7))
-        });
+        let outcome =
+            super::run_admitted(super::RustlerDirtyDispatch::new(&vm, None, None), |_| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(Term::int(7))
+            });
         let _trap = match outcome {
             NativeOutcome::Trap(future) => future,
             other => panic!("an admitted dirty body must trap, got {other:?}"),
