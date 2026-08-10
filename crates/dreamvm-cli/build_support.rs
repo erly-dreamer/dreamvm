@@ -68,14 +68,32 @@ pub(crate) fn archive_stamp(
     )
 }
 
+/// Per-application directories packed whole, beside the flat `ebin`.
+///
+/// `include` and `priv` are the two an OTP application declares to the world.
+/// `proper_ext` is the third, and it is a *code* directory rather than a data
+/// one: `ct_property_test:init_tool_extensions/1` does
+///
+/// ```erlang
+/// true = code:add_patha(filename:join(code:lib_dir(common_test), proper_ext)),
+/// ```
+///
+/// unconditionally as soon as it finds PropEr or QuickCheck on the path, and
+/// the `true =` makes a missing directory a `{badmatch,{error,bad_directory}}`
+/// crash rather than a degradation. Only `common_test` ships one -- of the
+/// pinned install's per-application directories outside `ebin`, `include` and
+/// `priv`, this and `wx/doc` are the only two holding `.beam` files, and
+/// `wx/doc`'s are example programs nothing loads.
+const APP_SUBDIRS: [&str; 3] = ["include", "priv", "proper_ext"];
+
 /// Pack an OTP-shaped tree using the production archive implementation.
 ///
-/// The archive contains every application's flat `ebin`, recursive `include`
-/// and non-native `priv` files, release and named-boot artifacts, install
-/// attribution, and the supplied repository license directory. Native shared
-/// objects stay excluded. Entries are ordered lexically and use ZIP's stable
-/// default metadata; the policy changes only the method of its selected BEAM
-/// entries.
+/// The archive contains every application's flat `ebin`, its recursive
+/// [`APP_SUBDIRS`] (non-native `priv` files only), release and named-boot
+/// artifacts, install attribution, and the supplied repository license
+/// directory. Native shared objects stay excluded. Entries are ordered lexically
+/// and use ZIP's stable default metadata; the policy changes only the method of
+/// its selected BEAM entries.
 pub(crate) fn pack_tree(
     root: &Path,
     repo_licenses: &Path,
@@ -91,7 +109,8 @@ pub(crate) fn pack_tree(
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
 
-        // Per app, pack ebin/* (flat) + include/** + priv/** (recursed).
+        // Per app, pack ebin/* (flat) + include/**, priv/** and proper_ext/**
+        // (recursed).
         let lib = root.join("lib");
         if lib.is_dir() {
             for app in sorted_dir(&lib)? {
@@ -103,7 +122,7 @@ pub(crate) fn pack_tree(
                         }
                     }
                 }
-                for sub in ["include", "priv"] {
+                for sub in APP_SUBDIRS {
                     let dir = app.join(sub);
                     if dir.is_dir() {
                         add_tree(&mut zip, root, &dir)?;
