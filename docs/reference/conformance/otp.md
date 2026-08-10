@@ -795,51 +795,99 @@ the NIF.
 
 `lib/kernel/test/prim_net_SUITE.erl`
 
-- **`if_index2name`** — ADDRESS. `prim_net:if_index2name/1` answers an error TUPLE where OTP raises. Measured
-on both engines: `prim_net:if_index2name(-1)` is `error:badarg` on OTP 29.0.5
-and `{error, einval}` here. Everything else in the case agrees — the
-`if_names/0` table, `if_index2name(Idx)` for a real index, and
-`if_index2name(MaxIdx+1)` -> `{error, enxio}` are identical on both
-engines, so the case fails on its last assertion, which requires the raise.
+- **`if_index2name`** — ADDRESS. Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
+suite and it still matches this baseline, so the divergence is live rather
+than stale.
 
-ADDRESS. A negative interface index is not a runtime condition the caller can
-recover from, it is a wrong argument, and OTP's `prim_net` draws that line by
-raising: code written against it uses `try ... catch error:badarg` rather than
-matching an error tuple, and that clause never fires here. The value returned
-is also not one OTP can produce for this input, so a caller matching
-`{error, Reason}` sees a reason the documented surface does not have.
-- **`if_name2index`** — ADDRESS. `prim_net:if_name2index/1` answers the wrong error for two argument shapes.
-Measured on both engines: a non-string name (`prim_net:if_name2index(foo)`) is
-`error:function_clause` on OTP 29.0.5 — `prim_net.erl` guards the argument
-before calling the NIF — and `{error, einval}` here; a name longer than the
-interface-name limit is `{error, einval}` on OTP and `{error, enodev}` here.
-The successful and the ordinary-failure paths agree: `if_name2index("lo")` ->
-`{ok, 1}` and an unknown name -> `{error, enodev}` on both.
+What is already known, and what is NOT: both entry points EXIST and are
+dispatched — `prim_net:if_index2name/1` is `bif_pn_if_index2name_1` in
+`dreamvm-bif-inet/src/net_nif.rs`, registered in that crate's `dispatch.rs`,
+and a unit test round-trips `lo` through both directions. So this is not the
+missing-BIF shape, and it must not be recorded as one. The CT reason line was
+not captured during this run, so the actual failure is unmeasured: it could be
+a wrong error term, a wrong success shape, or an interface the case expects
+that this host does not have.
 
-ADDRESS. Both are the same defect seen twice: DREAM decides the outcome inside
-the native body instead of reproducing the guard and the errno the C
-implementation returns, so a bad ARGUMENT is reported as a failed LOOKUP and a
-too-long name is reported as a missing device. Callers distinguish those:
-`enodev` means "ask about a different interface", `einval` and
-`function_clause` mean "the call itself is wrong".
+Now measured, so no longer merely unproven: `prim_net:if_index2name(-1)`
+answers `{error, einval}` here where OTP 29.0.5 raises `error:badarg`. The
+divergence is in how a BAD ARGUMENT is reported, not in interface lookup, so the
+earlier worry that this might be host-dependent is settled: it is a DREAM
+defect, and it reproduces on any machine because the argument never reaches an
+interface table.
+- **`if_name2index`** — ADDRESS. Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
+suite and it still matches this baseline, so the divergence is live rather
+than stale.
+
+What is already known, and what is NOT: both entry points EXIST and are
+dispatched — `prim_net:if_name2index/1` is `bif_pn_if_name2index_1` in
+`dreamvm-bif-inet/src/net_nif.rs`, registered in that crate's `dispatch.rs`,
+and a unit test round-trips `lo` through both directions. So this is not the
+missing-BIF shape, and it must not be recorded as one. The CT reason line was
+not captured during this run, so the actual failure is unmeasured: it could be
+a wrong error term, a wrong success shape, or an interface the case expects
+that this host does not have.
+
+Now measured, so no longer merely unproven: `prim_net:if_name2index/1` reports a
+bad argument as a failed lookup rather than a bad argument. It answers `einval`
+where OTP 29.0.5 raises `function_clause`, and `enodev` where OTP answers
+`einval`. So the earlier worry that this might be host-dependent is settled: the
+argument never reaches an interface table, and the divergence reproduces
+anywhere.
 
 ### `rpc_SUITE.erl`
 
 `lib/kernel/test/rpc_SUITE.erl`
 
-- **`block_call`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
-running on the peer. Four cases fail identically with
-`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
-...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
-and unanswered lists.
+- **`block_call`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
 
-ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
-sending to it and monitoring it, so a spurious `noproc` means the remote
-registered-name monitor fired for a process that exists. That makes it a
-distribution defect rather than an `rpc` one, which matters for scope: every
-`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
-and `rpc` is only where the corpus reached it first. `rex` itself starts here,
-so the target is present.
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
+
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
+
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
+
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
 - **`call`** — ADDRESS. Three separate `rpc` gaps that share no cause beyond the module.
 
 `call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
@@ -885,58 +933,171 @@ request identifier shape `rpc:call/5`'s timeout path returns
 `*** argument 1: invalid system info item` where OTP answers `undefined`.
 That key exists on every OTP build, returning `undefined` unless the emulator
 was started with `+T`, so answering `undefined` closes it.
-- **`called_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
-running on the peer. Four cases fail identically with
-`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
-...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
-and unanswered lists.
+- **`called_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
 
-ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
-sending to it and monitoring it, so a spurious `noproc` means the remote
-registered-name monitor fired for a process that exists. That makes it a
-distribution defect rather than an `rpc` one, which matters for scope: every
-`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
-and `rpc` is only where the corpus reached it first. `rex` itself starts here,
-so the target is present.
-- **`called_node_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
-running on the peer. Four cases fail identically with
-`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
-...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
-and unanswered lists.
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
 
-ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
-sending to it and monitoring it, so a spurious `noproc` means the remote
-registered-name monitor fired for a process that exists. That makes it a
-distribution defect rather than an `rpc` one, which matters for scope: every
-`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
-and `rpc` is only where the corpus reached it first. `rex` itself starts here,
-so the target is present.
-- **`called_throws`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
-running on the peer. Four cases fail identically with
-`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
-...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
-and unanswered lists.
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
 
-ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
-sending to it and monitoring it, so a spurious `noproc` means the remote
-registered-name monitor fired for a process that exists. That makes it a
-distribution defect rather than an `rpc` one, which matters for scope: every
-`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
-and `rpc` is only where the corpus reached it first. `rex` itself starts here,
-so the target is present.
-- **`multicall_mix`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
-running on the peer. Four cases fail identically with
-`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
-...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
-and unanswered lists.
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
 
-ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
-sending to it and monitoring it, so a spurious `noproc` means the remote
-registered-name monitor fired for a process that exists. That makes it a
-distribution defect rather than an `rpc` one, which matters for scope: every
-`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
-and `rpc` is only where the corpus reached it first. `rex` itself starts here,
-so the target is present.
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
+- **`called_node_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
+
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
+
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
+
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
+
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
+- **`called_throws`** — ADDRESS. `gen_server:call({rex, PeerNode}, {block_call, ...})` answers `noproc`, and the
+`noproc` is CORRECT: `rex` really is absent on that peer. A DREAM node spawned
+by `peer:start_link/1` — which is what `?CT_PEER()` expands to — boots with no
+`application_controller` and no `kernel_sup`, so none of `kernel`'s workers
+exist. `erlang:registered/0` on such a peer answers only `[socket_registry,
+file_server_2, net_kernel, user, standard_error, code_server, init,
+global_name_server, group_leader, user_drv, peer_supervision]`. The same peer
+under the pinned OTP also carries `rex`, `application_controller`,
+`kernel_sup`, `inet_db`, `auth`, `erl_epmd`, `logger`, and `global_group`.
+
+Remote registered-name resolution is NOT the defect, contrary to this note's
+earlier classification. A two-node matrix over {OTP, DREAM} caller x {OTP,
+DREAM} peer, with the peer registering a name by hand, has DREAM matching OTP on
+all four legs for `{Name, Node} ! Msg`, `monitor(process, {Name, Node})` (plain
+AND `[{alias, demonitor}]`, the form `gen.erl::do_call/4` uses),
+`gen_server:call({Name, Node}, _)`, and `gen_server:call({rex, Peer},
+{block_call, ...})`. Only a `peer`-spawned peer lacks `rex`.
+
+`block_call` is the discriminator inside `rpc` because it is the only entry
+point left that still reaches the `rex` server: `rpc:block_call/5` is
+`do_srv_call(N, {block_call, M, F, A, group_leader()}, Timeout)`
+(`lib/kernel/src/rpc.erl:535`), answered by `handle_call({block_call, ...},
+_To, S)` (`rpc.erl:201`), while `rpc:call/4` and `rpc:multicall/4` run on
+`erpc` / `spawn_request` and never touch it. That is why `multicall` passes on
+the same peers.
+
+ADDRESS, in `dreamvm-cli`, NOT in distribution. `inject_scripted_boot`
+(`crates/dreamvm-cli/src/daemon_cmd.rs`) prepends `-boot no_dot_erlang` only
+when the flag stream carries `-eval`, `-run`, `-s`, `-S`, or `++S`
+(`erl_flags_has_eval_or_run`). `peer:command_line/2`
+(`lib/stdlib/src/peer.erl`) assembles `NameArg ++ CmdOpts ++ ["-detached",
+"-peer_detached", "-user", "peer", "-origin", Base64]` and never a scripting
+flag, so a peer child gets no boot script and `kernel` never starts. OTP's
+`erl` always boots a `.boot` script (`start.boot` unless `-boot` overrides it),
+which is why an OTP peer always has `kernel`.
+
+Scope: this is not "every `gen_server:call({Name, Node}, _)`". It is every
+`?CT_PEER()` peer node in every corpus suite. Each one runs a kernel-less
+runtime, so a suite that asks a peer for anything owned by
+`application_controller`, `kernel_sup`, `rex`, `inet_db`, `auth`, `erl_epmd`,
+`logger`, or `global_group` is measuring the peer's boot rather than its own
+subject.
+
+The one-line fix does not work, and the reason bounds the real one: adding
+`-boot no_dot_erlang` to a peer child's argv makes the child halt during boot,
+because OTP's `user_sup` then applies `peer:start/0` synchronously inside the
+boot script, before DREAM's dist serve loop exists. That is exactly the deadlock
+`spawn_custom_user_process_concurrent` (same file) was written to avoid. A fix
+has to start `kernel` while keeping `-user` away from `user_sup`, leaving
+DREAM's own deferred concurrent start as the one that applies `peer:start/0`.
+- **`multicall_mix`** — ADDRESS. NOT a `{rex, Node}` call, despite an earlier classification lumping it in with
+the four `block_call` rows in this file. `rpc_SUITE.erl:577` is
+`rpc:multicall(Nodes, erlang, node, [])`, which runs on `erpc` / `spawn_request`
+and never reaches the `rex` server at all. The case starts its peers as
+`?CT_PEER(#{connection => 0})` (a TCP control channel rather than the dist one),
+stops `Peer2`, and expects every surviving node in the answered list with
+`[Node2]` in the unanswered one. DREAM answers only the local node and puts ALL
+five peers in the unanswered list.
+
+ADDRESS, not yet isolated. `multicall` PASSES on this engine with
+`?CT_PEER([...])` peers, which use the dist control channel, so the first
+discriminator to run is whether a `connection => 0` DREAM peer ever establishes
+a distribution connection back to the origin. These peers are also `peer`-spawned
+and therefore carry the kernel-less boot documented in the `block_call` rows
+below; whether that alone accounts for this row is unproven.
 - **`timeout_limit`** — ADDRESS. The case reports
 `"The ?MAX_INT_TIMEOUT define in rpc.erl needs to be updated to reflect max
 timeout value in a receive/after..."`, which is how the suite says the largest

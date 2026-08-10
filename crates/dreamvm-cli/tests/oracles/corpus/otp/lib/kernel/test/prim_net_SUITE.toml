@@ -65,7 +65,7 @@ name = "prim_net_SUITE.erl"
 case = "if_index2name"
 otp = "ok"
 dream = "failed"
-classification = "VERIFY"
+classification = "ADDRESS"
 note = """
 Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
 suite and it still matches this baseline, so the divergence is live rather
@@ -80,17 +80,19 @@ not captured during this run, so the actual failure is unmeasured: it could be
 a wrong error term, a wrong success shape, or an interface the case expects
 that this host does not have.
 
-VERIFY rather than ADDRESS deliberately: the case may be asserting on host
-network interfaces that vary by machine, which would make it an environment
-property rather than a DREAM defect. Capture the CT reason on both engines
-before classifying further; do not upgrade this to ADDRESS without it.
+Now measured, so no longer merely unproven: `prim_net:if_index2name(-1)`
+answers `{error, einval}` here where OTP 29.0.5 raises `error:badarg`. The
+divergence is in how a BAD ARGUMENT is reported, not in interface lookup, so the
+earlier worry that this might be host-dependent is settled: it is a DREAM
+defect, and it reproduces on any machine because the argument never reaches an
+interface table.
 """
 
 [[suite.divergence]]
 case = "if_name2index"
 otp = "ok"
 dream = "failed"
-classification = "VERIFY"
+classification = "ADDRESS"
 note = """
 Reproduces on a freshly built binary: `cargo xtask corpus run` re-runs the
 suite and it still matches this baseline, so the divergence is live rather
@@ -105,8 +107,10 @@ not captured during this run, so the actual failure is unmeasured: it could be
 a wrong error term, a wrong success shape, or an interface the case expects
 that this host does not have.
 
-VERIFY rather than ADDRESS deliberately: the case may be asserting on host
-network interfaces that vary by machine, which would make it an environment
-property rather than a DREAM defect. Capture the CT reason on both engines
-before classifying further; do not upgrade this to ADDRESS without it.
+Now measured, so no longer merely unproven: `prim_net:if_name2index/1` reports a
+bad argument as a failed lookup rather than a bad argument. It answers `einval`
+where OTP 29.0.5 raises `function_clause`, and `enodev` where OTP answers
+`einval`. So the earlier worry that this might be host-dependent is settled: the
+argument never reaches an interface table, and the divergence reproduces
+anywhere.
 """
