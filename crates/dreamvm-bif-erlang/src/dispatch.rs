@@ -261,6 +261,34 @@ struct RustlerDirtySideState {
     vm: Option<std::sync::Arc<DirtyRustlerVm>>,
 }
 
+/// Nested module -> function -> arity index over the registered BIFs.
+///
+/// Keys are the registrations' own `&'static str` names, so a probe from
+/// borrowed name views costs three hashes and no allocation.
+type MfaIndex = HashMap<&'static str, HashMap<&'static str, HashMap<u32, BifRef>>>;
+
+/// Insert one MFA, returning the previous handle when the triple was already
+/// registered.
+fn mfa_index_insert(
+    index: &mut MfaIndex,
+    module: &'static str,
+    function: &'static str,
+    arity: u32,
+    bif: BifRef,
+) -> Option<BifRef> {
+    index
+        .entry(module)
+        .or_default()
+        .entry(function)
+        .or_default()
+        .insert(arity, bif)
+}
+
+/// Resolve one MFA from borrowed name views.
+fn mfa_index_get(index: &MfaIndex, module: &str, function: &str, arity: u32) -> Option<BifRef> {
+    index.get(module)?.get(function)?.get(&arity).copied()
+}
+
 /// BIF dispatch table built from the inventory-collected BIF registrations
 /// (all `#[bif]`-annotated functions in linked crates), plus any additional
 /// entries registered at runtime via [`BifTable::extend_entries`].
@@ -271,9 +299,17 @@ struct RustlerDirtySideState {
 ///
 /// Maps `(module, function, arity)` MFA triples to [`BifRef`] handles;
 /// resolves handles back to the entry and dispatches function calls.
+///
+/// The MFA index is nested module -> function -> arity rather than keyed on a
+/// flat `(String, String, u32)` tuple. A tuple key cannot be probed from
+/// borrowed `&str` name views, so every [`BifTable::lookup`] would have to
+/// build the key by copying both names onto the heap first -- two allocations
+/// on the hottest opcode path in the VM, since `call_ext` to ordinary Erlang
+/// code probes this table and misses. Nesting `&'static str` maps (the
+/// registration names are already `'static`) makes the probe allocation-free.
 #[derive(Clone)]
 pub struct BifTable {
-    by_mfa: HashMap<(String, String, u32), BifRef>,
+    by_mfa: MfaIndex,
     /// All inventory-collected BIF entries. Indexed by BifRef (0..N).
     /// Owned so dispatch is O(1) by index without re-visiting the inventory.
     entries: Vec<BifRegistration>,
@@ -424,8 +460,7 @@ impl BifTable {
                 registration.origin,
             )
         });
-        let mut by_mfa = HashMap::default();
-        by_mfa.reserve(raw.len());
+        let mut by_mfa = MfaIndex::default();
         let enabled_capabilities: Vec<String> =
             enabled.iter().map(|tag| (*tag).to_string()).collect();
         let mut entries = Vec::with_capacity(raw.len());
@@ -437,8 +472,9 @@ impl BifTable {
                 Some(tag) => enabled.contains(&tag),
             };
             if admitted {
-                let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
-                if by_mfa.insert(key, bif_ref).is_some() {
+                if mfa_index_insert(&mut by_mfa, reg.module, reg.function, reg.arity, bif_ref)
+                    .is_some()
+                {
                     panic!(
                         "duplicate BIF registration in inventory for {}:{}/{} at index {idx}",
                         reg.module, reg.function, reg.arity,
@@ -490,9 +526,8 @@ impl BifTable {
         let mut pdict_bifs = HashSet::default();
         pdict_bifs.reserve(pdict_mfas.len());
         for &(module, function, arity) in pdict_mfas {
-            let key = (module.to_string(), function.to_string(), arity);
-            match by_mfa.get(&key) {
-                Some(&bif_ref) => {
+            match mfa_index_get(&by_mfa, module, function, arity) {
+                Some(bif_ref) => {
                     pdict_bifs.insert(bif_ref);
                 }
                 None => {
@@ -681,10 +716,15 @@ impl BifTable {
     pub fn require_wrapper_module(&mut self, module: &str) {
         self.wrapper_required_bifs
             .resize(self.entries.len() + self.ext.len(), 0);
-        for ((registered_module, _, _), bif) in &self.by_mfa {
-            if registered_module == module {
-                self.wrapper_required_bifs[bif.index() as usize] = 1;
-            }
+        let Some(functions) = self.by_mfa.get(module) else {
+            return;
+        };
+        let refs: Vec<BifRef> = functions
+            .values()
+            .flat_map(|arities| arities.values().copied())
+            .collect();
+        for bif in refs {
+            self.wrapper_required_bifs[bif.index() as usize] = 1;
         }
     }
 
@@ -700,11 +740,15 @@ impl BifTable {
     pub fn require_wrapper_module_owner(&mut self, module: &str, native_impl: &str) {
         self.wrapper_required_bifs
             .resize(self.entries.len() + self.ext.len(), 0);
-        for ((registered_module, _, _), bif) in &self.by_mfa {
-            if registered_module != module {
-                continue;
-            }
-            let Some(entry) = self.entry_view(*bif) else {
+        let refs: Vec<BifRef> = self
+            .by_mfa
+            .get(module)
+            .into_iter()
+            .flat_map(|functions| functions.values())
+            .flat_map(|arities| arities.values().copied())
+            .collect();
+        for bif in refs {
+            let Some(entry) = self.entry_view(bif) else {
                 continue;
             };
             if entry.native_impl == native_impl
@@ -830,12 +874,7 @@ impl BifTable {
                 "runtime Rustler dirty BIF extensions are unsupported: the admission companion \
                  must be linked from the same generated declaration"
             );
-            let key = (
-                entry.module.to_string(),
-                entry.function.to_string(),
-                entry.arity,
-            );
-            if self.by_mfa.contains_key(&key) {
+            if mfa_index_get(&self.by_mfa, entry.module, entry.function, entry.arity).is_some() {
                 continue;
             }
             let idx = self.entries.len() + self.ext.len();
@@ -845,7 +884,13 @@ impl BifTable {
                     .any(|enabled| enabled == tag)
             });
             if admitted {
-                self.by_mfa.insert(key, BifRef::new(idx as u32));
+                mfa_index_insert(
+                    &mut self.by_mfa,
+                    entry.module,
+                    entry.function,
+                    entry.arity,
+                    BifRef::new(idx as u32),
+                );
             }
             let resolved = self.cost_overlay.resolve(
                 BifCostPole::Stateless,
@@ -886,13 +931,8 @@ impl BifTable {
                  must be linked from the same generated declaration"
             );
             let idx = self.entries.len() + self.ext.len();
-            let key = (
-                entry.module.to_string(),
-                entry.function.to_string(),
-                entry.arity,
-            );
             let bif_ref = BifRef::new(idx as u32);
-            if self.by_mfa.contains_key(&key) {
+            if mfa_index_get(&self.by_mfa, entry.module, entry.function, entry.arity).is_some() {
                 panic!(
                     "duplicate BIF registration for {}:{}/{} at ext index {idx}",
                     entry.module, entry.function, entry.arity,
@@ -904,7 +944,13 @@ impl BifTable {
                     .any(|enabled| enabled == tag)
             });
             if admitted {
-                self.by_mfa.insert(key, bif_ref);
+                mfa_index_insert(
+                    &mut self.by_mfa,
+                    entry.module,
+                    entry.function,
+                    entry.arity,
+                    bif_ref,
+                );
             }
             let resolved = self.cost_overlay.resolve(
                 BifCostPole::Stateless,
@@ -936,9 +982,13 @@ impl BifTable {
     /// Look up a BIF by MFA.
     ///
     /// Returns `Some(BifRef)` if the MFA is registered, `None` otherwise.
+    ///
+    /// Allocation-free: the nested index is probed straight from the borrowed
+    /// name views. Every `call_ext` to ordinary Erlang code reaches this probe
+    /// and misses, so the miss must be cheap.
+    #[inline]
     pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<BifRef> {
-        let key = (module.to_string(), function.to_string(), arity);
-        self.by_mfa.get(&key).copied()
+        mfa_index_get(&self.by_mfa, module, function, arity)
     }
 
     /// Retrieve the `BifEntry` for a resolved [`BifRef`].

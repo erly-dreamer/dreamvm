@@ -45,6 +45,14 @@ snapshots for observation. The capability is exclusive to one call, is neither
 `Send` nor `Sync`, exposes no resident or collection borrow, and retains the
 current table as its only live implementation during the resident cutover.
 
+`BifTable::lookup` is on the interpreter's hottest path: every `call_ext` to
+ordinary Erlang code probes it and misses before the call reaches the callee
+module. The MFA index is therefore nested module -> function -> arity over the
+registrations' own `&'static str` names, so a probe from the caller's borrowed
+name views costs three hashes and no allocation. A flat `(String, String, u32)`
+key cannot be probed from `&str`, which would put two heap allocations on every
+external call.
+
 Executable composition may add complete `BifRegistration` descriptors through
 `BifTable::extend_entries`. Inventory and extension rows expose the same body,
 cost model, capability, scheduling and charge metadata, and declaration
