@@ -125,13 +125,19 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     }
 
     dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
-        &profiler,
-        Term::pid(profiler.clone()),
-        profile_options(),
-        schedulers[PROFILER_SCHED].process_table_mut(),
-    )
-    .expect("register the system profiler");
+    {
+        let mut resident_ops = dreamvm_process::ResidentOps::bind(
+            schedulers[PROFILER_SCHED].process_table_mut(),
+            None,
+        );
+        dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+            &profiler,
+            Term::pid(profiler.clone()),
+            profile_options(),
+            &mut resident_ops,
+        )
+        .expect("register the system profiler");
+    }
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let spin = schedulers[WORKER_SCHED]
@@ -165,13 +171,19 @@ fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     assert!(worker_exited, "the real-BEAM profile worker must exit");
 
     dreamvm_bif_erlang::vm_registries::set_current_vm(schedulers[PROFILER_SCHED].vm_registries());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
-        &profiler,
-        atom("undefined"),
-        Term::nil(),
-        schedulers[PROFILER_SCHED].process_table_mut(),
-    )
-    .expect("clear the system profiler");
+    {
+        let mut resident_ops = dreamvm_process::ResidentOps::bind(
+            schedulers[PROFILER_SCHED].process_table_mut(),
+            None,
+        );
+        dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+            &profiler,
+            atom("undefined"),
+            Term::nil(),
+            &mut resident_ops,
+        )
+        .expect("clear the system profiler");
+    }
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // Drain scheduler 1's cross-scheduler inbox. `stuck/0` has no receive

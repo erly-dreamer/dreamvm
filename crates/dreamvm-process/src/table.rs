@@ -78,7 +78,7 @@ type MigrationHomeResolver = Box<dyn Fn(&Pid) -> Option<usize> + Send + Sync>;
 /// term construction or tracer routing. A scheduler installs the trace
 /// implementation from `dreamvm-bif-erlang`; bare `ProcessTable` tests leave
 /// the hook absent.
-pub type ReceiveTraceHook = fn(&mut ProcessTable, &Pid, &Term);
+pub type ReceiveTraceHook = fn(&mut crate::ResidentOps<'_>, &Pid, &Term);
 
 /// Whether a [`CrossSchedSignal`] is a DELIVERY signal: one that ends up in the
 /// target process's `Inbox` (as a message or a drained signal) and is therefore
@@ -885,9 +885,9 @@ impl PendingDistDemonitor {
 /// One pending outbound `DOP_MONITOR_P` to a remote pid.
 ///
 /// Produced by `erlang:monitor/2,3` when the target pid lives on a remote
-/// node. The BIF only sees `&mut ProcessTable`, so it parks the monitor
-/// intent on the table; the daemon drains the queue once per loop
-/// iteration and:
+/// node. The BIF queues the monitor intent through call-scoped
+/// [`crate::ResidentOps`]; the table retains it until the daemon drains the
+/// queue once per loop iteration and:
 ///
 /// 1. Calls `DreamNode::send_monitor_p(&watcher, &target, ref_)`. The target
 ///    owns the peer identity used to select the connection, and the call
@@ -1146,9 +1146,9 @@ type SharedInboundDistNameMonitors = Arc<RwLock<HashMap<(NodeName, DreamRef), Pi
 /// One pending outbound `DOP_LINK` to a remote pid.
 ///
 /// Produced by `erlang:link/1,2` when the target pid lives on a remote node.
-/// The BIF only sees `&mut ProcessTable`, so it parks the link intent here;
-/// the daemon drains the queue and calls `DreamNode::send_link`, which both
-/// emits the wire `{DOP_LINK, Local, Remote}` and records the
+/// The BIF queues the link intent through call-scoped [`crate::ResidentOps`];
+/// the daemon drains the table-owned queue and calls `DreamNode::send_link`,
+/// which both emits the wire `{DOP_LINK, Local, Remote}` and records the
 /// `(local, remote)` pair in the connection's `dist_links` table (so a later
 /// reverse `DOP_EXIT` fires when the local linker exits, and a `nodedown`
 /// delivers a local `noconnection` EXIT).
@@ -1493,9 +1493,10 @@ impl PendingDistSpawnReply {
 /// One pending outbound `DOP_SPAWN_REQUEST` to a remote node.
 ///
 /// Produced by `erts_internal:dist_spawn_request/4` when the target node is
-/// remote. The BIF only sees `&mut ProcessTable`, so it parks the spawn intent
-/// here; the daemon drains the queue and calls `DreamNode::send_spawn_request`
-/// which encodes and flushes the `DOP_SPAWN_REQUEST` wire frame.
+/// remote. The BIF queues the spawn intent through call-scoped
+/// [`crate::ResidentOps`]; the daemon drains the table-owned queue and calls
+/// `DreamNode::send_spawn_request`, which encodes and flushes the
+/// `DOP_SPAWN_REQUEST` wire frame.
 ///
 /// The calling process then blocks on a `receive` waiting for
 /// `{spawn_reply, Ref, ok, Pid}` or `{spawn_reply, Ref, error, Reason}`.
@@ -2646,9 +2647,9 @@ pub struct ProcessTable {
     /// Per-node timer wheel backing `erlang:start_timer/3,4`,
     /// `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
     ///
-    /// The timer BIFs (in `dreamvm-bif-erlang`) register and cancel directly
-    /// against this wheel because they receive `&mut ProcessTable`. The
-    /// scheduler drives expiry by calling [`ProcessTable::expire_timers`] each
+    /// Timer BIFs (in `dreamvm-bif-erlang`) register, cancel, and inspect
+    /// timers through call-scoped [`crate::ResidentOps`]. The scheduler drives
+    /// expiry by calling [`ProcessTable::expire_timers`] each
     /// slot with a fresh `now`; that method delivers `{timeout, Ref, Msg}` to
     /// each fired timer's target mailbox and queues the target in
     /// `pending_wakeups`.
@@ -2666,9 +2667,9 @@ pub struct ProcessTable {
 
     /// Per-Scheduler loaded-module export registry.
     ///
-    /// `bif_function_exported/3` consults this via `&mut ProcessTable` (the
-    /// `wants_process = true` shim's only context handle) when its native-BIF
-    /// check misses. `None` means the registry was never installed (test
+    /// `bif_function_exported/3` consults this through call-scoped
+    /// [`crate::ResidentOps`] when its native-BIF check misses. `None` means
+    /// the registry was never installed (test
     /// paths that construct a bare ProcessTable + dispatch BIFs without a
     /// Scheduler); the BIF then returns `false` for non-builtin MFAs, same
     /// as if the modules genuinely weren't loaded.
@@ -3254,7 +3255,7 @@ impl ProcessTable {
         {
             // The resident table hit is the authority proof for this
             // source-erased delivery key.
-            hook(self, &target, msg);
+            hook(&mut crate::ResidentOps::bind(self, None), &target, msg);
         }
     }
 
@@ -4627,9 +4628,8 @@ impl ProcessTable {
     ///
     /// `bif_send` consults it to map the local node's atom name into an
     /// `AtomIndex` for the `{Name, Node}` send-target form. Other call
-    /// sites already hold their own `Arc<AtomTable>`; this accessor avoids
-    /// threading an extra parameter through `&mut ProcessTable`-only BIF
-    /// signatures.
+    /// sites already hold their own `Arc<AtomTable>`; call-scoped resident
+    /// operations project this shared reference without exposing the table.
     pub fn atom_table(&self) -> &AtomTable {
         &self.atom_table
     }
@@ -11150,9 +11150,9 @@ impl ProcessTable {
 
     /// Mutable borrow of the per-node timer wheel.
     ///
-    /// The `erlang:start_timer` / `cancel_timer` / `read_timer` BIFs reach the
-    /// wheel through here (they receive `&mut ProcessTable`). Returns the
-    /// `&mut TimerWheel` so the BIF can `start` / `cancel` / `read` directly.
+    /// Scheduler and table-level integration code use this low-level borrow.
+    /// Process-aware BIFs instead use the semantic timer operations on
+    /// [`crate::ResidentOps`] and cannot recover the wheel.
     pub fn timers_mut(&mut self) -> &mut TimerWheel {
         &mut self.timers
     }

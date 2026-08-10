@@ -6,12 +6,12 @@
 //!   2. arity = 1: caller + 1 Erlang arg + table.
 //!   3. arity = 3: caller + 3 Erlang args + table (erlang:spawn/3 shape).
 //!
-//! The BIF bodies take `&mut ProcessTable` (the real process table): the
+//! The BIF bodies take a call-scoped `&mut ResidentOps`: the
 //! `wants_process` expansion emits a `ProcessBifRegistration` whose `func` is
-//! typed `fn(&Pid, &[Term], &mut ProcessTable) -> NativeOutcome`, so the shim's
-//! table type must be the concrete `ProcessTable` for the generated
+//! typed `fn(&Pid, &[Term], &mut ResidentOps) -> NativeOutcome`, so the shim's
+//! capability type must be the concrete semantic resident surface for the
 //! registration to typecheck. (Before the registration was emitted, a fake
-//! unconstrained table stood in; that shortcut no longer matches the
+//! unconstrained context stood in; that shortcut no longer matches the
 //! registration's `func` signature.)
 //!
 //! The shims are invoked in `main` to confirm the full generated signature
@@ -20,7 +20,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_process::ProcessTable;
+use dreamvm_process::{ProcessTable, ResidentOps};
 use dreamvm_term::{Pid, Term};
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ use std::sync::Arc;
     cost = 1,
     wants_process = true
 )]
-fn bif_test_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> {
+fn bif_test_self(caller: &Pid, _residents: &mut ResidentOps<'_>) -> Result<Term, Exception> {
     Ok(Term::pid(caller.clone()))
 }
 
@@ -48,7 +48,7 @@ fn bif_test_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Except
     cost = "len(arg1)",
     wants_process = true
 )]
-fn bif_test_echo(_caller: &Pid, val: u64, _table: &mut ProcessTable) -> Result<u64, Exception> {
+fn bif_test_echo(_caller: &Pid, val: u64, _residents: &mut ResidentOps<'_>) -> Result<u64, Exception> {
     Ok(val)
 }
 
@@ -65,7 +65,7 @@ fn bif_test_spawn(
     _module: Term,
     _function: Term,
     _args: Term,
-    _table: &mut ProcessTable,
+    _residents: &mut ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     Err(Exception::error(Term::int(42)))
 }
@@ -81,19 +81,20 @@ fn main() {
         .identity_domain()
         .mint_pid(1, 0)
         .expect("valid local caller");
+    let mut residents = ResidentOps::bind(&mut table, None);
 
     // Case 1: self/0 -- no args from args slice.
-    let _r = bif_test_self_shim(&caller, &[], &mut table);
+    let _r = bif_test_self_shim(&caller, &[], &mut residents);
 
     // Case 2: echo/1 -- one Term arg.
     let arg = Term::int(99);
-    let _r = bif_test_echo_shim(&caller, &[arg], &mut table);
+    let _r = bif_test_echo_shim(&caller, &[arg], &mut residents);
 
     // Case 3: spawn/3 -- three Term args.
     let nil = Term::nil();
     let _r = bif_test_spawn_shim(
         &caller,
         &[nil.clone(), nil.clone(), nil.clone()],
-        &mut table,
+        &mut residents,
     );
 }

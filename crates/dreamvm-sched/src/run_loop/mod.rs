@@ -27,7 +27,7 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{
-    ExitReason, PendingApplyFun, Process, ProcessStatus, ReservedProcess, SpawnOpts,
+    ExitReason, PendingApplyFun, Process, ProcessStatus, ReservedProcess, ResidentOps, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::MigrationOverrideReservationError;
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
@@ -442,7 +442,7 @@ impl Scheduler {
             + 1;
         dreamvm_bif_erlang::system_profile::emit_scheduler(
             &env.vm_registries,
-            table,
+            &mut ResidentOps::bind(table, None),
             scheduler_id,
             "active",
             no_scheds,
@@ -473,7 +473,7 @@ impl Scheduler {
             .saturating_sub(1);
         dreamvm_bif_erlang::system_profile::emit_scheduler(
             &env.vm_registries,
-            table,
+            &mut ResidentOps::bind(table, None),
             scheduler_id,
             "inactive",
             no_scheds,
@@ -1948,14 +1948,19 @@ impl Scheduler {
             // If the slot-boundary shape moves, keep these two emit points at
             // the true schedule-in and schedule-out edges.
             let sched_hook = if task.interp.trace_flags & SCHED_TRACE_FLAGS != 0 {
-                sched_trace_hook(&self.kernel.table, &erl_pid, &task.module, task.interp.ip)
+                sched_trace_hook(
+                    &mut self.kernel.table,
+                    &erl_pid,
+                    &task.module,
+                    task.interp.ip,
+                )
             } else {
                 None
             };
             if let Some((tracer, exiting, mfa)) = sched_hook {
                 let what = if exiting { "in_exiting" } else { "in" };
                 dreamvm_bif_erlang::trace::emit_sched_event(
-                    &mut self.kernel.table,
+                    &mut ResidentOps::bind(&mut self.kernel.table, None),
                     &erl_pid,
                     &tracer,
                     what,
@@ -2003,7 +2008,7 @@ impl Scheduler {
                 let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
                 dreamvm_bif_erlang::system_profile::emit_runnable_proc(
                     &self.env.vm_registries,
-                    &mut self.kernel.table,
+                    &mut ResidentOps::bind(&mut self.kernel.table, None),
                     &erl_pid,
                     "active",
                     where_term,
@@ -2106,7 +2111,13 @@ impl Scheduler {
                     .scheduler_count
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let mut proc_ctx = ProcessBifCtx {
-                    table: &mut self.kernel.table,
+                    resident_ops: ResidentOps::bind(
+                        &mut self.kernel.table,
+                        Some(dreamvm_process::CurrentResident::new(
+                            &erl_pid,
+                            &current_pid_key,
+                        )),
+                    ),
                     services: (&self.kernel.services).into(),
                     // Install the running process's stable identity (OTP `c_p`
                     // analog) once per slot: the pid (borrowed -- the scheduler
@@ -2343,11 +2354,11 @@ impl Scheduler {
             // the loop changes.
             if let Some(module) = post_sched_trace_module.as_ref()
                 && let Some((tracer, exiting, mfa)) =
-                    sched_trace_hook(&self.kernel.table, &erl_pid, module, post_slot_ip)
+                    sched_trace_hook(&mut self.kernel.table, &erl_pid, module, post_slot_ip)
             {
                 let what = if exiting { "out_exiting" } else { "out" };
                 dreamvm_bif_erlang::trace::emit_sched_event(
-                    &mut self.kernel.table,
+                    &mut ResidentOps::bind(&mut self.kernel.table, None),
                     &erl_pid,
                     &tracer,
                     what,
@@ -2398,7 +2409,7 @@ impl Scheduler {
                     let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
                     dreamvm_bif_erlang::system_profile::emit_runnable_proc(
                         &self.env.vm_registries,
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                         &erl_pid,
                         "inactive",
                         where_term,
@@ -3245,7 +3256,7 @@ impl Scheduler {
                     // pure allocation-pressure trigger has none, so 0 -- the same
                     // value OTP reports for `erts_garbage_collect(p, 0, ...)`.
                     emit_gc_event(
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                         &erl_pid,
                         tracer_pid,
                         if major_sweep {
@@ -3906,7 +3917,7 @@ impl Scheduler {
                     let live_after = after.heap_size.saturating_add(after.old_heap_size);
                     let reclaimed = live_before.saturating_sub(live_after);
                     emit_gc_event(
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                         &erl_pid,
                         tracer_pid,
                         if major_sweep {

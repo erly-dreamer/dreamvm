@@ -64,6 +64,7 @@ split one role across private types, but it cannot merge their authority.
 | `ArrivalCell` | Stable delivery admission, PID generation, route epoch, close state, and wake publication | Access to the mutable resident process body |
 | `ResidentBody` | Lifecycle, heap, stack, one mailbox, one active execution mode, a parked native-parent attachment when present, suspended execution state, and cold process state | Cross-thread mutation without a run lease or a second process lifecycle |
 | `RunLease` | Exclusive scheduler mutation of one resident body | Concurrent activation or implicit ownership of ingress |
+| `ResidentOps` | Call-scoped semantic effects and owned observations for the executing resident and explicitly addressed peers | Raw resident or table access, borrowed resident escape, thread transfer, queue or movement authority |
 | `ProcessServices` | Narrow scheduler and VM registry, timer, resource, distribution, host, code, and topology operations | Resident ownership, arrival admission, queue membership, close, or transfer |
 | Child admission | One exact host child request from private reservation through activation, reply, claim, or close | Whole-scheduler mutation or construction of another PID |
 | Query terminal | One exact substrate request and one success, stale, cancellation, close, or teardown result | Routing by numeric scheduler home or unleased resident access |
@@ -594,6 +595,15 @@ These narrow service views let a leased resident use registries, timers,
 resources, distribution, host effects, code, and topology without carrying
 scheduler-wide state or turning a whole-table borrow into resident authority.
 PID-targeted consequences still enter `ArrivalCell`.
+
+Process-aware BIF and interpreter code already use the narrower current-state
+precursor `ResidentOps`. It is an exclusive, call-scoped, thread-bound semantic
+surface over the one current table implementation. It returns owned snapshots
+instead of resident borrows and exposes no table, collection, timer wheel,
+pending map, queue, home, route, or movement handle. Binding a current resident
+validates the exact VM-local pid and local key, so visible wire equality cannot
+mint self authority. The boxed-resident cut changes the owner that implements
+these operations; it does not add a selector or parallel backend.
 
 One scheduler at a time may mutate a `ResidentBody`. The lifecycle is:
 

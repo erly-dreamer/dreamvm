@@ -12,6 +12,7 @@
 
 use dreamvm_bif_traits::{EnvOps, NativeSpawnError};
 use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
+#[cfg(test)]
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{
     ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
@@ -58,7 +59,7 @@ fn binary(s: &str) -> Term {
 pub fn bif_dreamvm_native_get_state_1(
     caller: &Pid,
     target: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     get_state(caller, target, Some(5_000), table)
 }
@@ -78,7 +79,7 @@ pub fn bif_dreamvm_native_get_state_2(
     caller: &Pid,
     target: Term,
     timeout: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let timeout = match timeout.view() {
         ReprView::Int(milliseconds) if milliseconds >= 0 => Some(milliseconds as u64),
@@ -92,7 +93,7 @@ fn get_state(
     caller: &Pid,
     target: Term,
     timeout: Option<u64>,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let target_pid = target
         .as_pid()
@@ -277,7 +278,7 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 )]
 pub fn bif_dreamvm_blocking_pool_info_0(
     _caller: &Pid,
-    _table: &mut ProcessTable,
+    _table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let accounting = &crate::vm_registries::current_or_fallback().blocking_pool;
     let in_flight = accounting.in_flight();
@@ -573,8 +574,11 @@ mod tests {
             .resident_pid(&caller_key)
             .expect("spawned caller is resident");
 
-        let info = bif_dreamvm_blocking_pool_info_0_inner(&caller, &mut table)
-            .expect("blocking_pool_info/0 never raises");
+        let info = bif_dreamvm_blocking_pool_info_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("blocking_pool_info/0 never raises");
         assert_eq!(
             map_get(&info, "in_flight"),
             Term::int(0),
@@ -604,8 +608,11 @@ mod tests {
         assert!(table.install_pending_trap(&socket_waiter, future));
         assert_eq!(table.pending_trap_count(), 1, "the trap setup is real");
 
-        let info = bif_dreamvm_blocking_pool_info_0_inner(&caller, &mut table)
-            .expect("blocking_pool_info/0 never raises");
+        let info = bif_dreamvm_blocking_pool_info_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("blocking_pool_info/0 never raises");
         assert_eq!(
             map_get(&info, "in_flight"),
             Term::int(0),
@@ -646,23 +653,32 @@ mod tests {
 
         crate::set_current_vm(Arc::clone(&known));
         let info = known.blocking_pool.run_tracked(|| {
-            bif_dreamvm_blocking_pool_info_0_inner(&known_caller, &mut known_table)
-                .expect("blocking_pool_info/0 never raises")
+            bif_dreamvm_blocking_pool_info_0_inner(
+                &known_caller,
+                &mut dreamvm_process::ResidentOps::bind(&mut known_table, None),
+            )
+            .expect("blocking_pool_info/0 never raises")
         });
         assert_eq!(map_get(&info, "pool_size"), Term::int(7));
         assert_eq!(map_get(&info, "in_flight"), Term::int(1));
 
         crate::set_current_vm(unknown);
         let info = unknown_accounting.run_tracked(|| {
-            bif_dreamvm_blocking_pool_info_0_inner(&unknown_caller, &mut unknown_table)
-                .expect("blocking_pool_info/0 never raises")
+            bif_dreamvm_blocking_pool_info_0_inner(
+                &unknown_caller,
+                &mut dreamvm_process::ResidentOps::bind(&mut unknown_table, None),
+            )
+            .expect("blocking_pool_info/0 never raises")
         });
         assert_eq!(map_get(&info, "pool_size"), atom("unknown"));
         assert_eq!(map_get(&info, "in_flight"), Term::int(1));
 
         crate::set_current_vm(known);
-        let info = bif_dreamvm_blocking_pool_info_0_inner(&known_caller, &mut known_table)
-            .expect("blocking_pool_info/0 never raises");
+        let info = bif_dreamvm_blocking_pool_info_0_inner(
+            &known_caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut known_table, None),
+        )
+        .expect("blocking_pool_info/0 never raises");
         assert_eq!(map_get(&info, "pool_size"), Term::int(7));
         assert_eq!(map_get(&info, "in_flight"), Term::int(0));
         crate::clear_current_vm();

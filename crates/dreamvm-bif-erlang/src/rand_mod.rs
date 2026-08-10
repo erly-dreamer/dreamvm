@@ -170,6 +170,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
+#[cfg(test)]
 use dreamvm_process::ProcessTable;
 use dreamvm_term::{Pid, ReprOwned, ReprView, Term, biguint_to_f64};
 use erly_symbols::Atom;
@@ -1647,28 +1648,24 @@ fn default_seed_for(pid: &Pid) -> u64 {
     nanos ^ pid_hash_u64(pid).wrapping_mul(0x9E3779B97F4A7C15)
 }
 
-fn caller_key(caller: &Pid, table: &ProcessTable) -> Pid {
+fn caller_key(caller: &Pid, table: &dreamvm_process::ResidentOps<'_>) -> Pid {
     caller
         .local_parts(table.identity_domain())
         .expect("rand: caller must belong to the active VM");
     caller.clone()
 }
 
-fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
+fn read_state(caller: &Pid, table: &mut dreamvm_process::ResidentOps<'_>) -> RandState {
     let default_seed = default_seed_for(caller);
     let caller = caller_key(caller, table);
-    let proc = table
-        .get_mut(&caller)
-        .expect("rand: caller process must exist");
-    if let Some(state) = proc
-        .rare_opt()
-        .and_then(|r| r.rand_state.as_ref())
-        .map(|s| unpack(s))
-    {
-        state
+    if let Some(state) = table.random_state(&caller) {
+        unpack(&state)
     } else {
         let words = exsss_seed_int(default_seed);
-        proc.rare_mut().rand_state = Some(pack_small(words, Alg::Exsss));
+        assert!(
+            table.set_random_state(&caller, pack_small(words, Alg::Exsss)),
+            "rand: caller process must exist"
+        );
         RandState::Small {
             words,
             alg: Alg::Exsss,
@@ -1677,11 +1674,9 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
 }
 
 /// Persist a `RandState` to `Process::rand_state`.
-fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) {
+fn write_state(caller: &Pid, table: &mut dreamvm_process::ResidentOps<'_>, s: &RandState) {
     let caller = caller_key(caller, table);
-    if let Some(proc) = table.get_mut(&caller) {
-        proc.rare_mut().rand_state = Some(repack(s));
-    }
+    table.set_random_state(&caller, repack(s));
 }
 
 /// Queue a `rand_seed` pdict write for the interp to drain after the BIF returns.
@@ -1692,12 +1687,14 @@ fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) {
 /// inline after each successful process-BIF dispatch.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `seed_put/1` line ~2113.
-fn queue_pdict_rand_seed(caller: &Pid, table: &mut ProcessTable, state_tuple: Term) {
+fn queue_pdict_rand_seed(
+    caller: &Pid,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+    state_tuple: Term,
+) {
     let caller = caller_key(caller, table);
-    if let Some(proc) = table.get_mut(&caller) {
-        let key = atom_named("rand_seed");
-        proc.pending_pdict_writes_mut().push((key, state_tuple));
-    }
+    let key = atom_named("rand_seed");
+    table.queue_process_dictionary_write(&caller, key, state_tuple);
 }
 
 // ---------------------------------------------------------------------------
@@ -2266,7 +2263,7 @@ fn list_to_u64s(t: &Term) -> Result<Vec<u64>, Exception> {
 pub fn bif_rand_seed_1(
     caller: &Pid,
     arg: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let state = match arg.view() {
         ReprView::Atom(a) => {
@@ -2301,7 +2298,7 @@ pub fn bif_rand_seed_2(
     caller: &Pid,
     alg_term: Term,
     seed: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let alg = match alg_term.view() {
         ReprView::Atom(a) => {
@@ -2330,7 +2327,10 @@ pub fn bif_rand_seed_2(
     cost = 5,
     wants_process = true
 )]
-pub fn bif_rand_uniform_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+pub fn bif_rand_uniform_0(
+    caller: &Pid,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
     let f = s.next_float();
     write_state(caller, table, &s);
@@ -2356,7 +2356,7 @@ pub fn bif_rand_uniform_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term
 pub fn bif_rand_uniform_1(
     caller: &Pid,
     n: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let n = pos_int_to_biguint(&n).ok_or_else(Exception::badarg_no_interner)?;
     let mut s = read_state(caller, table);
@@ -2385,15 +2385,15 @@ pub fn bif_rand_uniform_1(
     cost = 5,
     wants_process = true
 )]
-pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+pub fn bif_rand_export_seed_0(
+    caller: &Pid,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<Term, Exception> {
     let caller = caller_key(caller, table);
-    let proc = table
-        .get_mut(&caller)
-        .expect("rand: caller process must exist");
-    match proc.rare_opt().and_then(|r| r.rand_state.as_deref()) {
+    match table.random_state(&caller) {
         None => Ok(atom_named("undefined")),
         Some(packed) => {
-            let s = unpack(packed);
+            let s = unpack(&packed);
             let alg_atom = atom_named(s.alg().atom_name());
             Ok(Term::tuple(vec![alg_atom, alg_state_term(&s)]))
         }
@@ -2489,7 +2489,10 @@ pub fn bif_rand_uniform_real_s_1(s_term: Term) -> Result<Term, Exception> {
     cost = 5,
     wants_process = true
 )]
-pub fn bif_rand_uniform_real_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+pub fn bif_rand_uniform_real_0(
+    caller: &Pid,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
     let f = s.uniform_real();
     write_state(caller, table, &s);
@@ -2557,7 +2560,7 @@ pub fn bif_rand_bytes_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
 pub fn bif_rand_bytes_1(
     caller: &Pid,
     n: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let n = non_neg_usize(&n)?;
     let mut s = read_state(caller, table);
@@ -2594,7 +2597,10 @@ pub fn bif_rand_jump_1(s_term: Term) -> Result<Term, Exception> {
     cost = 20,
     wants_process = true
 )]
-pub fn bif_rand_jump_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+pub fn bif_rand_jump_0(
+    caller: &Pid,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<Term, Exception> {
     let s = read_state(caller, table);
     let jumped = s.jump().ok_or_else(Exception::badarg_no_interner)?;
     write_state(caller, table, &jumped);
@@ -2780,7 +2786,10 @@ pub fn bif_rand_normal_s_3(mean: Term, variance: Term, s_term: Term) -> Result<T
     cost = 10,
     wants_process = true
 )]
-pub fn bif_rand_normal_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+pub fn bif_rand_normal_0(
+    caller: &Pid,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
     let x = normal_s_impl(&mut s);
     write_state(caller, table, &s);
@@ -2804,7 +2813,7 @@ pub fn bif_rand_normal_2(
     caller: &Pid,
     mean: Term,
     variance: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let mean_f = match mean.view() {
         ReprView::Float(f) => f,
@@ -3106,8 +3115,18 @@ mod tests {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), seed, &mut table).unwrap();
-        let exported = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            seed,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let exported = bif_rand_export_seed_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let ReprOwned::Tuple(parts) = exported.clone().into_repr_owned() else {
             panic!("export form must be {{Alg, AlgState}}");
         };
@@ -3147,9 +3166,13 @@ mod tests {
     fn seed_2_returns_state_tuple_shape() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let result =
-            bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(4711), &mut table)
-                .unwrap();
+        let result = bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(4711),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let ReprView::Tuple(parts) = result.view() else {
             panic!("expected tuple, got {:?}", result);
         };
@@ -3177,8 +3200,13 @@ mod tests {
     fn seed_2_handler_carries_type_atom() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let result =
-            bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
+        let result = bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let ReprView::Tuple(parts) = result.view() else {
             panic!("expected tuple");
         };
@@ -3201,20 +3229,36 @@ mod tests {
     fn seed_2_makes_uniform_reproducible() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(12345), &mut table).unwrap();
-        let ReprView::Int(first) =
-            bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
-                .unwrap()
-                .view()
-        else {
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(12345),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let ReprView::Int(first) = bif_rand_uniform_1_inner(
+            &caller,
+            Term::int(1_000_000),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view() else {
             panic!("uniform/1 should return an int");
         };
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(12345), &mut table).unwrap();
-        let ReprView::Int(second) =
-            bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
-                .unwrap()
-                .view()
-        else {
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(12345),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let ReprView::Int(second) = bif_rand_uniform_1_inner(
+            &caller,
+            Term::int(1_000_000),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view() else {
             panic!();
         };
         assert_eq!(first, second, "same seed must produce the same draw");
@@ -3224,8 +3268,18 @@ mod tests {
     fn uniform_0_returns_float_in_unit_interval() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(99), &mut table).unwrap();
-        let result = bif_rand_uniform_0_inner(&caller, &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(99),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let result = bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let ReprView::Float(f) = result.view() else {
             panic!("uniform/0 must return a float, got {:?}", result);
         };
@@ -3240,17 +3294,29 @@ mod tests {
     fn uniform_0_varies_across_calls() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(7), &mut table).unwrap();
-        let a = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(7),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let a = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("expected float, got {:?}", other),
         };
-        let b = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        let b = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("expected float, got {:?}", other),
@@ -3264,7 +3330,12 @@ mod tests {
         let caller = spawn_pid(&mut table);
         for n in [1i64, 2, 7, 100, 1_000_000] {
             for _ in 0..32 {
-                let result = bif_rand_uniform_1_inner(&caller, Term::int(n), &mut table).unwrap();
+                let result = bif_rand_uniform_1_inner(
+                    &caller,
+                    Term::int(n),
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+                )
+                .unwrap();
                 let ReprView::Int(v) = result.view() else {
                     panic!("uniform/1 must return an int");
                 };
@@ -3280,9 +3351,19 @@ mod tests {
     fn uniform_1_rejects_non_positive() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let err = bif_rand_uniform_1_inner(&caller, Term::int(0), &mut table).unwrap_err();
+        let err = bif_rand_uniform_1_inner(
+            &caller,
+            Term::int(0),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap_err();
         assert_eq!(format!("{:?}", err.class), "Error");
-        let err = bif_rand_uniform_1_inner(&caller, Term::int(-3), &mut table).unwrap_err();
+        let err = bif_rand_uniform_1_inner(
+            &caller,
+            Term::int(-3),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap_err();
         assert_eq!(format!("{:?}", err.class), "Error");
     }
 
@@ -3291,8 +3372,13 @@ mod tests {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
         let three = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
-        let result =
-            bif_rand_seed_2_inner(&caller, atom_named("exsss"), three, &mut table).unwrap();
+        let result = bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            three,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let ReprView::Tuple(_) = result.view() else {
             panic!("seed/2 must return a tuple");
         };
@@ -3302,33 +3388,55 @@ mod tests {
     fn seed_1_round_trip_reproduces_stream() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let s0 =
-            bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(42), &mut table).unwrap();
-        let a1 = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .view()
+        let s0 = bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(42),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let a1 = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view()
         {
             ReprView::Float(f) => f,
             _ => panic!(),
         };
-        let a2 = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .view()
+        let a2 = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view()
         {
             ReprView::Float(f) => f,
             _ => panic!(),
         };
-        bif_rand_seed_1_inner(&caller, s0, &mut table).unwrap();
-        let b1 = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .view()
+        bif_rand_seed_1_inner(
+            &caller,
+            s0,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let b1 = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view()
         {
             ReprView::Float(f) => f,
             _ => panic!(),
         };
-        let b2 = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .view()
+        let b2 = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view()
         {
             ReprView::Float(f) => f,
             _ => panic!(),
@@ -3342,23 +3450,47 @@ mod tests {
         let mut table = make_table();
         let p1 = spawn_pid(&mut table);
         let p2 = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&p1, atom_named("exsss"), Term::int(123), &mut table).unwrap();
-        bif_rand_seed_2_inner(&p2, atom_named("exsss"), Term::int(123), &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &p1,
+            atom_named("exsss"),
+            Term::int(123),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_rand_seed_2_inner(
+            &p2,
+            atom_named("exsss"),
+            Term::int(123),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let p1_draws: Vec<f64> = (0..4)
-            .map(
-                |_| match bif_rand_uniform_0_inner(&p1, &mut table).unwrap().view() {
+            .map(|_| {
+                match bif_rand_uniform_0_inner(
+                    &p1,
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+                )
+                .unwrap()
+                .view()
+                {
                     ReprView::Float(f) => f,
                     _ => panic!(),
-                },
-            )
+                }
+            })
             .collect();
         let p2_draws: Vec<f64> = (0..4)
-            .map(
-                |_| match bif_rand_uniform_0_inner(&p2, &mut table).unwrap().view() {
+            .map(|_| {
+                match bif_rand_uniform_0_inner(
+                    &p2,
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+                )
+                .unwrap()
+                .view()
+                {
                     ReprView::Float(f) => f,
                     _ => panic!(),
-                },
-            )
+                }
+            })
             .collect();
         assert_eq!(p1_draws, p2_draws, "same seed -> same stream per-process");
     }
@@ -3446,11 +3578,23 @@ mod tests {
         let mut table = make_table();
         let p1 = spawn_pid(&mut table);
         let p2 = spawn_pid(&mut table);
-        let p1_first = match bif_rand_uniform_0_inner(&p1, &mut table).unwrap().view() {
+        let p1_first = match bif_rand_uniform_0_inner(
+            &p1,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view()
+        {
             ReprView::Float(f) => f,
             _ => panic!(),
         };
-        let p2_first = match bif_rand_uniform_0_inner(&p2, &mut table).unwrap().view() {
+        let p2_first = match bif_rand_uniform_0_inner(
+            &p2,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view()
+        {
             ReprView::Float(f) => f,
             _ => panic!(),
         };
@@ -3465,7 +3609,11 @@ mod tests {
     fn export_seed_undefined_before_any_seed() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let result = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
+        let result = bif_rand_export_seed_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(result.view(), ReprView::Atom(_)),
             "export_seed/0 must return undefined before any seed"
@@ -3476,8 +3624,18 @@ mod tests {
     fn export_seed_returns_algorithm_and_state_after_seed() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(4711), &mut table).unwrap();
-        let result = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(4711),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let result = bif_rand_export_seed_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let ReprView::Tuple(parts) = result.view() else {
             panic!("export_seed/0 must return a 2-tuple after seed/2");
         };
@@ -3497,12 +3655,24 @@ mod tests {
     fn export_seed_round_trips_through_seed_s() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(12345), &mut table).unwrap();
-        let exported = bif_rand_export_seed_0_inner(&caller, &mut table).unwrap();
-        let ReprView::Float(direct_draw) = bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .view()
-        else {
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(12345),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let exported = bif_rand_export_seed_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let ReprView::Float(direct_draw) = bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .view() else {
             panic!();
         };
         let state = bif_rand_seed_s_1_inner(exported).unwrap();
@@ -3731,8 +3901,18 @@ mod tests {
     fn normal_0_returns_float() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
-        let result = bif_rand_normal_0_inner(&caller, &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let result = bif_rand_normal_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(result.view(), ReprView::Float(_)),
             "normal/0 must return float"
@@ -3743,10 +3923,20 @@ mod tests {
     fn normal_2_returns_float() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
-        let result =
-            bif_rand_normal_2_inner(&caller, Term::float(0.0), Term::float(1.0), &mut table)
-                .unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let result = bif_rand_normal_2_inner(
+            &caller,
+            Term::float(0.0),
+            Term::float(1.0),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(result.view(), ReprView::Float(_)),
             "normal/2 must return float"
@@ -3758,10 +3948,20 @@ mod tests {
         // queue_pdict_rand_seed must have pushed a pending write.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         // Drain the seed write first.
         table.get_mut(&caller).unwrap().clear_pending_pdict_writes();
-        bif_rand_normal_0_inner(&caller, &mut table).unwrap();
+        bif_rand_normal_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let writes = table.get_mut(&caller).unwrap().pending_pdict_writes();
         assert_eq!(writes.len(), 1, "normal/0 must queue one pdict write");
         let key = atom_named("rand_seed");
@@ -3779,7 +3979,13 @@ mod tests {
     fn seed_2_queues_pdict_write() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let proc = table.get_mut(&caller).unwrap();
         assert_eq!(
             proc.pending_pdict_writes().len(),
@@ -3802,10 +4008,20 @@ mod tests {
     fn uniform_0_queues_pdict_write() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exsss"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         // Clear the seed write; then draw.
         table.get_mut(&caller).unwrap().clear_pending_pdict_writes();
-        bif_rand_uniform_0_inner(&caller, &mut table).unwrap();
+        bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let proc = table.get_mut(&caller).unwrap();
         assert_eq!(
             proc.pending_pdict_writes().len(),
@@ -4479,10 +4695,20 @@ mod tests {
         // exs64 fits the [u64;4] store -> process-implicit API works.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exs64"), seed123(), &mut table).unwrap();
-        let first = match bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
-            .unwrap()
-            .into_repr_owned()
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exs64"),
+            seed123(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let first = match bif_rand_uniform_1_inner(
+            &caller,
+            Term::int(1_000_000),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Int(v) => v,
             other => panic!("{other:?}"),
@@ -4516,10 +4742,19 @@ mod tests {
     fn ring_process_implicit_exs1024s_uniform0() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
-        let f = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exs1024s"),
+            seed123(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let f = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("expected float: {other:?}"),
@@ -4528,9 +4763,12 @@ mod tests {
             f, 0.06907625299228148,
             "exs1024s process-implicit first draw"
         );
-        let f2 = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        let f2 = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("{other:?}"),
@@ -4547,18 +4785,32 @@ mod tests {
         // OTP: rand:seed(exs1024s,{1,2,3}), [rand:uniform(1000000) || ...] -> [430158, 248242].
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
-        let i1 = match bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
-            .unwrap()
-            .into_repr_owned()
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exs1024s"),
+            seed123(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let i1 = match bif_rand_uniform_1_inner(
+            &caller,
+            Term::int(1_000_000),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Int(v) => v,
             other => panic!("{other:?}"),
         };
         assert_eq!(i1, 430158, "exs1024s process-implicit int draw 1");
-        let i2 = match bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
-            .unwrap()
-            .into_repr_owned()
+        let i2 = match bif_rand_uniform_1_inner(
+            &caller,
+            Term::int(1_000_000),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Int(v) => v,
             other => panic!("{other:?}"),
@@ -4570,10 +4822,19 @@ mod tests {
     fn ring_process_implicit_exro928ss_uniform0() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exro928ss"), seed123(), &mut table).unwrap();
-        let f = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exro928ss"),
+            seed123(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let f = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("{other:?}"),
@@ -4582,9 +4843,12 @@ mod tests {
             f, 0.8331330592333566,
             "exro928ss process-implicit first draw"
         );
-        let f2 = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        let f2 = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("{other:?}"),
@@ -4659,27 +4923,48 @@ mod tests {
         // and a re-seed must reproduce the same stream.
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
-        let a = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exs1024s"),
+            seed123(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let a = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("{other:?}"),
         };
-        let b = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        let b = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("{other:?}"),
         };
         assert_ne!(a, b, "consecutive draws must differ");
         // Re-seed and confirm same first draw.
-        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
-        let a2 = match bif_rand_uniform_0_inner(&caller, &mut table)
-            .unwrap()
-            .into_repr_owned()
+        bif_rand_seed_2_inner(
+            &caller,
+            atom_named("exs1024s"),
+            seed123(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let a2 = match bif_rand_uniform_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap()
+        .into_repr_owned()
         {
             ReprOwned::Float(f) => f,
             other => panic!("{other:?}"),

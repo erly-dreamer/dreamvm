@@ -635,7 +635,7 @@ pub fn bif_external_size_2_process(
     _caller: &dreamvm_term::Pid,
     term: Term,
     opts: Term,
-    table: &mut dreamvm_process::ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     // Reuse `term_to_binary/2`'s canonical option parser so the accepted
     // surface (compressed, {compressed,L}, {minor_version,V}, deterministic,
@@ -1413,7 +1413,7 @@ pub fn bif_system_flag_2(
     _caller: &dreamvm_term::Pid,
     flag: Term,
     value: Term,
-    table: &mut dreamvm_process::ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     match flag.view() {
         ReprView::Atom(a) => {
@@ -1429,32 +1429,19 @@ pub fn bif_system_flag_2(
                     //   ? ((Uint16)-1) : ((Uint16)n)`.
                     let n = term_to_non_neg_integer(&value)?;
                     let clamped = n.min(u16::MAX as i64) as u32;
-                    let prev = table.spawn_defaults().with_mut(|d| {
-                        let old = d.fullsweep_after;
-                        d.fullsweep_after = clamped;
-                        old
-                    });
+                    let prev = table.set_default_fullsweep_after(clamped);
                     Ok(Term::from(prev as i64))
                 }
 
                 "min_heap_size" => {
                     let n = term_to_non_neg_integer(&value)?;
-                    let prev = table.spawn_defaults().with_mut(|d| {
-                        let old = d.min_heap_size;
-                        d.min_heap_size = n as usize;
-                        old
-                    });
+                    let prev = table.set_default_min_heap_size(n as usize);
                     Ok(Term::from(prev as i64))
                 }
 
                 "min_bin_vheap_size" => {
                     let n = term_to_non_neg_integer(&value)?;
-                    let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(n as usize, 0);
-                    let prev = table.spawn_defaults().with_mut(|d| {
-                        let old = d.min_bin_vheap_size;
-                        d.min_bin_vheap_size = rounded;
-                        old
-                    });
+                    let prev = table.set_default_min_bin_vheap_size(n as usize);
                     Ok(Term::from(prev as i64))
                 }
 
@@ -1463,11 +1450,7 @@ pub fn bif_system_flag_2(
                     const MAX_BACKTRACE_SIZE: usize = 128;
                     let n = term_to_non_neg_integer(&value)?;
                     let capped = (n as usize).min(MAX_BACKTRACE_SIZE);
-                    let prev = table.spawn_defaults().with_mut(|d| {
-                        let old = d.backtrace_depth;
-                        d.backtrace_depth = capped;
-                        old
-                    });
+                    let prev = table.set_default_backtrace_depth(capped);
                     Ok(Term::from(prev as i64))
                 }
 
@@ -1492,24 +1475,12 @@ pub fn bif_system_flag_2(
                 "max_heap_size" => {
                     let (new_size, new_kill, new_log, new_incl) = parse_max_heap_size(&value)?;
                     // H_MIN_SIZE floor: the current VM-wide min_heap_size default.
-                    let h_min = table.spawn_defaults().get().min_heap_size;
+                    let h_min = table.default_min_heap_size();
                     if new_size != 0 && new_size < h_min {
                         return Err(Exception::badarg_no_interner());
                     }
                     let (prev_size, prev_kill, prev_log, prev_incl) =
-                        table.spawn_defaults().with_mut(|d| {
-                            let prev = (
-                                d.max_heap_size,
-                                d.max_heap_size_kill,
-                                d.max_heap_size_error_logger,
-                                d.max_heap_size_include_shared_binaries,
-                            );
-                            d.max_heap_size = new_size;
-                            d.max_heap_size_kill = new_kill;
-                            d.max_heap_size_error_logger = new_log;
-                            d.max_heap_size_include_shared_binaries = new_incl;
-                            prev
-                        });
+                        table.set_default_max_heap(new_size, new_kill, new_log, new_incl);
                     Ok(build_max_heap_size_prior_map(
                         prev_size, prev_kill, prev_log, prev_incl,
                     ))
@@ -2053,7 +2024,7 @@ fn term_to_non_neg_integer(t: &Term) -> Result<i64, Exception> {
 /// reasons that the next engineer needs to know:
 ///
 ///   1. `fcalls` lives on `dreamvm_interp::ProcessImpl<P>` (the interpreter's
-///      execution state, layer 7). A process BIF here reaches `&mut ProcessTable`
+///      execution state, layer 7). A process BIF here reaches `&mut dreamvm_process::ResidentOps<'_>`
 ///      via `wants_process`, but NOT the interpreter's reduction counter.
 ///   2. Even if `fcalls` could be zeroed, the dispatch loop's yield check is a
 ///      no-op stub at v0.4: `dreamvm-interp/src/lib.rs` runs
@@ -3056,7 +3027,7 @@ pub fn bif_fun_info_2(
     _caller: &dreamvm_term::Pid,
     fun_term: Term,
     item: Term,
-    table: &mut dreamvm_process::ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let closure = match fun_term.view() {
         ReprView::Fun(c) => c,
@@ -3088,7 +3059,7 @@ pub fn bif_fun_info_2(
 fn fun_info_value(
     closure: &dreamvm_term::FunClosure,
     key: &str,
-    table: &dreamvm_process::ProcessTable,
+    table: &dreamvm_process::ResidentOps<'_>,
 ) -> Option<Term> {
     use dreamvm_term::FunKind;
 
@@ -3206,7 +3177,7 @@ fn fun_info_value(
 pub fn bif_fun_info_1(
     _caller: &dreamvm_term::Pid,
     fun_term: Term,
-    table: &mut dreamvm_process::ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let closure = match fun_term.view() {
         ReprView::Fun(c) => c,
@@ -7519,7 +7490,12 @@ mod phase4_iter_tests {
             dreamvm_atom_table::AtomTable::default(),
         ));
         let caller = table.spawn(dreamvm_process::SpawnOpts::default());
-        bif_external_size_2_process_inner(&caller, term, opts, &mut table)
+        bif_external_size_2_process_inner(
+            &caller,
+            term,
+            opts,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
     }
     /// Call `erlang:system_flag/2` from a unit test. The BIF became
     /// `wants_process = true` for the `reset_seq_trace` arm (which walks the
@@ -7547,7 +7523,12 @@ mod phase4_iter_tests {
         let caller = table
             .resident_pid(&pid)
             .expect("spawned pid belongs to this process table");
-        bif_system_flag_2_inner(&caller, flag, value, &mut table)
+        bif_system_flag_2_inner(
+            &caller,
+            flag,
+            value,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
     }
 
     fn sysflag_on_vm(
@@ -7573,7 +7554,12 @@ mod phase4_iter_tests {
             .expect("spawned pid belongs to this process table");
         crate::vm_registries::set_current_vm(vm);
         let _clear = ClearVm;
-        bif_system_flag_2_inner(&caller, flag, value, &mut table)
+        bif_system_flag_2_inner(
+            &caller,
+            flag,
+            value,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
     }
     fn bin(s: &str) -> Term {
         Term::binary(s.as_bytes().to_vec())
@@ -9676,7 +9662,7 @@ mod phase4_iter_tests {
                 &caller,
                 atom("sequential_tracer"),
                 Term::pid(tracer.clone()),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_ok()
         );
@@ -9685,7 +9671,7 @@ mod phase4_iter_tests {
                 &caller,
                 atom("sequential_tracer"),
                 Term::pid(dreamvm_term::Pid::external(tracer.to_erly())),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "an exact-visible external pid must not acquire tracer authority"
@@ -9702,7 +9688,7 @@ mod phase4_iter_tests {
                 &caller,
                 atom("sequential_tracer"),
                 Term::pid(foreign),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "an internal pid from another VM domain must be rejected"
@@ -9714,7 +9700,7 @@ mod phase4_iter_tests {
                 &caller,
                 atom("sequential_tracer"),
                 Term::pid(tracer),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "a dead local pid must not remain eligible as the sequential tracer"
@@ -9724,7 +9710,7 @@ mod phase4_iter_tests {
             &caller,
             atom("sequential_tracer"),
             atom("false"),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         );
         crate::vm_registries::clear_current_vm();
     }
@@ -9748,9 +9734,13 @@ mod phase4_iter_tests {
         let caller = table
             .resident_pid(&pid)
             .expect("spawned pid belongs to this process table");
-        let ret =
-            bif_system_flag_2_inner(&caller, atom("reset_seq_trace"), atom("true"), &mut table)
-                .unwrap();
+        let ret = bif_system_flag_2_inner(
+            &caller,
+            atom("reset_seq_trace"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert_eq!(ret, atom("true"), "reset_seq_trace returns true");
         assert!(
             table.get(&pid).unwrap().flags.seq_trace_token.is_none(),

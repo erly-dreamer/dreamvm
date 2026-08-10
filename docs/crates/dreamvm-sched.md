@@ -113,6 +113,14 @@ minting, node identity, local-PID canonicalization, and registered-name reads or
 removals. The handle cannot perform resident lookup, liveness, arrival
 admission, routing, wake, queue membership, close, or transfer.
 
+Each interpreter slot also binds one non-cloneable, thread-bound `ResidentOps`
+to the scheduler's current table and exact current pid/key. Process-aware BIFs
+receive that semantic capability instead of `&mut ProcessTable`; they can
+request effects and owned observations but cannot recover raw storage or let a
+resident borrow escape. The table is still the sole storage implementation in
+this packet, so the later boxed-resident switch changes the owner behind the
+same operation surface rather than selecting between backends.
+
 The broader service boundary still has to absorb narrow timer, resource,
 distribution, host, code, and topology operations before the resident storage
 flip. Whole-table access remains current only for operations that still require

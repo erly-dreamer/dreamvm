@@ -113,7 +113,7 @@ pub mod message_observation;
 macro_rules! observe_selective_receive_scan {
     (optional $ctx:expr, $found:expr) => {
         if let Some(ctx) = $ctx {
-            ctx.table.record_selective_receive_scan($found)
+            ctx.resident_ops.record_selective_receive_scan($found)
         }
     };
     ($table:expr, $found:expr) => {
@@ -157,6 +157,7 @@ mod process;
 pub mod process_bif;
 mod process_limit;
 mod process_services;
+mod resident_ops;
 pub mod signal_queue;
 mod signals;
 mod table;
@@ -214,6 +215,10 @@ pub use process::{
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
+pub use resident_ops::{
+    AliasReceiveSnapshot, CurrentResident, NativeResidentSnapshot, ResidentExecutionSnapshot,
+    ResidentExitSignalOutcome, ResidentExitWatch, ResidentInfoSnapshot, ResidentOps, SeqTraceFlag,
+};
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitEnvelope, ExitReason, MonitorRef, SignalDispatch};
 /// Rustler `enif_send` prepare/trace/commit compatibility token.

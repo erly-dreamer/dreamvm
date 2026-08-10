@@ -21,7 +21,6 @@
 //! available through `dreamvm:resource_info/0`.
 
 use dreamvm_error::Exception;
-use dreamvm_process::{Process, ProcessStatus};
 use dreamvm_resources::Resource;
 #[cfg(test)]
 use dreamvm_term::Pid;
@@ -29,11 +28,6 @@ use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::ProcessBifCtx;
-
-/// The module atom `install_rust_host` stamps onto a native pid's
-/// `initial_call` (`{dreamvm_native, TypeName, 0}`). The middle element is the
-/// registered native type name.
-const NATIVE_MODULE: &str = "dreamvm_native";
 
 /// The per-page cap on `native_info/0` enumeration. The underlying scan is
 /// O(number of processes), but the returned term is bounded and continued.
@@ -72,35 +66,6 @@ fn binary(s: &str) -> Term {
     Term::binary(s.as_bytes().to_vec())
 }
 
-/// The registered native type for a process, or `None` for a BEAM process.
-///
-/// Two markers make a pid native, matching the two spawn paths:
-/// - `flags.is_fiber` -- a fiber process (its synthetic `dreamvm_fiber:boot/1`
-///   `initial_call` does not carry the `dreamvm_native` stamp, so the fiber flag
-///   is the authoritative marker);
-/// - `initial_call == {dreamvm_native, TypeName, 0}` -- every host installed
-///   through `Scheduler::install_rust_host` (gen_server / supervisor / async /
-///   thread + the system-host roles).
-fn native_type_of(proc: &Process) -> Option<&str> {
-    if proc.flags.is_fiber {
-        return Some("fiber");
-    }
-    match proc.initial_call.as_ref() {
-        Some((m, f, _)) if m.atom().as_str() == NATIVE_MODULE => Some(f.atom().as_str()),
-        _ => None,
-    }
-}
-
-fn native_type_atom(proc: &Process) -> Option<Atom> {
-    if proc.flags.is_fiber {
-        return Some(Atom::known("fiber"));
-    }
-    match proc.initial_call.as_ref() {
-        Some((m, f, _)) if m.atom().as_str() == NATIVE_MODULE => Some(f.atom().clone()),
-        _ => None,
-    }
-}
-
 /// `home => scheduler | host_runtime`: where a native type's body runs. A fiber
 /// is polled on the scheduler thread through `poll_fiber_trap`; every other
 /// native type runs through `dreamvm-host-runtime`.
@@ -130,24 +95,6 @@ fn native_crate(type_name: &str) -> Term {
         (atom("name"), binary(name)),
         (atom("version"), binary(env!("CARGO_PKG_VERSION"))),
     ])
-}
-
-/// `pending => none | trap | await`: the momentary deschedule state, derived
-/// from the process's park machinery. A native mailbox wait takes precedence,
-/// followed by a parked fiber, then an ordinary async trap.
-fn native_pending(proc: &Process) -> &'static str {
-    if proc.mailbox_await.is_some() {
-        "await"
-    } else if proc.flags.is_fiber && proc.fiber_park().is_some() {
-        // A fiber keeps its coroutine driver in `pending_trap` for its entire
-        // lifetime. The more specific park record describes what it is
-        // actually waiting for and must take precedence over that carrier.
-        "await"
-    } else if proc.status == ProcessStatus::TrapWaiting && proc.pending_trap.is_some() {
-        "trap"
-    } else {
-        "none"
-    }
 }
 
 /// This VM's dangling native imports as
@@ -198,16 +145,12 @@ fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> (Term, u32) {
 /// Collect the native pids in a stable (pid-sorted) order, paired with their
 /// type name. This scans the process table; the caller pages the result.
 fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(dreamvm_term::Pid, Atom)>, u32) {
-    let mut visited = 0u32;
+    let visited = u32::try_from(ctx.resident_ops.resident_count()).unwrap_or(u32::MAX);
     let mut natives: Vec<(dreamvm_term::Pid, Atom)> = ctx
-        .table
-        .iter_pids()
-        .filter_map(|pid| {
-            visited = visited.saturating_add(1);
-            let process = ctx.table.get(&pid)?;
-            let ty = native_type_atom(process)?;
-            Some((process.pid.clone(), ty))
-        })
+        .resident_ops
+        .native_residents()
+        .into_iter()
+        .map(|resident| (resident.pid, resident.type_name))
         .collect();
     natives.sort_by_key(|a| a.0.to_erly());
     (natives, visited)
@@ -272,12 +215,12 @@ pub(crate) struct NativeInfoDispatch {
 /// answers `undefined` -- a legitimate query, not an error -- exactly as
 /// `dreamvm:resource_info/1` answers `undefined` for an unregistered type.
 fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &dreamvm_term::Pid) -> (Term, u32) {
-    let ty = match ctx.table.get(pid).and_then(native_type_of) {
-        Some(ty) => ty,
+    let resident = match ctx.resident_ops.native_resident(pid) {
+        Some(resident) => resident,
         None => return (atom("undefined"), 0),
     };
-    let proc = ctx.table.get(pid).expect("native pid observed just above");
-    let pending = native_pending(proc);
+    let ty = resident.type_name.as_str();
+    let pending = resident.pending;
     let (dangling_imports, dangling_visited) = dangling_imports_term(ctx);
     let (nif_interceptions, interceptions_visited) = nif_interceptions_term(ctx);
 

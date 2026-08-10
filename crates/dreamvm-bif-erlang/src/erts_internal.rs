@@ -1273,7 +1273,7 @@ pub fn bif_erts_internal_trace_session_create(
     name: Term,
     tracer: Term,
     _opts: Term,
-    table: &mut dreamvm_process::ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     // The session-level tracer. DREAM routes events to a tracer *process*; a
     // pid binds the session to that process. A tracer-module `{Module, State}`
@@ -1344,7 +1344,7 @@ pub fn bif_erts_internal_trace_info_3(
     session: Term,
     target: Term,
     item: Term,
-    table: &mut dreamvm_process::ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     // Special case: `erts_internal:trace_info(any, PidPortFuncEvent, session)`
     // is the `trace:session_info/1` enumeration probe -- "which sessions trace
@@ -1407,7 +1407,7 @@ pub fn bif_erts_internal_system_monitor_3(
     session: Term,
     pid: Term,
     opts: Term,
-    table: &mut dreamvm_process::ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     validate_monitor_session(&session)?;
     crate::trace::apply_system_monitor(&pid, &opts, table)
@@ -3399,9 +3399,14 @@ mod tests {
         let (mut table, caller) = process_context();
         // Name `s` (atom), Index 0 for the first custom session in this VM.
         let name = Term::atom(erly_symbols::Atom::from_utf8(b"s").unwrap());
-        let r =
-            bif_erts_internal_trace_session_create_inner(&caller, name, nil(), nil(), &mut table)
-                .unwrap();
+        let r = bif_erts_internal_trace_session_create_inner(
+            &caller,
+            name,
+            nil(),
+            nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let ReprView::Tuple(elems) = r.view() else {
             panic!("session_create must return a 2-tuple, got {r:?}");
         };
@@ -3434,7 +3439,7 @@ mod tests {
             atom_named("destroy_test"),
             atom_named("undefined"),
             nil(),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .unwrap();
         let r = bif_erts_internal_trace_session_destroy_inner(handle).unwrap();
@@ -3463,7 +3468,7 @@ mod tests {
             atom_named("local_tracer"),
             Term::pid(tracer.clone()),
             nil(),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("a live local tracer is valid");
         bif_erts_internal_trace_session_destroy_inner(handle).unwrap();
@@ -3474,7 +3479,7 @@ mod tests {
                 atom_named("external_tracer"),
                 Term::pid(dreamvm_term::Pid::external(tracer.to_erly())),
                 nil(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "an exact-visible external pid must not acquire tracer authority"
@@ -3492,7 +3497,7 @@ mod tests {
                 atom_named("foreign_tracer"),
                 Term::pid(foreign),
                 nil(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "an internal pid from another VM domain must be rejected"
@@ -3505,7 +3510,7 @@ mod tests {
                 atom_named("dead_tracer"),
                 Term::pid(tracer),
                 nil(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "a dead local pid must not become a session tracer"
@@ -3531,7 +3536,7 @@ mod tests {
                 atom_named("legacy"),
                 Term::pid(local.clone()),
                 opts.clone(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_ok()
         );
@@ -3542,7 +3547,7 @@ mod tests {
                 atom_named("legacy"),
                 Term::pid(dreamvm_term::Pid::external(local.to_erly())),
                 opts.clone(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "an exact-visible external pid must not acquire monitor authority"
@@ -3560,7 +3565,7 @@ mod tests {
                 atom_named("legacy"),
                 Term::pid(foreign),
                 opts.clone(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "an internal pid from another VM domain must be rejected"
@@ -3573,7 +3578,7 @@ mod tests {
                 atom_named("legacy"),
                 Term::pid(local.clone()),
                 opts,
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "a dead local pid must not remain eligible as the system monitor"
@@ -3609,7 +3614,7 @@ mod tests {
             atom_named("any"),
             nil(),
             atom_named("session"),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .unwrap();
         if let ReprView::Tuple(elems) = r.view() {

@@ -1004,8 +1004,16 @@ The scheduler installs the dependencies that require higher layers:
 - shared registries and the inbox directory.
 
 `ProcessBifRegistration` is the process-aware BIF inventory used by
-`#[bif(..., wants_process)]`. It lets a BIF receive the caller's lifecycle
-record without exposing interpreter internals through this crate. Its
+`#[bif(..., wants_process)]`. It gives a BIF the caller pid and one exclusive,
+call-scoped `ResidentOps` capability. That capability exposes semantic effects
+and owned observations, not `Process`, `ProcessTable`, resident collections,
+timers, pending maps, queue membership, home or route handles, or a dereference
+back to storage. It is neither `Send` nor `Sync`, and no borrowed resident can
+escape the call. The current table remains its sole implementation; this is an
+authority cut, not a second resident backend. When the scheduler supplies a
+current resident, binding validates its exact VM-local pid and table key before
+the capability can use the self fast path. A source-erased or external pid with
+wire-equal visible fields never gains current-resident authority. Its
 `BifCostModel` travels into the compact runtime slot and is evaluated against
 the live arguments. Its cold `BifCostMetadata` travels with the registration
 for audit and calibration, but is intentionally discarded when the runtime

@@ -72,7 +72,12 @@ fn call_proc(
         .lookup("erlang", func, arity)
         .unwrap_or_else(|| panic!("erlang:{func}/{arity} not in ProcessBifTable"));
     bif_table
-        .dispatch(idx, caller, args, table)
+        .dispatch(
+            idx,
+            caller,
+            args,
+            &mut dreamvm_process::ResidentOps::bind(table, None),
+        )
         .into_sync_result()
 }
 
@@ -2282,7 +2287,7 @@ fn pi_seq_token(table: &mut ProcessTable, pid: &Pid) -> Term {
         pid,
         Term::pid(pid.clone()),
         atom_term("sequential_trace_token"),
-        table,
+        &mut dreamvm_process::ResidentOps::bind(table, None),
     )
     .expect("process_info sequential_trace_token");
     match res.into_repr_owned() {

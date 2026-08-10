@@ -46,8 +46,9 @@
 //!   reduction counter.
 //! - [`Dispatcher`]: drives the instruction loop for a process slot and returns
 //!   a [`DispatchStep`] outcome each time the process leaves the loop.
-//! - [`ProcessBifCtx`]: the scheduler-owned VM services (process table, code
-//!   server, ETS, ports, timers, tracing) lent to the slot for one drive.
+//! - [`ProcessBifCtx`]: call-scoped resident operations plus scheduler-owned
+//!   VM services (code server, ETS, ports, timers, tracing) lent to the slot
+//!   for one drive.
 //!   This boundary also completes `ets:internal_request_all/0`: ETS supplies
 //!   the directory snapshot, then the interpreter mints its request ref and
 //!   queues the scheduler-count replies into the caller's mailbox.
@@ -113,10 +114,9 @@ use dreamvm_native_code::{
     record_native_boundary_event,
 };
 use dreamvm_persistent_term::PersistentTermTable;
-use dreamvm_process::{
-    DebugFuture, ExitDelivery, LocalPidKey, OutgoingMonitorTarget, ProcessServices, ProcessTable,
-    Signal, SignalDispatch, SystemTaskKind,
-};
+use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps, Signal};
+#[cfg(test)]
+use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
 };
@@ -391,7 +391,7 @@ impl TraceCallerContext<'_> {
 ///
 /// OTP: `erts_trace_call` in `erl_trace.c`.
 fn maybe_emit_call_trace(
-    table: &mut ProcessTable,
+    table: &mut ResidentOps<'_>,
     current_pid: &dreamvm_term::Pid,
     module: &str,
     function: &str,
@@ -407,18 +407,7 @@ fn maybe_emit_call_trace(
     // dispatch site in op_call_ext) BEFORE this function, unconditionally.
     // Do not call it here to avoid double-counting.
 
-    let (trace_flags, tracer) = {
-        let Some(proc) = table.get(current_pid) else {
-            return CallTraceDecision::suppress();
-        };
-        // `effective_trace_flags` masks to zero for a `sensitive` process, so
-        // call tracing (and call/return-trace emission) is suppressed exactly
-        // as OTP suppresses it when `all_trace_flags` collapses to `F_SENSITIVE`.
-        (
-            proc.flags.effective_trace_flags(),
-            proc.flags.tracer.clone(),
-        )
-    };
+    let (trace_flags, tracer) = table.process_trace_pair(current_pid);
 
     if trace_flags & TRACE_CALLS == 0 {
         return CallTraceDecision::suppress();
@@ -475,8 +464,7 @@ fn maybe_emit_call_trace(
     let caller_mfa = trace_ctx.caller_mfa();
     let process_dump = trace_ctx.backtrace();
     let tracee_identity = table
-        .get(current_pid)
-        .map(|process| process.pid.clone())
+        .resident_pid(current_pid)
         .expect("a running tracee is resident in its process table");
     let env = dreamvm_ets::MatchEnv::for_caller(Term::pid(tracee_identity))
         .with_trace_context(caller_mfa, process_dump);
@@ -539,14 +527,8 @@ fn maybe_emit_call_trace(
 
     // Apply the `silent` action to the tracee's PCB flags (OTP: `matchSilent`
     // toggles `F_TRACE_SILENT` on the process, `erl_db_util.c:3004`).
-    if let Some(silent) = decision.silent
-        && let Some(proc) = table.get_mut(current_pid)
-    {
-        if silent {
-            proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_SILENT;
-        } else {
-            proc.flags.trace_flags &= !dreamvm_trace::flags::TRACE_SILENT;
-        }
+    if let Some(silent) = decision.silent {
+        table.set_trace_silent(current_pid, silent, dreamvm_trace::flags::TRACE_SILENT);
     }
 
     // Apply the `{enable_trace, _}` / `{disable_trace, _}` actions to the target
@@ -574,14 +556,8 @@ fn maybe_emit_call_trace(
                 _ => None,
             },
         };
-        if let Some(pid) = target_pid
-            && let Some(proc) = table.get_mut(&pid)
-        {
-            if op.enable {
-                proc.flags.trace_flags |= op.flags;
-            } else {
-                proc.flags.trace_flags &= !op.flags;
-            }
+        if let Some(pid) = target_pid {
+            table.apply_trace_flag_bits(&pid, op.flags, op.enable);
         }
     }
 
@@ -965,8 +941,8 @@ impl<'a> From<&'a ProcessServices> for ProcessServicesCtx<'a> {
 /// callers that do not need process BIFs (for example unit tests and
 /// `call_function`) can pass `None` and pay no overhead.
 pub struct ProcessBifCtx<'a> {
-    /// The `ProcessTable` for the current scheduler.
-    pub table: &'a mut ProcessTable,
+    /// Call-scoped semantic resident effects for this scheduler slot.
+    pub resident_ops: ResidentOps<'a>,
     /// VM identity and registered-name authority for this slot.
     ///
     /// Production contexts borrow the handle rooted by the scheduler kernel,
@@ -1254,7 +1230,9 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for ProcessBifCtx<'_> {
             data,
             safe,
             self.atom_table,
-            self.table.export_lookup().map(|lookup| lookup.as_ref()),
+            self.resident_ops
+                .export_lookup()
+                .map(|lookup| lookup.as_ref()),
             self.services.identity_domain(),
         )
     }
@@ -1329,9 +1307,9 @@ impl ProcessBifCtx<'_> {
         // `has_due_timer` reads the clock (a vDSO monotonic read) ONLY when a
         // timer is on this worker's wheel, so the timer-free hot path pays no
         // clock cost. Mirrors the scheduler-side gate's R2c deadline discipline.
-        if self.table.has_due_timer()
-            || !self.table.pending_wakeups.is_empty()
-            || self.table.has_pending_trap_candidates()
+        if self.resident_ops.has_due_timer()
+            || self.resident_ops.has_pending_wakeups()
+            || self.resident_ops.has_pending_trap_candidates()
         {
             return false;
         }
@@ -1366,62 +1344,7 @@ impl ProcessBifCtx<'_> {
     /// staged entries, no signals) this is a single keyed table lookup.
     #[inline]
     fn ingest_current(&mut self, fallback: &dreamvm_term::Pid) -> bool {
-        match &self.current_process {
-            Some(slot) => self.table.ingest_by_local_key_and_check(slot.key),
-            None => self.table.ingest_and_check(fallback),
-        }
-    }
-
-    /// Borrow the current process immutably (keyed lookup when local).
-    #[inline]
-    fn current_process_or(
-        &self,
-        fallback: &dreamvm_term::Pid,
-    ) -> Option<&dreamvm_process::Process> {
-        match &self.current_process {
-            Some(slot) => self.table.get_by_local_key(slot.key),
-            None => self.table.get(fallback),
-        }
-    }
-
-    /// Borrow the current process mutably (keyed lookup when local).
-    #[inline]
-    fn current_process_mut_or(
-        &mut self,
-        fallback: &dreamvm_term::Pid,
-    ) -> Option<&mut dreamvm_process::Process> {
-        match &self.current_process {
-            Some(slot) => self.table.get_mut_by_local_key(slot.key),
-            None => self.table.get_mut(fallback),
-        }
-    }
-
-    /// Run `f` against a short immutable borrow of the current process.
-    ///
-    /// `None` when the process is not resident. No borrow escapes the call, so
-    /// the table is free to rehash afterward -- the safe-Rust stand-in for
-    /// dereferencing OTP's `c_p`.
-    #[inline]
-    fn with_current_process_ref<R>(
-        &self,
-        fallback: &dreamvm_term::Pid,
-        f: impl FnOnce(&dreamvm_process::Process) -> R,
-    ) -> Option<R> {
-        self.current_process_or(fallback).map(f)
-    }
-
-    /// Run `f` against a short mutable borrow of the current process.
-    ///
-    /// Consolidates multi-step current-process work (token consume + timer
-    /// take, save-pointer advance) into one keyed lookup. `None` when the
-    /// process is not resident.
-    #[inline]
-    fn with_current_process<R>(
-        &mut self,
-        fallback: &dreamvm_term::Pid,
-        f: impl FnOnce(&mut dreamvm_process::Process) -> R,
-    ) -> Option<R> {
-        self.current_process_mut_or(fallback).map(f)
+        self.resident_ops.ingest_and_has_signals(fallback)
     }
 
     /// Drain-and-forward the running process's own mailbox in receive order.
@@ -1457,7 +1380,7 @@ impl ProcessBifCtx<'_> {
         // signals before the sweep observes the mailbox, mirroring the receive
         // path's drain at `loop_rec`. A kill propagates as `Err`.
         drain_signals(self, who)?;
-        Ok(self.table.sweep_self_mailbox(who, decide))
+        Ok(self.resident_ops.sweep_self_mailbox(who, decide))
     }
 }
 
@@ -1549,9 +1472,11 @@ pub fn process_jit_context_admitted(ctx: &ProcessBifCtx<'_>) -> bool {
     let Some(caller) = process_jit_current_pid(ctx) else {
         return false;
     };
-    ctx.current_process_or(caller).is_some_and(|proc| {
-        native_jit_observability_admitted(proc.flags.trace_flags, proc.flags.save_calls_depth)
-    })
+    ctx.resident_ops
+        .jit_observability(caller)
+        .is_some_and(|(trace_flags, save_calls_depth)| {
+            native_jit_observability_admitted(trace_flags, save_calls_depth)
+        })
 }
 
 /// Drain pending signals and peek the current receive candidate.
@@ -1572,10 +1497,8 @@ pub fn process_jit_loop_rec_peek(ctx: &mut ProcessBifCtx<'_>) -> Result<Option<T
         name: "process-jit-loop-rec-no-current-pid",
     })?;
     drain_signals(ctx, caller)?;
-    let peeked = ctx
-        .current_process_mut_or(caller)
-        .and_then(|proc| proc.inbox.peek_current().cloned());
-    dreamvm_process::observe_selective_receive_scan!(ctx.table, peeked.is_some());
+    let peeked = ctx.resident_ops.peek_current_message(caller);
+    dreamvm_process::observe_selective_receive_scan!(&mut ctx.resident_ops, peeked.is_some());
     Ok(peeked)
 }
 
@@ -1594,9 +1517,7 @@ pub fn process_jit_loop_rec_end(ctx: &mut ProcessBifCtx<'_>) -> Result<(), Inter
         opcode: 0,
         name: "process-jit-loop-rec-end-no-current-pid",
     })?;
-    if let Some(proc) = ctx.current_process_mut_or(caller) {
-        proc.inbox.advance_save();
-    }
+    ctx.resident_ops.advance_receive_save(caller);
     Ok(())
 }
 
@@ -1646,7 +1567,7 @@ pub fn process_jit_send(
     };
     use dreamvm_process::FastSend;
     match ctx
-        .table
+        .resident_ops
         .try_deliver_local_pid_user_fast(caller, target_pid, &msg_term)
     {
         FastSend::Fallback => return Err(process_jit_unsupported("process-jit-send-full-path")),
@@ -1683,34 +1604,19 @@ pub fn process_jit_remove_message(
     // Consolidated current-process access: consume the matched message's token
     // AND disarm the receive-after timer in a single keyed borrow (mirrors the
     // interpreter `op_remove_message`); the wheel entry is cancelled just after.
-    let consumed = ctx.with_current_process(caller, |proc| {
-        let token = match proc.consume_current_msg_token() {
-            dreamvm_process::MsgToken::Undefined => None,
-            dreamvm_process::MsgToken::Nil => {
-                proc.reset_seq_trace_token();
-                None
-            }
-            dreamvm_process::MsgToken::Token(token) => {
-                let arrived = (*token).clone();
-                proc.apply_inbound_seq_trace_token(*token);
-                Some(arrived)
-            }
-        };
-        let armed = proc.take_armed_receive_timer();
-        (token, armed)
-    });
-    dreamvm_process::observe_selective_receive_removal!(ctx.table, consumed.is_some());
+    let consumed = ctx.resident_ops.consume_current_message_state(caller);
+    dreamvm_process::observe_selective_receive_removal!(&mut ctx.resident_ops, consumed.is_some());
     let (arrived_token, armed_timer) = consumed.unwrap_or((None, None));
     if let Some(token) = arrived_token {
         dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
-            ctx.table,
+            &mut ctx.resident_ops,
             &token,
             caller,
             matched_msg.clone(),
         );
     }
     if let Some(r) = armed_timer {
-        ctx.table.cancel_receive_timer_ref(&r);
+        ctx.resident_ops.cancel_receive_timer_ref(&r);
     }
     Ok(())
 }
@@ -1758,7 +1664,7 @@ impl<'a> ProcessBifCtx<'a> {
     ) -> Self {
         let services = table.process_services();
         ProcessBifCtx {
-            table,
+            resident_ops: ResidentOps::bind(table, None),
             services: ProcessServicesCtx::Owned(services),
             current_process: None,
             running_slot: None,
@@ -4197,7 +4103,7 @@ fn registered_process(
 }
 
 fn deliver_heart_shutdown(
-    table: &mut ProcessTable,
+    residents: &mut ResidentOps<'_>,
     wakeups: &mut Vec<Wake>,
     heart: Pid,
     parents: Vec<Term>,
@@ -4208,7 +4114,7 @@ fn deliver_heart_shutdown(
     let mut delivered = false;
     for parent in parents {
         let message = Term::tuple(vec![exit_atom.clone(), parent, shutdown_atom.clone()]);
-        delivered |= table.send(&heart, message);
+        delivered |= residents.send(&heart, message);
     }
     if delivered {
         wakeups.push(Wake::plain(heart));
@@ -4234,7 +4140,7 @@ fn stop_heart(ctx: &mut ProcessBifCtx<'_>) {
     if let Some(init) = registered_process(&ctx.services, ctx.atom_table, "init") {
         parents.push(Term::pid(init));
     }
-    deliver_heart_shutdown(ctx.table, &mut ctx.wakeups, heart, parents);
+    deliver_heart_shutdown(&mut ctx.resident_ops, &mut ctx.wakeups, heart, parents);
 }
 
 fn dispatch_init<P: SchedulingPolicy>(
@@ -6054,7 +5960,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     let loaded = server.lookup_current(&m);
                     if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
                         && let (Some(dm), Some(lookup)) =
-                            (loaded.as_ref(), ctx.table.export_lookup())
+                            (loaded.as_ref(), ctx.resident_ops.export_lookup())
                     {
                         let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
                         lookup.commit_etf_export_entries(&entries);
@@ -6147,7 +6053,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             server.set_source_path(&m, resolved.filename);
             // Mirror into the dispatch table.
             let loaded = server.lookup_current(&m);
-            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.table.export_lookup()) {
+            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.resident_ops.export_lookup()) {
                 let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
                 lookup.commit_etf_export_entries(&entries);
             }
@@ -6223,7 +6129,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                         let loaded = server.lookup_current(m);
                         if matches!(load_result, dreamvm_code_server::EnsureLoaded::Loaded)
                             && let (Some(dm), Some(lookup)) =
-                                (loaded.as_ref(), ctx.table.export_lookup())
+                                (loaded.as_ref(), ctx.resident_ops.export_lookup())
                         {
                             let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
                             lookup.commit_etf_export_entries(&entries);
@@ -6660,7 +6566,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
             let loaded = server.lookup_current(&module_atom_val);
-            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.table.export_lookup()) {
+            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.resident_ops.export_lookup()) {
                 let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
                 lookup.commit_etf_export_entries(&entries);
             }
@@ -6825,7 +6731,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 server.delete_current(&m),
                 dreamvm_code_server::DeleteResult::Deleted
             );
-            if result && let Some(lookup) = ctx.table.export_lookup() {
+            if result && let Some(lookup) = ctx.resident_ops.export_lookup() {
                 lookup.commit_etf_export_entries(&[]);
             }
             drop(server_guard);
@@ -6989,7 +6895,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             server.set_loaded_filename(&m, recorded_filename);
             // Mirror into module_table snapshot so same-slot dispatch works.
             let loaded = server.lookup_current(&m);
-            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.table.export_lookup()) {
+            if let (Some(dm), Some(lookup)) = (loaded.as_ref(), ctx.resident_ops.export_lookup()) {
                 let entries = dispatch::runtime_code_loading::declared_etf_entries(dm);
                 lookup.commit_etf_export_entries(&entries);
             }
@@ -7294,7 +7200,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     loaded_modules.push((dm, missing));
                 }
             }
-            if let Some(lookup) = ctx.table.export_lookup() {
+            if let Some(lookup) = ctx.resident_ops.export_lookup() {
                 lookup.commit_etf_export_entries(&atomic_etf_entries);
             }
             drop(server_guard);
@@ -9900,8 +9806,8 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
 
     // -- NIF-1 privileged verbs (the `Env` cross-process tier) -------------
     //
-    // Each routes to `ctx.table` (the `ProcessTable`) using this process's own
-    // identity (`self.pid`) as the caller -- the same shape the hand-written
+    // Each routes through call-scoped `ctx.resident_ops` using this process's
+    // own identity (`self.pid`) as the caller, the same shape the hand-written
     // `wants_process` BIFs (`bif_send`, `bif_link`, `bif_monitor_2`, ...) use.
     // Dormant until NIF-2+ consumers construct an `Env`.
 
@@ -9910,9 +9816,8 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn group_leader(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_term::Pid {
-        ctx.table
-            .get(&self.pid)
-            .and_then(|process| process.group_leader.clone())
+        ctx.resident_ops
+            .group_leader(&self.pid)
             .unwrap_or_else(|| self.pid.clone())
     }
 
@@ -9944,7 +9849,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
-        dreamvm_bif_erlang::trace::execute_nif_send(ctx.table, &self.pid, target, msg)
+        dreamvm_bif_erlang::trace::execute_nif_send(&mut ctx.resident_ops, &self.pid, target, msg)
     }
 
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
@@ -9977,7 +9882,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             _ => {}
         }
         let delivered = ctx
-            .table
+            .resident_ops
             .deliver_send(&self.pid, to, &msg, true)
             .map_err(|_| Exception::badarg_no_interner())?;
 
@@ -9994,17 +9899,13 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // the receiver's mailbox but dropped the SEND event the two BEAM seams
         // emit. OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND,
         // ...)`.
-        if let Some(token) = ctx
-            .table
-            .get(&self.pid)
-            .and_then(|p| p.flags.seq_trace_token.clone())
-        {
+        if let Some(token) = ctx.resident_ops.seq_trace_token(&self.pid) {
             let receiver = match &delivered {
                 Some(target_pid) => Term::pid(target_pid.clone()),
                 None => to.clone(),
             };
             dreamvm_bif_erlang::seq_trace::emit_seq_trace_send(
-                ctx.table,
+                &mut ctx.resident_ops,
                 &token,
                 &self.pid,
                 receiver,
@@ -10018,20 +9919,20 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
-        ctx.table.link(&self.pid, target)
+        ctx.resident_ops.link(&self.pid, target)
     }
 
     fn unlink(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> bool {
         if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
-        ctx.table.unlink(&self.pid, target)
+        ctx.resident_ops.unlink(&self.pid, target)
     }
 
     fn monitor(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid) -> Option<dreamvm_term::Ref> {
         target.local_parts(ctx.services.identity_domain())?;
         let mref = ctx.services.mint_ref();
-        ctx.table
+        ctx.resident_ops
             .monitor(&self.pid, target, mref)
             .map(|dreamvm_process::MonitorRef(r)| r)
     }
@@ -10066,7 +9967,11 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // to the shared `monitor/2` remote-arm setup.
         let mref = ctx.services.mint_ref();
         dreamvm_bif_erlang::process::setup_remote_name_monitor(
-            ctx.table, &self.pid, name_idx, node_idx, &mref,
+            &mut ctx.resident_ops,
+            &self.pid,
+            name_idx,
+            node_idx,
+            &mref,
         )?;
         Ok(mref)
     }
@@ -10081,7 +9986,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         if target.local_parts(ctx.services.identity_domain()).is_none() {
             return false;
         }
-        ctx.table.demonitor(
+        ctx.resident_ops.demonitor(
             &self.pid,
             target,
             &dreamvm_process::MonitorRef(mref.clone()),
@@ -10099,7 +10004,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             target,
             reason,
             false,
-            ctx.table,
+            &mut ctx.resident_ops,
             &mut ctx.signal_wakeups,
         )
         .expect("a pid-targeted exit signal is valid");
@@ -10116,8 +10021,8 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // The wheel + fire path are shared with `erlang:start_timer` verbatim;
         // this is the native ARM entry point. A bad dest maps to `badarg`, the
         // same shape the hand-written timer BIFs raise.
-        ctx.table
-            .arm_native_timer(dest, delay_ms, msg, wrapped)
+        ctx.resident_ops
+            .arm_native_timer(dest, delay_ms, &msg, wrapped)
             .map_err(|_| Exception::badarg_no_interner())
     }
 
@@ -10127,7 +10032,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         timer_ref: &dreamvm_term::Ref,
         cancel: bool,
     ) -> Option<u64> {
-        ctx.table.access_native_timer(timer_ref, cancel)
+        ctx.resident_ops.access_native_timer(timer_ref, cancel)
     }
 
     fn persistent_term_get(&mut self, ctx: &mut ProcessBifCtx<'_>, key: &Term) -> Option<Term> {
@@ -10193,7 +10098,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn is_process_alive(&mut self, ctx: &mut ProcessBifCtx<'_>, pid: &Pid) -> bool {
-        ctx.table.is_alive_observed(pid)
+        ctx.resident_ops.is_alive_observed(pid)
     }
 
     fn register_name(
@@ -10215,7 +10120,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         if pid.local_parts(ctx.services.identity_domain()).is_none() {
             return Err(dreamvm_bif_traits::RegisterError::NotAlive);
         }
-        ctx.table
+        ctx.resident_ops
             .register_name(name_idx, pid.clone())
             .map_err(|e| match e {
                 dreamvm_process::NameRegError::NameAlreadyRegistered => {
@@ -10253,10 +10158,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     fn set_trap_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, on: bool) -> bool {
         // The flag lives on the executing process's `Process` state in the
         // table (`self.pid`), the same object `erlang:process_flag/2` mutates.
-        match ctx.table.get_mut(&self.pid) {
-            Some(proc) => SignalDispatch::process_flag_trap_exit(proc, on),
-            None => false,
-        }
+        ctx.resident_ops
+            .set_trap_exit(&self.pid, on)
+            .unwrap_or(false)
     }
 
     fn set_priority(
@@ -10265,10 +10169,8 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         priority: dreamvm_bif_traits::Priority,
     ) -> dreamvm_bif_traits::Priority {
         let new_prio = priority_to_process(priority);
-        match ctx.table.get_mut(&self.pid) {
-            Some(proc) => {
-                process_to_priority(SignalDispatch::process_flag_priority(proc, new_prio))
-            }
+        match ctx.resident_ops.set_priority(&self.pid, new_prio) {
+            Some(prior) => process_to_priority(prior),
             None => dreamvm_bif_traits::Priority::Normal,
         }
     }
@@ -10277,11 +10179,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // Subscribe first (the flag the nodeup/nodedown fan-out replays, plus
         // the native NODES classifier bit), THEN snapshot -- the P4
         // subscribe-then-snapshot order that admits a duplicate but never a gap.
-        if let Some(proc) = ctx.table.get_mut(&self.pid) {
-            proc.flags
-                .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
-            proc.flags.arm_kernel(dreamvm_bif_traits::KernelMask::NODES);
-        } else {
+        if !ctx.resident_ops.subscribe_native_monitor_nodes(&self.pid) {
             return Vec::new();
         }
         // The connected-node snapshot the VM node pool holds (what
@@ -10301,7 +10199,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
     ) -> Option<std::sync::Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
-        ctx.table.native_spawner().map(std::sync::Arc::clone)
+        ctx.resident_ops.native_spawner()
     }
 
     fn nodes(&mut self, _ctx: &mut ProcessBifCtx<'_>) -> Vec<erly_symbols::NodeName> {
@@ -10321,11 +10219,11 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         pid: &Pid,
     ) -> Option<dreamvm_bif_traits::ProcessSummary> {
         pid.local_parts(ctx.services.identity_domain())?;
-        ctx.table.process_summary(pid)
+        ctx.resident_ops.process_summary(pid)
     }
 
     fn memory(&mut self, ctx: &mut ProcessBifCtx<'_>) -> dreamvm_bif_traits::MemoryStats {
-        ctx.table.memory_stats()
+        ctx.resident_ops.memory_stats()
     }
 
     fn trap_signal(&mut self, ctx: &mut ProcessBifCtx<'_>, sig: dreamvm_bif_traits::Sig) {
@@ -10334,13 +10232,10 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // producer) from the pending-arm request `subscribe_signal` records --
         // the interpreter layer owns no runtime to spawn it here.
         let pid = self.pid.clone();
-        match ctx.table.get_mut(&pid) {
-            Some(proc) => proc
-                .flags
-                .arm_kernel(dreamvm_bif_traits::KernelMask::SIGNALS),
-            None => return,
+        if !ctx.resident_ops.arm_kernel_signals(&pid) {
+            return;
         }
-        ctx.table.subscribe_signal(pid, sig.atom_name());
+        ctx.resident_ops.subscribe_signal(pid, sig.atom_name());
     }
 
     fn setup_closure_entry(
@@ -10491,7 +10386,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bt.as_ref(),
                                         closure.module.atom(),
-                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
+                                        c.resident_ops
+                                            .export_lookup()
+                                            .map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -10576,7 +10473,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bt.as_ref(),
                                         closure.module.atom(),
-                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
+                                        c.resident_ops
+                                            .export_lookup()
+                                            .map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -10957,7 +10856,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 };
             }
             // Process-aware BIF (`fun M:F/A` that resolves to a body needing
-            // `&mut ProcessTable`: e.g. a dynamically-applied `spawn`,
+            // call-scoped `ResidentOps`: e.g. a dynamically-applied `spawn`,
             // `monitor`, `link`, or an aggregated ssl/inet/pg process BIF).
             // BEAM-faithful precedence mirrors the direct `CallExt` path: a
             // native BIF wins (handled above), then the ProcessBifTable, then
@@ -10967,7 +10866,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             //
             // Threading the `ProcessBifCtx` here makes the apply path dispatch
             // a process BIF identically to a direct call (ADR 0008): same
-            // `process_bif_table.dispatch(idx, caller, args, table)` call shape
+            // `process_bif_table.dispatch(idx, caller, args, resident_ops)` shape
             // the `op_call_ext` ProcessBif arm uses. `apply_fun_inner` is
             // synchronous and returns `Result<Term, Exception>`, so a Trap /
             // ApplyFunCall cannot route out -- but process BIFs do not trap
@@ -10994,7 +10893,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     })
                 }) {
                     NativeOutcome::Return(t) => {
-                        c.signal_wakeups.extend(c.table.take_pending_wakeups());
+                        c.signal_wakeups
+                            .extend(c.resident_ops.take_pending_wakeups());
                         Ok(t)
                     }
                     NativeOutcome::Yielding(_) => unreachable!(
@@ -11055,7 +10955,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bif_table.as_ref(),
                                         closure.module.atom(),
-                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
+                                        c.resident_ops
+                                            .export_lookup()
+                                            .map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -11146,7 +11048,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bif_table.as_ref(),
                                         missing.atom(),
-                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
+                                        c.resident_ops
+                                            .export_lookup()
+                                            .map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -11236,7 +11140,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                         c.atom_table,
                                         bt.as_ref(),
                                         closure.module.atom(),
-                                        c.table.export_lookup().map(|lookup| lookup.as_ref()),
+                                        c.resident_ops
+                                            .export_lookup()
+                                            .map(|lookup| lookup.as_ref()),
                                     ),
                                     _ => Ok(None),
                                 }
@@ -11387,7 +11293,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     c.atom_table,
                                     bif_table.as_ref(),
                                     missing.atom(),
-                                    c.table.export_lookup().map(|lookup| lookup.as_ref()),
+                                    c.resident_ops.export_lookup().map(|lookup| lookup.as_ref()),
                                 ),
                                 _ => Ok(None),
                             }
@@ -11594,7 +11500,7 @@ fn desplice_and_track_deleted(ctx: &mut ProcessBifCtx<'_>, module: AtomIndex) {
     // canonical removal; without this in-slot hook the export registry kept the
     // deleted module's entries until then, so `function_exported(M,F,A)` read
     // `true` post-delete where OTP reads `false`.
-    if let Some(lookup) = ctx.table.export_lookup() {
+    if let Some(lookup) = ctx.resident_ops.export_lookup() {
         lookup.unregister_module(module.atom());
     }
     // Cancel any EARLIER same-slot load of this module: the slot-end drain
@@ -11710,7 +11616,7 @@ fn splice_and_track_prevalidated(
     // filtered the socket child_spec out of the supervision tree, which
     // left `endpoint.config({:socket, _})` returning nil and the WS
     // channel-join chain raised ArgumentError -> early EOF.
-    if let Some(lookup) = ctx.table.export_lookup() {
+    if let Some(lookup) = ctx.resident_ops.export_lookup() {
         let module_atom = dm.name.atom().clone();
         let exports: Vec<(erly_symbols::Atom, u32)> = dm
             .metadata
@@ -12220,7 +12126,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 ///
 /// BIFs such as `rand:uniform/0` push `(key, value)` pairs onto
 /// the process table entry (the layer-6 `Process` struct accessed via
-/// `ctx.table`) rather than writing directly, because they cannot borrow the
+/// `ctx.resident_ops`) rather than writing directly, because they cannot borrow the
 /// layer-7 `ProcessImpl`.  After each
 /// successful BIF dispatch the interpreter must drain those pairs into
 /// `process.pdict` so that `erlang:get(rand_seed)` observes the post-call
@@ -12238,11 +12144,7 @@ fn drain_pending_pdict_writes<P: SchedulingPolicy>(
     ctx: &mut ProcessBifCtx<'_>,
 ) {
     let caller_id = process.pid.clone();
-    let pending: Vec<(Term, Term)> = ctx
-        .table
-        .get_mut(&caller_id)
-        .map(|p| p.drain_pending_pdict_writes())
-        .unwrap_or_default();
+    let pending = ctx.resident_ops.drain_pending_pdict_writes(&caller_id);
     for (key, val) in pending {
         process.pdict_put(key, val);
     }
@@ -12266,9 +12168,7 @@ fn discard_pending_pdict_writes<P: SchedulingPolicy>(
     ctx: &mut ProcessBifCtx<'_>,
 ) {
     let caller_id = process.pid.clone();
-    if let Some(p) = ctx.table.get_mut(&caller_id) {
-        p.clear_pending_pdict_writes();
-    }
+    ctx.resident_ops.clear_pending_pdict_writes(&caller_id);
 }
 
 /// Owned loaded-resource state for one linked process-BIF invocation.
@@ -12527,11 +12427,10 @@ fn with_loaded_resource_call_route<R>(
 /// Both poles need the executing process plus mutable node state; they differ in
 /// the shape they take it in:
 ///
-/// * `wants_process` -- `(&Pid, &[Term], &mut ProcessTable)`. The args stay
-///   BORROWED out of the caller's x-registers: nothing takes `&mut process`, so
-///   the register file is readable in place. This is the hot path for every
-///   `erlang:*` process BIF and it is byte-for-byte what it was before the Env
-///   pole existed.
+/// * `wants_process` -- `(&Pid, &[Term], &mut ResidentOps)`. The args stay
+///   BORROWED out of the caller's x-registers: the call-scoped capability does
+///   not borrow the interpreter process, so the register file is readable in
+///   place. This is the hot path for every `erlang:*` process BIF.
 /// * `wants_env` -- `(&mut dyn EnvOps, &[Term])`. The `Env` borrows the process
 ///   MUTABLY (it is the self-directed tier: charge / raise / apply), so the args
 ///   cannot stay borrowed out of `process.x_regs` and are copied first. Common
@@ -12562,7 +12461,7 @@ fn dispatch_process_bif_slot<P: SchedulingPolicy>(
                 idx,
                 &process.pid,
                 &process.x_regs[..arg_count],
-                &mut *ctx.table,
+                &mut ctx.resident_ops,
             )
         }
     }
@@ -12598,7 +12497,7 @@ fn dispatch_process_bif_with_args<P: SchedulingPolicy>(
             let mut env = dreamvm_bif_traits::Env::new_bif(process, ctx, caller);
             table.dispatch_env(idx, &mut env, args)
         }
-        _ => table.dispatch(idx, &process.pid, args, &mut *ctx.table),
+        _ => table.dispatch(idx, &process.pid, args, &mut ctx.resident_ops),
     }
 }
 
@@ -13520,8 +13419,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let fallback = self.process.pid.clone();
             self.proc_ctx
                 .as_deref()
-                .and_then(|ctx| ctx.current_process_or(&fallback))
-                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
+                .is_some_and(|ctx| ctx.resident_ops.has_deferred_message_builders(&fallback))
         };
         if deferred_message {
             let caller = self.process.pid.clone();
@@ -13548,13 +13446,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // the leftover one-shot is spurious. Clearing it here keeps it from
         // firing a no-op yield on the next process to run.
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            ctx.table.pending_self_gc = false;
-            ctx.table.pending_self_system_task = false;
-            // Same defensive reset for the self-exit signal-drain one-shot: it
-            // is armed by `exit/2` on a self target during this slot and
-            // drained on the next instruction, so it must never survive a slot
-            // boundary onto an unrelated process.
-            ctx.table.pending_self_signal_drain = false;
+            ctx.resident_ops.clear_slot_entry_one_shots();
         }
 
         // v0.8 A5: resolve a native selective-receive (`Process::mailbox_await`)
@@ -13587,8 +13479,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let observable_exit = self
                 .proc_ctx
                 .as_deref()
-                .and_then(|ctx| ctx.current_process_or(&fallback))
-                .map(|proc| proc.has_pending_observable_exit())
+                .map(|ctx| ctx.resident_ops.has_pending_observable_exit(&fallback))
                 .unwrap_or(false);
             // Drain pending signals FIRST so a monitor DOWN or a trapped link EXIT
             // is converted to a matchable `{'DOWN', Ref, ..}` / `{'EXIT', ..}`
@@ -13604,8 +13495,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let resolution = self
                 .proc_ctx
                 .as_deref_mut()
-                .and_then(|ctx| ctx.current_process_mut_or(&fallback))
-                .and_then(|proc| proc.resolve_mailbox_await());
+                .and_then(|ctx| ctx.resident_ops.resolve_mailbox_await(&fallback));
             match resolution {
                 Some(dreamvm_process::MailboxAwaitResolution::Matched {
                     reply,
@@ -13615,10 +13505,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }) => {
                     // A watched match WINS over a concurrent exit (deliver the reply).
                     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                        self.proc_ctx
+                        &mut self
+                            .proc_ctx
                             .as_deref_mut()
                             .expect("mailbox await requires a process context")
-                            .table,
+                            .resident_ops,
                         &self.process.pid,
                         &message,
                         token,
@@ -13626,10 +13517,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dreamvm_bif_erlang::process::cleanup_mailbox_await(
                         &fallback,
                         &spec,
-                        self.proc_ctx
+                        &mut self
+                            .proc_ctx
                             .as_deref_mut()
                             .expect("mailbox await requires a process context")
-                            .table,
+                            .resident_ops,
                     );
                     self.process.mailbox_await_parked = false;
                     match spec.finish(dreamvm_error::MailboxAwaitEvent::Message(message), reply) {
@@ -13641,10 +13533,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dreamvm_bif_erlang::process::cleanup_mailbox_await(
                         &fallback,
                         &spec,
-                        self.proc_ctx
+                        &mut self
+                            .proc_ctx
                             .as_deref_mut()
                             .expect("mailbox await requires a process context")
-                            .table,
+                            .resident_ops,
                     );
                     self.process.mailbox_await_parked = false;
                     match spec.finish(dreamvm_error::MailboxAwaitEvent::TimedOut, reply) {
@@ -13661,12 +13554,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let spec = self
                         .proc_ctx
                         .as_deref_mut()
-                        .and_then(|ctx| ctx.current_process_mut_or(&fallback))
-                        .and_then(|proc| {
-                            let state = proc.mailbox_await.take();
-                            proc.trap_wants_mailbox = false;
-                            state.map(|state| state.spec)
-                        });
+                        .and_then(|ctx| ctx.resident_ops.interrupt_mailbox_await(&fallback));
                     let interrupted = Term::atom(
                         "interrupted"
                             .parse::<erly_symbols::Atom>()
@@ -13676,10 +13564,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dreamvm_bif_erlang::process::cleanup_mailbox_await(
                             &fallback,
                             &spec,
-                            self.proc_ctx
+                            &mut self
+                                .proc_ctx
                                 .as_deref_mut()
                                 .expect("mailbox await requires a process context")
-                                .table,
+                                .resident_ops,
                         );
                         spec.finish(dreamvm_error::MailboxAwaitEvent::Interrupted, interrupted)
                     } else {
@@ -13969,7 +13858,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // the BIF body (`bif.c`), where frame-rooted heap data survives
                     // because it IS a root at collection time.
                     //
-                    // The flag read is a single bool on `ctx.table` (no per-pid
+                    // The flag read is a single bool on `ctx.resident_ops` (no per-pid
                     // HashMap lookup), so this adds one predictable branch per
                     // instruction. `resume_ip = self.process.ip` is the
                     // instruction after the GC call (the BIF arm already advanced
@@ -13988,7 +13877,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         && self
                             .proc_ctx
                             .as_deref_mut()
-                            .is_some_and(|ctx| ctx.table.take_pending_self_gc());
+                            .is_some_and(|ctx| ctx.resident_ops.take_pending_self_gc());
                     if self_gc {
                         // Boundary: flush so `resume_ip` is the post-GC-call ip.
                         self.process.ip = ip;
@@ -14000,7 +13889,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         && self
                             .proc_ctx
                             .as_deref_mut()
-                            .is_some_and(|ctx| ctx.table.take_pending_self_system_task());
+                            .is_some_and(|ctx| ctx.resident_ops.take_pending_self_system_task());
                     if system_task {
                         self.process.ip = ip;
                         self.process.fcalls = fcalls;
@@ -14016,12 +13905,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // `Err(InterpError::Exception)` (the process's exit reason);
                     // a trapped self-`normal` converts to a mailbox message and
                     // drains harmlessly. The flag read is a single bool on
-                    // `ctx.table` (no per-pid lookup), set only by `exit/2` on a
+                    // `ctx.resident_ops` (no per-pid lookup), set only by `exit/2` on a
                     // self target, so the common path pays one false branch.
                     let self_signal_drain = self
                         .proc_ctx
                         .as_deref_mut()
-                        .is_some_and(|ctx| ctx.table.take_pending_self_signal_drain());
+                        .is_some_and(|ctx| ctx.resident_ops.take_pending_self_signal_drain());
                     if self_signal_drain {
                         // Boundary: flush so a signal-driven exit/exception
                         // unwinds from the live position.
@@ -14628,8 +14517,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(handler) = self
             .proc_ctx
             .as_ref()
-            .and_then(|c| c.table.get(&self.process.pid))
-            .and_then(|proc| proc.flags.error_handler.clone())
+            .and_then(|ctx| ctx.resident_ops.error_handler(&self.process.pid))
         else {
             return false;
         };
@@ -16163,7 +16051,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
             if matches!(&outcome, NativeOutcome::Return(_)) {
                 drain_pending_pdict_writes(self.process, ctx);
-                ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                ctx.signal_wakeups
+                    .extend(ctx.resident_ops.take_pending_wakeups());
             } else {
                 discard_pending_pdict_writes(self.process, ctx);
             }
@@ -16356,17 +16245,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         use dreamvm_bif_erlang::trace::emit_return_from_event;
         use dreamvm_trace::flags::TRACE_SILENT;
         let cur_pid = self.process.pid.clone();
-        let silent = ctx
-            .table
-            .get(&cur_pid)
-            .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
-            .unwrap_or(false);
+        let silent = ctx.resident_ops.trace_flag_is_set(&cur_pid, TRACE_SILENT);
         if silent {
             return;
         }
         let ret_val = self.process.x_regs[0].clone();
         emit_return_from_event(
-            ctx.table,
+            &mut ctx.resident_ops,
             &cur_pid,
             &mark.tracer,
             &mark.module,
@@ -16418,15 +16303,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         use dreamvm_bif_erlang::trace::emit_return_to_event;
         use dreamvm_trace::flags::TRACE_SILENT;
         let cur_pid = self.process.pid.clone();
-        let silent = ctx
-            .table
-            .get(&cur_pid)
-            .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
-            .unwrap_or(false);
+        let silent = ctx.resident_ops.trace_flag_is_set(&cur_pid, TRACE_SILENT);
         if silent {
             return;
         }
-        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, mod_name, f, a);
+        emit_return_to_event(
+            &mut ctx.resident_ops,
+            &cur_pid,
+            &mark.tracer,
+            mod_name,
+            f,
+            a,
+        );
     }
 
     /// OTP `return_to` collapse gate for a stacked chain of locally-traced tail
@@ -16494,17 +16382,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         use dreamvm_bif_erlang::trace::emit_exception_from_event;
         use dreamvm_trace::flags::TRACE_SILENT;
         let cur_pid = self.process.pid.clone();
-        let silent = ctx
-            .table
-            .get(&cur_pid)
-            .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
-            .unwrap_or(false);
+        let silent = ctx.resident_ops.trace_flag_is_set(&cur_pid, TRACE_SILENT);
         if silent {
             return;
         }
         for ev in events {
             emit_exception_from_event(
-                ctx.table,
+                &mut ctx.resident_ops,
                 &cur_pid,
                 &ev.tracer,
                 &ev.module,
@@ -16600,15 +16484,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     use dreamvm_bif_erlang::trace::emit_return_from_event;
                     use dreamvm_trace::flags::TRACE_SILENT;
                     let cur_pid = self.process.pid.clone();
-                    let silent = ctx
-                        .table
-                        .get(&cur_pid)
-                        .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
-                        .unwrap_or(false);
+                    let silent = ctx.resident_ops.trace_flag_is_set(&cur_pid, TRACE_SILENT);
                     if !silent {
                         let ret_val = self.process.x_regs[0].clone();
                         emit_return_from_event(
-                            ctx.table,
+                            &mut ctx.resident_ops,
                             &cur_pid,
                             &mark.tracer,
                             &mark.module,
@@ -16669,11 +16549,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     use dreamvm_trace::flags::TRACE_SILENT;
 
                     let cur_pid = self.process.pid.clone();
-                    let silent = ctx
-                        .table
-                        .get(&cur_pid)
-                        .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
-                        .unwrap_or(false);
+                    let silent = ctx.resident_ops.trace_flag_is_set(&cur_pid, TRACE_SILENT);
                     if !silent {
                         // The MFA being returned TO: the function at the restored
                         // return IP in the now-active (caller) module.
@@ -16683,7 +16559,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .map(|fi| (fi.name.atom().as_str(), fi.arity))
                             .unwrap_or(("unknown", 0));
                         let mod_name = self.cur_module.name.atom().as_str();
-                        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, mod_name, f, a);
+                        emit_return_to_event(
+                            &mut ctx.resident_ops,
+                            &cur_pid,
+                            &mark.tracer,
+                            mod_name,
+                            f,
+                            a,
+                        );
                     }
                 }
             }
@@ -17045,7 +16928,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             call_stack: &self.process.call_stack,
         };
         let decision = maybe_emit_call_trace(
-            ctx.table,
+            &mut ctx.resident_ops,
             &cur_pid,
             &mod_name,
             &func_name,
@@ -17059,16 +16942,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // flags (the same source the emission gate consults), not the cached
         // `self.process.trace_flags`, so a mid-run `enable_trace` is honoured.
         let return_to = decision.return_to
-            && dreamvm_bif_erlang::trace::process_trace_pair(ctx.table, &cur_pid).0
+            && dreamvm_bif_erlang::trace::process_trace_pair(&ctx.resident_ops, &cur_pid).0
                 & dreamvm_trace::flags::TRACE_RETURN_TO
                 != 0;
         if !decision.return_trace && !return_to {
             return None;
         }
-        let tracer = ctx
-            .table
-            .get(&cur_pid)
-            .and_then(|p| p.flags.tracer.clone())?;
+        let tracer = ctx.resident_ops.process_trace_pair(&cur_pid).1?;
         Some(Box::new(ReturnTraceMark {
             module: mod_name,
             function: func_name,
@@ -17325,10 +17205,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(running) = ctx.running_slot {
             return running.pending_introspect;
         }
-        let self_erl = self.process.pid.clone();
-        ctx.table
-            .get(&self_erl)
-            .is_some_and(|p| !p.pending_introspect_is_empty())
+        ctx.resident_ops.has_pending_introspect(&self.process.pid)
     }
 
     fn has_pending_system_code_checks(&self) -> bool {
@@ -17338,9 +17215,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(running) = ctx.running_slot {
             return running.pending_system_code_checks;
         }
-        ctx.table
-            .get(&self.process.pid)
-            .is_some_and(|p| p.has_pending_system_code_checks())
+        ctx.resident_ops
+            .has_pending_system_code_checks(&self.process.pid)
     }
 
     fn has_pending_purge_scan(&self) -> bool {
@@ -17350,10 +17226,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(running) = ctx.running_slot {
             return running.pending_purge_scan;
         }
-        let self_erl = self.process.pid.clone();
-        ctx.table
-            .get(&self_erl)
-            .is_some_and(|p| p.rare_opt().is_some_and(|r| r.pending_purge_scan.is_some()))
+        ctx.resident_ops.has_pending_purge_scan(&self.process.pid)
     }
 
     fn has_pending_hard_purge(&self) -> bool {
@@ -17363,11 +17236,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(running) = ctx.running_slot {
             return running.pending_hard_purge;
         }
-        ctx.table.get(&self.process.pid).is_some_and(|p| {
-            p.rare_opt()
-                .and_then(|rare| rare.pending_purge_scan.as_ref())
-                .is_some_and(|scan| scan.is_hard)
-        })
+        ctx.resident_ops.has_pending_hard_purge(&self.process.pid)
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -18025,9 +17894,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if let Some(operation) = self.normalized_code_service_operation(func_name, arity) {
             let submission = self.proc_ctx.as_ref().and_then(|ctx| {
-                let caller = ctx
-                    .table
-                    .resident_pid_by_local_key(ctx.current_process.as_ref()?.key)?;
+                let caller = ctx.resident_ops.current_pid()?.clone();
                 Some((ctx.code_service.as_ref()?.clone(), caller))
             });
             if let Some((service, caller)) = submission {
@@ -18324,9 +18191,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let self_erl = self.process.pid.clone();
         let requester = self.process.pid.clone();
         let candidate_pids: Vec<dreamvm_term::Pid> = ctx
-            .table
-            .live_set_handle()
-            .snapshot()
+            .resident_ops
+            .vm_live_pids()
             .into_iter()
             .filter(|pid| pid != &requester)
             .collect();
@@ -18352,16 +18218,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // filled. With no other candidates the future resolves immediately
         // (self-only scan) at the next poll.
         let poll_cells: Vec<IntrospectReply> = replies.iter().map(|(_, r)| r.clone()).collect();
-        if let Some(proc) = ctx.table.get_mut(&self_erl) {
-            proc.rare_mut().pending_purge_scan = Some(dreamvm_process::PendingPurgeScan {
+        ctx.resident_ops.install_pending_purge_scan(
+            &self_erl,
+            dreamvm_process::PendingPurgeScan {
                 module,
                 is_hard,
                 return_shape,
                 had_old: true,
                 replies,
                 completion: None,
-            });
-        }
+            },
+        );
 
         // The trap future polls the snapshot reply cells WITHOUT consuming them
         // (peek via clone-and-restore is not available; instead each candidate's
@@ -18420,8 +18287,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut scan = match self
             .proc_ctx
             .as_deref_mut()
-            .and_then(|ctx| ctx.table.get_mut(&self_erl))
-            .and_then(|p| p.rare_opt_mut().and_then(|r| r.pending_purge_scan.take()))
+            .and_then(|ctx| ctx.resident_ops.take_pending_purge_scan(&self_erl))
         {
             Some(s) => s,
             // Defensive: lost the state (should not happen). Degrade to the safe
@@ -18529,18 +18395,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         const MAX_OUTSTANDING_KILLS: usize = 10;
 
         let self_erl = self.process.pid.clone();
-        let live_set = self
+        let exit_watch = self
             .proc_ctx
             .as_deref()
             .expect("pending purge completion must retain its process context")
-            .table
-            .live_set_handle();
+            .resident_ops
+            .resident_exit_watch();
 
         let completion = scan
             .completion
             .as_mut()
             .expect("hard purge completion phase must carry lifecycle state");
-        completion.in_flight.retain(|pid| live_set.contains(pid));
+        exit_watch.retain_live(&mut completion.in_flight);
 
         if completion.in_flight.is_empty() && !completion.waiting.is_empty() {
             let mut batch = Vec::with_capacity(MAX_OUTSTANDING_KILLS);
@@ -18551,7 +18417,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 batch.push(pid);
             }
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                dreamvm_code_server::kill_pids_in_old(ctx.table, &batch);
+                ctx.resident_ops.kill_old_code_holders(&batch);
                 ctx.signal_wakeups.extend(batch.iter().cloned());
             }
             completion.in_flight = batch;
@@ -18563,15 +18429,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .proc_ctx
                 .as_deref_mut()
                 .expect("pending purge completion must retain its process context");
-            let proc = ctx
-                .table
-                .get_mut(&self_erl)
-                .expect("running purge coordinator must retain its lifecycle record");
-            proc.rare_mut().pending_purge_scan = Some(scan);
+            assert!(ctx.resident_ops.install_pending_purge_scan(&self_erl, scan));
 
             let future: dreamvm_process::TrapFuture = Box::pin(async move {
                 std::future::poll_fn(move |_cx| {
-                    if victims.iter().all(|pid| !live_set.contains(pid)) {
+                    if exit_watch.all_absent(&victims) {
                         std::task::Poll::Ready(Ok(Term::atom(
                             erly_symbols::Atom::from_utf8(b"ok").expect("static atom is valid"),
                         )))
@@ -18596,7 +18458,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if completion.kill_self
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
-            dreamvm_code_server::kill_pids_in_old(ctx.table, std::slice::from_ref(&self_erl));
+            ctx.resident_ops
+                .kill_old_code_holders(std::slice::from_ref(&self_erl));
             ctx.signal_wakeups.push(self.process.pid.clone());
         }
         if let Some(server) = &server_arc {
@@ -18763,7 +18626,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.proc_ctx
                 .as_deref_mut()
                 .and_then(|ctx| match ctx.services.whereis_name(&nk_idx) {
-                    Some(dreamvm_process::RegName::Pid(pid)) => ctx.table.resident_pid(&pid),
+                    Some(dreamvm_process::RegName::Pid(pid)) => ctx.resident_ops.resident_pid(&pid),
                     _ => None,
                 });
         if let Some(pid) = already_pid {
@@ -18798,7 +18661,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_deref()
             .expect("net_kernel start is process-context bound")
-            .table
+            .resident_ops
             .identity_domain()
             .clone();
 
@@ -19596,7 +19459,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // fall through to the generic dispatch which will raise noproc --
             // the same outcome as before this intercept was added.
             let ctx = self.proc_ctx.as_ref()?;
-            let atom_table = ctx.table.arc_atom_table();
+            let atom_table = ctx.resident_ops.atom_table_handle();
             let embedded_bytes = term_to_path_string(&args[0])
                 .and_then(|path| {
                     let code_path = ctx.code_path.as_deref()?.read().unwrap();
@@ -19879,9 +19742,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             resolve_dream_root(path_guard.as_deref())
         };
         let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {
-            let caller = ctx
-                .table
-                .resident_pid_by_local_key(ctx.current_process.as_ref()?.key)?;
+            let caller = ctx.resident_ops.current_pid()?.clone();
             Some((ctx.code_service.as_ref()?.clone(), caller))
         })?;
         self.process.pending_release_install_check = true;
@@ -20013,9 +19874,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && func_name == "finish_loading"
             && arity == 1
             && let Some((service, caller, prepared_code)) = self.proc_ctx.as_ref().and_then(|ctx| {
-                let caller = ctx
-                    .table
-                    .resident_pid_by_local_key(ctx.current_process.as_ref()?.key)?;
+                let caller = ctx.resident_ops.current_pid()?.clone();
                 Some((
                     ctx.code_service.as_ref()?.clone(),
                     caller,
@@ -20139,7 +19998,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let caller = self.process.pid.clone();
         if let Some(new_owner) = args.get(1)
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
-            && let Ok(Some(target)) = ctx.table.deliver_send(&caller, new_owner, &message, false)
+            && let Ok(Some(target)) = ctx
+                .resident_ops
+                .deliver_send(&caller, new_owner, &message, false)
         {
             ctx.wakeups.push(Wake::plain(target));
         }
@@ -20175,10 +20036,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Term::nil()
             };
             let message = Term::tuple(vec![request_ref.clone(), tables]);
-            ctx.with_current_process(&caller, |process| {
-                process.push_with_token(message, None);
-            })
-            .expect("the running ETS BIF caller must remain resident");
+            assert!(ctx.resident_ops.deliver_self_reply(&caller, message));
         }
 
         request_ref
@@ -20441,15 +20299,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         },
                     );
                 }
-                if let Some(proc) = ctx.table.get_mut(&self_pid) {
-                    proc.rare_mut().port_monitors_out.insert(
-                        mref,
-                        dreamvm_process::PortMonitorOut {
-                            port,
-                            name: name_opt,
-                        },
-                    );
-                }
+                ctx.resident_ops.record_port_monitor(
+                    &self_pid,
+                    mref,
+                    dreamvm_process::PortMonitorOut {
+                        port,
+                        name: name_opt,
+                    },
+                );
                 Ok(ref_term)
             }
             None => {
@@ -20462,7 +20319,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     object_term,
                     Term::atom(erly_symbols::Atom::from_utf8(b"noproc").expect("noproc atom")),
                 ]);
-                ctx.table.send(&self_pid, down);
+                ctx.resident_ops.send(&self_pid, down);
                 Ok(ref_term)
             }
         }
@@ -20510,12 +20367,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let self_pid = self.process.pid.clone();
 
         // Only ours if this ref is a port monitor the caller holds.
-        let port = ctx
-            .table
-            .get(&self_pid)
-            .and_then(|p| p.rare_opt())
-            .and_then(|rare| rare.port_monitors_out.get(&mref))
-            .map(|entry| entry.port.clone());
+        let port = ctx.resident_ops.port_monitor_target(&self_pid, &mref);
         // Not a port monitor of the caller's -> fall through to the generic BIF.
         let port = port?;
 
@@ -20526,11 +20378,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(pt) = ctx.port_table.as_mut() {
             let _ = pt.remove_port_monitor(&port, &mref);
         }
-        if let Some(proc) = ctx.table.get_mut(&self_pid)
-            && let Some(rare) = proc.rare_opt_mut()
-        {
-            rare.port_monitors_out.remove(&mref);
-        }
+        ctx.resident_ops.remove_port_monitor(&self_pid, &mref);
         if flush {
             // Sweep a DOWN that the port's death already queued but the
             // scheduler has not delivered yet. In that window the DOWN is in
@@ -20924,7 +20772,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // propagates the exit over the open-time owner<->port link. Captured
         // here (port + owner) and delivered AFTER the match, once the
         // `port_table` borrow of `ctx` ends, so the owner-mailbox send can
-        // reborrow `ctx.table`. See the post-match block below.
+        // reborrow `ctx.resident_ops`. See the post-match block below.
         let mut port_close_link_exit: Option<(dreamvm_term::Port, Pid)> = None;
 
         let result: Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> =
@@ -21159,7 +21007,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Port-close link-exit delivery. The `port_table` borrow of `ctx` has
         // ended (its last use was inside the match), so we can reborrow
-        // `ctx.table` to deliver the exit signal to the owner's mailbox.
+        // `ctx.resident_ops` to deliver the exit signal to the owner's mailbox.
         //
         // OTP: `erts_internal_port_close_1` -> `erts_port_exit(BIF_P, 0, ...)`
         // terminates the port with reason `normal`, propagated over the
@@ -21179,14 +21027,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some((closed_port, owner)) = port_close_link_exit {
             let _ = ctx.services.unregister_port(&closed_port);
             let owner_key = owner.clone();
-            let trapping = ctx
-                .table
-                .get(&owner_key)
-                .map(|p| p.flags.trap_exit)
-                .unwrap_or(false);
+            let trapping = ctx.resident_ops.traps_exit(&owner_key);
             if trapping {
                 let msg = dreamvm_port::ops::port_exit_message(&closed_port, "normal");
-                if ctx.table.deliver_exit_reset(&owner_key, msg).is_some() {
+                if ctx
+                    .resident_ops
+                    .deliver_exit_reset(&owner_key, msg)
+                    .is_some()
+                {
                     ctx.wakeups.push(Wake::plain(owner));
                 }
             }
@@ -21861,32 +21709,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn process_info_self_single(&self, key: &Term) -> Option<Term> {
         let self_erl = self.process.pid.clone();
         // `garbage_collection_info` needs the layer-6 heap counters; gather them
-        // from this process's own `Process` (reachable via `proc_ctx.table`). The
+        // from this process's own `Process` (reachable via `proc_ctx.resident_ops`). The
         // other exec-state keys ignore the snapshot. `None` when no proc-ctx is
         // present (constructed-unit dispatch): the builder degrades that key to
         // `undefined` rather than fabricating counts (resilience.md).
-        let proc_reductions = self
+        let resident = self
             .proc_ctx
             .as_deref()
-            .and_then(|ctx| ctx.table.get(&self_erl))
-            .map(|p| p.reductions);
-        let gc_info = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.table.get(&self_erl))
-            .map(|p| p.gc_info_snapshot());
+            .and_then(|ctx| ctx.resident_ops.execution_snapshot(&self_erl));
         // Live reductions = cumulative slot-folded counter + in-flight spend of
         // the current slot (`SLOT_BUDGET - fcalls`, clamped). OTP-faithful
         // `erts_current_reductions`. See the field doc on `ExecStateSnapshot`.
-        let live_reductions = proc_reductions.map(|reds| {
+        let live_reductions = resident.as_ref().map(|snapshot| {
             let in_flight = (P::SLOT_BUDGET as i64 - self.process.fcalls as i64).max(0) as u64;
-            reds.saturating_add(in_flight)
+            snapshot.reductions.saturating_add(in_flight)
         });
-        let sensitive = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.table.get(&self_erl))
-            .is_some_and(|p| p.flags.sensitive);
+        let sensitive = resident.as_ref().is_some_and(|snapshot| snapshot.sensitive);
         process_info_self_exec_state(
             key,
             &ExecStateSnapshot {
@@ -21896,7 +21734,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 pdict: &self.process.pdict,
                 y_top: self.process.y_top,
                 catch_depth: self.process.catch_stack.len(),
-                gc_info: gc_info.as_ref(),
+                gc_info: resident.as_ref().map(|snapshot| &snapshot.gc_info),
                 live_reductions,
                 sensitive,
             },
@@ -21914,7 +21752,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Returns `Err(badarg)` via a `[]`-degraded reply for a malformed key
     /// element, mirroring the layer-6 BIF's `badarg`; an empty list returns
-    /// `[]`. The cross-crate fallback uses `proc_ctx.table`; without a
+    /// `[]`. The cross-crate fallback uses `proc_ctx.resident_ops`; without a
     /// proc-ctx (constructed-unit dispatch) the non-live keys degrade to the
     /// live builder's answer or `[]`.
     fn process_info_self_list(&mut self, keys: &Term) -> Option<Term> {
@@ -21955,7 +21793,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &caller,
                                 self_pid_term.clone(),
                                 inner_key.clone(),
-                                ctx.table,
+                                &mut ctx.resident_ops,
                             )
                             .ok()?
                         }
@@ -21986,7 +21824,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Runs at the top of every slot (`Dispatcher::run`), the yield-safe serve
     /// point: this process's `call_stack` / `pdict` / `ip` are in hand here.
     /// For each parked [`PendingIntrospect`] on the layer-6 `Process` (reached
-    /// via `ctx.table`), it builds the reply via the SHARED
+    /// via `ctx.resident_ops`), it builds the reply via the SHARED
     /// `serve_introspect_items` builder (the same one the self-intercept uses)
     /// and delivers it to the requester's trap cell. The requester's trapped
     /// `process_info` BIF resolves on its next slot.
@@ -22001,14 +21839,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Clone the code-server handle up front: the `CheckProcessCode` op
         // resolves the OLD-instance `Arc<DreamModule>` from it, and cloning the
         // `Arc` releases the `ctx` borrow before the per-request loop reborrows
-        // `ctx.table`. Cheap refcount bump; `None` when no code server is wired
+        // `ctx.resident_ops`. Cheap refcount bump; `None` when no code server is wired
         // (constructed-unit dispatch -- the scan then degrades to `false`).
         let code_server = self
             .proc_ctx
             .as_deref()
             .and_then(|ctx| ctx.code_server.clone());
         // Destructure `self` into disjoint field borrows: the `KeyList` arm
-        // needs `&mut ctx.table` (for the layer-6 `process_info` BIF)
+        // needs `&mut ctx.resident_ops` (for the layer-6 `process_info` BIF)
         // ALONGSIDE a shared snapshot of `process` / `cur_module` (for the
         // exec-state builder). Reborrowing both off `self` via method calls
         // would alias the whole struct; the explicit destructure keeps the
@@ -22031,14 +21869,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             _,
             u64,
             bool,
-        ) = match ctx.table.get_mut(&self_erl) {
-            Some(p) if !p.pending_introspect_is_empty() => {
-                let gc = p.gc_info_snapshot();
-                let reds = p.reductions;
-                let sensitive = p.flags.sensitive;
-                (p.drain_pending_introspect(), gc, reds, sensitive)
-            }
-            _ => return,
+        ) = match ctx.resident_ops.take_pending_introspect(&self_erl) {
+            Some(batch) => batch,
+            None => return,
         };
         let live_reductions = {
             let in_flight = (P::SLOT_BUDGET as i64 - process.fcalls as i64).max(0) as u64;
@@ -22114,7 +21947,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // a `CrossSchedSignal::IntrospectReply` to the requester's home, whose
             // drain fills its `introspect_reply_waiters` slot and wakes it. The
             // off-heap-detached `result` survives the inbox hop.
-            ctx.table.route_or_deliver_introspect_reply(
+            ctx.resident_ops.route_or_deliver_introspect_reply(
                 &req.requester,
                 &req.req_ref,
                 result,
@@ -22146,8 +21979,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(ctx) = proc_ctx.as_deref_mut() else {
             return;
         };
-        let requests = match ctx.table.get_mut(&self_erl) {
-            Some(proc) => proc.drain_pending_system_code_checks(),
+        let requests = match ctx.resident_ops.take_pending_system_code_checks(&self_erl) {
+            Some(requests) => requests,
             None => return,
         };
         let mut reductions = 0u32;
@@ -22163,9 +21996,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 request.request_id.into_term(),
                 result,
             ]);
-            let _ = ctx
-                .table
-                .deliver_send(&self_erl, &Term::pid(request.requester), &reply, true);
+            let _ = ctx.resident_ops.deliver_send(
+                &self_erl,
+                &Term::pid(request.requester),
+                &reply,
+                true,
+            );
         }
         process.charge_raw_reductions(reductions);
     }
@@ -22185,7 +22021,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// `process` / `cur_module` are passed explicitly (not read off `self`) so
     /// the serve loop can hold them as disjoint local borrows alongside the
-    /// `ctx.table` mutable reborrow the `KeyList` layer-6 dispatch needs.
+    /// `ctx.resident_ops` mutable reborrow the `KeyList` layer-6 dispatch needs.
     fn serve_check_process_code(
         process: &ProcessImpl<P>,
         cur_module: &Arc<DreamModule>,
@@ -22318,13 +22154,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // table, so layer-6 keys must be carried to the owner (`OwnerLayer6` /
         // `OwnerResolve`) and the request routed cross-scheduler, with the reply
         // resumed via a `introspect_reply_waiters` slot (the io_reply mechanism).
-        let target_is_local = ctx.table.home_is_local(&target);
+        let target_is_local = ctx.resident_ops.target_is_home_local(&target);
 
         if target_is_local {
             // ---- LOCAL target (every N=1 case + a co-homed N>1 pair) ----
             // Only trap for a live target; a dead/exiting/unknown target falls
             // through so the generic BIF returns OTP's `undefined`.
-            if !ctx.table.is_alive(&target) {
+            if !ctx.resident_ops.is_alive(&target) {
                 return None;
             }
             // Single-key: a layer-6 key returns `None` -> generic BIF reads the
@@ -22357,7 +22193,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 &caller,
                                 target_pid_term.clone(),
                                 key.clone(),
-                                ctx.table,
+                                &mut ctx.resident_ops,
                             ) {
                                 Ok(v) => v,
                                 Err(_) => Term::tuple(vec![key.clone(), Term::nil()]),
@@ -22379,7 +22215,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let req_ref = ctx.services.mint_ref();
             let reply = dreamvm_resources::cross_sched::IntrospectReply::new();
             let requester = self.process.pid.clone();
-            if ctx.table.push_pending_introspect(
+            if ctx.resident_ops.push_pending_introspect(
                 &target,
                 dreamvm_process::PendingIntrospect {
                     requester,
@@ -22402,7 +22238,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // sibling target (consult the node-global live set, the same source
         // `is_process_alive/1` uses); a dead/remote-node/unknown target falls
         // through so the generic BIF returns OTP's `undefined`.
-        if !ctx.table.is_alive_observed(&target) {
+        if !ctx.resident_ops.is_alive_observed(&target) {
             return None;
         }
 
@@ -22439,12 +22275,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // back; this scheduler's drain fills the slot; the trap future resolves.
         let slot: std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::OffHeapTerm>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
-        if let Some(self_proc) = ctx.table.get_mut(&caller) {
-            self_proc
-                .rare_mut()
-                .introspect_reply_waiters
-                .insert(req_ref.clone(), std::sync::Arc::clone(&slot));
-        } else {
+        if !ctx.resident_ops.register_sibling_reply(
+            &caller,
+            req_ref.clone(),
+            std::sync::Arc::clone(&slot),
+        ) {
             // The caller is mid-dispatch so it must be in its own table; if not,
             // bail to the generic BIF rather than trap with no resume path.
             return None;
@@ -22452,20 +22287,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Route the request to the target's home. If routing fails (no outbox /
         // raced away), drop the slot and fall through to the generic BIF.
-        let routed = ctx.table.try_route_cross_sched(
-            dreamvm_resources::cross_sched::CrossSchedSignal::IntrospectRequest {
-                target,
-                requester: requester.clone(),
-                req_ref: req_ref.clone(),
-                items,
-            },
+        let routed = ctx.resident_ops.route_sibling_introspect(
+            target,
+            requester.clone(),
+            req_ref.clone(),
+            items,
         );
         if !routed {
-            if let Some(self_proc) = ctx.table.get_mut(&caller)
-                && let Some(r) = self_proc.rare_opt_mut()
-            {
-                r.introspect_reply_waiters.remove(&req_ref);
-            }
+            ctx.resident_ops.remove_sibling_reply(&caller, &req_ref);
             return None;
         }
 
@@ -22640,7 +22469,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         // Dead / unknown target -> false (OTP `!rp`).
-        if !ctx.table.is_alive_observed(&target) {
+        if !ctx.resident_ops.is_alive_observed(&target) {
             return Some(self.finish_intercept_value(false_atom(), is_tail));
         }
 
@@ -23007,7 +22836,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let ctx = self.proc_ctx.as_mut()?;
         debugger_pid.local_parts(ctx.services.identity_domain())?;
-        if !ctx.table.send(&debugger_pid, envelope) {
+        if !ctx.resident_ops.send(&debugger_pid, envelope) {
             // Debugger vanished between the gate and delivery: fall through.
             return None;
         }
@@ -23984,14 +23813,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let alias = r.clone();
                             let ctx = self.proc_ctx.as_ref().expect("checked above");
                             let pid = self.process.pid.clone();
-                            let is_alias = ctx
-                                .table
-                                .get(&pid)
-                                .map(|p| {
-                                    p.rare_opt()
-                                        .is_some_and(|r| r.alias_monitors_out.contains_key(&alias))
-                                })
-                                .unwrap_or(false);
+                            let is_alias = ctx.resident_ops.has_alias_monitor(&pid, &alias);
                             if is_alias {
                                 let mfa = match self.cur_module.function_at_ip(self.process.ip) {
                                     Some(f) => format!(
@@ -24028,12 +23850,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             && func_name == "trace";
                         if is_trace_bif {
                             let cur = self.process.pid.clone();
-                            if let Some(p) = ctx.table.get(&cur) {
-                                self.process.trace_flags = p.flags.trace_flags;
+                            if let Some(flags) = ctx.resident_ops.process_trace_flags(&cur) {
+                                self.process.trace_flags = flags;
                             }
                         }
                         drain_pending_pdict_writes(self.process, ctx);
-                        ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
+                        ctx.signal_wakeups
+                            .extend(ctx.resident_ops.take_pending_wakeups());
                         self.advance_after_intercept(is_tail)
                     }
                     NativeOutcome::Trap(future) => {
@@ -24458,7 +24281,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 call_stack: &self.process.call_stack,
             };
             let _ = maybe_emit_call_trace(
-                ctx.table,
+                &mut ctx.resident_ops,
                 &cur_pid,
                 module_name,
                 func_name,
@@ -24495,8 +24318,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
                     let cur = self.process.pid.clone();
-                    if let Some(p) = ctx.table.get(&cur) {
-                        self.process.trace_flags = p.flags.trace_flags;
+                    if let Some(flags) = ctx.resident_ops.process_trace_flags(&cur) {
+                        self.process.trace_flags = flags;
                     }
                 }
                 self.advance_after_intercept(is_tail)
@@ -24553,7 +24376,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 call_stack: &self.process.call_stack,
             };
             let _ = maybe_emit_call_trace(
-                ctx.table,
+                &mut ctx.resident_ops,
                 &cur_pid,
                 module_name,
                 func_name,
@@ -24993,9 +24816,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
             let cur_pid = self.process.pid.clone();
-            if let Some(proc) = ctx.table.get_mut(&cur_pid) {
-                proc.push_last_call(dest.module.clone(), dest.function.clone(), dest_arity);
-            }
+            ctx.resident_ops.record_last_call(
+                &cur_pid,
+                dest.module.clone(),
+                dest.function.clone(),
+                dest_arity,
+            );
         }
         if dest.bif_ref().is_some()
             && Self::static_bif_preempts_intercepts_now(module_name, func_name, dest_arity)
@@ -25214,7 +25040,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         call_stack: &self.process.call_stack,
                     };
                     let decision = maybe_emit_call_trace(
-                        ctx.table,
+                        &mut ctx.resident_ops,
                         &cur_pid,
                         module_name,
                         func_name,
@@ -25229,11 +25055,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // on external calls too, so this path arms it
                     // symmetrically with the local-call seam.
                     let return_to = decision.return_to
-                        && dreamvm_bif_erlang::trace::process_trace_pair(ctx.table, &cur_pid).0
-                            & dreamvm_trace::flags::TRACE_RETURN_TO
+                        && dreamvm_bif_erlang::trace::process_trace_pair(
+                            &ctx.resident_ops,
+                            &cur_pid,
+                        )
+                        .0 & dreamvm_trace::flags::TRACE_RETURN_TO
                             != 0;
                     if decision.return_trace || return_to {
-                        let tracer = ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone());
+                        let tracer = ctx.resident_ops.process_trace_pair(&cur_pid).1;
                         if let Some(tracer) = tracer {
                             return_trace_mark = Some(Box::new(ReturnTraceMark {
                                 module: module_name.to_string(),
@@ -25540,7 +25369,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         call_stack: &self.process.call_stack,
                     };
                     let decision = maybe_emit_call_trace(
-                        ctx.table,
+                        &mut ctx.resident_ops,
                         &cur_pid,
                         module_name,
                         func_name,
@@ -25553,12 +25382,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // non-tail path; the synthetic sentinel frame
                     // below carries it.
                     let return_to = decision.return_to
-                        && dreamvm_bif_erlang::trace::process_trace_pair(ctx.table, &cur_pid).0
-                            & dreamvm_trace::flags::TRACE_RETURN_TO
+                        && dreamvm_bif_erlang::trace::process_trace_pair(
+                            &ctx.resident_ops,
+                            &cur_pid,
+                        )
+                        .0 & dreamvm_trace::flags::TRACE_RETURN_TO
                             != 0;
                     if (decision.return_trace || return_to)
-                        && let Some(tracer) =
-                            ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone())
+                        && let Some(tracer) = ctx.resident_ops.process_trace_pair(&cur_pid).1
                     {
                         return_trace_mark = Some(Box::new(ReturnTraceMark {
                             module: module_name.to_string(),
@@ -27507,7 +27338,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let ack = dreamvm_port::port_connected_message(&port);
                 let old_owner_term = Term::pid(old_owner);
                 if let Ok(Some(target)) =
-                    ctx.table
+                    ctx.resident_ops
                         .deliver_send(&caller_pid, &old_owner_term, &ack, false)
                 {
                     ctx.wakeups.push(Wake::plain(target));
@@ -27520,7 +27351,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let closed_msg = dreamvm_port::ops::port_closed_message(&port);
                 let owner_term = Term::pid(owner);
                 if let Ok(Some(target)) =
-                    ctx.table
+                    ctx.resident_ops
                         .deliver_send(&caller_pid, &owner_term, &closed_msg, false)
                 {
                     ctx.wakeups.push(Wake::plain(target));
@@ -27532,7 +27363,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // -> `{'EXIT', Port, badsig}` to a trapping owner, else a `badsig`
             // kill.
             BangOpResult::Badsig { port, owner } => {
-                ctx.table.deliver_port_badsig(&port, &owner, &caller_pid);
+                ctx.resident_ops
+                    .deliver_port_badsig(&port, &owner, &caller_pid);
                 Self::PORT_CONNECT_REDUCTIONS
             }
             // CommandWritten: port stdin write succeeded; no message to deliver.
@@ -27580,12 +27412,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             use dreamvm_trace::flags::TRACE_SEND;
 
             let cur_pid = self.process.pid.clone();
-            let (tf, tracer) = process_trace_pair(ctx.table, &cur_pid);
+            let (tf, tracer) = process_trace_pair(&ctx.resident_ops, &cur_pid);
             if tf & TRACE_SEND != 0
                 && let Some(tracer_pid) = tracer
             {
                 emit_send_event(
-                    ctx.table,
+                    &mut ctx.resident_ops,
                     &cur_pid,
                     &tracer_pid,
                     msg_term.clone(),
@@ -27643,7 +27475,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 use dreamvm_process::FastSend;
                 match ctx
-                    .table
+                    .resident_ops
                     .try_deliver_local_pid_user_fast(&caller, target_pid, &msg_term)
                 {
                     // A rarer semantic is in play; fall through to the full
@@ -27686,7 +27518,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // (no outbox) every local-node pid is self-owned -- byte-identical to
             // the pre-R6 path.
             let delivered = ctx
-                .table
+                .resident_ops
                 .deliver_send(&caller, &to_term, &msg_term, false)
                 .map_err(|_| InterpError::Exception(send_badarg(&to_term, &msg_term)))?;
 
@@ -27699,17 +27531,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // (a remote pid or registered name).
             // OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND, ...)`.
             let caller_pid = self.process.pid.clone();
-            let sender_token = ctx
-                .table
-                .get(&caller)
-                .and_then(|p| p.flags.seq_trace_token.clone());
+            let sender_token = ctx.resident_ops.seq_trace_token(&caller);
             if let Some(token) = sender_token {
                 let receiver_term = match &delivered {
                     Some(target_pid) => Term::pid(target_pid.clone()),
                     None => to_term.clone(),
                 };
                 dreamvm_bif_erlang::seq_trace::emit_seq_trace_send(
-                    ctx.table,
+                    &mut ctx.resident_ops,
                     &token,
                     &caller_pid,
                     receiver_term,
@@ -27813,8 +27642,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let peeked = if let Some(ctx) = self.proc_ctx.as_mut() {
             // Peek the save-pointer message through the current-process handle
             // (read-only borrow; the clone lives on until remove_message).
-            ctx.with_current_process_ref(&caller_erl_pid, |proc| proc.inbox.peek_current().cloned())
-                .flatten()
+            ctx.resident_ops.peek_current_message(&caller_erl_pid)
         } else {
             None
         };
@@ -27835,15 +27663,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 && let Some(ctx) = self.proc_ctx.as_ref()
             {
                 let pid = self.process.pid.clone();
-                if let Some(proc) = ctx.current_process_or(&pid)
-                    && proc
-                        .rare_opt()
-                        .is_some_and(|r| !r.alias_monitors_out.is_empty())
-                {
-                    let sp = proc.inbox.save_ptr();
-                    let held = proc
-                        .rare_opt()
-                        .is_some_and(|r| r.alias_monitors_out.contains_key(&peeked_ref));
+                if let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&pid) {
+                    let sp = snapshot.save_ptr;
+                    let held = snapshot.held_aliases.contains(&peeked_ref);
                     dreamvm_resources::alias_trace::record_exit_event(
                         "rcv-scan",
                         &peeked_ref,
@@ -27860,18 +27682,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 && let Some(ctx) = self.proc_ctx.as_ref()
             {
                 let pid = self.process.pid.clone();
-                if let Some(proc) = ctx.current_process_or(&pid)
-                    && proc
-                        .rare_opt()
-                        .is_some_and(|r| !r.alias_monitors_out.is_empty())
-                {
-                    let sp = proc.inbox.save_ptr();
+                if let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&pid) {
+                    let sp = snapshot.save_ptr;
                     let shape = alias_trace_term_shape(&msg);
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
-                    let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                        r.alias_monitors_out.keys().cloned().collect()
-                    });
-                    for r in &held {
+                    for r in &snapshot.held_aliases {
                         dreamvm_resources::alias_trace::record_exit_event(
                             "rcv-loop",
                             r,
@@ -27907,7 +27722,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `Arc<str>` refcount bump+drop per scanned non-matching message.
         let caller_erl_pid = self.process.pid.clone();
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            ctx.with_current_process(&caller_erl_pid, |proc| proc.inbox.advance_save());
+            ctx.resident_ops.advance_receive_save(&caller_erl_pid);
         }
         // Charge 1 reduction per scanned non-matching message.
         //
@@ -27949,10 +27764,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_ref()
                     .map(|s| s.scheduler_id)
                     .unwrap_or(0);
-                if let Some(proc) = ctx.current_process_or(&caller_erl_pid) {
-                    let sp = proc.inbox.save_ptr();
-                    let len = proc.inbox.entry_count();
-                    dreamvm_resources::alias_trace::record_consume(&alias, sched, sp, len);
+                if let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&caller_erl_pid) {
+                    dreamvm_resources::alias_trace::record_consume(
+                        &alias,
+                        sched,
+                        snapshot.save_ptr,
+                        snapshot.entry_count,
+                    );
                 }
             }
 
@@ -27964,10 +27782,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // did NOT run -- that is the leaked-alias exit path.
             if dreamvm_resources::alias_trace::enabled()
                 && let Some(down_ref) = extract_down_ref(&self.process.x_regs[0])
-                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
-                && proc
-                    .rare_opt()
-                    .is_some_and(|r| r.alias_monitors_out.contains_key(&down_ref))
+                && let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&caller_erl_pid)
+                && snapshot.held_aliases.contains(&down_ref)
             {
                 dreamvm_resources::alias_trace::record_exit_event(
                     "down-msg",
@@ -27983,12 +27799,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // each held alias so the orphaned ref's owner's consume sequence is
             // reconstructable.
             if dreamvm_resources::alias_trace::enabled()
-                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
-                && proc
-                    .rare_opt()
-                    .is_some_and(|r| !r.alias_monitors_out.is_empty())
+                && let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&caller_erl_pid)
             {
-                let sp = proc.inbox.save_ptr();
+                let sp = snapshot.save_ptr;
                 let shape = match extract_alias_reply_ref(&self.process.x_regs[0]) {
                     Some(r) => format!("alias-reply={r}"),
                     None => match extract_down_ref(&self.process.x_regs[0]) {
@@ -27999,11 +27812,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ),
                     },
                 };
-                let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                    r.alias_monitors_out.keys().cloned().collect()
-                });
                 let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
-                for r in &held {
+                for r in &snapshot.held_aliases {
                     dreamvm_resources::alias_trace::record_exit_event(
                         "consume-any",
                         r,
@@ -28021,21 +27831,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the remove -- the mint->pre-park mis-removal seam. Emit a loud,
             // pruning-immune line keyed on the mis-removing pid + its held aliases.
             if dreamvm_resources::alias_trace::enabled()
-                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
+                && let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&caller_erl_pid)
             {
                 let matched_shape = alias_trace_term_shape(&self.process.x_regs[0]);
-                let to_remove = proc.inbox.peek_current();
+                let to_remove = snapshot.current_message.as_ref();
                 let remove_shape = to_remove
                     .map(alias_trace_term_shape)
                     .unwrap_or_else(|| "NONE".to_string());
                 let matched_is_reply = extract_alias_reply_ref(&self.process.x_regs[0]).is_some();
                 let remove_is_reply = to_remove.and_then(extract_alias_reply_ref).is_some();
                 if matched_shape != remove_shape || matched_is_reply != remove_is_reply {
-                    let sp = proc.inbox.save_ptr();
+                    let sp = snapshot.save_ptr;
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
-                    let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                        r.alias_monitors_out.keys().cloned().collect()
-                    });
                     // Decisive datum: the ref of the DOWN/alias message being
                     // removed. If it EQUALS a held Mref, a do_call DOWN clause
                     // legitimately matched (but should have exited, not re-parked);
@@ -28052,9 +27859,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         &matched_shape,
                         &remove_shape,
                         &mfa,
-                        &held,
+                        &snapshot.held_aliases,
                     );
-                    if let Some(h) = held.first() {
+                    if let Some(h) = snapshot.held_aliases.first() {
                         dreamvm_resources::alias_trace::record_exit_event(
                             "MIS-DETAIL",
                             h,
@@ -28068,62 +27875,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // message's token AND disarm the receive-after timer in a SINGLE
             // keyed borrow (was two table lookups -- one for the token consume,
             // one for the timer cancel). The wheel entry, if any, is cancelled
-            // just below via `ctx.table`.
+            // just below via `ctx.resident_ops`.
             //
             // Pop the arrived token BEFORE installing it: the seq_trace RECEIVE
             // event reports the token's `{Lastcnt, Serial}` exactly as it
             // arrived (OTP reads the unmutated token fields at
             // `msg_instrs.tab:200`). Installation retains that exact snapshot
             // while updating the process-local clock and last-count beneath it.
-            let consumed = ctx.with_current_process(&caller_erl_pid, |proc| {
-                // Consume the matched message AND its token in lockstep: a
-                // selective receive that skips K messages leaves the save
-                // pointer at K, so the matched message is `mailbox[K]` and
-                // its token is `mailbox_tokens[K]`.
-                // `consume_current_msg_token` removes both at the
-                // save-pointer index; the three-state token then drives
-                // OTP's `remove_message` branch. Reading the FRONT token
-                // (the old, buggy `pop_mailbox_token`) would act on message
-                // 0's token instead of the matched message K's -- a
-                // seq_trace desync for K >= 1.
-                //
-                // OTP `emu/msg_instrs.tab` `remove_message` branches on the
-                // message's `ERL_MESSAGE_TOKEN` (the message AT THE SAVE
-                // POINTER, `msgp = erts_msgq_peek_msg(c_p)`,
-                // `erl_proc_sig_queue.h:2302`):
-                //   - `NIL`          -> `SEQ_TRACE_TOKEN(c_p) = NIL` (RESET, no event)
-                //   - `am_undefined` -> (fall through)              (PRESERVE)
-                //   - tuple          -> `SEQ_TRACE_TOKEN(c_p) = token`
-                //                       (INSTALL, then the clock/lastcnt
-                //                       update lines 195-198 and RECEIVE event).
-                let token = match proc.consume_current_msg_token() {
-                    // `am_undefined`: leave the active token untouched.
-                    dreamvm_process::MsgToken::Undefined => None,
-                    // `NIL`: reset the active token to `[]`. No seq_trace
-                    // RECEIVE event is emitted for a reset.
-                    dreamvm_process::MsgToken::Nil => {
-                        proc.reset_seq_trace_token();
-                        None
-                    }
-                    // A live token tuple: install it (updating the
-                    // process-local clock/last-count) and report it so the
-                    // RECEIVE event below emits with the AS-ARRIVED fields.
-                    dreamvm_process::MsgToken::Token(token) => {
-                        let arrived = (*token).clone();
-                        proc.apply_inbound_seq_trace_token(*token);
-                        Some(arrived)
-                    }
-                };
-                // The receive matched a message: disarm any `after`-timer so
-                // a later sweep does not resume this process a second time.
-                // Take the wheel ref here (clearing the candidate/fired
-                // bookkeeping in the same borrow); the wheel entry itself is
-                // cancelled below. OTP: `erts_cancel_proc_timer` on receive
-                // completion (`emu/msg_instrs.tab`).
-                let armed = proc.take_armed_receive_timer();
-                (token, armed)
-            });
-            dreamvm_process::observe_selective_receive_removal!(ctx.table, consumed.is_some());
+            let consumed = ctx
+                .resident_ops
+                .consume_current_message_state(&caller_erl_pid);
+            dreamvm_process::observe_selective_receive_removal!(
+                &mut ctx.resident_ops,
+                consumed.is_some()
+            );
             let (arrived_token, armed_timer) = consumed.unwrap_or((None, None));
 
             // Seq_trace RECEIVE event: emit using the token AS IT ARRIVED (its
@@ -28136,7 +27901,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(token) = arrived_token {
                 let msg = self.process.x_regs[0].clone();
                 dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
-                    ctx.table,
+                    &mut ctx.resident_ops,
                     &token,
                     &self.process.pid,
                     msg,
@@ -28145,7 +27910,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Cancel the disarmed after-timer's wheel entry (rare: only a timed
             // receive that matched a message before its deadline fired).
             if let Some(r) = armed_timer {
-                ctx.table.cancel_receive_timer_ref(&r);
+                ctx.resident_ops.cancel_receive_timer_ref(&r);
             }
         }
         self.process.ip += 1;
@@ -28190,16 +27955,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return;
         };
         let pid = self.process.pid.clone();
-        if let Some(proc) = ctx.table.get(&pid)
-            && proc
-                .rare_opt()
-                .is_some_and(|r| !r.alias_monitors_out.is_empty())
-        {
-            let held: Vec<dreamvm_term::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
-                r.alias_monitors_out.keys().cloned().collect()
-            });
+        if let Some(snapshot) = ctx.resident_ops.alias_receive_snapshot(&pid) {
             let mfa = Self::alias_trace_mfa_at(&self.cur_module, ip);
-            for r in &held {
+            for r in &snapshot.held_aliases {
                 dreamvm_resources::alias_trace::record_exit_event(
                     tag,
                     r,
@@ -28642,8 +28400,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // re-hashed the node atom): does a matching message already sit
                 // at the save pointer?
                 let caller = self.process.pid.clone();
-                ctx.with_current_process_ref(&caller, |p| p.inbox.peek_current().is_some())
-                    .unwrap_or(false)
+                ctx.resident_ops.peek_current_message(&caller).is_some()
             } else {
                 false
             };
@@ -28662,13 +28419,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // EXC_TIMEOUT_VALUE in OTP. The save pointer is reset to
                 // the first message before raising (`wait.src`).
                 _ => {
-                    if let Some(ctx) = self.proc_ctx.as_mut()
-                        && let Some(proc) = {
-                            let caller = self.process.pid.clone();
-                            ctx.current_process_mut_or(&caller)
-                        }
-                    {
-                        proc.inbox.reset_save();
+                    if let Some(ctx) = self.proc_ctx.as_mut() {
+                        let caller = self.process.pid.clone();
+                        ctx.resident_ops.reset_receive_save(&caller);
                     }
                     return Err(InterpError::Exception(
                         dreamvm_error::Exception::timeout_value_no_interner(),
@@ -28700,15 +28453,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // preserved. DREAM mirrors this: if `receive_timer` is
                 // already set, park via `WaitingForMessage` (no re-arm).
                 Some(ms) => {
-                    let already_armed = self
-                        .proc_ctx
-                        .as_mut()
-                        .and_then(|ctx| {
-                            let caller = self.process.pid.clone();
-                            ctx.current_process_or(&caller)
-                        })
-                        .map(|p| p.receive_timer.is_some())
-                        .unwrap_or(false);
+                    let already_armed = self.proc_ctx.as_mut().is_some_and(|ctx| {
+                        let caller = self.process.pid.clone();
+                        ctx.resident_ops.receive_timer_armed(&caller)
+                    });
                     if already_armed {
                         self.alias_trace_receive_event("rcv-park", resume_ip);
                         return Ok(DispatchStep::Wait { resume_ip });
@@ -28742,9 +28490,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.alias_trace_receive_event("rcv-timeout", self.process.ip);
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.clone();
-            if let Some(proc) = ctx.current_process_mut_or(&caller_erl_pid) {
-                proc.inbox.reset_save();
-            }
+            ctx.resident_ops.reset_receive_save(&caller_erl_pid);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -30709,8 +30455,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 /// Returns the value in `X[0]` at top-level `Return`, or an [`InterpError`]
 /// if an uncaught exception propagates or an interpreter fault occurs.
 ///
-/// `proc_ctx` carries the process table for process-aware BIFs. Pass `None`
-/// when process BIFs are not needed.
+/// `proc_ctx` carries call-scoped resident operations and the remaining
+/// scheduler-owned services for process-aware BIFs. Pass `None` when process
+/// BIFs are not needed.
 ///
 /// # Errors
 ///
@@ -31216,13 +30963,7 @@ fn drain_signals(
         // physical slot `index`. The signal is removed from the deque now; the
         // caller's slot is settled exactly once at the bottom of the loop, in
         // place for a converted Exit/Down message and by discard otherwise.
-        let drained = ctx.current_process_mut_or(caller_erl_pid).and_then(|p| {
-            if let Some(sig) = p.pop_high_prio_signal() {
-                Some((None, sig))
-            } else {
-                p.take_next_queued_signal().map(|(i, sig)| (Some(i), sig))
-            }
-        });
+        let drained = ctx.resident_ops.take_next_signal(caller_erl_pid);
         let (index, signal): (Option<usize>, Signal) = match drained {
             None => break,
             Some(item) => item,
@@ -31245,154 +30986,39 @@ fn drain_signals(
                 trace_token,
                 priority: alias_prio,
             } => {
-                // Capture the actual exit reason as a Term before
-                // `classify_exit_signal` consumes the `ExitReason`. OTP
-                // preserves `xsigd->reason` through `erts_set_self_exiting`
-                // and only rewrites `kill` to `killed` when the op is a direct
-                // `exit/2` (`op == ERTS_SIG_Q_OP_EXIT`,
-                // `erl_proc_sig_queue.c:4767`). A link-propagated kill
-                // (`op == EXIT_LINKED`) keeps reason `kill`, so observers see
-                // the real reason. The scheduler reads the recorded status
-                // reason, not this term, but link/monitor observers must see
-                // the right one -- a hardcoded `killed` would mislabel both
-                // `exit(Pid, die)` and a link-propagated `kill`.
-                let reason_term = if reason.is_kill() && link_exit {
-                    let idx = ctx
-                        .atom_table
-                        .intern("kill")
-                        .expect("atom table cap exceeded");
-                    Term::atom_indexed(idx)
-                } else {
-                    reason.term_clone(ctx.atom_table)
-                };
-                // Inline keyed lookup (not `current_process_mut_or`) so only
-                // `ctx.table` is borrowed here, leaving `ctx.atom_table` free
-                // for the exit-signal classify below in the same arm.
-                let Some(proc) = (if let Some(key) = ctx.current_process.as_ref().map(|s| s.key) {
-                    ctx.table.get_mut_by_local_key(key)
-                } else {
-                    ctx.table.get_mut(caller_erl_pid)
-                }) else {
-                    // Caller gone mid-drain: the signal is already taken and the
-                    // inbox is gone with the process, so there is nothing to
-                    // settle.
-                    continue;
-                };
-                // A link-propagated exit (DOP_EXIT or local link death,
-                // ERTS_SIG_Q_OP_EXIT_LINKED) is only acted on when the link
-                // is still ACTIVE in this process's link set. OTP looks the
-                // link up (`erts_link_tree_lookup`) and ignores AND destroys
-                // the signal -- no death, no `{'EXIT',...}` message -- in
-                // EITHER of two cases (`erl_proc_sig_queue.c:4674-4685`):
-                //
-                //   1. the link is gone (`if (!lnk) ignore = destroy = !0;`);
-                //   2. the link is present but `unlinking` is set, i.e. this
-                //      process called `unlink(from)` and is awaiting the ack
-                //      (`if (((ErtsILink *) lnk)->unlinking)
-                //        ignore = destroy = !0; /* No longer active */`).
-                //
-                // Case 2 is the unlink-before-kill BEAM-compat invariant:
-                // `unlink/1` severs the caller's half from the caller's view
-                // immediately (it sets `unlinking` without deleting the link
-                // from the tree, `bif.c::unlink_1`), so a `kill` exit walking
-                // back over the now-severed link must be discarded -- the
-                // caller stays alive and never propagates the kill onward to
-                // its other links. Without this, the caller dies `killed` and
-                // cascades the kill onto every still-linked sibling.
-                //
-                // When the link IS active OTP removes it before delivery
-                // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
-                // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
-                // link set; it always applies.
-                // EEP-76: a `[priority]` link (`link(Peer, [priority])`) marks
-                // this process's own link half; the resulting `{'EXIT', ...}` to
-                // a trapping receiver is delivered ahead of ordinary mailbox
-                // traffic. OTP reads `lnk->flags & ERTS_ML_FLG_PRIO_ML` on the
-                // link found in the receiver's own link tree
-                // (`erl_proc_sig_queue.c:4709`). Removing the mark with the link
-                // keeps `priority_links` a strict subset of `links`.
-                let mut link_prio = false;
-                let ignored = if link_exit {
-                    let unlinking = proc
-                        .rare_opt()
-                        .is_some_and(|r| r.links_unlinking.contains_key(&from));
-                    let had_link = proc.rare_mut().links.remove(&from);
-                    link_prio = proc.rare_mut().priority_links.remove(&from);
-                    if !had_link || unlinking {
-                        // Stale or severed link: the signal has no effect. The
-                        // peer is now dead, so no UnlinkAck will ever arrive;
-                        // drop the in-flight unlink bookkeeping too.
-                        if let Some(r) = proc.rare_opt_mut() {
-                            r.links_unlinking.remove(&from);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if ignored {
-                    DrainOutcome::Discard
-                } else {
-                    match SignalDispatch::classify_exit_signal(
-                        proc,
-                        &from,
-                        reason,
-                        link_exit,
-                        normal_kills,
-                        ctx.atom_table,
-                        trace_token,
-                    ) {
-                        ExitDelivery::Died => {
-                            // A death caused by an exit *signal* is UNCATCHABLE:
-                            // OTP routes it through `erts_set_self_exiting`
-                            // directly, never through `handle_error`/
-                            // `c_p->catches` (`erl_proc_sig_queue.c:4768-4782`).
-                            // Mark the exception `EXF_PANIC` so `raise_exception`
-                            // bypasses every enclosing catch/try frame. Without
-                            // this, a `kill` (or any abnormal exit to a
-                            // non-trapping process) drained at a `LoopRec` /
-                            // `Wait` / `WaitTimeout` boundary would surface as an
-                            // ordinary `exit:Reason` exception that a `try`
-                            // around the `receive` could catch -- so a
-                            // force-killed process would refuse to die. Contrast
-                            // a synchronous `erlang:exit/1` BIF CALL, which is a
-                            // normal catchable exit (it does not come through
-                            // this signal-drain path).
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::exit(reason_term).with_panic(),
-                            ));
-                        }
-                        // trap_exit: fold `{'EXIT', From, Reason}` in at the
-                        // signal's arrival slot, not the mailbox tail.
-                        // EEP-76 priority delivery has two independent sources
-                        // that both fold the EXIT message into the priority prefix:
-                        //   - `link_prio`: a `[priority]` LINK (`link(Peer,
-                        //     [priority])`), re-derived here from `priority_links`.
-                        //   - `alias_prio`: a `[priority]` exit routed through an
-                        //     active priority alias (`exit(PrioAlias, R,
-                        //     [priority])`), carried on the signal because the
-                        //     alias's priority-ness is resolved at the sender.
-                        // OTP reads the prio bit in both the link-exit and
-                        // alias-exit branches (`erl_proc_sig_queue.c:4670`/`:4711`);
-                        // a plain-pid exit carries neither, so it stays ordinary.
-                        ExitDelivery::Trapped { msg, token } => DrainOutcome::Convert {
-                            msg,
-                            token,
-                            priority: link_prio || alias_prio,
-                        },
-                        // normal exit, no trap, no normal_kills: silently
-                        // consumed -- no message, just settle the slot.
-                        ExitDelivery::Absorbed => DrainOutcome::Discard,
+                match ctx.resident_ops.classify_exit_signal(
+                    caller_erl_pid,
+                    &from,
+                    reason,
+                    link_exit,
+                    normal_kills,
+                    trace_token,
+                    alias_prio,
+                ) {
+                    dreamvm_process::ResidentExitSignalOutcome::Missing => continue,
+                    dreamvm_process::ResidentExitSignalOutcome::Discard => DrainOutcome::Discard,
+                    dreamvm_process::ResidentExitSignalOutcome::Convert {
+                        message,
+                        token,
+                        priority,
+                    } => DrainOutcome::Convert {
+                        msg: message,
+                        token,
+                        priority,
+                    },
+                    dreamvm_process::ResidentExitSignalOutcome::Died(reason) => {
+                        // Exit signals are uncatchable. They bypass language
+                        // catches through the same panic-marked exception path
+                        // as OTP's `erts_set_self_exiting` transition.
+                        return Err(InterpError::Exception(
+                            dreamvm_error::Exception::exit(reason).with_panic(),
+                        ));
                     }
                 }
             }
             Signal::PortExit { from, reason } => {
                 let reason_term = reason.term_clone(ctx.atom_table);
-                let trapping = ctx
-                    .current_process_or(caller_erl_pid)
-                    .is_some_and(|process| process.flags.trap_exit);
+                let trapping = ctx.resident_ops.traps_exit(caller_erl_pid);
                 if trapping {
                     let exit_atom = Term::atom_indexed(
                         ctx.atom_table
@@ -31441,12 +31067,8 @@ fn drain_signals(
                 // by an inbound DOP_MONITOR_P_EXIT survives flush and
                 // delivers a stale DOWN to the watcher.
                 let still_subscribed = ctx
-                    .current_process_or(caller_erl_pid)
-                    .map(|proc| {
-                        proc.rare_opt()
-                            .is_some_and(|r| r.monitors_out.contains_key(&ref_id))
-                    })
-                    .unwrap_or(false);
+                    .resident_ops
+                    .has_outgoing_monitor(caller_erl_pid, &ref_id);
                 if !still_subscribed {
                     // Discard: matches OTP's behaviour after a demonitor
                     // pre-cleared the origin. Settle the vacated slot at the
@@ -31459,10 +31081,9 @@ fn drain_signals(
                     // immediately with an error instead of hanging until process
                     // exit. OTP's execute_request/3 handles `{'DOWN', Mref, _, _,
                     // _} -> {ErrorTag, terminated}` for exactly this case.
-                    if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid)
-                        && let Some(slot) = proc
-                            .rare_opt_mut()
-                            .and_then(|r| r.io_reply_waiters.remove(&ref_id))
+                    if let Some(slot) = ctx
+                        .resident_ops
+                        .take_io_reply_waiter(caller_erl_pid, &ref_id)
                     {
                         let terminated_atom = Term::atom_indexed(
                             ctx.atom_table
@@ -31487,7 +31108,7 @@ fn drain_signals(
                     // OTP 24+ `monitor/3 {tag, T}`: take the custom DOWN tag (a
                     // one-shot, so `remove` both reads it and cleans it up) and use
                     // it as the message's first element; absent -> default `'DOWN'`.
-                    let msg = match ctx.table.monitor_tags.remove(&ref_id) {
+                    let msg = match ctx.resident_ops.take_monitor_tag(&ref_id) {
                         Some(tag) => {
                             dreamvm_process::signal_queue::down_message_with_object_tagged(
                                 &ref_id,
@@ -31511,7 +31132,6 @@ fn drain_signals(
                     // (`erl_proc_sig_queue.c:4874`) -- the observer's own half,
                     // which is exactly what this drain (running on the observer)
                     // reads. The mark clears with the one-shot monitor.
-                    let mut prio = false;
                     // A `{alias, demonitor}` / `{alias, reply_demonitor}` monitor
                     // (`alias_monitors_out`) DEACTIVATES its alias when the DOWN
                     // fires: OTP's `handle_message_enqueued` deletes the monitor
@@ -31522,18 +31142,11 @@ fn drain_signals(
                     // the monitor with a standalone alias monitor). This is what
                     // `gen:call/3` relies on to reject a late reply once the callee
                     // has died.
-                    let mut deactivate_alias = false;
-                    if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                        let r = proc.rare_mut();
-                        // DOWN is one-shot; the typed target and name object
-                        // leave together so a later demonitor cannot observe
-                        // half of the relationship.
-                        r.monitors_out.remove(&ref_id);
-                        prio = r.priority_monitors_out.remove(&ref_id);
-                        deactivate_alias = r.alias_monitors_out.remove(&ref_id).is_some();
-                    }
+                    let (prio, deactivate_alias) = ctx
+                        .resident_ops
+                        .settle_monitor_down(caller_erl_pid, &ref_id);
                     if deactivate_alias {
-                        ctx.table.remove_alias(&ref_id);
+                        ctx.resident_ops.remove_alias(&ref_id);
                     }
                     // Fold the DOWN message in at the signal's arrival slot, not the
                     // mailbox tail. A monitor DOWN PRESERVES the receiver's active
@@ -31573,12 +31186,12 @@ fn drain_signals(
                 // no owner here and is DROPPED, never reaching the mailbox. An
                 // alias still active converts to the mailbox message at this
                 // signal's arrival slot (OTP `convert_to_msg`).
-                if ctx.table.resolve_alias(&alias).is_some() {
+                if ctx.resident_ops.resolve_alias(&alias).is_some() {
                     // Still active. Re-derive the EEP-76 priority bit from the live
                     // registry (a priority alias loses its flag only by full
                     // deactivation, handled by the drop arm above, so the carried
                     // bit and the live check agree whenever the alias is active).
-                    let prio = priority && ctx.table.is_priority_alias(&alias);
+                    let prio = priority && ctx.resident_ops.is_priority_alias(&alias);
                     // OTP `ERTS_ML_STATE_ALIAS_ONCE` (`{alias, reply_demonitor}`):
                     // the FIRST message delivered via the alias deactivates the
                     // alias AND auto-removes the monitor, so a subsequent alias send
@@ -31592,29 +31205,11 @@ fn drain_signals(
                     // `explicit_unalias` alias is left untouched here -- their reply
                     // is delivered without deactivating the alias.
                     let reply_demonitor = ctx
-                        .current_process_or(caller_erl_pid)
-                        .and_then(|proc| proc.rare_opt())
-                        .and_then(|r| {
-                            r.alias_monitors_out
-                                .iter()
-                                .find(|(candidate, mode)| {
-                                    *candidate == &alias
-                                        && matches!(
-                                            mode,
-                                            dreamvm_process::AliasMonitorMode::ReplyDemonitor
-                                        )
-                                })
-                                .and_then(|(candidate, _)| {
-                                    r.monitors_out
-                                        .get(candidate)
-                                        .and_then(OutgoingMonitorTarget::process_pid)
-                                        .cloned()
-                                        .map(|target| (candidate.clone(), target))
-                                })
-                        });
+                        .resident_ops
+                        .reply_demonitor_target(caller_erl_pid, &alias);
                     if let Some((alias_ref, target)) = reply_demonitor {
-                        ctx.table.remove_alias(&alias);
-                        ctx.table.demonitor(
+                        ctx.resident_ops.remove_alias(&alias);
+                        ctx.resident_ops.demonitor(
                             caller_erl_pid,
                             &target,
                             &dreamvm_process::MonitorRef(alias_ref),
@@ -31640,9 +31235,8 @@ fn drain_signals(
                 }
             }
             Signal::Monitor { ref_id, by } => {
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    proc.rare_mut().monitors_in.insert(ref_id, by);
-                }
+                ctx.resident_ops
+                    .record_incoming_monitor(caller_erl_pid, ref_id, by);
                 DrainOutcome::Discard
             }
             Signal::Demonitor { ref_id } => {
@@ -31653,15 +31247,12 @@ fn drain_signals(
                 // establish-then-cancel pair can never reorder. Mirrors the
                 // same-scheduler direct `monitors_in.remove` (the drain-side of
                 // the old `CrossSchedSignal::Demonitor` arm).
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    proc.rare_mut().monitors_in.remove(&ref_id);
-                }
+                ctx.resident_ops
+                    .remove_incoming_monitor(caller_erl_pid, &ref_id);
                 DrainOutcome::Discard
             }
             Signal::Link { from } => {
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    proc.rare_mut().links.insert(from);
-                }
+                ctx.resident_ops.record_link_half(caller_erl_pid, from);
                 DrainOutcome::Discard
             }
             Signal::Unlink { from, id } => {
@@ -31676,23 +31267,7 @@ fn drain_signals(
                 //
                 // The `from` process keeps the link live on its side until the ack
                 // arrives; an exit during the window still propagates.
-                let self_pid_for_ack: Option<dreamvm_term::Pid> = ctx
-                    .current_process_or(caller_erl_pid)
-                    .map(|p| p.pid.clone());
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    // Only remove if not itself in a pending-unlink state toward
-                    // `from` (an in-flight unlink in the opposite direction should
-                    // not be cancelled by the target's unlink signal).
-                    // OTP: `if (llnk && !((ErtsILink *) llnk)->unlinking)`.
-                    let initiator_unlinking_back = proc
-                        .rare_opt()
-                        .is_some_and(|r| r.links_unlinking.contains_key(&from));
-                    if !initiator_unlinking_back {
-                        proc.rare_mut().links.remove(&from);
-                        // Clear any EEP-76 priority-link mark with the link.
-                        proc.rare_mut().priority_links.remove(&from);
-                    }
-                }
+                let self_pid_for_ack = ctx.resident_ops.accept_unlink(caller_erl_pid, &from);
                 // Send the ack back to `from` (the original unlink initiator).
                 // The ack carries the same `id` so the initiator can correlate.
                 // Skip if `from` is no longer alive (no stale enqueue on a corpse).
@@ -31705,25 +31280,16 @@ fn drain_signals(
                 // cross-scheduler seam first; at N=1 (or a self-owned initiator)
                 // this falls through to the local path.
                 if let Some(self_pid) = self_pid_for_ack.clone()
-                    && !ctx.table.home_is_local(&from)
-                    && ctx.table.try_route_cross_sched(
-                        dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
-                            target: from.clone(),
-                            from: self_pid,
-                            id,
-                        },
-                    )
+                    && !ctx.resident_ops.target_is_home_local(&from)
+                    && ctx
+                        .resident_ops
+                        .route_sibling_unlink_ack(from.clone(), self_pid, id)
                 {
                     // Routed to the initiator's home scheduler; nothing more here.
                 } else if let Some(self_pid) = self_pid_for_ack
-                    && ctx.table.is_alive(&from)
+                    && ctx.resident_ops.is_alive_observed(&from)
                 {
-                    let needs_wake = if let Some(from_proc) = ctx.table.get_mut(&from) {
-                        from_proc.push_signal(Signal::UnlinkAck { from: self_pid, id });
-                        from_proc.status == dreamvm_process::ProcessStatus::Waiting
-                    } else {
-                        false
-                    };
+                    let needs_wake = ctx.resident_ops.enqueue_unlink_ack(&from, self_pid, id);
                     // Wake the ack receiver if parked on a receive. The
                     // status flip + enqueue pair is what makes the wakeup
                     // observable to the scheduler -- flipping status
@@ -31751,20 +31317,8 @@ fn drain_signals(
                 // A stale ack (id mismatch or no pending entry) is silently discarded.
                 // This guards against replays: e.g. the unlinker linked again after
                 // receiving the ack, so the old ack must not remove the new link.
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    let pending_id = proc
-                        .rare_opt()
-                        .and_then(|r| r.links_unlinking.get(&from).copied());
-                    if pending_id == Some(id) {
-                        proc.rare_mut().links.remove(&from);
-                        if let Some(r) = proc.rare_opt_mut() {
-                            r.links_unlinking.remove(&from);
-                        }
-                        // Clear any EEP-76 priority-link mark with the link.
-                        proc.rare_mut().priority_links.remove(&from);
-                    }
-                    // Else: stale ack (id mismatch or no pending entry); discard.
-                }
+                ctx.resident_ops
+                    .accept_unlink_ack(caller_erl_pid, &from, id);
                 DrainOutcome::Discard
             }
             Signal::SetGroupLeader { new_leader } => {
@@ -31772,9 +31326,8 @@ fn drain_signals(
                 // `erts_set_group_leader` sets `c_p->group_leader`.  The
                 // signal carries no reply reference at the dist level (the
                 // NIL ref from `dist.c:2882`), so no ack is generated here.
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    proc.group_leader = Some(new_leader);
-                }
+                ctx.resident_ops
+                    .set_group_leader(caller_erl_pid, new_leader);
                 DrainOutcome::Discard
             }
             Signal::SystemTask {
@@ -31783,44 +31336,23 @@ fn drain_signals(
                 kind,
             } => {
                 let detached_id = dreamvm_term::OffHeapTerm::detach(&request_id);
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    match kind {
-                        SystemTaskKind::GarbageCollect { mode } => {
-                            proc.request_gc(mode);
-                            proc.push_pending_system_gc(dreamvm_process::PendingSystemGc {
-                                requester,
-                                request_id: detached_id,
-                            });
-                        }
-                        SystemTaskKind::CheckProcessCode { module } => {
-                            proc.push_pending_system_code_check(
-                                dreamvm_process::PendingSystemCodeCheck {
-                                    requester,
-                                    request_id: detached_id,
-                                    module,
-                                },
-                            );
-                        }
-                    }
-                }
+                ctx.resident_ops
+                    .accept_system_task(caller_erl_pid, requester, detached_id, kind);
                 // If the drain occurred inside an instruction rather than at an
                 // existing yield boundary, stop after that instruction. GC then
                 // runs in the scheduler with the complete root set; code checks
                 // run at the next slot's target-owned serve point.
-                ctx.table.pending_self_system_task = true;
                 DrainOutcome::Discard
             }
             Signal::DeferredMessage { id } => {
                 let step = ctx
-                    .current_process_mut_or(caller_erl_pid)
-                    .and_then(|proc| proc.resume_deferred_message_builder(id));
+                    .resident_ops
+                    .resume_deferred_message_builder(caller_erl_pid, id);
                 match step {
                     Some(dreamvm_error::DeferredMessageBuildStep::Yielded { reductions }) => {
-                        if let (Some(i), Some(proc)) =
-                            (index, ctx.current_process_mut_or(caller_erl_pid))
-                        {
-                            proc.inbox
-                                .restore_signal_in_place(i, Signal::DeferredMessage { id });
+                        if let Some(i) = index {
+                            ctx.resident_ops
+                                .restore_deferred_message_signal(caller_erl_pid, i, id);
                         }
                         return Err(InterpError::DeferredMessageBuildYielded { reductions });
                     }
@@ -31829,9 +31361,8 @@ fn drain_signals(
                         reductions,
                         off_heap,
                     }) => {
-                        if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                            proc.finish_deferred_message_builder(id);
-                        }
+                        ctx.resident_ops
+                            .finish_deferred_message_builder(caller_erl_pid, id);
                         // Completion can be cheap (for example `http_eoh`), but
                         // any cells built in this final slice still count.
                         if reductions > 0 {
@@ -31860,43 +31391,37 @@ fn drain_signals(
                 priority,
             } => {
                 let trace_msg = msg.clone();
-                let mut enqueued = false;
-                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
-                    if priority {
-                        // EEP-76 priority DOWN/EXIT: vacate the arrival slot and
-                        // insert at the priority prefix, ahead of ordinary
-                        // mailbox traffic (OTP `remove_nm_sig` +
-                        // `insert_prepared_prio_msg`). Ordinary NORMAL FIFO is
-                        // untouched -- priority is a separate additive class.
-                        if let Some(i) = index {
-                            proc.discard_signal_slot(i);
-                        }
-                        proc.push_priority_msg_token(msg, token);
-                    } else {
-                        match index {
-                            Some(i) => proc.convert_signal_in_place_with_token(i, msg, token),
-                            None => proc.push_msg_token(msg, token),
-                        }
-                    }
-                    enqueued = true;
-                }
+                let enqueued = ctx.resident_ops.settle_signal_message(
+                    caller_erl_pid,
+                    index,
+                    msg,
+                    token,
+                    priority,
+                );
                 if enqueued {
-                    ctx.table.trace_message_enqueued(caller_erl_pid, &trace_msg);
+                    ctx.resident_ops
+                        .trace_message_enqueued(caller_erl_pid, &trace_msg);
                 }
             }
             DrainOutcome::ConvertMany { messages, off_heap } => {
                 let traces = messages.clone();
-                if let (Some(i), Some(proc)) = (index, ctx.current_process_mut_or(caller_erl_pid)) {
-                    proc.inbox
-                        .convert_signal_in_place_many(i, messages, off_heap);
+                if let Some(i) = index
+                    && ctx.resident_ops.settle_signal_messages(
+                        caller_erl_pid,
+                        i,
+                        messages,
+                        off_heap,
+                    )
+                {
                     for message in &traces {
-                        ctx.table.trace_message_enqueued(caller_erl_pid, message);
+                        ctx.resident_ops
+                            .trace_message_enqueued(caller_erl_pid, message);
                     }
                 }
             }
             DrainOutcome::Discard => {
-                if let (Some(i), Some(proc)) = (index, ctx.current_process_mut_or(caller_erl_pid)) {
-                    proc.discard_signal_slot(i);
+                if let Some(i) = index {
+                    ctx.resident_ops.discard_signal_slot(caller_erl_pid, i);
                 }
             }
         }
@@ -31915,13 +31440,16 @@ fn drain_signals(
                 .map(|s| s.scheduler_id)
                 .unwrap_or(0);
             if converted {
-                if let (Some(i), Some(proc)) = (index, ctx.current_process_or(caller_erl_pid)) {
+                if let (Some(i), Some(snapshot)) = (
+                    index,
+                    ctx.resident_ops.alias_receive_snapshot(caller_erl_pid),
+                ) {
                     dreamvm_resources::alias_trace::record_convert(
                         &alias,
                         sched,
-                        proc.inbox.save_ptr(),
+                        snapshot.save_ptr,
                         i,
-                        proc.inbox.entry_count(),
+                        snapshot.entry_count,
                     );
                 }
             } else {
@@ -31944,7 +31472,8 @@ fn drain_signals(
 /// instantiation and generates code equivalent to a hand-written single-policy
 /// loop.
 ///
-/// `proc_ctx` carries the process table and the process-aware BIF table.
+/// `proc_ctx` carries call-scoped resident operations, scheduler-owned
+/// services, and the process-aware BIF table.
 /// When `Some`, the loop checks the `ProcessBifTable` as a fallback when
 /// the main `BifTable` has no match for an MFA. When `None`, an unmatched
 /// external call falls back to the module table stashed on the process, and
@@ -33486,7 +33015,7 @@ fn queue_check_process_code_request(
     module: &Term,
     reply: &dreamvm_resources::cross_sched::IntrospectReply,
 ) -> bool {
-    use dreamvm_resources::cross_sched::{CrossSchedSignal, IntrospectItems};
+    use dreamvm_resources::cross_sched::IntrospectItems;
     let Some(_) = requester.local_parts(ctx.services.identity_domain()) else {
         return false;
     };
@@ -33501,32 +33030,30 @@ fn queue_check_process_code_request(
     };
 
     if ctx
-        .table
+        .resident_ops
         .push_pending_introspect(target, make_local_request())
     {
         ctx.wakeups.push(Wake::plain(target.clone()));
         return true;
     }
-    if !ctx.table.is_alive_observed(target) {
+    if !ctx.resident_ops.is_alive_observed(target) {
         return false;
     }
 
-    let Some(requester_process) = ctx.table.get_mut(requester) else {
+    if !ctx.resident_ops.register_sibling_reply(
+        requester,
+        req_ref.clone(),
+        reply.routed_waiter_slot(),
+    ) {
         return false;
-    };
-    requester_process
-        .rare_mut()
-        .introspect_reply_waiters
-        .insert(req_ref.clone(), reply.routed_waiter_slot());
+    }
 
-    let routed = ctx
-        .table
-        .try_route_cross_sched(CrossSchedSignal::CheckProcessCode {
-            target: target.clone(),
-            requester: requester.clone(),
-            req_ref: req_ref.clone(),
-            module: dreamvm_term::OffHeapTerm::detach(module),
-        });
+    let routed = ctx.resident_ops.route_sibling_code_check(
+        target.clone(),
+        requester.clone(),
+        req_ref.clone(),
+        dreamvm_term::OffHeapTerm::detach(module),
+    );
     if routed {
         return true;
     }
@@ -33535,13 +33062,9 @@ fn queue_check_process_code_request(
     // resident here after the first local admission attempt. Remove the routed
     // waiter before retrying the local path so exactly one transport owns the
     // correlation ref.
-    if let Some(requester_process) = ctx.table.get_mut(requester)
-        && let Some(rare) = requester_process.rare_opt_mut()
-    {
-        rare.introspect_reply_waiters.remove(req_ref);
-    }
+    ctx.resident_ops.remove_sibling_reply(requester, req_ref);
     if ctx
-        .table
+        .resident_ops
         .push_pending_introspect(target, make_local_request())
     {
         ctx.wakeups.push(Wake::plain(target.clone()));
@@ -37720,7 +37243,7 @@ mod tests {
     fn bif_test_process_echo(
         _caller: &Pid,
         args: &[Term],
-        _table: &mut dreamvm_process::ProcessTable,
+        _resident_ops: &mut dreamvm_process::ResidentOps<'_>,
     ) -> NativeOutcome {
         NativeOutcome::Return(args[0].clone())
     }
@@ -37779,11 +37302,10 @@ mod tests {
                 ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
             let outcome = dispatch_process_bif_with_args(idx, &mut process, &mut ctx, &args);
             let mailbox_len = ctx
-                .table
-                .get(&target_erl)
+                .resident_ops
+                .resident_info(&target_erl)
                 .expect("target alive")
-                .inbox
-                .message_len();
+                .message_queue_len;
             (outcome, mailbox_len)
         };
 
@@ -47175,7 +46697,7 @@ mod tests {
             "the `undefined` sentinel is reserved (OTP register_2 guard)"
         );
         let dead = ctx
-            .table
+            .resident_ops
             .identity_domain()
             .mint_pid(999_999, 0)
             .expect("valid unallocated local pid");
@@ -47210,7 +46732,10 @@ mod tests {
             "trap_exit was false; the prior value is returned"
         );
         assert!(
-            ctx.table.get(&self_erl).unwrap().flags.trap_exit,
+            ctx.resident_ops
+                .resident_info(&self_erl)
+                .expect("self resident remains alive")
+                .trap_exit,
             "the flag is now set on the executing process's live state"
         );
         assert!(
@@ -48881,11 +48406,7 @@ mod tests {
             )
             .expect("trap_exit process must survive an abnormal exit");
 
-            ctx.table
-                .get(&caller_erl_pid)
-                .expect("process alive")
-                .rare_opt()
-                .is_some_and(|r| r.links.contains(&sender))
+            ctx.resident_ops.has_link(&caller_erl_pid, &sender)
         };
 
         assert!(
@@ -48967,11 +48488,10 @@ mod tests {
 
         // And no `{'EXIT', ...}` message should have been delivered.
         let mailbox_len = ctx
-            .table
-            .get(&caller_erl_pid)
+            .resident_ops
+            .resident_info(&caller_erl_pid)
             .expect("process alive")
-            .inbox
-            .message_len();
+            .message_queue_len;
         assert_eq!(
             mailbox_len, 0,
             "stale link death must not deliver an EXIT message"
@@ -49055,27 +48575,26 @@ mod tests {
              park waiting, got {result:?}"
         );
 
-        let proc = ctx
-            .table
-            .get(&caller_erl_pid)
+        let resident = ctx
+            .resident_ops
+            .resident_info(&caller_erl_pid)
             .expect("receiver must be alive");
         // No `{'EXIT', ...}` message delivered (kill never converts for a
         // non-trapping process anyway, but a stale link must not even reach
         // the delivery arm).
         assert_eq!(
-            proc.inbox.message_len(),
-            0,
+            resident.message_queue_len, 0,
             "severed-link kill must not deliver any message"
         );
         // The stale link is cleaned up (the peer is dead).
         assert!(
-            !proc.rare_opt().is_some_and(|r| r.links.contains(&sender)),
+            !ctx.resident_ops.has_link(&caller_erl_pid, &sender),
             "the dead peer's link must be removed after the dropped kill"
         );
         // The in-flight unlink bookkeeping is cleared (no ack will ever arrive).
         assert!(
-            proc.rare_opt()
-                .is_none_or(|r| !r.links_unlinking.contains_key(&sender)),
+            !ctx.resident_ops
+                .has_pending_unlink(&caller_erl_pid, &sender),
             "the links_unlinking entry must be cleared once the peer is dead"
         );
     }

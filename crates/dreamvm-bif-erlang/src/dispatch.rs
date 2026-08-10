@@ -1288,7 +1288,7 @@ impl BifTable {
     /// through `ProcessBifCtx`.
     ///
     /// **Why resolver stubs, not real entries.** Process BIFs require `&Pid`
-    /// and `&mut ProcessTable` context that the `BifFn` signature
+    /// and `&mut dreamvm_process::ResidentOps<'_>` context that the `BifFn` signature
     /// (`fn(&[Term]) -> Result<NativeOutcome, Exception>`) cannot carry. OTP never
     /// emits `gc_bif*` / `bif1` / `bif2` for process-context BIFs (they
     /// arrive via `call_ext` and are intercepted by `ProcessBifCtx`). If a

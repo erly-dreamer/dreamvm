@@ -21,7 +21,7 @@ There are three execution shapes:
 | Shape | Use | Registration |
 | --- | --- | --- |
 | Stateless BIF | The result depends only on detached arguments and explicit resource handles | `#[bif]` link-time inventory, resolved through `BifTable` |
-| Process BIF | The operation needs the caller pid or mutable process table | `PROCESS_BIF_REGISTRY`, dispatched through `ProcessBifTable` |
+| Process BIF | The operation needs the caller pid and call-scoped semantic resident effects | Link-time `ProcessBifRegistration` inventory, dispatched through `ProcessBifTable` with `ResidentOps` |
 | Environment BIF | The operation needs the interpreter-owned `Env` abstraction | `ENV_BIF_REGISTRY`, dispatched through the environment pole of `ProcessBifTable` |
 
 The `#[dreamvm_bif_macro::bif]` macro is the normal authoring surface. It
@@ -38,6 +38,12 @@ ABI identity. It covers dense indices, MFA and implementation provenance,
 capability admission, lookup round trips, trap behavior, and wrapper policy.
 Backend adapters may convert its typed digest into their artifact vocabulary,
 but do not reproduce the hashing algorithm.
+
+Process BIF bodies cannot recover the mutable process table. `ResidentOps`
+offers only the semantic operation needed by each BIF and returns owned
+snapshots for observation. The capability is exclusive to one call, is neither
+`Send` nor `Sync`, exposes no resident or collection borrow, and retains the
+current table as its only live implementation during the resident cutover.
 
 Executable composition may add complete `BifRegistration` descriptors through
 `BifTable::extend_entries`. Inventory and extension rows expose the same body,

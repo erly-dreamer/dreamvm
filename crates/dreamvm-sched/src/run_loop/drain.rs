@@ -23,7 +23,7 @@ use dreamvm_process::{
     PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSend,
     PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus,
     PidRouteRelation, RegName, ResolvedPidRoute, ResolvedPidRouteState, RoutedPidSignal,
-    SeqTraceToken, SpawnOpts,
+    ResidentOps, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
@@ -864,7 +864,7 @@ impl Scheduler {
                         requester,
                         target_pid_term.clone(),
                         key.as_term().clone(),
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                     ) {
                         Ok(v) => v,
                         Err(_) => Term::tuple(vec![key.as_term().clone(), Term::nil()]),
@@ -894,9 +894,13 @@ impl Scheduler {
         key: Term,
     ) -> Term {
         use dreamvm_bif_erlang::process_info_single_key;
-        let value =
-            process_info_single_key(requester, target_pid_term, key, &mut self.kernel.table)
-                .unwrap_or_else(|_| {
+        let value = process_info_single_key(
+            requester,
+            target_pid_term,
+            key,
+            &mut ResidentOps::bind(&mut self.kernel.table, None),
+        )
+        .unwrap_or_else(|_| {
                     Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"))
                 });
         #[cfg(feature = "unsafe-arena")]
@@ -3119,7 +3123,7 @@ impl Scheduler {
                 reply,
             } => {
                 let delivered = dreamvm_bif_erlang::trace::execute_nif_send(
-                    &mut self.kernel.table,
+                    &mut ResidentOps::bind(&mut self.kernel.table, None),
                     &caller,
                     &target,
                     msg.into_term(),
@@ -4308,7 +4312,10 @@ impl Scheduler {
                     dreamvm_bif_erlang::clear_current_vm();
                     return;
                 };
-                dreamvm_bif_erlang::trace::remove_module_tracer(&mut self.kernel.table, &tracee);
+                dreamvm_bif_erlang::trace::remove_module_tracer(
+                    &mut ResidentOps::bind(&mut self.kernel.table, None),
+                    &tracee,
+                );
                 dreamvm_bif_erlang::clear_current_vm();
             }
             // `discard` and any other outcome: no trace generated.
@@ -6984,7 +6991,7 @@ impl Scheduler {
                         ..
                     }) => {
                         dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                            &mut self.kernel.table,
+                            &mut ResidentOps::bind(&mut self.kernel.table, None),
                             &dream_pid,
                             &message,
                             token,
@@ -7025,7 +7032,7 @@ impl Scheduler {
                         ..
                     }) => {
                         dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                            &mut self.kernel.table,
+                            &mut ResidentOps::bind(&mut self.kernel.table, None),
                             &dream_pid,
                             &message,
                             token,
@@ -7176,7 +7183,7 @@ impl Scheduler {
                 {
                     consumed_match = true;
                     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                         &dream_pid,
                         &message,
                         token,
@@ -7571,11 +7578,12 @@ impl Scheduler {
         use dreamvm_bif_erlang::trace::{emit_send_event, process_trace_pair};
         use dreamvm_trace::flags::TRACE_SEND;
 
-        let (flags, tracer) = process_trace_pair(&self.kernel.table, sender);
+        let mut resident_ops = ResidentOps::bind(&mut self.kernel.table, None);
+        let (flags, tracer) = process_trace_pair(&resident_ops, sender);
         if flags & TRACE_SEND != 0
             && let Some(tracer) = tracer
         {
-            emit_send_event(&mut self.kernel.table, sender, &tracer, msg, to);
+            emit_send_event(&mut resident_ops, sender, &tracer, msg, to);
         }
     }
 
@@ -7637,7 +7645,7 @@ impl Scheduler {
             }
             FiberCallTarget::RemoteName { name, node } => {
                 dreamvm_bif_erlang::process::setup_remote_name_monitor(
-                    &mut self.kernel.table,
+                    &mut ResidentOps::bind(&mut self.kernel.table, None),
                     &caller_pid,
                     name,
                     node,
@@ -8230,7 +8238,7 @@ impl Scheduler {
                     spec,
                 } => {
                     dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                         pid,
                         &message,
                         token,
@@ -8238,7 +8246,7 @@ impl Scheduler {
                     dreamvm_bif_erlang::process::cleanup_mailbox_await(
                         pid,
                         &spec,
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                     );
                     spec.finish(dreamvm_error::MailboxAwaitEvent::Message(message), reply)
                 }
@@ -8246,7 +8254,7 @@ impl Scheduler {
                     dreamvm_bif_erlang::process::cleanup_mailbox_await(
                         pid,
                         &spec,
-                        &mut self.kernel.table,
+                        &mut ResidentOps::bind(&mut self.kernel.table, None),
                     );
                     spec.finish(dreamvm_error::MailboxAwaitEvent::TimedOut, reply)
                 }
@@ -8264,7 +8272,7 @@ impl Scheduler {
                         dreamvm_bif_erlang::process::cleanup_mailbox_await(
                             pid,
                             &spec,
-                            &mut self.kernel.table,
+                            &mut ResidentOps::bind(&mut self.kernel.table, None),
                         );
                         spec.finish(dreamvm_error::MailboxAwaitEvent::Interrupted, interrupted)
                     } else {

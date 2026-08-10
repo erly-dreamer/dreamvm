@@ -251,13 +251,12 @@ their array cost). `dreamvm-bif-ssl/tls.rs` holds **1 hand-written**
 migrate to a table lookup. `dreamvm-interp` and `dreamvm/lib` are consumers,
 not registries.
 
-Home for the shared inventory type: `dreamvm-process`. It owns
-`ProcessTable`, both `dreamvm-bif-erlang` and `dreamvm-bif-ssl` depend on it
-(bif-ssl cannot depend on bif-erlang, which is why bif-ssl clones the
-`ProcessBifEntry`/`ProcessBifFn` types today), and it already depends on
-`dreamvm-error` (`NativeOutcome`) + `dreamvm-term` (`Pid`/`Term`). It does
-NOT yet depend on `inventory` (add it). `dreamvm-error` cannot host it
-(`ProcessBifFn` names `ProcessTable`, above the error tier).
+The shared inventory type now lives in `dreamvm-process`, the common dependency
+of `dreamvm-bif-erlang` and `dreamvm-bif-ssl`. `ProcessBifFn` names
+call-scoped `ResidentOps`, not `ProcessTable`; the process tier remains the
+correct home because that semantic resident authority cannot move down into
+`dreamvm-error`. The inventory conversion described below is retained as the
+checkpoint recipe that established the current registration surface.
 
 Self-validating conversion recipe (de-risks the mechanical step): (1) add
 `ProcessBifRegistration` + `inventory::collect!` in `dreamvm-process`,

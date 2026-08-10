@@ -22,8 +22,6 @@ use dreamvm_node_substrate::{
     ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery,
 };
 #[cfg(feature = "beam")]
-use dreamvm_process::ProcessTableRootAuthorities;
-#[cfg(feature = "beam")]
 use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
@@ -31,6 +29,8 @@ use dreamvm_process::{
     ProcessServices, ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore,
     SpawnOpts,
 };
+#[cfg(feature = "beam")]
+use dreamvm_process::{ProcessTableRootAuthorities, ResidentOps};
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(test)]
@@ -2211,7 +2211,7 @@ impl ProcessKernel {
                 } => {
                     #[cfg(feature = "beam")]
                     let delivered = dreamvm_bif_erlang::trace::execute_nif_send(
-                        &mut self.table,
+                        &mut ResidentOps::bind(&mut self.table, None),
                         &caller,
                         &target,
                         msg.into_term(),

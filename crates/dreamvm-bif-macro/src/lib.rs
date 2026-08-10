@@ -437,7 +437,7 @@ struct BifArgs {
     /// Declaration surface; Rustler sets the private marker during lowering.
     authoring_surface: AuthoringSurface,
     /// When `true`, the user function has `caller: &Pid` as its first
-    /// parameter and `table: &mut ProcTable` as its last parameter,
+    /// parameter and `residents: &mut ResidentOps` as its last parameter,
     /// sandwiching the normal Erlang-arity arguments. The generated process
     /// registry shim passes both through to the inner function.
     wants_process: bool,
@@ -445,12 +445,13 @@ struct BifArgs {
     /// `env: &mut dyn dreamvm_bif_traits::EnvOps`. The remaining `arity`
     /// parameters are the Erlang-level arguments. The body reaches messaging,
     /// monitoring, timers, and registration through this handle instead of
-    /// driving `ProcessTable` directly.
+    /// receiving resident-store authority.
     ///
     /// The pole is `NoSuspend` by construction: `EnvOps` carries no suspend
     /// verb, so a `#[bif]` body cannot park (`03-env-and-suspend.md`).
-    /// Mutually exclusive with `wants_process` (that form's `&mut ProcessTable`
-    /// is the same borrow the `Env` already holds) and with `dirty` (a dirty
+    /// Mutually exclusive with `wants_process` (that form's call-scoped
+    /// resident operations are the same effects the `Env` already holds) and
+    /// with `dirty` (a dirty
     /// body crosses a thread boundary and can borrow neither).
     wants_env: bool,
     /// Dirty-scheduler class. `Normal` is the default in-scheduler BIF;
@@ -1214,7 +1215,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     //   - non-process BIFs -> `::dreamvm_error::BifRegistration`, walked by
     //     `BifTable::new`.
     //   - `wants_process = true` BIFs -> `::dreamvm_process::ProcessBifRegistration`
-    //     (a `ProcessBifFn`-typed body over `&mut ProcessTable`), walked by
+    //     (a `ProcessBifFn`-typed body over `&mut ResidentOps`), walked by
     //     `ProcessBifTable::new`.
     //
     // A dynamic cost (one referencing `len(argN)`) needs a runtime `BifCostFn`
@@ -1327,7 +1328,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         // Env-holding BIFs register against `dreamvm_bif_traits::
         // EnvBifRegistration` -- a distinct inventory from the `wants_process`
         // one because the body signature differs (`&mut dyn EnvOps` in place of
-        // the `(&Pid, &mut ProcessTable)` pair). `ProcessBifTable::new` folds
+        // the `(&Pid, &mut ResidentOps)` pair). `ProcessBifTable::new` folds
         // both inventories into ONE index space, so lookup / cost / IR hinting
         // do not care which pole a process-context BIF came from.
         //
@@ -1347,7 +1348,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     } else if args.wants_process {
         // Process-aware BIFs use `ProcessBifFn` (a `(&Pid, &[Term], &mut
-        // ProcessTable)` signature) and are collected as
+        // ResidentOps)` signature) and are collected as
         // `ProcessBifRegistration` rather than the stateless `BifRegistration`.
         // The shared type lives in `dreamvm-process` (both `dreamvm-bif-erlang`
         // and `dreamvm-bif-ssl` depend on it); the type reference resolves in

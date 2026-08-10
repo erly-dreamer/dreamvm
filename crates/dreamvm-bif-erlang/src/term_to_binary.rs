@@ -14,7 +14,6 @@ use crate::extensions::dream_extensions_enabled;
 use dreamvm_bif_traits::ExportLookup;
 use dreamvm_error::Exception;
 use dreamvm_etf::DecodeLimits;
-use dreamvm_process::ProcessTable;
 use dreamvm_term::{FunKind, Pid, ReprView, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 use smallvec::SmallVec;
@@ -414,7 +413,7 @@ pub fn bif_term_to_binary_2_process(
     _caller: &Pid,
     term: Term,
     opts: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(|| term_to_binary_2_badarg(&term, &opts))?;
     let mut parsed = T2bOptions::default();
@@ -482,7 +481,7 @@ pub fn bif_term_to_iovec_2_process(
     _caller: &Pid,
     term: Term,
     opts: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
     let mut parsed = T2bOptions::default();
@@ -591,7 +590,7 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 pub fn bif_binary_to_term_1(
     _caller: &Pid,
     bin: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let bytes = binary_bytes(&bin)?;
     // K3 Gap B: charge size-proportional reductions for the decode walk, derived
@@ -683,7 +682,7 @@ pub fn bif_binary_to_term_2(
     _caller: &Pid,
     bin: Term,
     opts: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
     let mut safe = false;
@@ -1151,13 +1150,22 @@ mod tests {
     /// Call `bif_binary_to_term_1_inner` with a fresh process table.
     fn bif_binary_to_term_1_inner(bin: Term) -> Result<Term, Exception> {
         let (mut pt, pid) = proc_context();
-        super::bif_binary_to_term_1_inner(&pid, bin, &mut pt)
+        super::bif_binary_to_term_1_inner(
+            &pid,
+            bin,
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
     }
 
     /// Call `bif_binary_to_term_2_inner` with a fresh process table.
     fn b2t_2(bin: Term, opts: Term) -> Result<Term, Exception> {
         let (mut pt, pid) = proc_context();
-        bif_binary_to_term_2_inner(&pid, bin, opts, &mut pt)
+        bif_binary_to_term_2_inner(
+            &pid,
+            bin,
+            opts,
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
     }
 
     fn atom(name: &str) -> Term {
@@ -1180,10 +1188,13 @@ mod tests {
         Term::tuple(elems)
     }
 
-    fn with_test_process<T>(f: impl FnOnce(&Pid, &mut ProcessTable) -> T) -> T {
+    fn with_test_process<T>(f: impl FnOnce(&Pid, &mut dreamvm_process::ResidentOps<'_>) -> T) -> T {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller = table.spawn(dreamvm_process::SpawnOpts::default());
-        f(&caller, &mut table)
+        f(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
     }
 
     fn bif_term_to_binary_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
@@ -1461,7 +1472,7 @@ mod tests {
         let bif_term = super::bif_binary_to_term_1_inner(
             &pid,
             Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_256.to_vec()),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("binary_to_term/1 accepts EXPORT_EXT arity 256");
         let ReprView::Fun(closure) = bif_term.view() else {
@@ -1596,11 +1607,20 @@ mod tests {
             let pid = spawn_caller(&mut table);
             let trusted = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
             if use_arity_two {
-                bif_binary_to_term_2_inner(&pid, trusted, Term::nil(), &mut table)
-                    .expect("binary_to_term(Bin, []) accepts trusted EXPORT_EXT");
+                bif_binary_to_term_2_inner(
+                    &pid,
+                    trusted,
+                    Term::nil(),
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+                )
+                .expect("binary_to_term(Bin, []) accepts trusted EXPORT_EXT");
             } else {
-                super::bif_binary_to_term_1_inner(&pid, trusted, &mut table)
-                    .expect("binary_to_term(Bin) accepts trusted EXPORT_EXT");
+                super::bif_binary_to_term_1_inner(
+                    &pid,
+                    trusted,
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+                )
+                .expect("binary_to_term(Bin) accepts trusted EXPORT_EXT");
             }
 
             assert!(
@@ -1608,7 +1628,7 @@ mod tests {
                     &pid,
                     Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
                     list(vec![atom("safe")]),
-                    &mut table,
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
                 )
                 .is_err(),
                 "trusted decoding stages but does not immediately activate"
@@ -1625,7 +1645,7 @@ mod tests {
                     &pid,
                     Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
                     list(vec![atom("safe")]),
-                    &mut table,
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
                 )
                 .is_ok(),
                 "the next unrelated successful flip promotes the staged stub"
@@ -1646,7 +1666,12 @@ mod tests {
         truncated.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
 
         assert!(
-            super::bif_binary_to_term_1_inner(&pid, Term::binary(truncated), &mut table,).is_err()
+            super::bif_binary_to_term_1_inner(
+                &pid,
+                Term::binary(truncated),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            )
+            .is_err()
         );
         table
             .export_lookup()
@@ -1657,7 +1682,7 @@ mod tests {
                 &pid,
                 Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
                 list(vec![atom("safe")]),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err()
         );
@@ -1684,7 +1709,14 @@ mod tests {
         bytes.extend_from_slice(&[119, unreached.len() as u8]);
         bytes.extend_from_slice(unreached);
 
-        assert!(super::bif_binary_to_term_1_inner(&pid, Term::binary(bytes), &mut table,).is_err());
+        assert!(
+            super::bif_binary_to_term_1_inner(
+                &pid,
+                Term::binary(bytes),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            )
+            .is_err()
+        );
         for admitted in [
             "ordered_atom_first_xyz",
             "ordered_export_mod_xyz",
@@ -1739,7 +1771,7 @@ mod tests {
                 let decoded = super::bif_binary_to_term_1_inner(
                     &pid,
                     Term::binary(valid.clone()),
-                    &mut table,
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
                 )
                 .expect("binary_to_term/1 has no default depth ceiling");
                 drop(decoded);
@@ -1748,7 +1780,7 @@ mod tests {
                     &pid,
                     Term::binary(valid.clone()),
                     Term::nil(),
-                    &mut table,
+                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
                 )
                 .expect("binary_to_term(Bin, []) has no default depth ceiling");
                 drop(decoded);
@@ -2132,7 +2164,15 @@ mod tests {
         let pid = spawn_caller(&mut pt);
         pt.atom_table().intern("ok").unwrap();
         let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
-        assert!(bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok());
+        assert!(
+            bif_binary_to_term_2_inner(
+                &pid,
+                bin,
+                list(vec![atom("safe")]),
+                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2246,7 +2286,12 @@ mod tests {
         let pid = spawn_caller(&mut table);
         let bin = bif_term_to_binary_1_inner(atom("new_atom")).unwrap();
 
-        let error = super::bif_binary_to_term_1_inner(&pid, bin, &mut table).unwrap_err();
+        let error = super::bif_binary_to_term_1_inner(
+            &pid,
+            bin,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap_err();
         assert_eq!(reason_atom(&error), Some("system_limit"));
     }
 
@@ -2267,7 +2312,7 @@ mod tests {
             &pid,
             bin.clone(),
             list(vec![atom("safe"), atom("used")]),
-            &mut pt,
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
         )
         .expect("[safe, used] must accept a known atom");
         let ReprView::Tuple(elems) = out.view() else {
@@ -2283,7 +2328,7 @@ mod tests {
                 &pid,
                 novel,
                 list(vec![atom("safe"), atom("used")]),
-                &mut pt,
+                &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
             )
             .is_err(),
             "[safe, used] must still reject a novel atom"
@@ -2461,8 +2506,13 @@ mod tests {
         let mut pt = proc_table_with_lists_exports();
         let pid = spawn_caller(&mut pt);
         let bin = Term::binary(EXPORT_EXT_LISTS_REVERSE_1.to_vec());
-        let out = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt)
-            .expect("[safe] must accept fun lists:reverse/1 -- a loaded export");
+        let out = bif_binary_to_term_2_inner(
+            &pid,
+            bin,
+            list(vec![atom("safe")]),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .expect("[safe] must accept fun lists:reverse/1 -- a loaded export");
         let ReprView::Fun(closure) = out.view() else {
             panic!("expected an external fun, got {out:?}");
         };
@@ -2479,7 +2529,12 @@ mod tests {
         let mut pt = proc_table_with_lists_exports();
         let pid = spawn_caller(&mut pt);
         let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
-        let result = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt);
+        let result = bif_binary_to_term_2_inner(
+            &pid,
+            bin,
+            list(vec![atom("safe")]),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        );
         assert!(
             result.is_err(),
             "[safe] must reject fun lists:module_info/3 (atoms exist but MFA is not a loaded export), got: {result:?}"
@@ -2627,7 +2682,7 @@ mod tests {
                         &pid,
                         Term::binary(bytes),
                         list(vec![atom("safe")]),
-                        &mut table,
+                        &mut dreamvm_process::ResidentOps::bind(&mut table, None),
                     );
                     assert_eq!(result.is_ok(), accepted);
                 }
@@ -2668,8 +2723,13 @@ mod tests {
         let mut pt = proc_table_with_lists_exports();
         let pid = spawn_caller(&mut pt);
         let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
-        let out = bif_binary_to_term_2_inner(&pid, bin, list(vec![]), &mut pt)
-            .expect("non-[safe] must decode fun lists:module_info/3 unchanged");
+        let out = bif_binary_to_term_2_inner(
+            &pid,
+            bin,
+            list(vec![]),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .expect("non-[safe] must decode fun lists:module_info/3 unchanged");
         let ReprView::Fun(closure) = out.view() else {
             panic!("expected an external fun, got {out:?}");
         };
@@ -2694,13 +2754,23 @@ mod tests {
 
         // [safe] up front rejects -- the atom is not yet in the node table.
         assert!(
-            bif_binary_to_term_2_inner(&pid, bin.clone(), list(vec![atom("safe")]), &mut pt)
-                .is_err(),
+            bif_binary_to_term_2_inner(
+                &pid,
+                bin.clone(),
+                list(vec![atom("safe")]),
+                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
+            )
+            .is_err(),
             "precondition: [safe] must reject before the non-safe decode interns the atom"
         );
 
         // Non-safe binary_to_term/1 decodes AND interns the atom.
-        super::bif_binary_to_term_1_inner(&pid, bin.clone(), &mut pt).unwrap();
+        super::bif_binary_to_term_1_inner(
+            &pid,
+            bin.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .unwrap();
         assert!(
             pt.atom_table().by_name("novel_then_safe_xyzzy").is_some(),
             "non-safe binary_to_term/1 must intern the decoded atom (erts_atom_put)"
@@ -2708,7 +2778,13 @@ mod tests {
 
         // Now the [safe] decode of the same bytes succeeds.
         assert!(
-            bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok(),
+            bif_binary_to_term_2_inner(
+                &pid,
+                bin,
+                list(vec![atom("safe")]),
+                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
+            )
+            .is_ok(),
             "after a non-safe decode interns the atom, a [safe] decode must succeed"
         );
     }
@@ -2734,18 +2810,34 @@ mod tests {
         assert_eq!(bytes[1], 80, "test payload must use COMPRESSED_EXT");
 
         assert!(
-            bif_binary_to_term_2_inner(&pid, bin.clone(), list(vec![atom("safe")]), &mut pt)
-                .is_err(),
+            bif_binary_to_term_2_inner(
+                &pid,
+                bin.clone(),
+                list(vec![atom("safe")]),
+                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
+            )
+            .is_err(),
             "precondition: [safe] must reject before non-safe decode interns the atom"
         );
 
-        super::bif_binary_to_term_1_inner(&pid, bin.clone(), &mut pt).unwrap();
+        super::bif_binary_to_term_1_inner(
+            &pid,
+            bin.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        )
+        .unwrap();
         assert!(
             pt.atom_table().by_name(name).is_some(),
             "non-safe decode must intern atoms from compressed payloads"
         );
         assert!(
-            bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt).is_ok(),
+            bif_binary_to_term_2_inner(
+                &pid,
+                bin,
+                list(vec![atom("safe")]),
+                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
+            )
+            .is_ok(),
             "after non-safe decode, [safe] must accept the compressed payload"
         );
     }
@@ -2761,7 +2853,12 @@ mod tests {
         // Pre-intern the atom into the process table.
         pt.atom_table().intern("pre_interned_atom").unwrap();
         let bin = bif_term_to_binary_1_inner(atom("pre_interned_atom")).unwrap();
-        let result = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt);
+        let result = bif_binary_to_term_2_inner(
+            &pid,
+            bin,
+            list(vec![atom("safe")]),
+            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+        );
         assert!(
             result.is_ok(),
             "safe must accept pre-interned atom, got: {result:?}"

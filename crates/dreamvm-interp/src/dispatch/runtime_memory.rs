@@ -64,7 +64,7 @@ impl MemorySnapshot {
     pub(crate) fn capture(ctx: &ProcessBifCtx<'_>) -> Self {
         // `memory_stats` owns the one O(n_processes) pass. It iterates process
         // values directly, avoiding the old pid reconstruction + second lookup.
-        let process_stats = ctx.table.memory_stats();
+        let process_stats = ctx.resident_ops.memory_stats();
         let word_size = (usize::BITS / 8) as u64;
         let processes = (process_stats.total_heap_words as u64).saturating_mul(word_size);
         let atom = (ctx.atom_table.len() as u64).saturating_mul(16);

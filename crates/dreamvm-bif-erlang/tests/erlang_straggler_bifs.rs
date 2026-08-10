@@ -82,8 +82,13 @@ fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in either registry"));
     let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
     let caller = table.spawn(dreamvm_process::SpawnOpts::default());
-    bifs.dispatch(index, &caller, args, &mut table)
-        .into_sync_result()
+    bifs.dispatch(
+        index,
+        &caller,
+        args,
+        &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+    )
+    .into_sync_result()
 }
 
 fn expect_int(t: &Term) -> i64 {

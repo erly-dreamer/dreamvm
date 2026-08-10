@@ -1,0 +1,2904 @@
+//! Call-scoped semantic process operations for an executing resident.
+//!
+//! [`ResidentOps`] is the process-aware BIF boundary. It deliberately hides
+//! the resident store and exposes only named process effects and owned
+//! observations. The current implementation delegates to [`ProcessTable`]; a
+//! scheduler slot also supplies the exact current pid and packed local key so
+//! self-directed operations do not have to recover identity from visible pid
+//! fields.
+//!
+//! The type is neither cloneable nor transferable between threads. No method
+//! returns a resident, table, collection, queue, route, or home handle, and no
+//! borrowed resident state may escape a call. Those constraints let the
+//! scheduler change the physical owner to an executing resident lease without
+//! changing process-aware BIF signatures.
+
+use std::marker::PhantomData;
+use std::rc::Rc;
+
+use std::sync::Arc;
+
+use dreamvm_bif_traits::ExportLookup;
+use dreamvm_mailbox::SweepAction;
+use dreamvm_resources::cross_sched::CrossSchedSignal;
+use dreamvm_term::{
+    AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamRef, Term, VmIdentityDomain,
+};
+
+use crate::{
+    AliasMonitorMode, DistMonitorTarget, DistSpawnCleanupState, DistSpawnReplyState, ExitDelivery,
+    ExitReason, FastSend, GcInfoSnapshot, MailboxAwaitResolution, MonitorNodesOpts, MonitorRef,
+    MsgToken, NameRegError, OutgoingMonitorTarget, PendingDistDemonitor, PendingDistExit,
+    PendingDistLink, PendingDistMonitor, PendingDistSpawnRequest, PendingDistUnlink,
+    PortMonitorOut, PreparedNifSend, Process, ProcessPriority, ProcessStatus, RegName, SendError,
+    SeqTraceToken, Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
+};
+use crate::{LocalPidKey, ProcessTable};
+
+/// Exact identity of the process executing the current scheduler call.
+///
+/// This carries identity only. It grants no resident, route, lifecycle, or
+/// queue authority.
+#[derive(Clone, Copy)]
+pub struct CurrentResident<'a> {
+    pid: &'a Pid,
+    key: &'a LocalPidKey,
+}
+
+/// Boolean component of a process sequential-trace token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqTraceFlag {
+    /// Emit send events.
+    Send,
+    /// Emit receive events.
+    Receive,
+    /// Emit explicit print events.
+    Print,
+    /// Attach an ordinary timestamp.
+    Timestamp,
+    /// Attach a monotonic timestamp.
+    MonotonicTimestamp,
+    /// Attach a strict monotonic timestamp.
+    StrictMonotonicTimestamp,
+}
+
+/// Owned process-control observation used by `process_info`.
+///
+/// This is a value snapshot, not a resident or collection capability. It lets
+/// the BIF format OTP terms after the process-store borrow has ended and will
+/// remain valid when the resident itself moves into scheduler-local storage.
+#[derive(Clone)]
+pub struct ResidentInfoSnapshot {
+    /// Whether sensitive payloads must be scrubbed.
+    pub sensitive: bool,
+    /// Arrival-ordered message payloads.
+    pub messages: Vec<Term>,
+    /// Stable sorted link identities.
+    pub links: Vec<Pid>,
+    /// Outgoing process-monitor objects.
+    pub monitors: Vec<OutgoingMonitorTarget>,
+    /// Outgoing port-monitor objects.
+    pub port_monitors: Vec<PortMonitorOut>,
+    /// Current scheduler priority.
+    pub priority: ProcessPriority,
+    /// Whether exit signals are trapped.
+    pub trap_exit: bool,
+    /// Current lifecycle status.
+    pub status: ProcessStatus,
+    /// Message queue length, including sensitive residents.
+    pub message_queue_len: usize,
+    /// Young-generation capacity.
+    pub heap_size: usize,
+    /// Young plus old-generation capacity.
+    pub total_heap_size: usize,
+    /// Cumulative reductions at the last owner boundary.
+    pub reductions: u64,
+    /// Approximate resident memory footprint.
+    pub memory_bytes: usize,
+    /// Minor collections since the last major collection.
+    pub minor_gcs: u16,
+    /// Major-collection threshold.
+    pub fullsweep_after: u16,
+    /// Configured minimum heap size.
+    pub min_heap_size: usize,
+    /// Configured binary virtual-heap floor.
+    pub min_bin_vheap_size: usize,
+    /// Configured maximum heap size, if any.
+    pub max_heap_size: Option<usize>,
+    /// Maximum-heap kill policy.
+    pub max_heap_size_kill: bool,
+    /// Maximum-heap logging policy.
+    pub max_heap_size_error_logger: bool,
+    /// Process-specific error-handler module.
+    pub error_handler: Option<AtomIndex>,
+    /// Original spawn MFA.
+    pub initial_call: Option<(AtomIndex, AtomIndex, u32)>,
+    /// Incoming monitor observer identities.
+    pub monitored_by: Vec<Pid>,
+    /// Whether saved-call recording is enabled.
+    pub save_calls_enabled: bool,
+    /// Saved external calls, oldest first.
+    pub last_calls: Vec<(AtomIndex, AtomIndex, u32)>,
+    /// Explicit group leader, or `None` for self.
+    pub group_leader: Option<Pid>,
+    /// Raw process trace flags.
+    pub trace_flags: u32,
+    /// Active sequential-trace token.
+    pub seq_trace_token: Option<SeqTraceToken>,
+    /// Spawning parent.
+    pub parent: Option<Pid>,
+    /// Async-distribution behavior flag.
+    pub async_dist: bool,
+    /// Off-heap message-queue policy flag.
+    pub message_queue_data_off_heap: bool,
+    /// Detailed GC counters.
+    pub gc_info: GcInfoSnapshot,
+}
+
+/// Owned native-process metadata for DREAM-only diagnostics.
+#[derive(Clone)]
+pub struct NativeResidentSnapshot {
+    /// Exact resident pid.
+    pub pid: Pid,
+    /// Registered native execution-kind atom.
+    pub type_name: erly_symbols::Atom,
+    /// Current native park classification.
+    pub pending: &'static str,
+}
+
+/// Owned layer-6 fields combined with an in-flight interpreter snapshot.
+#[derive(Clone)]
+pub struct ResidentExecutionSnapshot {
+    /// Cumulative reductions folded at the last slot boundary.
+    pub reductions: u64,
+    /// Detailed resident GC counters.
+    pub gc_info: GcInfoSnapshot,
+    /// Whether diagnostics must scrub sensitive state.
+    pub sensitive: bool,
+}
+
+/// Owned mailbox cursor state for optional alias diagnostics.
+#[derive(Clone)]
+pub struct AliasReceiveSnapshot {
+    /// Current selective-receive save position.
+    pub save_ptr: usize,
+    /// Message at the save position, if any.
+    pub current_message: Option<Term>,
+    /// Physical inbox entry count, including signal entries.
+    pub entry_count: usize,
+    /// Active monitor aliases held by the resident.
+    pub held_aliases: Vec<DreamRef>,
+}
+
+/// Result of applying one exit signal to its exact resident.
+pub enum ResidentExitSignalOutcome {
+    /// The resident disappeared after the signal was dequeued.
+    Missing,
+    /// The signal was stale or absorbed without a mailbox message.
+    Discard,
+    /// A trapping resident converted the exit into a mailbox message.
+    Convert {
+        /// Trapped `{'EXIT', From, Reason}` message.
+        message: Term,
+        /// Sequential-trace token attached to the exit.
+        token: MsgToken,
+        /// Whether the message belongs in the priority prefix.
+        priority: bool,
+    },
+    /// The resident died and execution must unwind with this reason.
+    Died(Term),
+}
+
+/// Owned semantic probe for waiting until selected residents have exited.
+///
+/// A trap may retain this handle across scheduler calls. It exposes no
+/// resident, route, movement, queue, or lifecycle mutation authority.
+#[derive(Clone)]
+pub struct ResidentExitWatch {
+    live_set: crate::SharedLiveSet,
+}
+
+impl ResidentExitWatch {
+    /// Whether every selected resident has left the VM live set.
+    #[must_use]
+    pub fn all_absent(&self, residents: &[Pid]) -> bool {
+        residents.iter().all(|pid| !self.live_set.contains(pid))
+    }
+
+    /// Retain only residents that remain observable as live.
+    pub fn retain_live(&self, residents: &mut Vec<Pid>) {
+        residents.retain(|pid| self.live_set.contains(pid));
+    }
+}
+
+impl<'a> CurrentResident<'a> {
+    /// Bind the scheduler-owned pid and its already validated local key.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new(pid: &'a Pid, key: &'a LocalPidKey) -> Self {
+        Self { pid, key }
+    }
+
+    /// Borrow the exact current pid identity.
+    #[must_use]
+    pub const fn pid(&self) -> &'a Pid {
+        self.pid
+    }
+}
+
+/// Semantic process effects available for one executing resident call.
+///
+/// The private table binding is the sole production implementation during the
+/// resident-storage cutover. It is intentionally not exposed through
+/// `Deref`, conversion, or an accessor.
+pub struct ResidentOps<'a> {
+    table: &'a mut ProcessTable,
+    current: Option<CurrentResident<'a>>,
+    // A process operation context belongs to one scheduler call. Keep that
+    // property structural even if every field happens to become Send + Sync.
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+impl<'a> ResidentOps<'a> {
+    #[inline]
+    fn addresses_current(&self, pid: &Pid) -> bool {
+        let Some(current) = self.current else {
+            return false;
+        };
+        let domain = self.table.identity_domain();
+        let Some(candidate_parts) = pid.local_parts(domain) else {
+            return false;
+        };
+        let current_parts = current
+            .pid
+            .local_parts(domain)
+            .expect("ResidentOps validates current-pid provenance when it binds");
+        candidate_parts == current_parts
+    }
+
+    #[inline]
+    fn process(&self, pid: &Pid) -> Option<&Process> {
+        if self.addresses_current(pid) {
+            let current = self
+                .current
+                .expect("a current address has a validated resident identity");
+            self.table.get_by_local_key(current.key)
+        } else {
+            self.table.get(pid)
+        }
+    }
+
+    #[inline]
+    fn process_mut(&mut self, pid: &Pid) -> Option<&mut Process> {
+        if self.addresses_current(pid) {
+            let current = self
+                .current
+                .expect("a current address has a validated resident identity");
+            self.table.get_mut_by_local_key(current.key)
+        } else {
+            self.table.get_mut(pid)
+        }
+    }
+
+    /// Bind the current process store for one interpreter or test call.
+    ///
+    /// Runtime callers provide `current`; constructed interpreter tests may
+    /// omit it and use the explicit caller pid carried by each BIF dispatch.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind(table: &'a mut ProcessTable, current: Option<CurrentResident<'a>>) -> Self {
+        if let Some(current) = current {
+            let domain = table.identity_domain();
+            let supplied_parts = current.pid.local_parts(domain).expect(
+                "a current resident pid must retain provenance for the exact process table VM",
+            );
+            let seated = table.get_by_local_key(current.key).expect(
+                "a current resident key must resolve in the exact process table being bound",
+            );
+            let seated_parts = seated
+                .pid
+                .local_parts(domain)
+                .expect("a seated process must retain exact VM-local pid provenance");
+            assert_eq!(
+                supplied_parts, seated_parts,
+                "a current resident pid and key must identify the same exact table row"
+            );
+        }
+        Self {
+            table,
+            current,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    /// Borrow the exact current pid when the scheduler installed one.
+    #[must_use]
+    pub fn current_pid(&self) -> Option<&Pid> {
+        self.current.as_ref().map(CurrentResident::pid)
+    }
+
+    /// Return this VM's canonical identity domain.
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        self.table.identity_domain()
+    }
+
+    /// Return the VM's canonical atom table.
+    #[must_use]
+    pub fn atom_table(&self) -> &dreamvm_atom_table::AtomTable {
+        self.table.atom_table()
+    }
+
+    /// Clone the VM atom-table handle for work that outlives this call.
+    #[must_use]
+    pub fn atom_table_handle(&self) -> Arc<dreamvm_atom_table::AtomTable> {
+        self.table.arc_atom_table()
+    }
+
+    /// Return the VM's wire-visible local node atom.
+    #[must_use]
+    pub fn local_node(&self) -> erly_symbols::Atom {
+        self.table.local_node()
+    }
+
+    /// Whether `node` is the VM's wire-visible local node.
+    #[must_use]
+    pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
+        self.table.is_local_node(node)
+    }
+
+    /// Return the provenance-bearing identity of a resident process.
+    #[must_use]
+    pub fn resident_pid(&self, pid: &Pid) -> Option<Pid> {
+        self.table.resident_pid(pid)
+    }
+
+    /// Whether a process is resident and has not begun exit.
+    #[must_use]
+    pub fn is_alive(&self, pid: &Pid) -> bool {
+        self.table.is_alive(pid)
+    }
+
+    /// Whether a process is observably live in this VM.
+    #[must_use]
+    pub fn is_alive_observed(&self, pid: &Pid) -> bool {
+        self.table.is_alive_observed(pid)
+    }
+
+    /// Return the registered atom associated with a pid.
+    #[must_use]
+    pub fn registered_name(&self, pid: &Pid) -> Option<erly_symbols::Atom> {
+        self.table.registered_name(pid)
+    }
+
+    /// Resolve a registered name to its owned target identity.
+    #[must_use]
+    pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
+        self.table.whereis_name(name)
+    }
+
+    /// Return the registered name owned by a process.
+    #[must_use]
+    pub fn name_of_pid(&self, pid: &Pid) -> Option<AtomIndex> {
+        self.table.name_of_pid(pid)
+    }
+
+    /// Return an owned snapshot of registered names.
+    #[must_use]
+    pub fn registered_names(&self) -> Vec<AtomIndex> {
+        self.table.registered_names()
+    }
+
+    /// Register a process name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NameRegError`] when the name or process already has a
+    /// registration, the name is reserved, or the process is not alive.
+    pub fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
+        self.table.register_name(name, pid)
+    }
+
+    /// Register a port name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NameRegError`] when the name or port already has a
+    /// registration or the name is reserved.
+    pub fn register_port(&mut self, name: AtomIndex, port: DreamPort) -> Result<(), NameRegError> {
+        self.table.register_port(name, port)
+    }
+
+    /// Remove a registered name.
+    pub fn unregister_name(&mut self, name: &AtomIndex) -> bool {
+        self.table.unregister_name(name)
+    }
+
+    /// Install an ordinary process alias.
+    pub fn insert_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
+        self.table.insert_alias(alias, owner)
+    }
+
+    /// Install a priority process alias.
+    pub fn insert_priority_alias(&mut self, alias: DreamRef, owner: Pid) -> bool {
+        self.table.insert_priority_alias(alias, owner)
+    }
+
+    /// Resolve a process alias to an owned pid.
+    #[must_use]
+    pub fn resolve_alias(&self, alias: &DreamRef) -> Option<Pid> {
+        self.table.resolve_alias(alias)
+    }
+
+    /// Whether an alias is currently a priority alias.
+    #[must_use]
+    pub fn is_priority_alias(&self, alias: &DreamRef) -> bool {
+        self.table.is_priority_alias(alias)
+    }
+
+    /// Remove a process alias and return its former owner.
+    pub fn remove_alias(&mut self, alias: &DreamRef) -> Option<Pid> {
+        self.table.remove_alias(alias)
+    }
+
+    /// Deliver a BEAM send through the canonical resolver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] when the destination is not a valid send target
+    /// or its exact local admission cannot be acquired.
+    pub fn deliver_send(
+        &mut self,
+        caller: &Pid,
+        to: &Term,
+        msg: &Term,
+        wake_target_on_success: bool,
+    ) -> Result<Option<Pid>, SendError> {
+        self.table
+            .deliver_send(caller, to, msg, wake_target_on_success)
+    }
+
+    /// Deliver a priority-aware BEAM send through the canonical resolver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] when the destination is not a valid send target
+    /// or its exact local admission cannot be acquired.
+    pub fn deliver_send_prio(
+        &mut self,
+        caller: &Pid,
+        to: &Term,
+        msg: &Term,
+        wake_target_on_success: bool,
+        priority: bool,
+    ) -> Result<Option<Pid>, SendError> {
+        self.table
+            .deliver_send_prio(caller, to, msg, wake_target_on_success, priority)
+    }
+
+    /// Deliver a resident-local message without exposing the receiver.
+    pub fn send(&mut self, target: &Pid, msg: Term) -> bool {
+        self.table.send(target, msg)
+    }
+
+    /// Deliver an already-routed message.
+    pub fn deliver_routed(&mut self, target: &Pid, msg: Term) -> bool {
+        self.table.deliver_routed(target, msg)
+    }
+
+    /// Deliver an external message and publish its wake obligation.
+    pub fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool {
+        self.table.deliver_external(target, msg)
+    }
+
+    /// Deliver the NIL-token exit message produced by a closing port.
+    pub fn deliver_exit_reset(&mut self, target: &Pid, msg: Term) -> Option<Pid> {
+        self.table.deliver_exit_reset(target, msg)
+    }
+
+    /// Attempt the no-observability resident-local send fast path.
+    #[doc(hidden)]
+    pub fn try_deliver_local_pid_user_fast(
+        &mut self,
+        caller: &Pid,
+        target: &Pid,
+        msg: &Term,
+    ) -> FastSend {
+        self.table
+            .try_deliver_local_pid_user_fast(caller, target, msg)
+    }
+
+    /// Reserve a Rustler-compatible NIF send.
+    #[doc(hidden)]
+    pub fn prepare_nif_send(&mut self, caller: &Pid, target: &Pid) -> Option<PreparedNifSend> {
+        self.table.prepare_nif_send(caller, target)
+    }
+
+    /// Stage the trace half of a prepared NIF send.
+    #[doc(hidden)]
+    pub fn stage_prepared_nif_send_trace(
+        &self,
+        prepared: &PreparedNifSend,
+        tracer: &Pid,
+        event: &Term,
+    ) -> bool {
+        self.table
+            .stage_prepared_nif_send_trace(prepared, tracer, event)
+    }
+
+    /// Commit a previously admitted NIF send.
+    #[doc(hidden)]
+    pub fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
+        self.table.commit_nif_send(prepared, msg);
+    }
+
+    /// Borrow the installed export lookup for a synchronous code query.
+    #[must_use]
+    pub fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
+        self.table.export_lookup()
+    }
+
+    /// Admit an unlinked BEAM child carrying its pending execution intent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the VM process limit rejects the
+    /// child reservation.
+    pub fn try_spawn_beam_from(
+        &mut self,
+        parent: &Pid,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Pid, SpawnLimitError> {
+        self.table.try_spawn_beam_from(parent, opts, intent)
+    }
+
+    /// Admit a linked BEAM child carrying its pending execution intent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnLimitError`] when the VM process limit rejects the
+    /// child reservation.
+    pub fn try_spawn_beam_link(
+        &mut self,
+        parent: &Pid,
+        opts: SpawnOpts,
+        intent: SpawnIntent,
+    ) -> Result<Option<Pid>, SpawnLimitError> {
+        self.table.try_spawn_beam_link(parent, opts, intent)
+    }
+
+    /// Establish a co-resident process link.
+    pub fn link(&mut self, left: &Pid, right: &Pid) -> bool {
+        self.table.link(left, right)
+    }
+
+    /// Remove a co-resident process link.
+    pub fn unlink(&mut self, left: &Pid, right: &Pid) -> bool {
+        self.table.unlink(left, right)
+    }
+
+    /// Mark one process's link half as priority.
+    pub fn mark_link_priority(&mut self, linker: &Pid, peer: &Pid) {
+        self.table.mark_link_priority(linker, peer);
+    }
+
+    /// Establish a co-resident process monitor.
+    pub fn monitor(
+        &mut self,
+        observer: &Pid,
+        target: &Pid,
+        monitor_ref: DreamRef,
+    ) -> Option<MonitorRef> {
+        self.table.monitor(observer, target, monitor_ref)
+    }
+
+    /// Mark an outgoing monitor as priority.
+    pub fn mark_monitor_priority(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
+        self.table.mark_monitor_priority(observer, monitor_ref);
+    }
+
+    /// Remove a co-resident process monitor.
+    pub fn demonitor(
+        &mut self,
+        observer: &Pid,
+        target: &Pid,
+        monitor_ref: &MonitorRef,
+        flush: bool,
+    ) -> bool {
+        self.table.demonitor(observer, target, monitor_ref, flush)
+    }
+
+    /// Remove an outgoing monitor whose target has no local process pid.
+    pub fn demonitor_without_pid(
+        &mut self,
+        observer: &Pid,
+        monitor_ref: &MonitorRef,
+        flush: bool,
+    ) -> bool {
+        self.table
+            .demonitor_without_pid(observer, monitor_ref, flush)
+    }
+
+    /// Remove a matching DOWN from an observer's mailbox and signal queue.
+    pub fn flush_down(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
+        self.table.flush_down(observer, monitor_ref);
+    }
+
+    /// Deliver a synchronous registered-name DOWN.
+    pub fn deliver_immediate_named_down(
+        &mut self,
+        observer: &Pid,
+        monitor_ref: &DreamRef,
+        name: &AtomIndex,
+        reason: &str,
+    ) {
+        self.table
+            .deliver_immediate_named_down(observer, monitor_ref, name, reason);
+    }
+
+    /// Deliver a synchronous process DOWN, consuming its custom tag.
+    pub fn deliver_immediate_process_down(
+        &mut self,
+        observer: &Pid,
+        monitor_ref: &DreamRef,
+        target: Term,
+        reason: AtomIndex,
+        default_tag: Term,
+    ) {
+        let tag = self
+            .table
+            .monitor_tags
+            .remove(monitor_ref)
+            .map(OffHeapTerm::into_term)
+            .unwrap_or(default_tag);
+        let Some(process) = self.process_mut(observer) else {
+            return;
+        };
+        process.push_with_token(
+            Term::tuple(vec![
+                tag,
+                Term::reference(monitor_ref.clone()),
+                Term::atom(erly_symbols::Atom::known("process")),
+                target,
+                Term::atom_indexed(reason),
+            ]),
+            None,
+        );
+        if process.status == ProcessStatus::Waiting {
+            process.status = ProcessStatus::Runnable;
+        }
+    }
+
+    /// Suspend a co-resident target on behalf of a process.
+    pub fn suspend_target(&mut self, suspender: &Pid, target: &Pid) -> u32 {
+        self.table.suspend_target(suspender, target)
+    }
+
+    /// Resume a co-resident target on behalf of a process.
+    pub fn resume_target(&mut self, suspender: &Pid, target: &Pid) -> Option<u32> {
+        self.table.resume_target(suspender, target)
+    }
+
+    /// Record state for an outstanding distributed spawn reply.
+    pub fn record_dist_spawn_reply_state(
+        &mut self,
+        requester: &Pid,
+        request_ref: DreamRef,
+        state: DistSpawnReplyState,
+    ) -> bool {
+        self.table
+            .record_dist_spawn_reply_state(requester, request_ref, state)
+    }
+
+    /// Consume state for an outstanding distributed spawn reply.
+    pub fn take_dist_spawn_reply_state(
+        &mut self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+    ) -> Option<DistSpawnReplyState> {
+        self.table
+            .take_dist_spawn_reply_state(requester, request_ref)
+    }
+
+    /// Retain cleanup for a distributed spawn whose requester disappeared.
+    pub fn record_dist_spawn_cleanup(
+        &self,
+        requester: Pid,
+        request_ref: DreamRef,
+        state: DistSpawnCleanupState,
+    ) -> bool {
+        self.table
+            .record_dist_spawn_cleanup(requester, request_ref, state)
+    }
+
+    /// Queue one outbound distributed-spawn request.
+    pub fn queue_dist_spawn_request(&mut self, request: PendingDistSpawnRequest) {
+        self.table.pending_dist_spawn_requests.push(request);
+    }
+
+    /// Cancel one distributed-spawn request that has not left this scheduler.
+    pub fn cancel_queued_dist_spawn_request(
+        &mut self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+    ) -> bool {
+        let before = self.table.pending_dist_spawn_requests.len();
+        self.table
+            .pending_dist_spawn_requests
+            .retain(|request| request.request_ref != *request_ref || request.from != *requester);
+        self.table.pending_dist_spawn_requests.len() != before
+    }
+
+    /// Clear every resident sequential-trace token.
+    pub fn clear_all_seq_trace_tokens(&mut self) {
+        self.table.clear_all_seq_trace_tokens();
+    }
+
+    /// Whether staged cross-scheduler delivery is installed.
+    #[must_use]
+    pub fn inbox_directory_installed(&self) -> bool {
+        self.table.inbox_directory_installed()
+    }
+
+    /// Fold staged arrivals into a resident inbox.
+    pub fn ingest(&mut self, pid: &Pid) {
+        self.table.ingest(pid);
+    }
+
+    /// Fold staged arrivals and report whether the resident has signals.
+    pub fn ingest_and_has_signals(&mut self, pid: &Pid) -> bool {
+        if let Some(current) = self.current.filter(|_| self.addresses_current(pid)) {
+            self.table.ingest_by_local_key_and_check(current.key)
+        } else {
+            self.table.ingest_and_check(pid)
+        }
+    }
+
+    /// Take the next process signal, preferring an untrappable priority exit.
+    pub fn take_next_signal(&mut self, pid: &Pid) -> Option<(Option<usize>, Signal)> {
+        let process = self.process_mut(pid)?;
+        if let Some(signal) = process.pop_high_prio_signal() {
+            Some((None, signal))
+        } else {
+            process
+                .take_next_queued_signal()
+                .map(|(index, signal)| (Some(index), signal))
+        }
+    }
+
+    /// Apply an exit signal without exposing the resident or its link trees.
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_exit_signal(
+        &mut self,
+        pid: &Pid,
+        from: &Pid,
+        reason: ExitReason,
+        link_exit: bool,
+        normal_kills: bool,
+        trace_token: Option<SeqTraceToken>,
+        alias_priority: bool,
+    ) -> ResidentExitSignalOutcome {
+        let reason_term = if reason.is_kill() && link_exit {
+            Term::atom(erly_symbols::Atom::known("kill"))
+        } else {
+            reason.term_clone(self.table.atom_table())
+        };
+        let atom_table = self.table.arc_atom_table();
+        let Some(process) = self.process_mut(pid) else {
+            return ResidentExitSignalOutcome::Missing;
+        };
+        let mut link_priority = false;
+        if link_exit {
+            let unlinking = process
+                .rare_opt()
+                .is_some_and(|rare| rare.links_unlinking.contains_key(from));
+            let had_link = process.rare_mut().links.remove(from);
+            link_priority = process.rare_mut().priority_links.remove(from);
+            if !had_link || unlinking {
+                if let Some(rare) = process.rare_opt_mut() {
+                    rare.links_unlinking.remove(from);
+                }
+                return ResidentExitSignalOutcome::Discard;
+            }
+        }
+        match SignalDispatch::classify_exit_signal(
+            process,
+            from,
+            reason,
+            link_exit,
+            normal_kills,
+            &atom_table,
+            trace_token,
+        ) {
+            ExitDelivery::Died => ResidentExitSignalOutcome::Died(reason_term),
+            ExitDelivery::Trapped { msg, token } => ResidentExitSignalOutcome::Convert {
+                message: msg,
+                token,
+                priority: link_priority || alias_priority,
+            },
+            ExitDelivery::Absorbed => ResidentExitSignalOutcome::Discard,
+        }
+    }
+
+    /// Whether an outgoing process monitor still owns this reference.
+    #[must_use]
+    pub fn has_outgoing_monitor(&self, pid: &Pid, monitor_ref: &DreamRef) -> bool {
+        self.process(pid)
+            .and_then(Process::rare_opt)
+            .is_some_and(|rare| rare.monitors_out.contains_key(monitor_ref))
+    }
+
+    /// Take a pending I/O reply slot after its monitor reports DOWN.
+    pub fn take_io_reply_waiter(
+        &mut self,
+        pid: &Pid,
+        monitor_ref: &DreamRef,
+    ) -> Option<Arc<std::sync::Mutex<Option<OffHeapTerm>>>> {
+        self.process_mut(pid)?
+            .rare_opt_mut()?
+            .io_reply_waiters
+            .remove(monitor_ref)
+    }
+
+    /// Settle the one-shot observer half of a DOWN signal.
+    ///
+    /// Returns `(priority, deactivate_alias)`.
+    pub fn settle_monitor_down(&mut self, pid: &Pid, monitor_ref: &DreamRef) -> (bool, bool) {
+        let Some(process) = self.process_mut(pid) else {
+            return (false, false);
+        };
+        let rare = process.rare_mut();
+        rare.monitors_out.remove(monitor_ref);
+        let priority = rare.priority_monitors_out.remove(monitor_ref);
+        let deactivate_alias = rare.alias_monitors_out.remove(monitor_ref).is_some();
+        (priority, deactivate_alias)
+    }
+
+    /// Resolve a reply-demonitor alias to its monitor and target.
+    #[must_use]
+    pub fn reply_demonitor_target(&self, pid: &Pid, alias: &DreamRef) -> Option<(DreamRef, Pid)> {
+        let rare = self.process(pid)?.rare_opt()?;
+        let (monitor_ref, _) = rare.alias_monitors_out.iter().find(|(candidate, mode)| {
+            *candidate == alias && matches!(mode, AliasMonitorMode::ReplyDemonitor)
+        })?;
+        let target = rare.monitors_out.get(monitor_ref)?.process_pid()?.clone();
+        Some((monitor_ref.clone(), target))
+    }
+
+    /// Peek the message at a resident's selective-receive save position.
+    #[must_use]
+    pub fn peek_current_message(&self, pid: &Pid) -> Option<Term> {
+        self.process(pid)?.inbox.peek_current().cloned()
+    }
+
+    /// Advance a resident's selective-receive save position.
+    pub fn advance_receive_save(&mut self, pid: &Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.inbox.advance_save();
+        true
+    }
+
+    /// Reset a resident's selective-receive cursor to the inbox head.
+    pub fn reset_receive_save(&mut self, pid: &Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.inbox.reset_save();
+        true
+    }
+
+    /// Whether a resident already owns a receive-after timer.
+    #[must_use]
+    pub fn receive_timer_armed(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(|process| process.receive_timer.is_some())
+    }
+
+    /// Capture the mailbox state consumed only by optional alias diagnostics.
+    #[must_use]
+    pub fn alias_receive_snapshot(&self, pid: &Pid) -> Option<AliasReceiveSnapshot> {
+        let process = self.process(pid)?;
+        let rare = process.rare_opt()?;
+        if rare.alias_monitors_out.is_empty() {
+            return None;
+        }
+        Some(AliasReceiveSnapshot {
+            save_ptr: process.inbox.save_ptr(),
+            current_message: process.inbox.peek_current().cloned(),
+            entry_count: process.inbox.entry_count(),
+            held_aliases: rare.alias_monitors_out.keys().cloned().collect(),
+        })
+    }
+
+    /// Consume the current message token and disarm its receive timer.
+    ///
+    /// The message itself was already selected by the interpreter. This
+    /// operation keeps token application and timer ownership in one resident
+    /// borrow so neither authority can escape the call.
+    pub fn consume_current_message_state(
+        &mut self,
+        pid: &Pid,
+    ) -> Option<(Option<SeqTraceToken>, Option<DreamRef>)> {
+        let process = self.process_mut(pid)?;
+        let token = match process.consume_current_msg_token() {
+            crate::MsgToken::Undefined => None,
+            crate::MsgToken::Nil => {
+                process.reset_seq_trace_token();
+                None
+            }
+            crate::MsgToken::Token(token) => {
+                let arrived = (*token).clone();
+                process.apply_inbound_seq_trace_token(*token);
+                Some(arrived)
+            }
+        };
+        let armed_timer = process.take_armed_receive_timer();
+        Some((token, armed_timer))
+    }
+
+    /// Drain selected messages from a resident's own mailbox.
+    pub fn sweep_self_mailbox<D>(&mut self, pid: &Pid, decide: D) -> (usize, usize)
+    where
+        D: FnMut(&Term) -> SweepAction<Pid>,
+    {
+        self.table.sweep_self_mailbox(pid, decide)
+    }
+
+    /// Whether one resident owns unfinished deferred message builders.
+    #[must_use]
+    pub fn has_deferred_message_builders(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(Process::has_deferred_message_builders)
+    }
+
+    /// Whether one resident has an exit whose observation interrupts an await.
+    #[must_use]
+    pub fn has_pending_observable_exit(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(Process::has_pending_observable_exit)
+    }
+
+    /// Whether one resident has accepted process-introspection work.
+    #[must_use]
+    pub fn has_pending_introspect(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(|process| !process.pending_introspect_is_empty())
+    }
+
+    /// Take accepted introspection work with the resident metadata it observes.
+    pub fn take_pending_introspect(
+        &mut self,
+        pid: &Pid,
+    ) -> Option<(Vec<crate::PendingIntrospect>, GcInfoSnapshot, u64, bool)> {
+        let process = self.process_mut(pid)?;
+        if process.pending_introspect_is_empty() {
+            return None;
+        }
+        let gc_info = process.gc_info_snapshot();
+        let reductions = process.reductions;
+        let sensitive = process.flags.sensitive;
+        Some((
+            process.drain_pending_introspect(),
+            gc_info,
+            reductions,
+            sensitive,
+        ))
+    }
+
+    /// Whether one resident has accepted process-code checks.
+    #[must_use]
+    pub fn has_pending_system_code_checks(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(Process::has_pending_system_code_checks)
+    }
+
+    /// Take every accepted system code check for one resident.
+    pub fn take_pending_system_code_checks(
+        &mut self,
+        pid: &Pid,
+    ) -> Option<Vec<crate::PendingSystemCodeCheck>> {
+        Some(self.process_mut(pid)?.drain_pending_system_code_checks())
+    }
+
+    /// Admit one parked process-introspection request.
+    pub fn push_pending_introspect(
+        &mut self,
+        pid: &Pid,
+        request: crate::PendingIntrospect,
+    ) -> bool {
+        self.table.push_pending_introspect(pid, request)
+    }
+
+    /// Deliver an introspection result to its exact requester transport.
+    pub fn route_or_deliver_introspect_reply(
+        &self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+        result: Term,
+        reply: &dreamvm_resources::cross_sched::IntrospectReply,
+    ) {
+        self.table
+            .route_or_deliver_introspect_reply(requester, request_ref, result, reply);
+    }
+
+    /// Whether one resident owns a parked purge scan.
+    #[must_use]
+    pub fn has_pending_purge_scan(&self, pid: &Pid) -> bool {
+        self.process(pid).is_some_and(|process| {
+            process
+                .rare_opt()
+                .is_some_and(|rare| rare.pending_purge_scan.is_some())
+        })
+    }
+
+    /// Whether one resident owns a parked hard-purge scan.
+    #[must_use]
+    pub fn has_pending_hard_purge(&self, pid: &Pid) -> bool {
+        self.process(pid).is_some_and(|process| {
+            process
+                .rare_opt()
+                .and_then(|rare| rare.pending_purge_scan.as_ref())
+                .is_some_and(|scan| scan.is_hard)
+        })
+    }
+
+    /// Install a parked code-purge scan on its coordinating resident.
+    pub fn install_pending_purge_scan(&mut self, pid: &Pid, scan: crate::PendingPurgeScan) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.rare_mut().pending_purge_scan = Some(scan);
+        true
+    }
+
+    /// Take a parked code-purge scan from its coordinating resident.
+    pub fn take_pending_purge_scan(&mut self, pid: &Pid) -> Option<crate::PendingPurgeScan> {
+        self.process_mut(pid)?
+            .rare_opt_mut()?
+            .pending_purge_scan
+            .take()
+    }
+
+    /// Deliver untrappable hard-purge exits to selected old-code holders.
+    pub fn kill_old_code_holders(&mut self, residents: &[Pid]) {
+        let from_atom = erly_symbols::Atom::known("nonode@nohost");
+        let from_pid = Pid::external(erly_symbols::Pid::new(from_atom, 0, 0, 0));
+        let kill_term = Term::atom(erly_symbols::Atom::known("kill"));
+
+        for pid in residents {
+            if pid.local_parts(self.table.identity_domain()).is_none() {
+                continue;
+            }
+            if self.table.try_route_cross_sched(CrossSchedSignal::Exit {
+                target: pid.clone(),
+                from: from_pid.clone(),
+                reason: OffHeapTerm::detach(&kill_term),
+                link_exit: false,
+                priority: false,
+            }) {
+                continue;
+            }
+            if let Some(process) = self.process_mut(pid) {
+                process.push_signal(crate::Signal::Exit {
+                    from: from_pid.clone(),
+                    reason: crate::ExitReason::Kill,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            }
+        }
+    }
+
+    /// Resolve one process-owned native mailbox await.
+    pub fn resolve_mailbox_await(&mut self, pid: &Pid) -> Option<MailboxAwaitResolution> {
+        self.process_mut(pid)?.resolve_mailbox_await()
+    }
+
+    /// Remove one still-parked native mailbox await after interruption.
+    pub fn interrupt_mailbox_await(&mut self, pid: &Pid) -> Option<dreamvm_error::MailboxAwait> {
+        let process = self.process_mut(pid)?;
+        let state = process.mailbox_await.take();
+        process.trap_wants_mailbox = false;
+        state.map(|state| state.spec)
+    }
+
+    /// Return a process's owned group-leader identity.
+    #[must_use]
+    pub fn group_leader(&self, pid: &Pid) -> Option<Pid> {
+        self.process(pid)
+            .and_then(|process| process.group_leader.clone())
+    }
+
+    /// Replace a process's group-leader identity.
+    pub fn set_group_leader(&mut self, pid: &Pid, leader: Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.group_leader = Some(leader);
+        true
+    }
+
+    /// Request self-GC and arm the interpreter's immediate-yield obligation.
+    pub fn request_self_gc(&mut self, pid: &Pid, request: crate::GcRequest) {
+        if let Some(process) = self.process_mut(pid) {
+            process.request_gc(request);
+        }
+        self.table.pending_self_gc = true;
+    }
+
+    /// Return one stored process-local I/O option.
+    #[must_use]
+    pub fn io_option(&self, pid: &Pid, key: &AtomIndex) -> Option<Term> {
+        self.process(pid)?.rare_opt()?.io_opts.get(key).cloned()
+    }
+
+    /// Return an owned snapshot of a process's I/O options.
+    #[must_use]
+    pub fn io_options(&self, pid: &Pid) -> Vec<(AtomIndex, Term)> {
+        self.process(pid)
+            .and_then(Process::rare_opt)
+            .map(|rare| {
+                rare.io_opts
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Merge validated process-local I/O options.
+    pub fn set_io_options(&mut self, pid: &Pid, options: Vec<(AtomIndex, Term)>) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        let io_opts = &mut process.rare_mut().io_opts;
+        io_opts.extend(options);
+        true
+    }
+
+    /// Register a one-shot I/O reply completion slot on a process.
+    pub fn register_io_reply_waiter(
+        &mut self,
+        pid: &Pid,
+        reply_ref: DreamRef,
+        slot: Arc<std::sync::Mutex<Option<OffHeapTerm>>>,
+    ) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.rare_mut().io_reply_waiters.insert(reply_ref, slot);
+        true
+    }
+
+    /// Arm the process-owned and outbound halves of a remote I/O monitor.
+    pub fn arm_remote_io_monitor(
+        &mut self,
+        watcher: Pid,
+        target: Pid,
+        monitor_ref: DreamRef,
+    ) -> bool {
+        self.table.pending_dist_monitors.push(PendingDistMonitor {
+            watcher: watcher.clone(),
+            target: DistMonitorTarget::Pid(target.clone()),
+            ref_: monitor_ref.clone(),
+        });
+        let Some(process) = self.process_mut(&watcher) else {
+            return false;
+        };
+        process
+            .rare_mut()
+            .monitors_out
+            .insert(monitor_ref, OutgoingMonitorTarget::Pid(target));
+        true
+    }
+
+    /// Read an owned copy of a process's packed random state.
+    #[must_use]
+    pub fn random_state(&self, pid: &Pid) -> Option<Box<[u64]>> {
+        self.process(pid)?.rare_opt()?.rand_state.as_ref().cloned()
+    }
+
+    /// Store a process's packed random state.
+    pub fn set_random_state(&mut self, pid: &Pid, state: Box<[u64]>) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.rare_mut().rand_state = Some(state);
+        true
+    }
+
+    /// Queue a process-dictionary write for the interpreter boundary.
+    pub fn queue_process_dictionary_write(&mut self, pid: &Pid, key: Term, value: Term) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.pending_pdict_writes_mut().push((key, value));
+        true
+    }
+
+    /// Read an owned copy of a process's sequential-trace token.
+    #[must_use]
+    pub fn seq_trace_token(&self, pid: &Pid) -> Option<SeqTraceToken> {
+        self.process(pid)?.flags.seq_trace_token.clone()
+    }
+
+    /// Replace a process's sequential-trace token.
+    pub fn set_seq_trace_token(&mut self, pid: &Pid, token: Option<SeqTraceToken>) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.flags.seq_trace_token = token;
+        true
+    }
+
+    /// Replace the label of an installed or newly materialized token.
+    pub fn set_seq_trace_label(&mut self, pid: &Pid, label: Term) -> Option<Term> {
+        let token = self.process_mut(pid)?.ensure_seq_trace_token();
+        Some(std::mem::replace(&mut token.label, label))
+    }
+
+    /// Replace a token's serial pair and process-local counters.
+    pub fn set_seq_trace_serial(
+        &mut self,
+        pid: &Pid,
+        lastcnt: i64,
+        clock: i64,
+    ) -> Option<(i64, i64)> {
+        Some(self.process_mut(pid)?.set_seq_trace_serial(lastcnt, clock))
+    }
+
+    /// Replace one boolean component of an installed or new token.
+    pub fn set_seq_trace_flag(
+        &mut self,
+        pid: &Pid,
+        flag: SeqTraceFlag,
+        value: bool,
+    ) -> Option<bool> {
+        let token = self.process_mut(pid)?.ensure_seq_trace_token();
+        let slot = match flag {
+            SeqTraceFlag::Send => &mut token.send,
+            SeqTraceFlag::Receive => &mut token.recv,
+            SeqTraceFlag::Print => &mut token.print,
+            SeqTraceFlag::Timestamp => &mut token.timestamp,
+            SeqTraceFlag::MonotonicTimestamp => &mut token.monotonic_timestamp,
+            SeqTraceFlag::StrictMonotonicTimestamp => &mut token.strict_monotonic_timestamp,
+        };
+        Some(std::mem::replace(slot, value))
+    }
+
+    /// Take a process's sequential-trace token.
+    pub fn take_seq_trace_token(&mut self, pid: &Pid) -> Option<SeqTraceToken> {
+        self.process_mut(pid)?.flags.seq_trace_token.take()
+    }
+
+    /// Advance an installed token for send and return the updated copy.
+    pub fn advance_seq_trace_for_send(&mut self, pid: &Pid) -> Option<SeqTraceToken> {
+        self.process_mut(pid)?.advance_seq_trace_for_send()
+    }
+
+    /// Reset a process's sequential-trace token.
+    pub fn reset_seq_trace_token(&mut self, pid: &Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.reset_seq_trace_token();
+        true
+    }
+
+    /// Apply an inbound sequential-trace token to a process.
+    pub fn apply_inbound_seq_trace_token(&mut self, pid: &Pid, token: SeqTraceToken) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.apply_inbound_seq_trace_token(token);
+        true
+    }
+
+    /// Clear all process trace state for one resident.
+    pub fn clear_process_trace(&mut self, pid: &Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.flags.trace_flags = 0;
+        process.flags.tracer = None;
+        true
+    }
+
+    /// Read the effective trace flags and owned tracer identity.
+    #[must_use]
+    pub fn process_trace_pair(&self, pid: &Pid) -> (u32, Option<Pid>) {
+        self.process(pid).map_or((0, None), |process| {
+            (
+                process.flags.effective_trace_flags(),
+                process.flags.tracer.clone(),
+            )
+        })
+    }
+
+    /// Read raw trace flags and the owned tracer identity.
+    #[must_use]
+    pub fn raw_process_trace_pair(&self, pid: &Pid) -> Option<(u32, Option<Pid>)> {
+        self.process(pid)
+            .map(|process| (process.flags.trace_flags, process.flags.tracer.clone()))
+    }
+
+    /// Read one process's raw trace flag word.
+    #[must_use]
+    pub fn process_trace_flags(&self, pid: &Pid) -> Option<u32> {
+        self.process(pid).map(|process| process.flags.trace_flags)
+    }
+
+    /// Whether tracing or saved-call recording requires interpreted execution.
+    #[must_use]
+    pub fn jit_observability(&self, pid: &Pid) -> Option<(u32, Option<usize>)> {
+        self.process(pid)
+            .map(|process| (process.flags.trace_flags, process.flags.save_calls_depth))
+    }
+
+    /// Whether one raw process-trace flag is set.
+    #[must_use]
+    pub fn trace_flag_is_set(&self, pid: &Pid, flag: u32) -> bool {
+        self.process(pid)
+            .is_some_and(|process| process.flags.trace_flags & flag != 0)
+    }
+
+    /// Set or clear the trace-silent bit on one resident.
+    pub fn set_trace_silent(&mut self, pid: &Pid, silent: bool, bit: u32) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        if silent {
+            process.flags.trace_flags |= bit;
+        } else {
+            process.flags.trace_flags &= !bit;
+        }
+        true
+    }
+
+    /// Apply raw trace flag bits without changing tracer identity.
+    pub fn apply_trace_flag_bits(&mut self, pid: &Pid, bits: u32, enable: bool) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        if enable {
+            process.flags.trace_flags |= bits;
+        } else {
+            process.flags.trace_flags &= !bits;
+        }
+        true
+    }
+
+    /// Apply or clear trace flags on one resident.
+    pub fn update_process_trace(
+        &mut self,
+        pid: &Pid,
+        flags: u32,
+        tracer: Pid,
+        enable: bool,
+    ) -> Option<(u32, Pid)> {
+        let process = self.process_mut(pid)?;
+        if enable {
+            process.flags.trace_flags |= flags;
+            if flags != 0 {
+                process.flags.tracer = Some(tracer.clone());
+            }
+        } else {
+            process.flags.trace_flags &= !flags;
+            if process.flags.trace_flags == 0 {
+                process.flags.tracer = None;
+            }
+        }
+        Some((process.flags.trace_flags, tracer))
+    }
+
+    /// Apply inherited trace state and its source one-shot clearing atomically.
+    pub fn inherit_process_trace(
+        &mut self,
+        target: &Pid,
+        inherited_flags: u32,
+        tracer: Option<Pid>,
+        source: &Pid,
+        source_clear: u32,
+    ) {
+        if let Some(process) = self.process_mut(target) {
+            process.flags.trace_flags |= inherited_flags;
+            if process.flags.tracer.is_none() {
+                process.flags.tracer = tracer;
+            }
+        }
+        if source_clear != 0
+            && let Some(process) = self.process_mut(source)
+        {
+            process.flags.trace_flags &= !source_clear;
+            if process.flags.trace_flags == 0 {
+                process.flags.tracer = None;
+            }
+        }
+    }
+
+    /// Return an owned snapshot of every resident pid.
+    #[must_use]
+    pub fn resident_pids(&self) -> Vec<Pid> {
+        self.table.iter_pids().collect()
+    }
+
+    /// Return an owned snapshot of every VM-wide live process identity.
+    #[must_use]
+    pub fn vm_live_pids(&self) -> Vec<Pid> {
+        self.table.live_set_handle().snapshot()
+    }
+
+    /// Retain a read-only semantic exit probe for an async barrier.
+    #[must_use]
+    pub fn resident_exit_watch(&self) -> ResidentExitWatch {
+        ResidentExitWatch {
+            live_set: self.table.live_set_handle(),
+        }
+    }
+
+    /// Return the number of current residents.
+    #[must_use]
+    pub fn resident_count(&self) -> usize {
+        self.table.len()
+    }
+
+    /// Return one resident's native-only metadata, if it is a native process.
+    #[must_use]
+    pub fn native_resident(&self, pid: &Pid) -> Option<NativeResidentSnapshot> {
+        let process = self.process(pid)?;
+        let type_name = if process.flags.is_fiber {
+            erly_symbols::Atom::known("fiber")
+        } else {
+            match process.initial_call.as_ref() {
+                Some((module, function, _)) if module.atom().as_str() == "dreamvm_native" => {
+                    function.atom().clone()
+                }
+                _ => return None,
+            }
+        };
+        let pending = if process.mailbox_await.is_some()
+            || (process.flags.is_fiber && process.fiber_park().is_some())
+        {
+            "await"
+        } else if process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some() {
+            "trap"
+        } else {
+            "none"
+        };
+        Some(NativeResidentSnapshot {
+            pid: process.pid.clone(),
+            type_name,
+            pending,
+        })
+    }
+
+    /// Return native-only metadata for every native resident.
+    #[must_use]
+    pub fn native_residents(&self) -> Vec<NativeResidentSnapshot> {
+        self.table
+            .iter_pids()
+            .filter_map(|pid| self.native_resident(&pid))
+            .collect()
+    }
+
+    /// Return this VM's configured process admission limit.
+    #[must_use]
+    pub fn process_limit(&self) -> u32 {
+        self.table.max_processes()
+    }
+
+    /// Return an owned crashdump snapshot of all residents.
+    #[must_use]
+    pub fn process_snapshots(&self) -> Vec<crate::ProcessSnapshot> {
+        self.table.process_snapshot()
+    }
+
+    /// Return an owned typed summary of one resident.
+    #[must_use]
+    pub fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        self.table.process_summary(pid)
+    }
+
+    /// Return aggregate process memory statistics.
+    #[must_use]
+    pub fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
+        self.table.memory_stats()
+    }
+
+    /// Clone the installed native-spawn service for an owned async operation.
+    #[must_use]
+    pub fn native_spawner(&self) -> Option<Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
+        self.table.native_spawner().cloned()
+    }
+
+    /// Return an owned snapshot of VM spawn defaults.
+    #[must_use]
+    pub fn spawn_defaults(&self) -> crate::SpawnDefaults {
+        self.table.spawn_defaults().get()
+    }
+
+    /// Subscribe a resident to one native kernel signal source.
+    pub fn subscribe_signal(&mut self, pid: Pid, signal: &str) {
+        self.table.subscribe_signal(pid, signal);
+    }
+
+    /// Arm a native relative timer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] when the destination cannot be represented by
+    /// the scheduler-local timer delivery path.
+    pub fn arm_native_timer(
+        &mut self,
+        destination: &Term,
+        delay_ms: u64,
+        message: &Term,
+        wrapped: bool,
+    ) -> Result<DreamRef, SendError> {
+        self.table
+            .arm_native_timer(destination, delay_ms, message.clone(), wrapped)
+    }
+
+    /// Read or cancel a native timer.
+    pub fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
+        self.table.access_native_timer(timer_ref, cancel)
+    }
+
+    /// Deliver a port bad-signal diagnostic to its owner.
+    pub fn deliver_port_badsig(&mut self, port: &DreamPort, owner: &Pid, sender: &Pid) {
+        self.table.deliver_port_badsig(port, owner, sender);
+    }
+
+    /// Cancel an exact receive timer reference.
+    pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
+        self.table.cancel_receive_timer_ref(timer_ref);
+    }
+
+    /// Record that a trace message entered a resident inbox.
+    pub fn trace_message_enqueued(&mut self, target: &Pid, message: &Term) {
+        self.table.trace_message_enqueued(target, message);
+    }
+
+    /// Record one selective-receive scan when observability is enabled.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn record_selective_receive_scan(&mut self, found: bool) {
+        self.table.record_selective_receive_scan(found);
+    }
+
+    /// Record one selective-receive removal when observability is enabled.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn record_selective_receive_removal(&mut self) {
+        self.table.record_selective_receive_removal();
+    }
+
+    /// Whether this scheduler has a due timer.
+    #[must_use]
+    pub fn has_due_timer(&self) -> bool {
+        self.table.has_due_timer()
+    }
+
+    /// Whether this scheduler has a pending trap candidate.
+    #[must_use]
+    pub fn has_pending_trap_candidates(&self) -> bool {
+        self.table.has_pending_trap_candidates()
+    }
+
+    /// Whether this scheduler has staged wake obligations.
+    #[must_use]
+    pub fn has_pending_wakeups(&self) -> bool {
+        !self.table.pending_wakeups.is_empty()
+    }
+
+    /// Consume the immediate self-GC yield obligation.
+    pub fn take_pending_self_gc(&mut self) -> bool {
+        self.table.take_pending_self_gc()
+    }
+
+    /// Consume the immediate self-system-task yield obligation.
+    pub fn take_pending_self_system_task(&mut self) -> bool {
+        self.table.take_pending_self_system_task()
+    }
+
+    /// Consume the immediate self-signal-drain yield obligation.
+    pub fn take_pending_self_signal_drain(&mut self) -> bool {
+        self.table.take_pending_self_signal_drain()
+    }
+
+    /// Drain table-produced wake obligations.
+    pub fn take_pending_wakeups(&mut self) -> Vec<Pid> {
+        self.table.take_pending_wakeups()
+    }
+
+    /// Clear slot-local one-shot yield obligations before a resident runs.
+    pub fn clear_slot_entry_one_shots(&mut self) {
+        self.table.pending_self_gc = false;
+        self.table.pending_self_system_task = false;
+        self.table.pending_self_signal_drain = false;
+    }
+
+    /// Arm the immediate system-task yield obligation.
+    pub fn arm_pending_self_system_task(&mut self) {
+        self.table.pending_self_system_task = true;
+    }
+
+    /// Drain deferred process-dictionary writes produced by one BIF call.
+    pub fn drain_pending_pdict_writes(&mut self, pid: &Pid) -> Vec<(Term, Term)> {
+        self.process_mut(pid)
+            .map(Process::drain_pending_pdict_writes)
+            .unwrap_or_default()
+    }
+
+    /// Discard deferred process-dictionary writes after a failed BIF call.
+    pub fn clear_pending_pdict_writes(&mut self, pid: &Pid) {
+        if let Some(process) = self.process_mut(pid) {
+            process.clear_pending_pdict_writes();
+        }
+    }
+
+    /// Capture the process-control fields needed by `process_info`.
+    #[must_use]
+    pub fn resident_info(&self, pid: &Pid) -> Option<ResidentInfoSnapshot> {
+        let process = self.process(pid)?;
+        let rare = process.rare_opt();
+        Some(ResidentInfoSnapshot {
+            sensitive: process.flags.sensitive,
+            messages: process.inbox.peek_all(),
+            links: rare
+                .map(|state| state.links.sorted_values())
+                .unwrap_or_default(),
+            monitors: rare
+                .map(|state| state.monitors_out.values().cloned().collect())
+                .unwrap_or_default(),
+            port_monitors: rare
+                .map(|state| state.port_monitors_out.values().cloned().collect())
+                .unwrap_or_default(),
+            priority: process.flags.priority,
+            trap_exit: process.flags.trap_exit,
+            status: process.status.clone(),
+            message_queue_len: process.inbox.message_len(),
+            heap_size: process.heap.young_limit(),
+            total_heap_size: process.heap.young_limit() + process.heap.old_limit(),
+            reductions: process.reductions,
+            memory_bytes: process.memory_bytes(),
+            minor_gcs: process.heap.minor_gc_count(),
+            fullsweep_after: process.heap.max_minor_gcs(),
+            min_heap_size: process.flags.min_heap_size,
+            min_bin_vheap_size: process.flags.min_bin_vheap_size,
+            max_heap_size: process.flags.max_heap_size,
+            max_heap_size_kill: process.flags.max_heap_size_kill,
+            max_heap_size_error_logger: process.flags.max_heap_size_error_logger,
+            error_handler: process.flags.error_handler.clone(),
+            initial_call: process.initial_call.clone(),
+            monitored_by: rare
+                .map(|state| state.monitors_in.values().cloned().collect())
+                .unwrap_or_default(),
+            save_calls_enabled: process.flags.save_calls_depth.is_some(),
+            last_calls: rare
+                .map(|state| state.last_calls.iter().cloned().collect())
+                .unwrap_or_default(),
+            group_leader: process.group_leader.clone(),
+            trace_flags: process.flags.trace_flags,
+            seq_trace_token: process.flags.seq_trace_token.clone(),
+            parent: process.parent.clone(),
+            async_dist: process.flags.async_dist,
+            message_queue_data_off_heap: process.flags.message_queue_data_off_heap,
+            gc_info: process.gc_info_snapshot(),
+        })
+    }
+
+    /// Capture the layer-6 fields combined with live interpreter state.
+    #[must_use]
+    pub fn execution_snapshot(&self, pid: &Pid) -> Option<ResidentExecutionSnapshot> {
+        let process = self.process(pid)?;
+        Some(ResidentExecutionSnapshot {
+            reductions: process.reductions,
+            gc_info: process.gc_info_snapshot(),
+            sensitive: process.flags.sensitive,
+        })
+    }
+
+    /// Return one resident's effective error-handler module.
+    #[must_use]
+    pub fn error_handler(&self, pid: &Pid) -> Option<AtomIndex> {
+        self.process(pid)?.flags.error_handler.clone()
+    }
+
+    /// Record the alias lifetime mode attached to a monitor reference.
+    pub fn record_alias_monitor_mode(
+        &mut self,
+        owner: &Pid,
+        monitor_ref: DreamRef,
+        mode: AliasMonitorMode,
+    ) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        process
+            .rare_mut()
+            .alias_monitors_out
+            .insert(monitor_ref, mode);
+        true
+    }
+
+    /// Whether one resident owns an alias lifetime for a monitor ref.
+    #[must_use]
+    pub fn has_alias_monitor(&self, owner: &Pid, monitor_ref: &DreamRef) -> bool {
+        self.process(owner)
+            .and_then(Process::rare_opt)
+            .is_some_and(|rare| rare.alias_monitors_out.contains_key(monitor_ref))
+    }
+
+    /// Record one external call in a resident's saved-call ring.
+    pub fn record_last_call(
+        &mut self,
+        pid: &Pid,
+        module: AtomIndex,
+        function: AtomIndex,
+        arity: u32,
+    ) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.push_last_call(module, function, arity);
+        true
+    }
+
+    /// Add one named-node monitor subscription.
+    pub fn add_node_monitor(&mut self, owner: &Pid, node: erly_symbols::Atom) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        process.rare_mut().node_monitors.push(node);
+        true
+    }
+
+    /// Remove one named-node monitor subscription.
+    pub fn remove_node_monitor(&mut self, owner: &Pid, node: &erly_symbols::Atom) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        let Some(index) = process
+            .rare_opt()
+            .and_then(|state| state.node_monitors.iter().position(|entry| entry == node))
+        else {
+            return false;
+        };
+        process.rare_mut().node_monitors.remove(index);
+        true
+    }
+
+    /// Remove matching monitor messages from one resident inbox.
+    pub fn flush_monitor_messages(
+        &mut self,
+        owner: &Pid,
+        monitor_ref: &DreamRef,
+        drain_all: bool,
+    ) -> bool {
+        use dreamvm_mailbox::RecvResult;
+
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        let is_match = |message: &Term| {
+            matches!(message.view(), dreamvm_term::ReprView::Tuple(elements)
+                if elements.len() == 5
+                    && matches!(elements[1].view(), dreamvm_term::ReprView::Ref(reference)
+                        if reference == monitor_ref))
+        };
+        let mut removed = false;
+        while let RecvResult::Consumed(_) = process.inbox.try_receive(|message| is_match(message)) {
+            removed = true;
+            if !drain_all {
+                break;
+            }
+        }
+        process.inbox.reset_save();
+        removed
+    }
+
+    /// Record the process-owned half of a port monitor.
+    pub fn record_port_monitor(
+        &mut self,
+        owner: &Pid,
+        monitor_ref: DreamRef,
+        monitor: PortMonitorOut,
+    ) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        process
+            .rare_mut()
+            .port_monitors_out
+            .insert(monitor_ref, monitor);
+        true
+    }
+
+    /// Return the target port of one process-owned monitor.
+    #[must_use]
+    pub fn port_monitor_target(&self, owner: &Pid, monitor_ref: &DreamRef) -> Option<DreamPort> {
+        self.process(owner)?
+            .rare_opt()?
+            .port_monitors_out
+            .get(monitor_ref)
+            .map(|monitor| monitor.port.clone())
+    }
+
+    /// Remove the process-owned half of a port monitor.
+    pub fn remove_port_monitor(&mut self, owner: &Pid, monitor_ref: &DreamRef) {
+        if let Some(process) = self.process_mut(owner)
+            && let Some(rare) = process.rare_opt_mut()
+        {
+            rare.port_monitors_out.remove(monitor_ref);
+        }
+    }
+
+    /// Set the initial-call observation for a pending child.
+    pub fn set_initial_call(
+        &mut self,
+        pid: &Pid,
+        module: AtomIndex,
+        function: AtomIndex,
+        arity: u32,
+    ) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.initial_call = Some((module, function, arity));
+        true
+    }
+
+    /// Mark a pending child as a system process.
+    pub fn set_system_process(&mut self, pid: &Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.flags.system_process = true;
+        true
+    }
+
+    /// Whether a resident is classified as a system process.
+    #[must_use]
+    pub fn is_system_process(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(|process| process.flags.system_process)
+    }
+
+    /// Whether a resident traps exit signals.
+    #[must_use]
+    pub fn traps_exit(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(|process| process.flags.trap_exit)
+    }
+
+    /// Extend the table-owned wake obligation list.
+    pub fn queue_wakeups(&mut self, wakeups: impl IntoIterator<Item = Pid>) {
+        self.table.pending_wakeups.extend(wakeups);
+    }
+
+    /// Queue one wake obligation.
+    pub fn queue_wakeup(&mut self, pid: Pid) {
+        self.table.pending_wakeups.push(pid);
+    }
+
+    /// Whether a timer's encoded arming home differs from this scheduler.
+    #[must_use]
+    pub fn timer_is_sibling_owned(&self, arming_home: usize) -> bool {
+        self.table
+            .cross_sched_home()
+            .is_some_and(|current| current != arming_home)
+    }
+
+    /// Read or cancel one scheduler-local timer.
+    pub fn access_local_timer(
+        &mut self,
+        timer_ref: &DreamRef,
+        now: u64,
+        cancel: bool,
+    ) -> Option<u64> {
+        if cancel {
+            self.table.timers_mut().cancel(timer_ref, now)
+        } else {
+            self.table.timers_mut().read(timer_ref, now)
+        }
+    }
+
+    /// Arm one relative scheduler-local timer.
+    pub fn start_timer(
+        &mut self,
+        now: u64,
+        delay: u64,
+        destination: OffHeapTerm,
+        message: OffHeapTerm,
+        delivery: dreamvm_timer::DeliveryKind,
+    ) -> DreamRef {
+        self.table
+            .timers_mut()
+            .start(now, delay, destination, message, delivery)
+    }
+
+    /// Arm one absolute scheduler-local timer.
+    pub fn start_timer_abs(
+        &mut self,
+        deadline: u64,
+        destination: OffHeapTerm,
+        message: OffHeapTerm,
+        delivery: dreamvm_timer::DeliveryKind,
+    ) -> DreamRef {
+        self.table
+            .timers_mut()
+            .start_abs(deadline, destination, message, delivery)
+    }
+
+    /// Route a timer access to its exact arming scheduler.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_sibling_timer_access(
+        &self,
+        arming_home: usize,
+        timer_ref: DreamRef,
+        requester: Pid,
+        request_ref: DreamRef,
+        cancel: bool,
+        async_mode: bool,
+        info: bool,
+    ) -> bool {
+        self.table.route_migration_to(
+            arming_home,
+            CrossSchedSignal::AccessTimer {
+                arming_home,
+                timer_ref,
+                requester,
+                req_ref: request_ref,
+                cancel,
+                async_mode,
+                info,
+            },
+        )
+    }
+
+    /// Whether a resident is currently waiting.
+    #[must_use]
+    pub fn is_waiting(&self, pid: &Pid) -> bool {
+        self.process(pid)
+            .is_some_and(|process| process.status == ProcessStatus::Waiting)
+    }
+
+    /// Whether `suspender` currently owns a suspend count on `target`.
+    #[must_use]
+    pub fn is_suspended_by(&self, target: &Pid, suspender: &Pid) -> bool {
+        self.process(target)
+            .is_some_and(|process| process.is_suspended_by(suspender))
+    }
+
+    /// Deliver a reply directly to the executing resident's inbox.
+    pub fn deliver_self_reply(&mut self, pid: &Pid, reply: Term) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.push_with_token(reply, None);
+        true
+    }
+
+    /// Queue one system task locally or route it to a sibling owner.
+    pub fn queue_system_task(
+        &mut self,
+        target: &Pid,
+        requester: Pid,
+        request_id: Term,
+        kind: crate::SystemTaskKind,
+    ) -> bool {
+        let transport_kind = match &kind {
+            crate::SystemTaskKind::GarbageCollect { mode } => {
+                dreamvm_resources::CrossSchedSystemTask::GarbageCollect {
+                    major: matches!(mode, crate::GcRequest::Major),
+                }
+            }
+            crate::SystemTaskKind::CheckProcessCode { module } => {
+                dreamvm_resources::CrossSchedSystemTask::CheckProcessCode {
+                    module: module.clone(),
+                }
+            }
+        };
+        if self
+            .table
+            .try_route_cross_sched(CrossSchedSignal::SystemTask {
+                target: target.clone(),
+                requester: requester.clone(),
+                request_id: OffHeapTerm::detach(&request_id),
+                task: transport_kind,
+            })
+        {
+            return true;
+        }
+        let Some(process) = self.process_mut(target) else {
+            return false;
+        };
+        process.push_signal(crate::Signal::SystemTask {
+            request_id,
+            requester,
+            kind,
+        });
+        self.table.pending_wakeups.push(target.clone());
+        true
+    }
+
+    /// Replace `trap_exit` and return its prior value.
+    pub fn set_trap_exit(&mut self, pid: &Pid, value: bool) -> Option<bool> {
+        Some(SignalDispatch::process_flag_trap_exit(
+            self.process_mut(pid)?,
+            value,
+        ))
+    }
+
+    /// Replace scheduler priority and return its prior value.
+    pub fn set_priority(&mut self, pid: &Pid, value: ProcessPriority) -> Option<ProcessPriority> {
+        Some(SignalDispatch::process_flag_priority(
+            self.process_mut(pid)?,
+            value,
+        ))
+    }
+
+    /// Replace minimum heap size and return its prior value.
+    pub fn set_min_heap_size(&mut self, pid: &Pid, value: usize) -> Option<usize> {
+        Some(SignalDispatch::process_flag_min_heap_size(
+            self.process_mut(pid)?,
+            value,
+        ))
+    }
+
+    /// Replace `async_dist` and return its prior value.
+    pub fn set_async_dist(&mut self, pid: &Pid, value: bool) -> Option<bool> {
+        let process = self.process_mut(pid)?;
+        Some(std::mem::replace(&mut process.flags.async_dist, value))
+    }
+
+    /// Replace `sensitive` and return its prior value.
+    pub fn set_sensitive(&mut self, pid: &Pid, value: bool) -> Option<bool> {
+        let process = self.process_mut(pid)?;
+        Some(std::mem::replace(&mut process.flags.sensitive, value))
+    }
+
+    /// Add one topology subscription and return the prior subscription count.
+    pub fn subscribe_monitor_nodes(
+        &mut self,
+        pid: &Pid,
+        options: MonitorNodesOpts,
+    ) -> Option<usize> {
+        Some(
+            self.process_mut(pid)?
+                .flags
+                .monitor_nodes_subscribe(options),
+        )
+    }
+
+    /// Remove one matching topology subscription and return the prior count.
+    pub fn unsubscribe_monitor_nodes(
+        &mut self,
+        pid: &Pid,
+        options: MonitorNodesOpts,
+    ) -> Option<usize> {
+        Some(
+            self.process_mut(pid)?
+                .flags
+                .monitor_nodes_unsubscribe(options),
+        )
+    }
+
+    /// Return the current topology-subscription count.
+    #[must_use]
+    pub fn monitor_nodes_count(&self, pid: &Pid) -> Option<usize> {
+        Some(self.process(pid)?.flags.monitor_nodes.len())
+    }
+
+    /// Subscribe a native process to full node events and arm its classifier.
+    pub fn subscribe_native_monitor_nodes(&mut self, pid: &Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process
+            .flags
+            .monitor_nodes_subscribe(MonitorNodesOpts::NATIVE_FULL);
+        process
+            .flags
+            .arm_kernel(dreamvm_bif_traits::KernelMask::NODES);
+        true
+    }
+
+    /// Arm the native kernel-signal classifier for one resident.
+    pub fn arm_kernel_signals(&mut self, pid: &Pid) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process
+            .flags
+            .arm_kernel(dreamvm_bif_traits::KernelMask::SIGNALS);
+        true
+    }
+
+    /// Replace the error-handler module and return its prior override.
+    pub fn set_error_handler(&mut self, pid: &Pid, module: AtomIndex) -> Option<Option<AtomIndex>> {
+        let process = self.process_mut(pid)?;
+        Some(process.flags.error_handler.replace(module))
+    }
+
+    /// Replace the maximum-heap policy and return its prior policy.
+    pub fn set_max_heap_size(
+        &mut self,
+        pid: &Pid,
+        size: Option<usize>,
+        kill: bool,
+        error_logger: bool,
+    ) -> Option<(Option<usize>, bool, bool)> {
+        let process = self.process_mut(pid)?;
+        let prior = (
+            process.flags.max_heap_size,
+            process.flags.max_heap_size_kill,
+            process.flags.max_heap_size_error_logger,
+        );
+        process.flags.max_heap_size = size;
+        process.flags.max_heap_size_kill = kill;
+        process.flags.max_heap_size_error_logger = error_logger;
+        Some(prior)
+    }
+
+    /// Return the current maximum-heap policy for validation before update.
+    #[must_use]
+    pub fn max_heap_size(&self, pid: &Pid) -> Option<(Option<usize>, bool, bool)> {
+        let process = self.process(pid)?;
+        Some((
+            process.flags.max_heap_size,
+            process.flags.max_heap_size_kill,
+            process.flags.max_heap_size_error_logger,
+        ))
+    }
+
+    /// Replace the full-sweep threshold and return its prior effective value.
+    pub fn set_fullsweep_after(&mut self, pid: &Pid, value: u32) -> Option<u32> {
+        let process = self.process_mut(pid)?;
+        let prior = process.flags.fullsweep_after.unwrap_or(u16::MAX as u32);
+        process.flags.fullsweep_after = Some(value);
+        process
+            .heap
+            .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
+        Some(prior)
+    }
+
+    /// Replace the binary virtual-heap floor and return its prior value.
+    pub fn set_min_bin_vheap_size(&mut self, pid: &Pid, value: usize) -> Option<usize> {
+        let vm_floor = self.table.spawn_defaults().get().min_bin_vheap_size;
+        let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
+        let process = self.process_mut(pid)?;
+        let prior = process.flags.min_bin_vheap_size;
+        process.flags.min_bin_vheap_size = rounded;
+        process.heap.set_min_bin_vheap_size(rounded);
+        Some(prior)
+    }
+
+    /// Replace the mailbox storage policy and return whether it was off-heap.
+    pub fn set_message_queue_data_off_heap(&mut self, pid: &Pid, value: bool) -> Option<bool> {
+        let process = self.process_mut(pid)?;
+        Some(std::mem::replace(
+            &mut process.flags.message_queue_data_off_heap,
+            value,
+        ))
+    }
+
+    /// Replace saved-call depth and return its prior depth.
+    pub fn set_save_calls(&mut self, pid: &Pid, depth: usize) -> Option<usize> {
+        let process = self.process_mut(pid)?;
+        let prior = process.flags.save_calls_depth.unwrap_or(0);
+        if depth == 0 {
+            process.flags.save_calls_depth = None;
+            if let Some(rare) = process.rare_opt_mut() {
+                rare.last_calls.clear();
+            }
+        } else {
+            process.flags.save_calls_depth = Some(depth);
+            if let Some(rare) = process.rare_opt_mut() {
+                while rare.last_calls.len() > depth {
+                    rare.last_calls.pop_front();
+                }
+            }
+        }
+        Some(prior)
+    }
+
+    /// Replace the VM-wide full-sweep default and return its prior value.
+    pub fn set_default_fullsweep_after(&self, value: u32) -> u32 {
+        self.table
+            .spawn_defaults()
+            .with_mut(|defaults| std::mem::replace(&mut defaults.fullsweep_after, value))
+    }
+
+    /// Replace the VM-wide minimum heap default and return its prior value.
+    pub fn set_default_min_heap_size(&self, value: usize) -> usize {
+        self.table
+            .spawn_defaults()
+            .with_mut(|defaults| std::mem::replace(&mut defaults.min_heap_size, value))
+    }
+
+    /// Replace the VM-wide minimum binary virtual heap default.
+    pub fn set_default_min_bin_vheap_size(&self, value: usize) -> usize {
+        let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, 0);
+        self.table
+            .spawn_defaults()
+            .with_mut(|defaults| std::mem::replace(&mut defaults.min_bin_vheap_size, rounded))
+    }
+
+    /// Replace the VM-wide stacktrace depth default.
+    pub fn set_default_backtrace_depth(&self, value: usize) -> usize {
+        self.table
+            .spawn_defaults()
+            .with_mut(|defaults| std::mem::replace(&mut defaults.backtrace_depth, value))
+    }
+
+    /// Read the VM-wide minimum heap default.
+    #[must_use]
+    pub fn default_min_heap_size(&self) -> usize {
+        self.table.spawn_defaults().get().min_heap_size
+    }
+
+    /// Replace the VM-wide maximum heap policy and return its prior policy.
+    pub fn set_default_max_heap(
+        &self,
+        size: usize,
+        kill: bool,
+        error_logger: bool,
+        include_shared_binaries: bool,
+    ) -> (usize, bool, bool, bool) {
+        self.table.spawn_defaults().with_mut(|defaults| {
+            let prior = (
+                defaults.max_heap_size,
+                defaults.max_heap_size_kill,
+                defaults.max_heap_size_error_logger,
+                defaults.max_heap_size_include_shared_binaries,
+            );
+            defaults.max_heap_size = size;
+            defaults.max_heap_size_kill = kill;
+            defaults.max_heap_size_error_logger = error_logger;
+            defaults.max_heap_size_include_shared_binaries = include_shared_binaries;
+            prior
+        })
+    }
+
+    /// Whether the target is resident on this scheduler home.
+    #[must_use]
+    pub fn target_is_home_local(&self, target: &Pid) -> bool {
+        self.table.home_is_local(target)
+    }
+
+    /// Record the caller-owned half of a link.
+    pub fn record_link_half(&mut self, owner: &Pid, peer: Pid) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        let rare = process.rare_mut();
+        rare.links.insert(peer.clone());
+        rare.links_unlinking.remove(&peer);
+        true
+    }
+
+    /// Remove the caller-owned half and any pending unlink for a peer.
+    pub fn remove_link_half(&mut self, owner: &Pid, peer: &Pid) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        let rare = process.rare_mut();
+        rare.links.remove(peer);
+        rare.links_unlinking.remove(peer);
+        true
+    }
+
+    /// Whether a process owns an active link half to a peer.
+    #[must_use]
+    pub fn has_link(&self, owner: &Pid, peer: &Pid) -> bool {
+        self.process(owner)
+            .and_then(Process::rare_opt)
+            .is_some_and(|rare| rare.links.contains(peer))
+    }
+
+    /// Whether a process already has an unlink in flight for a peer.
+    #[must_use]
+    pub fn has_pending_unlink(&self, owner: &Pid, peer: &Pid) -> bool {
+        self.process(owner)
+            .and_then(Process::rare_opt)
+            .is_some_and(|rare| rare.links_unlinking.contains_key(peer))
+    }
+
+    /// Mint the next unlink id for one process.
+    pub fn next_unlink_id(&self, owner: &Pid) -> Option<u64> {
+        Some(self.process(owner)?.next_unlink_id())
+    }
+
+    /// Record one unlink id as in flight for a peer.
+    pub fn record_pending_unlink(&mut self, owner: &Pid, peer: Pid, id: u64) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        process.rare_mut().links_unlinking.insert(peer, id);
+        true
+    }
+
+    /// Record a remote distribution link request.
+    pub fn queue_dist_link(&mut self, pending: PendingDistLink) {
+        self.table.pending_dist_links.push(pending);
+    }
+
+    /// Record a remote distribution unlink request.
+    pub fn queue_dist_unlink(&mut self, pending: PendingDistUnlink) {
+        self.table.pending_dist_unlinks.push(pending);
+    }
+
+    /// Record a remote distribution exit request.
+    pub fn queue_dist_exit(&mut self, pending: PendingDistExit) {
+        self.table.pending_dist_exits.push(pending);
+    }
+
+    /// Route a link request to a sibling-owned target.
+    pub fn route_sibling_link(&mut self, target: Pid, from: Pid) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::Link { target, from })
+    }
+
+    /// Route an unlink request to a sibling-owned target.
+    pub fn route_sibling_unlink(&mut self, target: Pid, from: Pid, id: u64) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::Unlink { target, from, id })
+    }
+
+    /// Route an exit request to a sibling-owned target.
+    pub fn route_sibling_exit(
+        &mut self,
+        target: Pid,
+        from: Pid,
+        reason: OffHeapTerm,
+        link_exit: bool,
+        priority: bool,
+    ) -> bool {
+        self.table.try_route_cross_sched(CrossSchedSignal::Exit {
+            target,
+            from,
+            reason,
+            link_exit,
+            priority,
+        })
+    }
+
+    /// Route a monitor request to a sibling-owned target.
+    pub fn route_sibling_monitor(&mut self, target: Pid, from: Pid, monitor_ref: DreamRef) -> bool {
+        self.table.try_route_cross_sched(CrossSchedSignal::Monitor {
+            target,
+            from,
+            mref: monitor_ref,
+        })
+    }
+
+    /// Route one process-introspection request to a sibling owner.
+    pub fn route_sibling_introspect(
+        &self,
+        target: Pid,
+        requester: Pid,
+        request_ref: DreamRef,
+        items: dreamvm_resources::cross_sched::IntrospectItems,
+    ) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::IntrospectRequest {
+                target,
+                requester,
+                req_ref: request_ref,
+                items,
+            })
+    }
+
+    /// Route one process-code check to a sibling owner.
+    pub fn route_sibling_code_check(
+        &self,
+        target: Pid,
+        requester: Pid,
+        request_ref: DreamRef,
+        module: OffHeapTerm,
+    ) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::CheckProcessCode {
+                target,
+                requester,
+                req_ref: request_ref,
+                module,
+            })
+    }
+
+    /// Route a demonitor request to a sibling-owned target.
+    pub fn route_sibling_demonitor(&mut self, target: Pid, monitor_ref: DreamRef) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::Demonitor {
+                target,
+                mref: monitor_ref,
+            })
+    }
+
+    /// Route a trace-flag update to a sibling-owned target.
+    pub fn route_sibling_trace_update(
+        &mut self,
+        target: Pid,
+        flags: u32,
+        tracer: Pid,
+        enable: bool,
+    ) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::SetTraceFlags {
+                target,
+                flags,
+                tracer,
+                how: enable,
+            })
+    }
+
+    /// Route a group-leader update to a sibling-owned target.
+    pub fn route_sibling_group_leader(&self, target: Pid, leader: Pid) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::GroupLeader {
+                target,
+                group_leader: leader,
+            })
+    }
+
+    /// Route a suspend request to a sibling-owned target.
+    pub fn route_sibling_suspend(
+        &self,
+        target: Pid,
+        requester: Pid,
+        request_ref: DreamRef,
+        unless_suspending: bool,
+    ) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::SuspendProcess {
+                target,
+                requester,
+                req_ref: request_ref,
+                unless_suspending,
+            })
+    }
+
+    /// Route a resume request to a sibling-owned target.
+    pub fn route_sibling_resume(&self, target: Pid, requester: Pid, request_ref: DreamRef) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::ResumeProcess {
+                target,
+                requester,
+                req_ref: request_ref,
+            })
+    }
+
+    /// Record that one process may hold a suspend on a sibling resident.
+    pub fn record_sibling_suspend(&mut self, owner: &Pid, target: Pid) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        process.rare_mut().suspending_remote.insert(target);
+        true
+    }
+
+    /// Install one process-owned synchronous sibling-reply slot.
+    pub fn register_sibling_reply(
+        &mut self,
+        owner: &Pid,
+        request_ref: DreamRef,
+        slot: Arc<std::sync::Mutex<Option<OffHeapTerm>>>,
+    ) -> bool {
+        let Some(process) = self.process_mut(owner) else {
+            return false;
+        };
+        process
+            .rare_mut()
+            .introspect_reply_waiters
+            .insert(request_ref, slot);
+        true
+    }
+
+    /// Remove a sibling-reply slot after an outbound route fails.
+    pub fn remove_sibling_reply(&mut self, owner: &Pid, request_ref: &DreamRef) {
+        if let Some(process) = self.process_mut(owner)
+            && let Some(rare) = process.rare_opt_mut()
+        {
+            rare.introspect_reply_waiters.remove(request_ref);
+        }
+    }
+
+    /// Enqueue an unlink signal on a resident and publish its wake obligation.
+    pub fn enqueue_unlink_signal(&mut self, target: &Pid, from: Pid, id: u64) -> bool {
+        let Some(process) = self.process_mut(target) else {
+            return false;
+        };
+        process.push_signal(crate::Signal::Unlink { from, id });
+        let wake = process.status == ProcessStatus::Waiting;
+        if wake {
+            self.table.pending_wakeups.push(target.clone());
+        }
+        true
+    }
+
+    /// Install the trapping caller's half-link and synthetic dead-peer exit.
+    pub fn enqueue_dead_link_exit(&mut self, caller: &Pid, peer: Pid, reason: Term) -> bool {
+        let Some(process) = self.process_mut(caller) else {
+            return false;
+        };
+        let rare = process.rare_mut();
+        rare.links.insert(peer.clone());
+        rare.links_unlinking.remove(&peer);
+        process.push_signal(crate::Signal::Exit {
+            from: peer,
+            reason: crate::ExitReason::Abnormal(reason),
+            link_exit: true,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        if process.status == ProcessStatus::Waiting {
+            process.status = ProcessStatus::Runnable;
+        }
+        true
+    }
+
+    /// Enqueue one direct exit signal on a resident.
+    pub fn enqueue_exit_signal(
+        &mut self,
+        target: &Pid,
+        from: Pid,
+        reason: crate::ExitReason,
+        normal_kills: bool,
+        priority: bool,
+    ) -> bool {
+        if !self.table.is_alive(target) {
+            return false;
+        }
+        let Some(process) = self.process_mut(target) else {
+            return false;
+        };
+        process.push_signal(crate::Signal::Exit {
+            from,
+            reason,
+            link_exit: false,
+            normal_kills,
+            trace_token: None,
+            priority,
+        });
+        if normal_kills {
+            self.table.pending_self_signal_drain = true;
+        }
+        true
+    }
+
+    /// Return the owned target of one outgoing monitor.
+    #[must_use]
+    pub fn outgoing_monitor_target(
+        &self,
+        observer: &Pid,
+        monitor_ref: &DreamRef,
+    ) -> Option<OutgoingMonitorTarget> {
+        self.process(observer)?
+            .rare_opt()?
+            .monitors_out
+            .get(monitor_ref)
+            .cloned()
+    }
+
+    /// Record an outgoing monitor half on its observer.
+    pub fn record_outgoing_monitor(
+        &mut self,
+        observer: &Pid,
+        monitor_ref: DreamRef,
+        target: OutgoingMonitorTarget,
+    ) -> bool {
+        let Some(process) = self.process_mut(observer) else {
+            return false;
+        };
+        process.rare_mut().monitors_out.insert(monitor_ref, target);
+        true
+    }
+
+    /// Record the registered-name object carried by an incoming monitor.
+    pub fn record_incoming_name_monitor(
+        &mut self,
+        target: &Pid,
+        monitor_ref: DreamRef,
+        name: AtomIndex,
+    ) -> bool {
+        let Some(process) = self.process_mut(target) else {
+            return false;
+        };
+        process
+            .rare_mut()
+            .name_monitors_in
+            .insert(monitor_ref, name);
+        true
+    }
+
+    /// Record one incoming process monitor.
+    pub fn record_incoming_monitor(
+        &mut self,
+        pid: &Pid,
+        monitor_ref: DreamRef,
+        observer: Pid,
+    ) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process.rare_mut().monitors_in.insert(monitor_ref, observer);
+        true
+    }
+
+    /// Remove one incoming process monitor.
+    pub fn remove_incoming_monitor(&mut self, pid: &Pid, monitor_ref: &DreamRef) {
+        if let Some(process) = self.process_mut(pid) {
+            process.rare_mut().monitors_in.remove(monitor_ref);
+        }
+    }
+
+    /// Apply the target half of an asynchronous unlink and return its identity.
+    pub fn accept_unlink(&mut self, pid: &Pid, from: &Pid) -> Option<Pid> {
+        let process = self.process_mut(pid)?;
+        let self_pid = process.pid.clone();
+        let initiator_unlinking_back = process
+            .rare_opt()
+            .is_some_and(|rare| rare.links_unlinking.contains_key(from));
+        if !initiator_unlinking_back {
+            let rare = process.rare_mut();
+            rare.links.remove(from);
+            rare.priority_links.remove(from);
+        }
+        Some(self_pid)
+    }
+
+    /// Route an unlink acknowledgement to a sibling-owned initiator.
+    pub fn route_sibling_unlink_ack(&self, target: Pid, from: Pid, id: u64) -> bool {
+        self.table
+            .try_route_cross_sched(CrossSchedSignal::UnlinkAck { target, from, id })
+    }
+
+    /// Enqueue a local unlink acknowledgement and report whether it needs wake.
+    pub fn enqueue_unlink_ack(&mut self, target: &Pid, from: Pid, id: u64) -> bool {
+        let Some(process) = self.process_mut(target) else {
+            return false;
+        };
+        process.push_signal(Signal::UnlinkAck { from, id });
+        process.status == ProcessStatus::Waiting
+    }
+
+    /// Apply a correlated unlink acknowledgement.
+    pub fn accept_unlink_ack(&mut self, pid: &Pid, from: &Pid, id: u64) {
+        let Some(process) = self.process_mut(pid) else {
+            return;
+        };
+        let pending_id = process
+            .rare_opt()
+            .and_then(|rare| rare.links_unlinking.get(from).copied());
+        if pending_id != Some(id) {
+            return;
+        }
+        let rare = process.rare_mut();
+        rare.links.remove(from);
+        rare.links_unlinking.remove(from);
+        rare.priority_links.remove(from);
+    }
+
+    /// Accept one process-owned scheduler system task.
+    pub fn accept_system_task(
+        &mut self,
+        pid: &Pid,
+        requester: Pid,
+        request_id: OffHeapTerm,
+        kind: crate::SystemTaskKind,
+    ) {
+        let Some(process) = self.process_mut(pid) else {
+            return;
+        };
+        match kind {
+            crate::SystemTaskKind::GarbageCollect { mode } => {
+                process.request_gc(mode);
+                process.push_pending_system_gc(crate::PendingSystemGc {
+                    requester,
+                    request_id,
+                });
+            }
+            crate::SystemTaskKind::CheckProcessCode { module } => {
+                process.push_pending_system_code_check(crate::PendingSystemCodeCheck {
+                    requester,
+                    request_id,
+                    module,
+                });
+            }
+        }
+        self.table.pending_self_system_task = true;
+    }
+
+    /// Resume one bounded deferred-message build slice.
+    pub fn resume_deferred_message_builder(
+        &mut self,
+        pid: &Pid,
+        id: u64,
+    ) -> Option<dreamvm_error::DeferredMessageBuildStep> {
+        self.process_mut(pid)?.resume_deferred_message_builder(id)
+    }
+
+    /// Restore a deferred-message signal to its original arrival slot.
+    pub fn restore_deferred_message_signal(&mut self, pid: &Pid, index: usize, id: u64) {
+        if let Some(process) = self.process_mut(pid) {
+            process
+                .inbox
+                .restore_signal_in_place(index, Signal::DeferredMessage { id });
+        }
+    }
+
+    /// Finish and release one deferred-message builder.
+    pub fn finish_deferred_message_builder(&mut self, pid: &Pid, id: u64) {
+        if let Some(process) = self.process_mut(pid) {
+            process.finish_deferred_message_builder(id);
+        }
+    }
+
+    /// Settle one signal slot as a converted mailbox message.
+    pub fn settle_signal_message(
+        &mut self,
+        pid: &Pid,
+        index: Option<usize>,
+        message: Term,
+        token: MsgToken,
+        priority: bool,
+    ) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        if priority {
+            if let Some(index) = index {
+                process.discard_signal_slot(index);
+            }
+            process.push_priority_msg_token(message, token);
+        } else {
+            match index {
+                Some(index) => process.convert_signal_in_place_with_token(index, message, token),
+                None => process.push_msg_token(message, token),
+            }
+        }
+        true
+    }
+
+    /// Settle one signal slot as adjacent ordinary mailbox messages.
+    pub fn settle_signal_messages(
+        &mut self,
+        pid: &Pid,
+        index: usize,
+        messages: Vec<Term>,
+        off_heap: bool,
+    ) -> bool {
+        let Some(process) = self.process_mut(pid) else {
+            return false;
+        };
+        process
+            .inbox
+            .convert_signal_in_place_many(index, messages, off_heap);
+        true
+    }
+
+    /// Discard one already-drained arrival slot.
+    pub fn discard_signal_slot(&mut self, pid: &Pid, index: usize) {
+        if let Some(process) = self.process_mut(pid) {
+            process.discard_signal_slot(index);
+        }
+    }
+
+    /// Record an outbound distribution monitor.
+    pub fn queue_dist_monitor(&mut self, pending: PendingDistMonitor) {
+        self.table.pending_dist_monitors.push(pending);
+    }
+
+    /// Record an outbound distribution demonitor.
+    pub fn queue_dist_demonitor(&mut self, pending: PendingDistDemonitor) {
+        self.table.pending_dist_demonitors.push(pending);
+    }
+
+    /// Install a custom monitor tag.
+    pub fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
+        self.table.monitor_tags.insert(monitor_ref, tag);
+    }
+
+    /// Remove and return a custom monitor tag.
+    pub fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
+        self.table.monitor_tags.remove(monitor_ref)
+    }
+
+    /// Remove a custom monitor tag without returning it.
+    pub fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
+        self.table.monitor_tags.remove(monitor_ref);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+
+    #[test]
+    fn source_erased_wire_equal_pid_cannot_select_the_current_resident() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let pid = table.spawn(SpawnOpts::default());
+        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
+        let key = table.local_pid_key(&pid).unwrap();
+        let external = Pid::external(pid.to_erly());
+        assert_eq!(external, pid, "the source-erased pid is wire-equal");
+        table
+            .get_mut(&pid)
+            .unwrap()
+            .push_signal(Signal::DeferredMessage { id: 17 });
+
+        {
+            let mut ops = ResidentOps::bind(&mut table, Some(CurrentResident::new(&pid, &key)));
+            assert!(ops.is_waiting(&pid));
+            assert!(
+                !ops.is_waiting(&external),
+                "wire equality cannot grant current-resident observation"
+            );
+            assert_eq!(
+                ops.set_trap_exit(&external, true),
+                None,
+                "wire equality cannot grant current-resident mutation"
+            );
+            assert!(
+                !ops.ingest_and_has_signals(&external),
+                "wire equality cannot grant current-resident mailbox access"
+            );
+            assert!(ops.ingest_and_has_signals(&pid));
+        }
+
+        assert!(
+            !table.get(&pid).unwrap().flags.trap_exit,
+            "the rejected external identity cannot change resident state"
+        );
+    }
+
+    #[test]
+    fn bind_rejects_a_pid_and_key_for_different_residents() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let first = table.spawn(SpawnOpts::default());
+        let second = table.spawn(SpawnOpts::default());
+        let second_key = table.local_pid_key(&second).unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(ResidentOps::bind(
+                &mut table,
+                Some(CurrentResident::new(&first, &second_key)),
+            ));
+        }));
+        assert!(result.is_err());
+        assert!(table.contains(&first));
+        assert!(table.contains(&second));
+    }
+
+    #[test]
+    fn bind_rejects_a_current_key_from_a_sibling_table() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = ProcessTable::with_pid_directory_in_domain(
+            owner.pid_directory_handle(),
+            atoms,
+            owner.identity_domain().clone(),
+        );
+        let pid = owner.spawn(SpawnOpts::default());
+        let key = owner.local_pid_key(&pid).unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(ResidentOps::bind(
+                &mut sibling,
+                Some(CurrentResident::new(&pid, &key)),
+            ));
+        }));
+        assert!(result.is_err());
+        assert!(owner.contains(&pid));
+        assert!(!sibling.contains(&pid));
+    }
+}

@@ -5,7 +5,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable,
+    DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable, ResidentOps,
 };
 use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
@@ -55,12 +55,13 @@ pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &DreamPid, re
     use dreamvm_bif_erlang::trace::{emit_exit_event, process_trace_pair};
     use dreamvm_trace::flags::TRACE_PROCS;
 
-    let (tf, tracer) = process_trace_pair(table, pid);
+    let mut resident_ops = ResidentOps::bind(table, None);
+    let (tf, tracer) = process_trace_pair(&resident_ops, pid);
     if tf & TRACE_PROCS == 0 {
         return;
     }
     let Some(tracer_pid) = tracer else { return };
-    emit_exit_event(table, pid, &tracer_pid, reason);
+    emit_exit_event(&mut resident_ops, pid, &tracer_pid, reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -90,7 +91,7 @@ pub(super) fn maybe_emit_exit_trace(table: &mut ProcessTable, pid: &DreamPid, re
 ///
 /// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
 pub(super) fn sched_trace_hook(
-    table: &ProcessTable,
+    table: &mut ProcessTable,
     pid: &DreamPid,
     module: &DreamModule,
     ip: usize,
@@ -98,7 +99,8 @@ pub(super) fn sched_trace_hook(
     use dreamvm_bif_erlang::trace::process_trace_pair;
     use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
-    let (tf, tracer) = process_trace_pair(table, pid);
+    let resident_ops = ResidentOps::bind(table, None);
+    let (tf, tracer) = process_trace_pair(&resident_ops, pid);
     let running = tf & TRACE_SCHED != 0;
     let exiting = tf & TRACE_SCHED_EXIT != 0;
     if !running && !exiting {

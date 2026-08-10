@@ -142,13 +142,16 @@ fn system_profile_runnable_procs_drops_self_messages() {
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     let profiler_term = Term::pid(profiler.clone());
     let options = Term::cons(atom("runnable_procs"), Term::nil());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
-        &profiler,
-        profiler_term,
-        options,
-        sched.process_table_mut(),
-    )
-    .expect("system_profile(Profiler, [runnable_procs]) must register");
+    {
+        let mut resident_ops = dreamvm_process::ResidentOps::bind(sched.process_table_mut(), None);
+        dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+            &profiler,
+            profiler_term,
+            options,
+            &mut resident_ops,
+        )
+        .expect("system_profile(Profiler, [runnable_procs]) must register");
+    }
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // A CPU-bound worker whose runnable transitions generate `{profile, Worker,
@@ -180,13 +183,16 @@ fn system_profile_runnable_procs_drops_self_messages() {
 
     // Clear the profiler so this process-global config does not leak.
     dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
-    dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
-        &profiler,
-        atom("undefined"),
-        Term::nil(),
-        sched.process_table_mut(),
-    )
-    .expect("clearing system_profile must succeed");
+    {
+        let mut resident_ops = dreamvm_process::ResidentOps::bind(sched.process_table_mut(), None);
+        dreamvm_bif_erlang::trace::bif_system_profile_2_inner(
+            &profiler,
+            atom("undefined"),
+            Term::nil(),
+            &mut resident_ops,
+        )
+        .expect("clearing system_profile must succeed");
+    }
     dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let msgs = sched

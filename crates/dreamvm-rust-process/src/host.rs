@@ -3,6 +3,8 @@
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 
+#[cfg(feature = "beam")]
+use dreamvm_process::ResidentOps;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_resources::Resource;
 use dreamvm_term::{Pid as DreamPid, ResourceRef, Term};
@@ -35,7 +37,12 @@ pub fn take_native_message(table: &mut ProcessTable, pid: &DreamPid) -> Option<T
         (msg, token)
     };
     #[cfg(feature = "beam")]
-    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(table, pid, &msg, token);
+    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
+        &mut ResidentOps::bind(table, None),
+        pid,
+        &msg,
+        token,
+    );
     #[cfg(not(feature = "beam"))]
     if let Some(proc) = table.get_mut(pid) {
         match token {

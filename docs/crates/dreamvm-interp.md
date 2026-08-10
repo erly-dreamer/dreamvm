@@ -67,11 +67,16 @@ wait. The mailbox-await regression tests pin this for cross-module calls.
 ### VM-scoped services
 
 `ProcessBifCtx` is the interpreter's view of scheduler-owned VM state. It
-carries the process table, code server and code path, ETS and persistent-term
-registries, ports, timers, tracing state, application environment, distribution
-queues, and the per-VM registries needed by process-aware BIFs. Its first C3
-service split is now in production: the mutable table remains the resident,
-liveness, delivery, and lifecycle authority, while a separate
+carries call-scoped `ResidentOps`, code server and code path, ETS and
+persistent-term registries, ports, tracing state, application environment,
+distribution queues, and the per-VM registries needed by process-aware BIFs.
+The context no longer exposes `ProcessTable`. `ResidentOps` supplies semantic
+resident, liveness, delivery, timer, and lifecycle effects plus owned
+observations for one call. It cannot dereference to raw storage, lend a
+resident or collection, cross a thread, or outlive the call. The mutable table
+remains its sole live backend until the boxed-resident switch.
+
+The first C3 service split is also in production: a separate
 `ProcessServicesCtx` supplies the exact VM identity and node-global
 registered-name registry. Production slots borrow the `ProcessServices` handle
 rooted by `ProcessKernel`, so constructing a BIF context clones no shared

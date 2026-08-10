@@ -81,7 +81,12 @@ fn dispatch(
         .lookup("erlang", func, arity)
         .unwrap_or_else(|| panic!("BIF erlang:{func}/{arity} not found in ProcessBifTable"));
     bif_table
-        .dispatch(idx, caller, args, table)
+        .dispatch(
+            idx,
+            caller,
+            args,
+            &mut dreamvm_process::ResidentOps::bind(table, None),
+        )
         .into_sync_result()
 }
 

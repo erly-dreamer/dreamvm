@@ -53,7 +53,12 @@ fn call_process_bif(function: &str, arity: u32, args: &[Term]) -> dreamvm_error:
 
     let mut processes = ProcessTable::new(Arc::new(AtomTable::default()));
     let caller = processes.spawn(SpawnOpts::default());
-    bifs.dispatch(idx, &caller, args, &mut processes)
+    bifs.dispatch(
+        idx,
+        &caller,
+        args,
+        &mut dreamvm_process::ResidentOps::bind(&mut processes, None),
+    )
 }
 
 // ---------------------------------------------------------------------------

@@ -215,15 +215,19 @@ fn exit_2_kill_reaches_sibling_scheduler_target() {
     // this table -- it is sibling-owned.
     let mut signal_wakeups: Vec<DreamPid> = Vec::new();
     let p_pid = p.clone();
-    dreamvm_bif_erlang::do_exit_2(
-        &p_pid,
-        &q,
-        Term::atom_indexed(atom("kill")),
-        false,
-        scheds[SCHED_P].process_table_mut(),
-        &mut signal_wakeups,
-    )
-    .expect("exit/2 returns true");
+    {
+        let table = scheds[SCHED_P].process_table_mut();
+        let mut resident_ops = dreamvm_process::ResidentOps::bind(table, None);
+        dreamvm_bif_erlang::do_exit_2(
+            &p_pid,
+            &q,
+            Term::atom_indexed(atom("kill")),
+            false,
+            &mut resident_ops,
+            &mut signal_wakeups,
+        )
+        .expect("exit/2 returns true");
+    }
 
     // The cross-sched arm must have routed onto scheduler 1's inbox (NOT a bare
     // local-table miss that silently dropped the signal).

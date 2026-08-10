@@ -287,7 +287,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                     let Some(_) = debugger_pid.local_parts(ctx.services.identity_domain()) else {
                         return Some(Ok(atom("noproc")));
                     };
-                    if ctx.table.send(&debugger_pid, envelope) {
+                    if ctx.resident_ops.send(&debugger_pid, envelope) {
                         ctx.wakeups.push(crate::Wake::plain(debugger_pid));
                         Some(Ok(atom("ok")))
                     } else {

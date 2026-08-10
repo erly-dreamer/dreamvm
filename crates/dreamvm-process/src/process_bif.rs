@@ -1,7 +1,8 @@
 //! Shared registration type for process-aware BIFs.
 //!
 //! Process-aware BIFs (`#[bif(..., wants_process)]`) take `&Pid`, `&[Term]`
-//! and `&mut ProcessTable` -- context the stateless [`dreamvm_error::BifFn`]
+//! and call-scoped [`ResidentOps`] -- context the stateless
+//! [`dreamvm_error::BifFn`]
 //! signature cannot carry. They are collected at link time via the same
 //! `inventory` mechanism the stateless `BifRegistration` uses, so the dispatch
 //! table can be assembled from every linked crate's `#[bif]` output without a
@@ -9,7 +10,7 @@
 //!
 //! ## Why this type lives in `dreamvm-process`
 //!
-//! [`ProcessBifFn`] names [`ProcessTable`], so the type must sit at or above
+//! [`ProcessBifFn`] names [`ResidentOps`], so the type must sit at or above
 //! the process tier. Both `dreamvm-bif-erlang` and `dreamvm-bif-ssl` emit
 //! `ProcessBifRegistration` submissions, and `dreamvm-bif-ssl` cannot depend
 //! on `dreamvm-bif-erlang` (it would invert the layer DAG). `dreamvm-process`
@@ -18,25 +19,26 @@
 //! identical `ProcessBifEntry`/`ProcessBifFn` clones the crates used to carry.
 //!
 //! `dreamvm-error` (which hosts the stateless `BifRegistration`) cannot host
-//! this one: `ProcessBifFn` references `ProcessTable`, which lives above the
+//! this one: `ProcessBifFn` references `ResidentOps`, which lives above the
 //! error tier.
 
 use dreamvm_error::{BifCostModel, NativeOutcome};
 use dreamvm_term::{Pid, Term};
 
-use crate::table::ProcessTable;
+use crate::ResidentOps;
 
 /// The process-aware BIF function pointer type.
 ///
 /// A process BIF receives the calling process's [`Pid`], its argument slice,
-/// and mutable access to the [`ProcessTable`] (for spawn / link / monitor /
-/// send / exit and the atom/alias tables). It returns a [`NativeOutcome`]
+/// and a call-scoped semantic process-operation capability. It returns a
+/// [`NativeOutcome`]
 /// directly (NIF-1: the synchronous-raise path folds into
 /// [`NativeOutcome::Except`]).
 ///
 /// This is the canonical definition; `dreamvm-bif-erlang` and
 /// `dreamvm-bif-ssl` re-export it rather than declaring their own clones.
-pub type ProcessBifFn = fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome;
+pub type ProcessBifFn =
+    fn(caller: &Pid, args: &[Term], residents: &mut ResidentOps<'_>) -> NativeOutcome;
 
 /// A process-aware BIF registration, submitted via `inventory::submit!` by the
 /// `#[bif(..., wants_process)]` macro (and by the handful of hand-written

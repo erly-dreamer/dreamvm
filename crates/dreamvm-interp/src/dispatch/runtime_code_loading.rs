@@ -78,7 +78,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
     }
 
     fn is_process_alive(&mut self, pid: &Pid) -> bool {
-        self.ctx.table.is_alive_observed(pid)
+        self.ctx.resident_ops.is_alive_observed(pid)
     }
 
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<Pid> {
@@ -93,7 +93,12 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
         {
             return false;
         }
-        dreamvm_bif_erlang::trace::execute_nif_send(self.ctx.table, &self.caller, target, msg)
+        dreamvm_bif_erlang::trace::execute_nif_send(
+            &mut self.ctx.resident_ops,
+            &self.caller,
+            target,
+            msg,
+        )
     }
 }
 
@@ -508,7 +513,7 @@ pub(crate) fn dispatch_code_loading_bif(
             for (dm, info) in lowered {
                 server.load_module(Arc::new(dm), info);
             }
-            if let Some(lookup) = ctx.table.export_lookup() {
+            if let Some(lookup) = ctx.resident_ops.export_lookup() {
                 // Includes the empty-list flip, which promotes trusted-decode
                 // stubs already waiting in the staging table.
                 lookup.commit_etf_export_entries(&etf_entries);
@@ -810,7 +815,7 @@ pub(crate) fn dispatch_code_loading_bif(
                 Some(server) => server.delete_current(&m_atom),
             };
             if matches!(outcome, DeleteResult::Deleted)
-                && let Some(lookup) = ctx.table.export_lookup()
+                && let Some(lookup) = ctx.resident_ops.export_lookup()
             {
                 lookup.commit_etf_export_entries(&[]);
             }

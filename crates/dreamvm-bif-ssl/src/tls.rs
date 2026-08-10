@@ -40,6 +40,7 @@ use std::sync::RwLock as StdRwLock;
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(test)]
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{CancelToken, Resource};
 use dreamvm_term::{Pid, ReprView, Term};
@@ -8269,7 +8270,7 @@ inventory::submit! {
 fn shim_controlling_process_2(
     caller: &Pid,
     args: &[Term],
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> NativeOutcome {
     debug_assert_eq!(args.len(), 2);
     match bif_controlling_process_2_proc_inner(caller, args[0].clone(), args[1].clone(), table) {
@@ -8301,7 +8302,7 @@ pub fn bif_controlling_process_2_proc_inner(
     caller: &Pid,
     socket_term: Term,
     pid_term: Term,
-    _table: &mut ProcessTable,
+    _table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let (rref, new_owner) = match (socket_term.view(), pid_term.view()) {
         (ReprView::Resource(r), ReprView::Pid(p)) => ((*r).clone(), (*p).clone()),
@@ -11257,9 +11258,13 @@ mod tests {
         assert!(is_ok_atom(&initial));
 
         let mut table = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
-        let handoff =
-            bif_controlling_process_2_proc_inner(&pid(2), server.clone(), pid_term(3), &mut table)
-                .unwrap();
+        let handoff = bif_controlling_process_2_proc_inner(
+            &pid(2),
+            server.clone(),
+            pid_term(3),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(is_ok_atom(&handoff));
         assert_eq!(owner_of(&server), Some(pid(3)));
 
@@ -11332,18 +11337,26 @@ mod tests {
             .unwrap();
 
         let mut table = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
-        let denied =
-            bif_controlling_process_2_proc_inner(&pid(2), lref.clone(), pid_term(3), &mut table)
-                .unwrap();
+        let denied = bif_controlling_process_2_proc_inner(
+            &pid(2),
+            lref.clone(),
+            pid_term(3),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert_error_atom(&denied, "not_owner");
         assert_eq!(
             listener.with_value(TlsListenerState::owner).unwrap(),
             Some(pid(1))
         );
 
-        let handed_off =
-            bif_controlling_process_2_proc_inner(&pid(1), lref.clone(), pid_term(3), &mut table)
-                .unwrap();
+        let handed_off = bif_controlling_process_2_proc_inner(
+            &pid(1),
+            lref.clone(),
+            pid_term(3),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(is_ok_atom(&handed_off));
         assert_eq!(
             listener.with_value(TlsListenerState::owner).unwrap(),
@@ -11352,9 +11365,13 @@ mod tests {
 
         // `gen_tcp:controlling_process/2` returns `ok` when the requested
         // owner is already current, regardless of who issued the call.
-        let same_owner =
-            bif_controlling_process_2_proc_inner(&pid(2), lref.clone(), pid_term(3), &mut table)
-                .unwrap();
+        let same_owner = bif_controlling_process_2_proc_inner(
+            &pid(2),
+            lref.clone(),
+            pid_term(3),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(is_ok_atom(&same_owner));
 
         let _ = t_close_1(lref);
@@ -12566,7 +12583,7 @@ mod tests {
             &owner,
             accepted.clone(),
             Term::pid(new_owner.clone()),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("paused controlling_process");
         assert!(

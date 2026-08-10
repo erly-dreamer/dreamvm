@@ -167,12 +167,16 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
     let q_term = Term::pid(q_pid);
     let p_caller = leader_pid.clone();
 
-    let result = dreamvm_bif_erlang::bif_group_leader_2_inner(
-        &p_caller,
-        Term::pid(leader_pid),
-        q_term,
-        scheds[SCHED_P].process_table_mut(),
-    );
+    let result = {
+        let mut resident_ops =
+            dreamvm_process::ResidentOps::bind(scheds[SCHED_P].process_table_mut(), None);
+        dreamvm_bif_erlang::bif_group_leader_2_inner(
+            &p_caller,
+            Term::pid(leader_pid),
+            q_term,
+            &mut resident_ops,
+        )
+    };
     assert!(
         result.is_ok(),
         "group_leader/2 to a sibling-owned target must not raise badarg; got {result:?}"
@@ -236,13 +240,17 @@ fn demonitor_scrubs_sibling_scheduler_target_half() {
     // P demonitors. The BIF runs on scheduler 0's table; Q is sibling-owned.
     let p_caller = p.clone();
     let mref_term = Term::reference(mref.clone());
-    let result = dreamvm_bif_erlang::demonitor_impl(
-        &p_caller,
-        mref_term,
-        false, // flush
-        false, // info
-        scheds[SCHED_P].process_table_mut(),
-    );
+    let result = {
+        let mut resident_ops =
+            dreamvm_process::ResidentOps::bind(scheds[SCHED_P].process_table_mut(), None);
+        dreamvm_bif_erlang::demonitor_impl(
+            &p_caller,
+            mref_term,
+            false, // flush
+            false, // info
+            &mut resident_ops,
+        )
+    };
     assert!(result.is_ok(), "demonitor must succeed; got {result:?}");
 
     // P's observer-side half is cleared locally (self-owned, always works).
@@ -331,13 +339,17 @@ fn demonitor_flush_scrubs_sibling_down_still_staged_in_producer() {
     );
 
     // Exercise the BEAM-facing BIF path before scheduler 0 processes the Wake.
-    let result = dreamvm_bif_erlang::demonitor_impl(
-        &observer,
-        Term::reference(monitor_ref.clone()),
-        true,
-        false,
-        scheds[SCHED_P].process_table_mut(),
-    );
+    let result = {
+        let mut resident_ops =
+            dreamvm_process::ResidentOps::bind(scheds[SCHED_P].process_table_mut(), None);
+        dreamvm_bif_erlang::demonitor_impl(
+            &observer,
+            Term::reference(monitor_ref.clone()),
+            true,
+            false,
+            &mut resident_ops,
+        )
+    };
     assert!(result.is_ok(), "demonitor/2 must succeed; got {result:?}");
 
     // A later ordinary scheduler ingest must not resurrect the flushed DOWN.

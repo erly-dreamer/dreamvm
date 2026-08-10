@@ -6,7 +6,7 @@ use dreamvm_error::{
     BifCostMetadata, BifRegistration, BifSchedule, DeclaredBifCostKind, DeclaredBifCostProvenance,
     NativeAuthoringSurface, ReductionChargeOwner,
 };
-use dreamvm_process::{ProcessBifRegistration, ProcessTable};
+use dreamvm_process::{ProcessBifRegistration, ResidentOps};
 use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::{Pid, Term};
 
@@ -94,7 +94,7 @@ fn dynamic(_value: Term) -> i64 {
     charge_owner = "body",
     wants_process = true
 )]
-fn process_owned(_caller: &Pid, _table: &mut ProcessTable) -> Term {
+fn process_owned(_caller: &Pid, _residents: &mut ResidentOps<'_>) -> Term {
     Term::nil()
 }
 

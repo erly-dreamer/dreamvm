@@ -160,17 +160,21 @@ fn tracing_a_sibling_owned_process_reports_one_match() {
     );
 
     let caller = spawn_parked_receiver(&mut scheds[SCHED_0], "caller");
-    let matched = dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
-        &caller,
-        dreamvm_term::Term::pid(p.clone()),
-        dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("atom")),
-        dreamvm_term::Term::cons(
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
-            dreamvm_term::Term::nil(),
-        ),
-        scheds[SCHED_0].process_table_mut(),
-    )
-    .expect("trace/3 must not raise for a live local pid");
+    let matched = {
+        let mut resident_ops =
+            dreamvm_process::ResidentOps::bind(scheds[SCHED_0].process_table_mut(), None);
+        dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
+            &caller,
+            dreamvm_term::Term::pid(p.clone()),
+            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("atom")),
+            dreamvm_term::Term::cons(
+                dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
+                dreamvm_term::Term::nil(),
+            ),
+            &mut resident_ops,
+        )
+        .expect("trace/3 must not raise for a live local pid")
+    };
 
     assert_eq!(
         matched,
@@ -193,17 +197,21 @@ fn tracing_a_self_owned_process_still_reports_one_match() {
     );
 
     let caller = spawn_parked_receiver(&mut scheds[SCHED_0], "self_caller");
-    let matched = dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
-        &caller,
-        dreamvm_term::Term::pid(p.clone()),
-        dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("atom")),
-        dreamvm_term::Term::cons(
-            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
-            dreamvm_term::Term::nil(),
-        ),
-        scheds[SCHED_0].process_table_mut(),
-    )
-    .expect("trace/3 must not raise for a live local pid");
+    let matched = {
+        let mut resident_ops =
+            dreamvm_process::ResidentOps::bind(scheds[SCHED_0].process_table_mut(), None);
+        dreamvm_bif_erlang::trace::bif_erlang_trace_3_inner(
+            &caller,
+            dreamvm_term::Term::pid(p.clone()),
+            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("atom")),
+            dreamvm_term::Term::cons(
+                dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"receive").expect("atom")),
+                dreamvm_term::Term::nil(),
+            ),
+            &mut resident_ops,
+        )
+        .expect("trace/3 must not raise for a live local pid")
+    };
 
     assert_eq!(
         matched,

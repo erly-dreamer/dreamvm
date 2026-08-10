@@ -59,7 +59,12 @@ fn dispatch(
         .lookup(module, func, arity)
         .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
     bif_table
-        .dispatch(idx, caller, args, table)
+        .dispatch(
+            idx,
+            caller,
+            args,
+            &mut dreamvm_process::ResidentOps::bind(table, None),
+        )
         .into_sync_result()
 }
 
@@ -2453,7 +2458,12 @@ fn dispatch_allow_trap(
         .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
     // Trap is a legitimate success here (async I/O parks); only a raised
     // exception is an error.
-    match bif_table.dispatch(idx, caller, args, table) {
+    match bif_table.dispatch(
+        idx,
+        caller,
+        args,
+        &mut dreamvm_process::ResidentOps::bind(table, None),
+    ) {
         dreamvm_error::NativeOutcome::Except(e) => Err(e),
         _ => Ok(()),
     }
@@ -2690,7 +2700,12 @@ fn io_put_chars_1_self_group_leader_fast_paths_to_stdout() {
     let idx = table
         .lookup("io", "put_chars", 1)
         .expect("io:put_chars/1 registered");
-    let ret = table.dispatch(idx, &caller, &[chars], &mut pt);
+    let ret = table.dispatch(
+        idx,
+        &caller,
+        &[chars],
+        &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+    );
     match ret {
         dreamvm_error::NativeOutcome::Return(t) => assert!(
             matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),

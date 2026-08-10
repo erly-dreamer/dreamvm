@@ -41,7 +41,6 @@
 //! no timestamp option was given, OTP still uses the default NOW form. So the
 //! emitter always appends a timestamp, defaulting to `TRACE_TS_NOW`.
 
-use dreamvm_process::ProcessTable;
 use dreamvm_term::{ReprView, Term};
 use dreamvm_trace::flags as trace_flags;
 use dreamvm_trace::message::timestamp_term;
@@ -132,7 +131,7 @@ pub fn runnable_procs_active(vm: &VmRegistries) -> bool {
 /// OTP: `erts/emulator/beam/erl_trace.c::profile_runnable_proc`.
 pub fn emit_runnable_proc(
     vm: &VmRegistries,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     pid: &dreamvm_term::Pid,
     activity: &str,
     where_term: Term,
@@ -178,7 +177,7 @@ pub fn emit_runnable_proc(
 /// OTP: `erts/emulator/beam/erl_trace.c::profile_scheduler`.
 pub fn emit_scheduler(
     vm: &VmRegistries,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     scheduler_id: u32,
     activity: &str,
     active_count: u32,

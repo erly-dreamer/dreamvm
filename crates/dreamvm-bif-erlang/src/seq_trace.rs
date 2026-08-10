@@ -31,7 +31,9 @@
 //! is wired below.
 
 use dreamvm_error::Exception;
-use dreamvm_process::{MsgToken, ProcessTable, SeqTraceToken};
+#[cfg(test)]
+use dreamvm_process::ProcessTable;
+use dreamvm_process::{MsgToken, SeqTraceToken};
 use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -51,7 +53,7 @@ fn bool_term(b: bool) -> Term {
     atom(if b { "true" } else { "false" })
 }
 
-fn local_pid_key(pid: &Pid, table: &ProcessTable) -> Option<Pid> {
+fn local_pid_key(pid: &Pid, table: &dreamvm_process::ResidentOps<'_>) -> Option<Pid> {
     pid.local_parts(table.identity_domain())?;
     Some(pid.clone())
 }
@@ -101,7 +103,7 @@ fn bif_seq_trace_2(
     caller: &Pid,
     component: Term,
     value: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let comp_str = match component.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -127,10 +129,7 @@ fn bif_seq_trace_2(
         let Some(pid) = local_pid_key(caller, table) else {
             return Err(Exception::badarg_no_interner());
         };
-        let Some(proc) = table.get_mut(&pid) else {
-            return Err(Exception::badarg_no_interner());
-        };
-        let prior = match proc.flags.seq_trace_token.take() {
+        let prior = match table.take_seq_trace_token(&pid) {
             Some(token) => token.to_token_tuple(caller),
             None => nil(),
         };
@@ -196,35 +195,29 @@ fn bif_seq_trace_2(
     let Some(pid) = local_pid_key(caller, table) else {
         return Err(Exception::badarg_no_interner());
     };
-    let Some(proc) = table.get_mut(&pid) else {
-        return Err(Exception::badarg_no_interner());
-    };
     // Read the PRIOR value (from the now-materialized token -- default when it
     // was just created) then apply the new value.
     let prior: Term = match validated {
-        Set::Label(v) => {
-            let token = proc.ensure_seq_trace_token();
-            let prev = token.label.clone();
-            token.label = v;
-            prev
-        }
-        Set::Serial(p, c) => {
-            let (prev_lastcnt, prev_clock) = proc.set_seq_trace_serial(p, c);
-            serial_tuple(prev_lastcnt, prev_clock)
-        }
+        Set::Label(v) => table
+            .set_seq_trace_label(&pid, v)
+            .ok_or_else(Exception::badarg_no_interner)?,
+        Set::Serial(p, c) => table
+            .set_seq_trace_serial(&pid, p, c)
+            .map(|(prev_lastcnt, prev_clock)| serial_tuple(prev_lastcnt, prev_clock))
+            .ok_or_else(Exception::badarg_no_interner)?,
         Set::Flag(flag, v) => {
-            let token = proc.ensure_seq_trace_token();
-            let slot = match flag {
-                SeqFlag::Send => &mut token.send,
-                SeqFlag::Recv => &mut token.recv,
-                SeqFlag::Print => &mut token.print,
-                SeqFlag::Timestamp => &mut token.timestamp,
-                SeqFlag::Monotonic => &mut token.monotonic_timestamp,
-                SeqFlag::StrictMonotonic => &mut token.strict_monotonic_timestamp,
+            let flag = match flag {
+                SeqFlag::Send => dreamvm_process::SeqTraceFlag::Send,
+                SeqFlag::Recv => dreamvm_process::SeqTraceFlag::Receive,
+                SeqFlag::Print => dreamvm_process::SeqTraceFlag::Print,
+                SeqFlag::Timestamp => dreamvm_process::SeqTraceFlag::Timestamp,
+                SeqFlag::Monotonic => dreamvm_process::SeqTraceFlag::MonotonicTimestamp,
+                SeqFlag::StrictMonotonic => dreamvm_process::SeqTraceFlag::StrictMonotonicTimestamp,
             };
-            let prev = bool_term(*slot);
-            *slot = v;
-            prev
+            table
+                .set_seq_trace_flag(&pid, flag, v)
+                .map(bool_term)
+                .ok_or_else(Exception::badarg_no_interner)?
         }
     };
 
@@ -246,7 +239,7 @@ fn bif_seq_trace_2(
 fn bif_seq_trace_info_1(
     caller: &Pid,
     what: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let what_str = match what.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -255,11 +248,11 @@ fn bif_seq_trace_info_1(
     let Some(pid) = local_pid_key(caller, table) else {
         return Err(Exception::badarg_no_interner());
     };
-    let Some(proc) = table.get(&pid) else {
+    if table.resident_pid(&pid).is_none() {
         return Err(Exception::badarg_no_interner());
-    };
+    }
 
-    let Some(token) = proc.flags.seq_trace_token.as_ref() else {
+    let Some(token) = table.seq_trace_token(&pid) else {
         // No token set. OTP's `erl_seq_trace_info` (the `have_no_seqtrace`
         // branch): the flag components -- including `spawn` -- answer
         // `{What, false}`; `label` and `serial` answer `[]`; anything else is
@@ -315,7 +308,7 @@ fn bif_seq_trace_info_1(
 fn bif_seq_trace_print_1(
     caller: &Pid,
     term: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     Ok(bool_term(do_seq_trace_print(table, caller, None, term)))
 }
@@ -336,7 +329,7 @@ fn bif_seq_trace_print_2(
     caller: &Pid,
     label: Term,
     term: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     // OTP `seq_trace_print_2` does NOT type-check the Label arg: it checks
     // `have_no_seqtrace` first (-> false), then `EQ(Label, token_label)`. Any
@@ -362,7 +355,7 @@ fn bif_seq_trace_print_2(
 /// check, then `seq_trace_update_serial(p)` + `seq_trace_output(token, Msg,
 /// SEQ_TRACE_PRINT, NIL, p)`, returning `true`.
 fn do_seq_trace_print(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     pid: &Pid,
     match_label: Option<Term>,
     msg: Term,
@@ -373,11 +366,7 @@ fn do_seq_trace_print(
     // Snapshot whether the print would fire and advance the serial in one
     // borrow, then emit with the (cloned) updated token.
     let token = {
-        let Some(proc) = table.get_mut(&pid_key) else {
-            return false;
-        };
-        let Some(token) = proc.flags.seq_trace_token.as_ref() else {
-            // No token -> have_no_seqtrace -> false (OTP).
+        let Some(token) = table.seq_trace_token(&pid_key) else {
             return false;
         };
         if !token.print {
@@ -392,7 +381,8 @@ fn do_seq_trace_print(
         }
         // OTP: `seq_trace_update_serial(p)` runs before `seq_trace_output`.
         // It also stamps the caller as the token's sender.
-        proc.advance_seq_trace_for_send()
+        table
+            .advance_seq_trace_for_send(&pid_key)
             .expect("the checked seq-trace token remains installed")
     };
     // OTP passes NIL as the receiver for a PRINT event.
@@ -560,7 +550,7 @@ fn build_seq_trace_event(
 /// the system tracer is NIL or the type flag is clear, then
 /// `send_to_tracer_nif_raw` delivers the message.
 fn emit_seq_trace_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     ty: SeqTraceType,
     token: &SeqTraceToken,
     sender: Term,
@@ -592,7 +582,7 @@ fn emit_seq_trace_event(
 /// OTP source: `bif.c::do_send` -> `seq_trace_update_serial` then
 /// `seq_trace_output(token, msg, SEQ_TRACE_SEND, receiver, p)`.
 pub fn emit_seq_trace_send(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     token: &SeqTraceToken,
     sender: &dreamvm_term::Pid,
     receiver: Term,
@@ -626,7 +616,7 @@ pub fn emit_seq_trace_send(
 /// OTP source: `msg_instrs.tab::remove_message` ->
 /// `seq_trace_output(token, msg, SEQ_TRACE_RECEIVE, c_p->common.id, c_p)`.
 pub fn emit_seq_trace_receive(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     token: &SeqTraceToken,
     receiver: &dreamvm_term::Pid,
     msg: Term,
@@ -659,7 +649,7 @@ pub fn emit_seq_trace_receive(
 /// receiver's sequential-trace token and, for an installed token, emits the
 /// sequential `receive` event using the fields as they arrived.
 pub fn apply_native_receive_semantics(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     receiver: &dreamvm_term::Pid,
     msg: &Term,
     token: MsgToken,
@@ -667,16 +657,12 @@ pub fn apply_native_receive_semantics(
     let arrived = match token {
         MsgToken::Undefined => None,
         MsgToken::Nil => {
-            if let Some(proc) = table.get_mut(receiver) {
-                proc.reset_seq_trace_token();
-            }
+            table.reset_seq_trace_token(receiver);
             None
         }
         MsgToken::Token(token) => {
             let arrived = (*token).clone();
-            if let Some(proc) = table.get_mut(receiver) {
-                proc.apply_inbound_seq_trace_token(*token);
-            }
+            table.apply_inbound_seq_trace_token(receiver, *token);
             Some(arrived)
         }
     };
@@ -705,7 +691,7 @@ mod tests {
         (table, pid)
     }
 
-    fn local_pid(table: &ProcessTable, pid: Pid) -> Pid {
+    fn local_pid(table: &dreamvm_process::ResidentOps<'_>, pid: Pid) -> Pid {
         table
             .resident_pid(&pid)
             .expect("spawned test pid remains resident in its exact VM domain")
@@ -718,7 +704,7 @@ mod tests {
     #[test]
     fn seq_trace_info_no_token_matches_otp() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
 
         // Flags -> {What, false}, even with no token.
         for flag in [
@@ -730,7 +716,12 @@ mod tests {
             "monotonic_timestamp",
             "strict_monotonic_timestamp",
         ] {
-            let res = bif_seq_trace_info_1_inner(&caller, atom(flag), &mut table).unwrap();
+            let res = bif_seq_trace_info_1_inner(
+                &caller,
+                atom(flag),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            )
+            .unwrap();
             match res.view() {
                 ReprView::Tuple(e) => {
                     assert_eq!(e.len(), 2);
@@ -749,7 +740,12 @@ mod tests {
 
         // label / serial -> [].
         for comp in ["label", "serial"] {
-            let res = bif_seq_trace_info_1_inner(&caller, atom(comp), &mut table).unwrap();
+            let res = bif_seq_trace_info_1_inner(
+                &caller,
+                atom(comp),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            )
+            .unwrap();
             assert!(
                 matches!(res.view(), ReprView::Nil),
                 "{comp} is [] with no token"
@@ -757,12 +753,30 @@ mod tests {
         }
 
         // Unknown component -> badarg.
-        assert!(bif_seq_trace_info_1_inner(&caller, atom("bogus"), &mut table).is_err());
+        assert!(
+            bif_seq_trace_info_1_inner(
+                &caller,
+                atom("bogus"),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None)
+            )
+            .is_err()
+        );
 
         // `spawn` WITH a token -> badarg (only valid on the no-token path).
-        bif_seq_trace_2_inner(&caller, atom("label"), Term::int(1), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("label"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
-            bif_seq_trace_info_1_inner(&caller, atom("spawn"), &mut table).is_err(),
+            bif_seq_trace_info_1_inner(
+                &caller,
+                atom("spawn"),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None)
+            )
+            .is_err(),
             "spawn is badarg once a token exists"
         );
     }
@@ -770,13 +784,23 @@ mod tests {
     #[test]
     fn seq_trace_set_label_then_read_back() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
-        let prev =
-            bif_seq_trace_2_inner(&caller, atom("label"), Term::int(42), &mut table).unwrap();
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
+        let prev = bif_seq_trace_2_inner(
+            &caller,
+            atom("label"),
+            Term::int(42),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         // OTP materializes a default token first, so the prior label is the
         // default `0` -- NOT `[]`. (`seq_trace/2` never returns `[]`.)
         assert!(matches!(prev.view(), ReprView::Int(0)), "prior label is 0");
-        let info = bif_seq_trace_info_1_inner(&caller, atom("label"), &mut table).unwrap();
+        let info = bif_seq_trace_info_1_inner(
+            &caller,
+            atom("label"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         match info.view() {
             ReprView::Tuple(elems) => {
                 assert_eq!(elems.len(), 2);
@@ -789,22 +813,49 @@ mod tests {
     #[test]
     fn seq_trace_set_send_then_print_fires() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
         // No print flag set yet -- seq_trace_print/1 must return false.
-        let fires = bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
+        let fires = bif_seq_trace_print_1_inner(
+            &caller,
+            atom("anything"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(fires.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
-        bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
-        let fires = bif_seq_trace_print_1_inner(&caller, atom("anything"), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("print"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let fires = bif_seq_trace_print_1_inner(
+            &caller,
+            atom("anything"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(fires.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
     }
 
     #[test]
     fn seq_trace_serial_round_trip() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
         let serial = serial_tuple(0, 7);
-        bif_seq_trace_2_inner(&caller, atom("serial"), serial, &mut table).unwrap();
-        let info = bif_seq_trace_info_1_inner(&caller, atom("serial"), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("serial"),
+            serial,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let info = bif_seq_trace_info_1_inner(
+            &caller,
+            atom("serial"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         match info.view() {
             ReprView::Tuple(outer) => {
                 assert_eq!(outer.len(), 2);
@@ -824,8 +875,13 @@ mod tests {
     #[test]
     fn seq_trace_unknown_component_returns_badarg() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
-        let res = bif_seq_trace_2_inner(&caller, atom("nope"), atom("true"), &mut table);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
+        let res = bif_seq_trace_2_inner(
+            &caller,
+            atom("nope"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        );
         assert!(res.is_err());
     }
 
@@ -837,11 +893,16 @@ mod tests {
     #[test]
     fn seq_trace_set_no_token_returns_default_prior_not_nil() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
 
         // label on a fresh process -> prior is 0, NOT [].
-        let prev =
-            bif_seq_trace_2_inner(&caller, atom("label"), Term::int(99), &mut table).unwrap();
+        let prev = bif_seq_trace_2_inner(
+            &caller,
+            atom("label"),
+            Term::int(99),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(prev.view(), ReprView::Int(0)),
             "fresh label prior is 0"
@@ -857,8 +918,14 @@ mod tests {
             "strict_monotonic_timestamp",
         ] {
             let (mut t, p) = setup();
-            let c = local_pid(&t, p);
-            let prev = bif_seq_trace_2_inner(&c, atom(flag), atom("true"), &mut t).unwrap();
+            let c = local_pid(&dreamvm_process::ResidentOps::bind(&mut t, None), p);
+            let prev = bif_seq_trace_2_inner(
+                &c,
+                atom(flag),
+                atom("true"),
+                &mut dreamvm_process::ResidentOps::bind(&mut t, None),
+            )
+            .unwrap();
             assert!(
                 matches!(prev.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
                 "{flag} fresh prior is false, not []"
@@ -867,8 +934,14 @@ mod tests {
 
         // serial on a fresh process -> prior is {0,0}, NOT [].
         let (mut t, p) = setup();
-        let c = local_pid(&t, p);
-        let prev = bif_seq_trace_2_inner(&c, atom("serial"), serial_tuple(3, 9), &mut t).unwrap();
+        let c = local_pid(&dreamvm_process::ResidentOps::bind(&mut t, None), p);
+        let prev = bif_seq_trace_2_inner(
+            &c,
+            atom("serial"),
+            serial_tuple(3, 9),
+            &mut dreamvm_process::ResidentOps::bind(&mut t, None),
+        )
+        .unwrap();
         match prev.view() {
             ReprView::Tuple(e) => {
                 assert_eq!(e.len(), 2);
@@ -888,11 +961,22 @@ mod tests {
     fn seq_trace_badarg_set_leaves_no_token() {
         // Malformed serial.
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
         assert!(
-            bif_seq_trace_2_inner(&caller, atom("serial"), atom("notuple"), &mut table).is_err()
+            bif_seq_trace_2_inner(
+                &caller,
+                atom("serial"),
+                atom("notuple"),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None)
+            )
+            .is_err()
         );
-        let info = bif_seq_trace_info_1_inner(&caller, atom("serial"), &mut table).unwrap();
+        let info = bif_seq_trace_info_1_inner(
+            &caller,
+            atom("serial"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(info.view(), ReprView::Nil),
             "no token after bad serial set"
@@ -900,9 +984,22 @@ mod tests {
 
         // Non-bool flag value.
         let (mut t, p) = setup();
-        let c = local_pid(&t, p);
-        assert!(bif_seq_trace_2_inner(&c, atom("send"), atom("notabool"), &mut t).is_err());
-        let info = bif_seq_trace_info_1_inner(&c, atom("label"), &mut t).unwrap();
+        let c = local_pid(&dreamvm_process::ResidentOps::bind(&mut t, None), p);
+        assert!(
+            bif_seq_trace_2_inner(
+                &c,
+                atom("send"),
+                atom("notabool"),
+                &mut dreamvm_process::ResidentOps::bind(&mut t, None)
+            )
+            .is_err()
+        );
+        let info = bif_seq_trace_info_1_inner(
+            &c,
+            atom("label"),
+            &mut dreamvm_process::ResidentOps::bind(&mut t, None),
+        )
+        .unwrap();
         assert!(
             matches!(info.view(), ReprView::Nil),
             "no token after bad flag set"
@@ -920,11 +1017,22 @@ mod tests {
         let _clear = ClearTracerOnDrop;
 
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
         let label = Term::tuple(vec![atom("my"), Term::int(7)]);
 
-        bif_seq_trace_2_inner(&caller, atom("label"), label.clone(), &mut table).unwrap();
-        let info = bif_seq_trace_info_1_inner(&caller, atom("label"), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("label"),
+            label.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let info = bif_seq_trace_info_1_inner(
+            &caller,
+            atom("label"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         match info.view() {
             ReprView::Tuple(e) => {
                 assert_eq!(e.len(), 2);
@@ -935,10 +1043,24 @@ mod tests {
 
         // The event carries the tuple label in the `Label` slot.
         let tracer_pid = table.spawn(SpawnOpts::default());
-        let tracer = local_pid(&table, tracer_pid.clone());
+        let tracer = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            tracer_pid.clone(),
+        );
         set_system_seq_tracer(Some(tracer));
-        bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
-        let fired = bif_seq_trace_print_1_inner(&caller, atom("hi"), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("print"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        let fired = bif_seq_trace_print_1_inner(
+            &caller,
+            atom("hi"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(fired.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
 
         let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
@@ -952,14 +1074,38 @@ mod tests {
     #[test]
     fn seq_trace_print_2_requires_matching_label() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
-        bif_seq_trace_2_inner(&caller, atom("label"), Term::int(7), &mut table).unwrap();
-        bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("label"),
+            Term::int(7),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("print"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         // Mismatched label -> false.
-        let res = bif_seq_trace_print_2_inner(&caller, Term::int(99), nil(), &mut table).unwrap();
+        let res = bif_seq_trace_print_2_inner(
+            &caller,
+            Term::int(99),
+            nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
         // Matching label -> true.
-        let res = bif_seq_trace_print_2_inner(&caller, Term::int(7), nil(), &mut table).unwrap();
+        let res = bif_seq_trace_print_2_inner(
+            &caller,
+            Term::int(7),
+            nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
     }
 
@@ -971,23 +1117,53 @@ mod tests {
     #[test]
     fn seq_trace_print_2_term_label() {
         let (mut table, pid) = setup();
-        let caller = local_pid(&table, pid);
+        let caller = local_pid(&dreamvm_process::ResidentOps::bind(&mut table, None), pid);
         let label = Term::tuple(vec![atom("a"), atom("b")]);
-        bif_seq_trace_2_inner(&caller, atom("label"), label.clone(), &mut table).unwrap();
-        bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("label"),
+            label.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("print"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
 
         // A non-matching term label -> false (no badarg).
         let mismatch = Term::tuple(vec![atom("x"), atom("y")]);
-        let res = bif_seq_trace_print_2_inner(&caller, mismatch, nil(), &mut table).unwrap();
+        let res = bif_seq_trace_print_2_inner(
+            &caller,
+            mismatch,
+            nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
 
         // A non-matching INTEGER label against a tuple token label -> false,
         // not badarg (the divergence: DREAM used to require an integer arg).
-        let res = bif_seq_trace_print_2_inner(&caller, Term::int(99), nil(), &mut table).unwrap();
+        let res = bif_seq_trace_print_2_inner(
+            &caller,
+            Term::int(99),
+            nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
 
         // The matching tuple label fires.
-        let res = bif_seq_trace_print_2_inner(&caller, label, nil(), &mut table).unwrap();
+        let res = bif_seq_trace_print_2_inner(
+            &caller,
+            label,
+            nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
     }
 
@@ -1013,14 +1189,26 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = local_pid(&table, sender_pid.clone());
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
 
         // Set label=42 on sender.
-        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(42), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("label"),
+            Term::int(42),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
 
         // Send a message from sender to receiver.
         let msg = Term::int(99);
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
         table
             .deliver_send(&sender_pid, &to, &msg, false)
             .expect("deliver_send");
@@ -1066,10 +1254,22 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = local_pid(&table, sender_pid.clone());
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
 
-        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(7), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("label"),
+            Term::int(7),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
 
         // First send.
         table
@@ -1116,10 +1316,22 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = local_pid(&table, sender_pid.clone());
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
 
-        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(55), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("label"),
+            Term::int(55),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         table
             .deliver_send(&sender_pid, &to, &Term::int(0), false)
             .unwrap();
@@ -1162,12 +1374,27 @@ mod tests {
         let b_pid = table.spawn(SpawnOpts::default());
         let c_pid = table.spawn(SpawnOpts::default());
 
-        let a = local_pid(&table, a_pid.clone());
-        let to_b = Term::pid(local_pid(&table, b_pid.clone()));
-        let to_c = Term::pid(local_pid(&table, c_pid.clone()));
+        let a = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            a_pid.clone(),
+        );
+        let to_b = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            b_pid.clone(),
+        ));
+        let to_c = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            c_pid.clone(),
+        ));
 
         // A sets label=99 and sends to B (A's send: serial 0->1).
-        bif_seq_trace_2_inner(&a, atom("label"), Term::int(99), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &a,
+            atom("label"),
+            Term::int(99),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         table
             .deliver_send(&a_pid, &to_b, &Term::int(1), false)
             .unwrap();
@@ -1218,7 +1445,10 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
         table
             .deliver_send(&sender_pid, &to, &Term::int(42), false)
             .unwrap();
@@ -1273,7 +1503,10 @@ mod tests {
         let atom_table = Arc::new(AtomTable::default());
         let mut table = table_in_fresh_domain(atom_table);
         let tracer_key = table.spawn(SpawnOpts::default());
-        let tracer = local_pid(&table, tracer_key);
+        let tracer = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            tracer_key,
+        );
 
         let prev = set_system_seq_tracer(Some(tracer.clone()));
         assert_eq!(prev, None, "prior tracer was None");
@@ -1294,15 +1527,36 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        let tracer = local_pid(&table, tracer_pid.clone());
+        let tracer = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            tracer_pid.clone(),
+        );
         set_system_seq_tracer(Some(tracer));
 
-        let sender = local_pid(&table, sender_pid.clone());
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
 
         // label=42, send flag on, then send (deliver_send advances the serial).
-        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(42), &mut table).unwrap();
-        bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("label"),
+            Term::int(42),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("send"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         table
             .deliver_send(&sender_pid, &to, &Term::int(99), false)
             .unwrap();
@@ -1311,7 +1565,13 @@ mod tests {
             .get(&sender_pid)
             .and_then(|p| p.flags.seq_trace_token.clone())
             .unwrap();
-        emit_seq_trace_send(&mut table, &token, &sender_pid, to, Term::int(99));
+        emit_seq_trace_send(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &token,
+            &sender_pid,
+            to,
+            Term::int(99),
+        );
 
         // The tracer's mailbox must hold one event:
         //   {seq_trace, 42, {send, {0, 1}, SenderPid, RecvrPid, 99}}
@@ -1351,13 +1611,28 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        let tracer = local_pid(&table, tracer_pid.clone());
+        let tracer = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            tracer_pid.clone(),
+        );
         set_system_seq_tracer(Some(tracer));
 
-        let sender = local_pid(&table, sender_pid.clone());
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
         // label set but `send` flag is OFF.
-        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(7), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("label"),
+            Term::int(7),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         table
             .deliver_send(&sender_pid, &to, &Term::int(1), false)
             .unwrap();
@@ -1365,7 +1640,13 @@ mod tests {
             .get(&sender_pid)
             .and_then(|p| p.flags.seq_trace_token.clone())
             .unwrap();
-        emit_seq_trace_send(&mut table, &token, &sender_pid, to, Term::int(1));
+        emit_seq_trace_send(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &token,
+            &sender_pid,
+            to,
+            Term::int(1),
+        );
 
         assert_eq!(
             table.get(&tracer_pid).unwrap().inbox.peek_all().len(),
@@ -1386,10 +1667,28 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
 
-        let sender = local_pid(&table, sender_pid.clone());
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
-        bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
-        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(1), &mut table).unwrap();
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("send"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("label"),
+            Term::int(1),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         table
             .deliver_send(&sender_pid, &to, &Term::int(1), false)
             .unwrap();
@@ -1398,7 +1697,13 @@ mod tests {
             .and_then(|p| p.flags.seq_trace_token.clone())
             .unwrap();
         // Should be a silent no-op (no tracer, nothing to deliver).
-        emit_seq_trace_send(&mut table, &token, &sender_pid, to, Term::int(1));
+        emit_seq_trace_send(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &token,
+            &sender_pid,
+            to,
+            Term::int(1),
+        );
         // recvr got the message but no tracer exists to receive an event.
         assert_eq!(table.get(&recvr_pid).unwrap().inbox.message_len(), 1);
     }
@@ -1413,14 +1718,35 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        let tracer = local_pid(&table, tracer_pid.clone());
+        let tracer = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            tracer_pid.clone(),
+        );
         set_system_seq_tracer(Some(tracer));
 
-        let sender = local_pid(&table, sender_pid.clone());
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
         // sender: label=5, send+receive flags on so the propagated token keeps them.
-        bif_seq_trace_2_inner(&sender, atom("label"), Term::int(5), &mut table).unwrap();
-        bif_seq_trace_2_inner(&sender, atom("receive"), atom("true"), &mut table).unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("label"),
+            Term::int(5),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("receive"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         table
             .deliver_send(&sender_pid, &to, &Term::int(77), false)
             .unwrap();
@@ -1431,7 +1757,12 @@ mod tests {
         let recv_proc = table.get_mut(&recvr_pid).unwrap();
         let arrived = recv_proc.consume_current_message_token().unwrap();
         recv_proc.apply_inbound_seq_trace_token(arrived.clone());
-        emit_seq_trace_receive(&mut table, &arrived, &recvr_pid, Term::int(77));
+        emit_seq_trace_receive(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &arrived,
+            &recvr_pid,
+            Term::int(77),
+        );
 
         let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
         assert_eq!(events.len(), 1);
@@ -1461,14 +1792,37 @@ mod tests {
         let mut table = table_in_fresh_domain(atom_table);
         let caller_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        let tracer = local_pid(&table, tracer_pid.clone());
+        let tracer = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            tracer_pid.clone(),
+        );
         set_system_seq_tracer(Some(tracer));
 
-        let caller = local_pid(&table, caller_pid.clone());
-        bif_seq_trace_2_inner(&caller, atom("label"), Term::int(13), &mut table).unwrap();
-        bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
+        let caller = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            caller_pid.clone(),
+        );
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("label"),
+            Term::int(13),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_seq_trace_2_inner(
+            &caller,
+            atom("print"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
 
-        let fired = bif_seq_trace_print_1_inner(&caller, atom("hello"), &mut table).unwrap();
+        let fired = bif_seq_trace_print_1_inner(
+            &caller,
+            atom("hello"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(fired.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
 
         let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
@@ -1503,9 +1857,17 @@ mod tests {
         let atom_table = Arc::new(AtomTable::default());
         let mut table = table_in_fresh_domain(atom_table);
         let caller_pid = table.spawn(SpawnOpts::default());
-        let caller = local_pid(&table, caller_pid.clone());
+        let caller = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            caller_pid.clone(),
+        );
         // No token at all -> false (OTP have_no_seqtrace).
-        let r = bif_seq_trace_print_1_inner(&caller, atom("x"), &mut table).unwrap();
+        let r = bif_seq_trace_print_1_inner(
+            &caller,
+            atom("x"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
     }
 
@@ -1519,13 +1881,34 @@ mod tests {
         let sender_pid = table.spawn(SpawnOpts::default());
         let recvr_pid = table.spawn(SpawnOpts::default());
         let tracer_pid = table.spawn(SpawnOpts::default());
-        let tracer = local_pid(&table, tracer_pid.clone());
+        let tracer = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            tracer_pid.clone(),
+        );
         set_system_seq_tracer(Some(tracer));
 
-        let sender = local_pid(&table, sender_pid.clone());
-        let to = Term::pid(local_pid(&table, recvr_pid.clone()));
-        bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
-        bif_seq_trace_2_inner(&sender, atom("timestamp"), atom("true"), &mut table).unwrap();
+        let sender = local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            sender_pid.clone(),
+        );
+        let to = Term::pid(local_pid(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            recvr_pid.clone(),
+        ));
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("send"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
+        bif_seq_trace_2_inner(
+            &sender,
+            atom("timestamp"),
+            atom("true"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         table
             .deliver_send(&sender_pid, &to, &Term::int(1), false)
             .unwrap();
@@ -1533,7 +1916,13 @@ mod tests {
             .get(&sender_pid)
             .and_then(|p| p.flags.seq_trace_token.clone())
             .unwrap();
-        emit_seq_trace_send(&mut table, &token, &sender_pid, to, Term::int(1));
+        emit_seq_trace_send(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &token,
+            &sender_pid,
+            to,
+            Term::int(1),
+        );
 
         let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
         let ReprView::Tuple(top) = events[0].view() else {

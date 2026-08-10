@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_error::Exception;
-use dreamvm_process::{GcInfoSnapshot, PreparedNifSend, ProcessTable};
+use dreamvm_process::{GcInfoSnapshot, PreparedNifSend};
 use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
@@ -383,19 +383,25 @@ fn term_nil() -> Term {
     Term::nil()
 }
 
-fn local_pid_key(pid: &DreamPid, table: &ProcessTable) -> Result<DreamPid, Exception> {
+fn local_pid_key(
+    pid: &DreamPid,
+    table: &dreamvm_process::ResidentOps<'_>,
+) -> Result<DreamPid, Exception> {
     pid.local_parts(table.identity_domain())
         .ok_or_else(Exception::badarg_no_interner)?;
     Ok(pid.clone())
 }
 
-pub(crate) fn live_local_pid(table: &ProcessTable, pid: &DreamPid) -> Result<DreamPid, Exception> {
+pub(crate) fn live_local_pid(
+    table: &dreamvm_process::ResidentOps<'_>,
+    pid: &DreamPid,
+) -> Result<DreamPid, Exception> {
     table
         .resident_pid(pid)
         .ok_or_else(Exception::badarg_no_interner)
 }
 
-fn pid_term(table: &ProcessTable, pid: &DreamPid) -> Term {
+fn pid_term(table: &dreamvm_process::ResidentOps<'_>, pid: &DreamPid) -> Term {
     Term::pid(table.resident_pid(pid).unwrap_or_else(|| pid.clone()))
 }
 
@@ -648,7 +654,7 @@ pub fn module_tracer_for(tracee: &DreamPid) -> Option<(Atom, Term)> {
 ///
 /// Panics if the current VM's `module_tracers` `RwLock` is poisoned, i.e. a
 /// prior holder of the lock panicked while holding it.
-pub fn remove_module_tracer(table: &mut ProcessTable, tracee: &DreamPid) {
+pub fn remove_module_tracer(table: &mut dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) {
     {
         let vm = trace_vm();
         vm.module_tracers.write().unwrap().remove(tracee);
@@ -656,10 +662,7 @@ pub fn remove_module_tracer(table: &mut ProcessTable, tracee: &DreamPid) {
     let Some(_) = tracee.local_parts(table.identity_domain()) else {
         return;
     };
-    if let Some(proc) = table.get_mut(tracee) {
-        proc.flags.trace_flags = 0;
-        proc.flags.tracer = None;
-    }
+    table.clear_process_trace(tracee);
 }
 
 // ---------------------------------------------------------------------------
@@ -718,7 +721,7 @@ pub fn has_module_tracers() -> bool {
 /// The built-in process tracer first calls `erl_tracer_nif.c::enabled/3`,
 /// which discards an event when its tracer and tracee are the same process.
 fn route_trace_event_with_prepared_nif(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     msg: Term,
@@ -766,7 +769,12 @@ fn route_trace_event_with_prepared_nif(
     }
 }
 
-fn route_trace_event(table: &mut ProcessTable, tracee: &DreamPid, tracer: &DreamPid, msg: Term) {
+fn route_trace_event(
+    table: &mut dreamvm_process::ResidentOps<'_>,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
+    msg: Term,
+) {
     route_trace_event_with_prepared_nif(table, tracee, tracer, msg, None);
 }
 
@@ -831,7 +839,7 @@ pub struct ModuleTraceIntent {
 /// (`erl_trace.c:3220-3231`). Returns `None` for a malformed tuple (defensive;
 /// every emit helper builds a well-formed one).
 fn decompose_for_module_tracer(
-    table: &ProcessTable,
+    table: &dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     module: Atom,
     state: Term,
@@ -882,7 +890,7 @@ fn decompose_for_module_tracer(
 /// TYPE atom (`timestamp` / `strict_monotonic` / `monotonic`), NOT a clock
 /// reading. OTP `send_to_tracer_nif_raw` maps the tracee's ts-type flag to the
 /// atom the tracer receives (`erl_trace.c:3220-3231`).
-fn ts_type_atom(table: &ProcessTable, tracee: &DreamPid) -> Term {
+fn ts_type_atom(table: &dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) -> Term {
     match tracee_ts_type(table, tracee) {
         x if x == trace_flags::TRACE_TS_STRICT_MONOTONIC => atom_named("strict_monotonic"),
         x if x == trace_flags::TRACE_TS_MONOTONIC => atom_named("monotonic"),
@@ -931,30 +939,15 @@ pub fn has_pending_ip_traces() -> bool {
 /// The session registry write (`tracees`) is handled by the caller
 /// (`apply_trace_spec`) which already holds or can acquire the registry lock.
 fn apply_trace_to_pid(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     pid: &DreamPid,
     flags: u32,
     tracer: Option<DreamPid>,
     caller: &DreamPid,
     how: bool,
 ) -> Option<(u32, DreamPid)> {
-    if let Some(proc) = table.get_mut(pid) {
-        let resolved_tracer = tracer.unwrap_or_else(|| caller.clone());
-        if how {
-            proc.flags.trace_flags |= flags;
-            if flags != 0 {
-                proc.flags.tracer = Some(resolved_tracer.clone());
-            }
-        } else {
-            proc.flags.trace_flags &= !flags;
-            if proc.flags.trace_flags == 0 {
-                proc.flags.tracer = None;
-            }
-        }
-        Some((proc.flags.trace_flags, resolved_tracer))
-    } else {
-        None
-    }
+    let resolved_tracer = tracer.unwrap_or_else(|| caller.clone());
+    table.update_process_trace(pid, flags, resolved_tracer, how)
 }
 
 /// Shared implementation for both session-less and session-scoped trace.
@@ -970,7 +963,7 @@ fn apply_trace_to_pid(
 /// walk all sessions and find the correct per-session tracer without
 /// reading the PCB (which only carries the last-writer's tracer).
 fn apply_trace_spec(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     spec: &Term,
     flags: u32,
     tracer: Option<DreamPid>,
@@ -1008,7 +1001,7 @@ fn apply_trace_spec(
 
     match spec_name.as_str() {
         "all" | "processes" | "existing" | "existing_processes" => {
-            let pids: Vec<DreamPid> = table.iter_pids().collect();
+            let pids = table.resident_pids();
             // Collect (pid, effective_flags, resolved_tracer) for the registry write.
             let mut updates: Vec<(DreamPid, u32, DreamPid)> = Vec::with_capacity(pids.len());
             let mut count = 0u32;
@@ -1071,13 +1064,12 @@ fn apply_trace_spec(
                     // ignores the PCB-effective flags (its `_eff_pcb_flags`
                     // parameter), so the caller-side record is complete.
                     let resolved_tracer = tracer.clone().unwrap_or_else(|| caller.clone());
-                    let routed = dreamvm_resources::CrossSchedSignal::SetTraceFlags {
-                        target: target.clone(),
+                    if table.route_sibling_trace_update(
+                        target.clone(),
                         flags,
-                        tracer: resolved_tracer.clone(),
+                        resolved_tracer.clone(),
                         how,
-                    };
-                    if table.try_route_cross_sched(routed) {
+                    ) {
                         let vm = trace_vm();
                         let mut map = vm.trace.write().unwrap();
                         let reg = trace_registry_mut(&mut map, session_id)?;
@@ -1196,7 +1188,7 @@ pub fn bif_erts_internal_trace_3(
     pid_port_spec: Term,
     how: Term,
     flag_list: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let how_bool = match how.view() {
         ReprView::Atom(a) if a.atom().as_str() == "true" => true,
@@ -1249,7 +1241,7 @@ pub fn bif_erts_internal_trace_4(
     pid_port_spec: Term,
     how: Term,
     flag_list: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let session_id = live_session_id_from_term(&session)?;
     let how_bool = match how.view() {
@@ -1899,7 +1891,7 @@ pub fn bif_erts_internal_trace_pattern_3(
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     apply_trace_pattern_body_with_exports(
         &mfa,
@@ -1938,7 +1930,7 @@ pub fn bif_erlang_trace_pattern_2(
     _caller: &DreamPid,
     mfa: Term,
     match_spec: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     apply_trace_pattern_body_with_exports(
         &mfa,
@@ -1965,7 +1957,7 @@ pub fn bif_erlang_trace_pattern_3(
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     apply_trace_pattern_body_with_exports(
         &mfa,
@@ -1994,7 +1986,7 @@ pub fn bif_erlang_trace_3(
     pid_port_spec: Term,
     how: Term,
     flag_list: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let how_bool = match how.view() {
         ReprView::Atom(a) if a.atom().as_str() == "true" => true,
@@ -2044,7 +2036,7 @@ pub fn bif_erts_internal_trace_pattern_4_impl(
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let session_id = live_session_id_from_term(&session)?;
     apply_trace_pattern_body_with_exports(
@@ -2065,7 +2057,7 @@ pub fn bif_erts_internal_trace_pattern_4_impl(
 /// `session_id` identifies which per-session registry to query.
 /// Legacy `/2` callers pass `SESSION_DEFAULT`.
 pub(crate) fn trace_info_body(
-    table: Option<&mut ProcessTable>,
+    table: Option<&mut dreamvm_process::ResidentOps<'_>>,
     target: &Term,
     item: &Term,
     session_id: u64,
@@ -2107,10 +2099,8 @@ pub(crate) fn trace_info_body(
 
             // Legacy (SESSION_DEFAULT): read from the PCB.
             if let Some(t) = table
-                && let Some(proc) = t.get(&pid)
+                && let Some((flags, tracer)) = t.raw_process_trace_pair(&pid)
             {
-                let flags = proc.flags.trace_flags;
-                let tracer = proc.flags.tracer.clone();
                 return trace_info_pid_item(&item_name, flags, tracer);
             }
             Ok(Term::tuple(vec![item.clone(), atom_undefined()]))
@@ -2591,7 +2581,7 @@ pub fn bif_erts_internal_trace_info_2(
     _caller: &DreamPid,
     target: Term,
     item: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     trace_info_body(Some(table), &target, &item, SESSION_DEFAULT)
 }
@@ -2613,7 +2603,7 @@ pub fn bif_erlang_trace_info(
     _caller: &DreamPid,
     target: Term,
     item: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     trace_info_body(Some(table), &target, &item, SESSION_DEFAULT)
 }
@@ -2639,7 +2629,7 @@ pub fn bif_erlang_trace_info(
 pub fn bif_trace_delivered(
     caller: &DreamPid,
     tracee: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     use dreamvm_term::{next_ref_counter, ref_counter_words};
 
@@ -2774,7 +2764,7 @@ pub fn bif_system_profile_2(
     _caller: &DreamPid,
     profiler_pid: Term,
     options: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let vm = trace_vm();
     let mut guard = vm.system_profile.write().unwrap();
@@ -3323,7 +3313,7 @@ pub fn bif_system_monitor_0() -> Result<Term, Exception> {
 pub(crate) fn apply_system_monitor(
     monitor_pid: &Term,
     options: &Term,
-    table: &ProcessTable,
+    table: &dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     // `if (is_not_list(list) && is_not_nil(list)) goto error;` -- this one
     // guard runs before the clearing branch, so a non-list `Options` is badarg
@@ -3368,7 +3358,7 @@ pub(crate) fn apply_system_monitor(
 pub fn bif_system_monitor_1(
     _caller: &DreamPid,
     arg: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     match arg.view() {
         ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
@@ -3395,7 +3385,7 @@ pub fn bif_system_monitor_2(
     _caller: &DreamPid,
     monitor_pid: Term,
     options: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     apply_system_monitor(&monitor_pid, &options, table)
 }
@@ -3410,10 +3400,10 @@ pub fn bif_system_monitor_2(
 /// emit helper calls this so the timestamp form is sourced from one place --
 /// the PCB flags union, which carries the TS bits set by `erlang:trace/3`.
 #[inline]
-fn tracee_ts_type(table: &ProcessTable, tracee: &DreamPid) -> u32 {
+fn tracee_ts_type(table: &dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) -> u32 {
     table
-        .get(tracee)
-        .map(|p| trace_flags::ts_type(p.flags.trace_flags))
+        .process_trace_flags(tracee)
+        .map(trace_flags::ts_type)
         .unwrap_or(0)
 }
 
@@ -3972,7 +3962,7 @@ pub fn call_time_return(pid: &DreamPid) {
 ///
 /// OTP: `erts_call_trace` in `erl_trace.c:1173`.
 pub fn emit_call_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     pcb_tracer: &DreamPid,
     module: &str,
@@ -4012,7 +4002,7 @@ pub fn emit_call_event(
 /// (`erts_match_set_run_trace`) and gates the `send_to_tracer` call on
 /// `pam_result`.
 pub fn emit_call_event_ms(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     pcb_tracer: &DreamPid,
     module: &str,
@@ -4045,7 +4035,7 @@ pub fn emit_call_event_ms(
 /// holder of the write lock panicked while holding it.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_call_event_ms_silent(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     pcb_tracer: &DreamPid,
     module: &str,
@@ -4255,7 +4245,7 @@ pub fn emit_call_event_ms_silent(
 ///
 /// OTP: `erts_trace_return_to` in `erl_trace.c:1038`.
 pub fn emit_return_to_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     module: &str,
@@ -4295,7 +4285,7 @@ pub fn emit_return_to_event(
 /// `{trace, Pid, return_from, {M,F,Arity}, RetVal}` (or `trace_ts` with a
 /// timestamp flag -- the timestamp variant is O2).
 pub fn emit_return_from_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     module: &str,
@@ -4344,7 +4334,7 @@ pub fn emit_return_from_event(
 /// path as `return_from`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_exception_from_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     module: &str,
@@ -4377,7 +4367,12 @@ pub fn emit_exception_from_event(
 // emit_send_event -- called by the interpreter's op_send hook
 // ---------------------------------------------------------------------------
 
-fn build_send_event(table: &ProcessTable, tracee: &DreamPid, msg: Term, to: Term) -> Term {
+fn build_send_event(
+    table: &dreamvm_process::ResidentOps<'_>,
+    tracee: &DreamPid,
+    msg: Term,
+    to: Term,
+) -> Term {
     let ts = tracee_ts_type(table, tracee);
     finish_trace_message(
         vec![
@@ -4396,7 +4391,7 @@ fn build_send_event(table: &ProcessTable, tracee: &DreamPid, msg: Term, to: Term
 /// Called immediately before delivery when the sender's `TRACE_SEND` flag is
 /// set. OTP: `trace_send` / `trace_send_session` in `erl_trace.c:777`.
 pub fn emit_send_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     msg: Term,
@@ -4418,7 +4413,7 @@ pub fn emit_send_event(
 /// [`emit_send_event`] and the ordinary process-table delivery path.
 #[doc(hidden)]
 pub fn emit_prepared_nif_send_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     prepared: &PreparedNifSend,
     tracee: &DreamPid,
     tracer: &DreamPid,
@@ -4437,7 +4432,7 @@ pub fn emit_prepared_nif_send_event(
 /// undefined-token behavior across both scheduling classes.
 #[doc(hidden)]
 pub fn execute_nif_send(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     caller: &DreamPid,
     target: &DreamPid,
     msg: Term,
@@ -4478,7 +4473,12 @@ pub fn execute_nif_send(
 /// message becomes visible in the mailbox and `TRACE_RECEIVE` is set.
 ///
 /// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c:854`.
-pub fn emit_recv_event(table: &mut ProcessTable, tracee: &DreamPid, tracer: &DreamPid, msg: Term) {
+pub fn emit_recv_event(
+    table: &mut dreamvm_process::ResidentOps<'_>,
+    tracee: &DreamPid,
+    tracer: &DreamPid,
+    msg: Term,
+) {
     let ts = tracee_ts_type(table, tracee);
     let event_msg = finish_trace_message(
         vec![
@@ -4497,9 +4497,13 @@ pub fn emit_recv_event(table: &mut ProcessTable, tracee: &DreamPid, tracer: &Dre
 ///
 /// OTP fires this from `handle_message_enqueued_tracing`, not from the receive
 /// expression that later removes a matching message. Keeping this callback in
-/// the trace crate lets [`ProcessTable`] own the visibility point without
+/// the trace crate lets [`dreamvm_process::ProcessTable`] own the visibility point without
 /// depending upward on trace term construction or tracer routing.
-pub fn emit_receive_on_enqueue(table: &mut ProcessTable, receiver: &DreamPid, msg: &Term) {
+pub fn emit_receive_on_enqueue(
+    table: &mut dreamvm_process::ResidentOps<'_>,
+    receiver: &DreamPid,
+    msg: &Term,
+) {
     use dreamvm_trace::flags::TRACE_RECEIVE;
 
     let (trace_flags, tracer) = process_trace_pair(table, receiver);
@@ -4522,7 +4526,7 @@ pub fn emit_receive_on_enqueue(table: &mut ProcessTable, receiver: &DreamPid, ms
 ///
 /// OTP: `trace_proc_spawn` in `erl_trace.c:1384`.
 pub fn emit_spawn_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     parent: &DreamPid,
     tracer: &DreamPid,
     child: &DreamPid,
@@ -4558,7 +4562,7 @@ pub fn emit_spawn_event(
 /// `erl_create_process`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_spawned_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     child: &DreamPid,
     tracer: &DreamPid,
     parent: &DreamPid,
@@ -4595,7 +4599,7 @@ pub fn emit_spawned_event(
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
 pub fn emit_exit_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     reason: Term,
@@ -4694,7 +4698,7 @@ pub fn gc_info_proplist(gc: &GcInfoSnapshot, stack_size: usize) -> Term {
 ///                 bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
 ///                 bin_old_vheap_block_size]`
 pub fn emit_gc_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     what: &str,
@@ -4704,7 +4708,7 @@ pub fn emit_gc_event(
     // `[{wordsize, Wordsize} | erts_process_gc_info(p)]` -- OTP's exact shape.
     // `stack_size` is 0 here for the same reason the cross-process
     // `process_info` arm reports 0: the scheduler's emit point holds
-    // `&mut ProcessTable`, not the running task's Y-stack watermark.
+    // `&mut dreamvm_process::ResidentOps<'_>`, not the running task's Y-stack watermark.
     let info = Term::cons(
         Term::tuple(vec![atom_named("wordsize"), Term::int(wordsize as i64)]),
         gc_info_proplist(gc_info, 0),
@@ -4745,7 +4749,7 @@ pub fn emit_gc_event(
 ///
 /// OTP: `trace_proc` in `erts/emulator/beam/erl_trace.c:1351`.
 pub fn emit_proc_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     what: &str,
@@ -4778,7 +4782,7 @@ pub fn emit_proc_event(
 ///
 /// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
 pub fn emit_sched_event(
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     what: &str,
@@ -4806,20 +4810,15 @@ pub fn emit_sched_event(
 /// Returns `(0, None)` if the process is not in the table.  The caller can
 /// use this to make a cheap flag check before constructing event terms.
 #[inline]
-pub fn process_trace_pair(table: &ProcessTable, pid: &DreamPid) -> (u32, Option<DreamPid>) {
-    match table.get(pid) {
-        // `effective_trace_flags` honors the `sensitive` process flag: a
-        // sensitive tracee reports zero active trace flags, so every emission
-        // gate that routes through this shared chokepoint (send, receive,
-        // spawn/spawned, exit, the proc events, and `set_on_spawn` trace
-        // inheritance) suppresses just as OTP does when `all_trace_flags`
-        // collapses to `F_SENSITIVE`.
-        Some(proc) => (
-            proc.flags.effective_trace_flags(),
-            proc.flags.tracer.clone(),
-        ),
-        None => (0, None),
-    }
+pub fn process_trace_pair(
+    table: &dreamvm_process::ResidentOps<'_>,
+    pid: &DreamPid,
+) -> (u32, Option<DreamPid>) {
+    // `effective_trace_flags` honors the `sensitive` process flag: a sensitive
+    // tracee reports zero active trace flags, so every shared emission gate is
+    // suppressed just as OTP does when `all_trace_flags` collapses to
+    // `F_SENSITIVE`.
+    table.process_trace_pair(pid)
 }
 
 /// Check whether a call to `(module, function, arity)` should generate a
@@ -5355,7 +5354,14 @@ mod tests {
     fn emit_return_to_delivers_correct_shape() {
         let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
-        emit_return_to_event(&mut table, &tracee, &tracer, "mymod", "myfun", 2);
+        emit_return_to_event(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &tracee,
+            &tracer,
+            "mymod",
+            "myfun",
+            2,
+        );
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "return_to tuple must have 4 elements");
@@ -5374,7 +5380,13 @@ mod tests {
         let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         let to_pid = Term::pid(tracer.clone());
-        emit_send_event(&mut table, &tracee, &tracer, Term::int(42), to_pid);
+        emit_send_event(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &tracee,
+            &tracer,
+            Term::int(42),
+            to_pid,
+        );
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 5, "send tuple must have 5 elements");
@@ -5389,7 +5401,12 @@ mod tests {
     fn emit_recv_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
-        emit_recv_event(&mut table, &tracee, &tracer, Term::int(99));
+        emit_recv_event(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &tracee,
+            &tracer,
+            Term::int(99),
+        );
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "recv tuple must have 4 elements");
@@ -5406,7 +5423,7 @@ mod tests {
         let (mut table, parent, tracer) = make_table_with_two_pids(&_vm);
         let child = table.spawn(SpawnOpts::default());
         emit_spawn_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &parent,
             &tracer,
             &child,
@@ -5429,7 +5446,12 @@ mod tests {
     fn emit_exit_event_delivers_correct_shape() {
         let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
-        emit_exit_event(&mut table, &tracee, &tracer, atom("normal"));
+        emit_exit_event(
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            &tracee,
+            &tracer,
+            atom("normal"),
+        );
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
         if let ReprView::Tuple(elems) = msg.view() {
             assert_eq!(elems.len(), 4, "exit tuple must have 4 elements");
@@ -5445,7 +5467,7 @@ mod tests {
         let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
         emit_gc_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer,
             "gc_minor_start",
@@ -5473,7 +5495,7 @@ mod tests {
         let tracee = table.spawn(SpawnOpts::default());
 
         emit_gc_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracee,
             "gc_minor_start",
@@ -5519,7 +5541,7 @@ mod tests {
             bin_old_vheap_block_size: 99,
         };
         emit_gc_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer,
             "gc_minor_start",
@@ -5731,7 +5753,7 @@ mod tests {
         // Call emit_call_event without calling maybe_increment_call_count first.
         let args = list1(Term::int(99));
         emit_call_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer,
             "cc_mod_emit_sep",
@@ -6623,7 +6645,7 @@ mod tests {
                 target,
                 atom("false"),
                 list1(atom("call")),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err()
         );
@@ -6634,7 +6656,7 @@ mod tests {
                 mfa_tuple("dead_write", "target", 0),
                 atom("false"),
                 nil(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err()
         );
@@ -6704,7 +6726,10 @@ mod tests {
 
         // by-pid: only session A traces the worker, at rank 0.
         assert_eq!(
-            pairs(&pid_term(&table, &worker)),
+            pairs(&pid_term(
+                &dreamvm_process::ResidentOps::bind(&mut table, None),
+                &worker
+            )),
             vec![("sess_a".to_string(), 0)],
             "session_info(Worker)"
         );
@@ -6726,7 +6751,10 @@ mod tests {
         );
         // untraced: a process no session traces -> [].
         assert_eq!(
-            pairs(&pid_term(&table, &other)),
+            pairs(&pid_term(
+                &dreamvm_process::ResidentOps::bind(&mut table, None),
+                &other
+            )),
             Vec::<(String, i64)>::new(),
             "session_info(Untraced)"
         );
@@ -6804,7 +6832,7 @@ mod tests {
         let live_sessions = vm.registries().trace.read().unwrap().0.len();
 
         emit_call_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer_identity,
             "parallel_trace",
@@ -6813,7 +6841,7 @@ mod tests {
         );
         let own_event = pop_tracer_msg(&mut table, &tracer_identity).is_some();
         emit_call_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer_identity,
             "parallel_trace",
@@ -6923,7 +6951,7 @@ mod tests {
         // Call fn_a -- only Session A should fire.
         let args = list1(Term::int(1));
         emit_call_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer_a, // pcb_tracer (not used; sessions resolve their own)
             "multi_s",
@@ -6944,7 +6972,7 @@ mod tests {
 
         // Call fn_b -- only Session B should fire.
         emit_call_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer_a,
             "multi_s",
@@ -7004,7 +7032,7 @@ mod tests {
 
         // Emit the call event.
         emit_call_event(
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             &tracee,
             &tracer_default,
             "dual_s",
@@ -7098,8 +7126,17 @@ mod tests {
         let sid = session_id_from_term(&session).expect("valid handle");
         register_tracee_in_session(&mut table, &tracee, sid, &tracer);
 
-        let target = pid_term(&table, &tracee);
-        let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
+        let target = pid_term(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            &tracee,
+        );
+        let result = trace_info_body(
+            Some(&mut dreamvm_process::ResidentOps::bind(&mut table, None)),
+            &target,
+            &atom("flags"),
+            sid,
+        )
+        .unwrap();
 
         // Must be {flags, [...]} where the list contains at least `call`.
         if let ReprView::Tuple(elems) = result.view() {
@@ -7122,7 +7159,13 @@ mod tests {
         // no tracees entry for it).
         let session_b = trace_session_allocate(None, None);
         let sid_b = session_id_from_term(&session_b).expect("valid handle B");
-        let result_b = trace_info_body(Some(&mut table), &target, &atom("flags"), sid_b).unwrap();
+        let result_b = trace_info_body(
+            Some(&mut dreamvm_process::ResidentOps::bind(&mut table, None)),
+            &target,
+            &atom("flags"),
+            sid_b,
+        )
+        .unwrap();
         if let ReprView::Tuple(elems) = result_b.view() {
             assert!(
                 matches!(elems[1].view(), ReprView::Nil),
@@ -7210,8 +7253,17 @@ mod tests {
 
         // After destruction the registry entry is gone; trace_info_body must
         // return {flags, undefined} rather than panicking or returning stale data.
-        let target = pid_term(&table, &tracee);
-        let result = trace_info_body(Some(&mut table), &target, &atom("flags"), sid).unwrap();
+        let target = pid_term(
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+            &tracee,
+        );
+        let result = trace_info_body(
+            Some(&mut dreamvm_process::ResidentOps::bind(&mut table, None)),
+            &target,
+            &atom("flags"),
+            sid,
+        )
+        .unwrap();
 
         if let ReprView::Tuple(elems) = result.view() {
             assert_eq!(elems.len(), 2, "result must be a 2-tuple");
@@ -7513,8 +7565,13 @@ mod tests {
         let key = table.spawn(SpawnOpts::default());
         let pid = table.resident_pid(&key).expect("spawned pid is resident");
         let opts = list1(Term::tuple(vec![atom("long_gc"), Term::int(100)]));
-        bif_system_monitor_2_inner(&pid, Term::pid(pid.clone()), opts, &mut table)
-            .expect("arming the monitor succeeds");
+        bif_system_monitor_2_inner(
+            &pid,
+            Term::pid(pid.clone()),
+            opts,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("arming the monitor succeeds");
         (table, pid)
     }
 
@@ -7541,8 +7598,12 @@ mod tests {
             Term::tuple(vec![atom("undefined"), nil()]),
         ] {
             let (mut table, pid) = armed_monitor();
-            let prev = bif_system_monitor_1_inner(&pid, arg.clone(), &mut table)
-                .unwrap_or_else(|e| panic!("system_monitor({arg:?}) must succeed: {e:?}"));
+            let prev = bif_system_monitor_1_inner(
+                &pid,
+                arg.clone(),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            )
+            .unwrap_or_else(|e| panic!("system_monitor({arg:?}) must succeed: {e:?}"));
             assert_eq!(prev, armed_settings(&pid), "returns the previous settings");
             assert_eq!(
                 read_system_monitor().unwrap(),
@@ -7564,7 +7625,7 @@ mod tests {
             &pid,
             atom("undefined"),
             list1(Term::tuple(vec![atom("bogus"), Term::int(1)])),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("undefined receiver clears regardless of the option list");
         assert_eq!(prev, armed_settings(&pid));
@@ -7573,8 +7634,13 @@ mod tests {
         // An empty option list clears whatever the receiver is -- including a
         // receiver that is not a pid at all, which is likewise never read.
         let (mut table, pid) = armed_monitor();
-        let prev = bif_system_monitor_2_inner(&pid, atom("notapid"), nil(), &mut table)
-            .expect("an empty option list clears regardless of the receiver");
+        let prev = bif_system_monitor_2_inner(
+            &pid,
+            atom("notapid"),
+            nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("an empty option list clears regardless of the receiver");
         assert_eq!(prev, armed_settings(&pid));
         assert_eq!(read_system_monitor().unwrap(), atom("undefined"));
     }
@@ -7586,8 +7652,13 @@ mod tests {
         // The `is_not_list(list) && is_not_nil(list)` guard runs BEFORE the
         // clearing branch, so even an `undefined` receiver cannot save it.
         assert!(
-            bif_system_monitor_2_inner(&pid, atom("undefined"), atom("badopts"), &mut table)
-                .is_err(),
+            bif_system_monitor_2_inner(
+                &pid,
+                atom("undefined"),
+                atom("badopts"),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None)
+            )
+            .is_err(),
             "a non-list Options is badarg"
         );
         assert_eq!(
@@ -7606,7 +7677,7 @@ mod tests {
                 &pid,
                 atom("notapid"),
                 list1(Term::tuple(vec![atom("long_gc"), Term::int(1)])),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .is_err(),
             "a non-pid receiver is badarg once the option list is non-empty"

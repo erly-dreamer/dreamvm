@@ -576,6 +576,11 @@ transfer remain later packets.
 - [x] Extract the first narrow `ProcessServices` boundary for VM identity and
   registered-name operations before flipping resident storage. It cannot mint
   resident, ingress, close, or transfer authority.
+- [x] Replace raw process-table authority in process-aware BIF and interpreter
+  dispatch with exclusive call-scoped `ResidentOps`. Keep the current table as
+  its sole implementation, return owned observations, validate exact
+  current-resident provenance, and expose no resident, collection, queue,
+  movement, or storage escape.
 - [ ] Extend `ProcessServices` only as timer, resource, distribution, host,
   code, and topology consumers migrate. Those services cannot gain resident,
   ingress, close, or transfer authority.

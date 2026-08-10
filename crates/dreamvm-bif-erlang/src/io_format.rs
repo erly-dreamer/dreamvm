@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_etf::dream_to_etf_for_format;
-use dreamvm_process::ProcessTable;
 use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::{PrintableRange, format_with_printable_range};
@@ -123,7 +122,7 @@ fn classify_device(device: &Term) -> Device {
     Device::Stdout
 }
 
-fn local_pid_key(pid: &Pid, table: &ProcessTable) -> Option<Pid> {
+fn local_pid_key(pid: &Pid, table: &dreamvm_process::ResidentOps<'_>) -> Option<Pid> {
     pid.local_parts(table.identity_domain())?;
     Some(pid.clone())
 }
@@ -134,11 +133,11 @@ fn local_pid_key(pid: &Pid, table: &ProcessTable) -> Option<Pid> {
 /// OTP: `default_output() -> group_leader()` (`lib/stdlib/src/io.erl`).
 /// If the caller has a non-self group leader, route to it; otherwise
 /// fast-path to stdout.
-fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
+fn resolve_gl_device(caller: &Pid, table: &dreamvm_process::ResidentOps<'_>) -> Device {
     let Some(caller_key) = local_pid_key(caller, table) else {
         return Device::Stdout;
     };
-    let gl = table.get(&caller_key).and_then(|p| p.group_leader.clone());
+    let gl = table.group_leader(&caller_key);
     match gl {
         // No explicit GL => self is the GL => fast-path stdout.
         None => Device::Stdout,
@@ -166,11 +165,9 @@ fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
 /// local process; `None` when the GL is self, absent, dead, or remote (the
 /// per-process store fast-path then applies, preserving the no-TTY
 /// `getopts`-after-`setopts` round-trip).
-fn gl_io_server_target(caller: &Pid, table: &ProcessTable) -> Option<Term> {
+fn gl_io_server_target(caller: &Pid, table: &dreamvm_process::ResidentOps<'_>) -> Option<Term> {
     let caller_key = local_pid_key(caller, table)?;
-    let gl = table
-        .get(&caller_key)
-        .and_then(|p| p.group_leader.clone())?;
+    let gl = table.group_leader(&caller_key)?;
     // GL == self => no real io_server; use the per-process store.
     if &gl == caller {
         return None;
@@ -198,7 +195,11 @@ fn gl_io_server_target(caller: &Pid, table: &ProcessTable) -> Option<Term> {
 /// group leader. Letting `user` fall through to the registered-name
 /// lookup path gives correct OTP-compatible behaviour once the
 /// `user_drv` skeleton registers `user`.
-fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Device {
+fn classify_device_3(
+    device: &Term,
+    caller: &Pid,
+    table: &dreamvm_process::ResidentOps<'_>,
+) -> Device {
     if let ReprView::Atom(a) = device.view()
         && a.atom().as_str() == "standard_io"
     {
@@ -231,7 +232,11 @@ fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Devic
 /// `execute_request(Pid, ...) when Pid =:= self()` refuses an io_request-to-self.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `request(Name, Request) when is_atom(Name)`.
-fn registered_format_io_server(device: &Term, caller: &Pid, table: &ProcessTable) -> Option<Pid> {
+fn registered_format_io_server(
+    device: &Term,
+    caller: &Pid,
+    table: &dreamvm_process::ResidentOps<'_>,
+) -> Option<Pid> {
     local_pid_key(caller, table)?;
     let ReprView::Atom(a) = device.view() else {
         return None;
@@ -266,7 +271,11 @@ fn registered_format_io_server(device: &Term, caller: &Pid, table: &ProcessTable
 /// io_server; otherwise falls back to [`classify_device`] (a `{file_descriptor,
 /// prim_file, _}` fd tuple, or a non-registered device that has no server to
 /// down-code through).
-fn resolve_put_chars_device(device: &Term, caller: &Pid, table: &ProcessTable) -> Device {
+fn resolve_put_chars_device(
+    device: &Term,
+    caller: &Pid,
+    table: &dreamvm_process::ResidentOps<'_>,
+) -> Device {
     let caller_key = local_pid_key(caller, table);
     if let ReprView::Atom(a) = device.view() {
         // `standard_io` is OTP's alias for `group_leader()`.
@@ -553,14 +562,14 @@ fn stdio_default_encoding_atom() -> Term {
 /// falls back to the boot-installed locale-resolved default
 /// ([`stdio_default_encoding`]) -- `unicode` under a valid installed UTF-8
 /// locale, `latin1` otherwise -- matching OTP's standard_io default.
-fn caller_output_encoding(caller: &Pid, table: &ProcessTable) -> OutputEncoding {
+fn caller_output_encoding(
+    caller: &Pid,
+    table: &dreamvm_process::ResidentOps<'_>,
+) -> OutputEncoding {
     let Some(caller_key) = local_pid_key(caller, table) else {
         return stdio_default_encoding();
     };
-    let enc = table
-        .get(&caller_key)
-        .and_then(|p| p.rare_opt())
-        .and_then(|r| r.io_opts.get(&atom_index("encoding")).cloned());
+    let enc = table.io_option(&caller_key, &atom_index("encoding"));
     match enc.as_ref().map(|t| t.view()) {
         Some(ReprView::Atom(a)) if matches!(a.atom().as_str(), "unicode" | "utf8") => {
             OutputEncoding::Unicode
@@ -601,7 +610,7 @@ fn format_and_write(
     args: &Term,
     original_args: &[&Term],
     enc: OutputEncoding,
-    caller_pid_for_gl: Option<(&Pid, &mut ProcessTable)>,
+    caller_pid_for_gl: Option<(&Pid, &mut dreamvm_process::ResidentOps<'_>)>,
 ) -> Result<NativeOutcome, Exception> {
     // The IoServer path forwards Format/Args UNEVALUATED -- it must NOT render
     // locally (rendering badargs on a deep-iolist Format and hides the function
@@ -861,7 +870,7 @@ fn o_request_exception(context: &ORequestContext, device_reason: &Term) -> Excep
 ///
 /// OTP source: `lib/stdlib/src/io.erl::execute_request/3` -- `MRef =
 /// make_ref()` then `{io_request, self(), MRef, Request}`.
-fn fresh_reply_ref(table: &ProcessTable) -> (DreamRef, Term) {
+fn fresh_reply_ref(table: &dreamvm_process::ResidentOps<'_>) -> (DreamRef, Term) {
     let counter = dreamvm_term::next_ref_counter();
     let ids = dreamvm_term::ref_counter_words(counter);
     let reference = table
@@ -908,7 +917,7 @@ fn deliver_io_request_to_local_pid(
     caller: &Pid,
     io_pid_term: &Term,
     msg: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> bool {
     let Some(caller_key) = local_pid_key(caller, table) else {
         return false;
@@ -954,7 +963,7 @@ fn send_io_request_to_pid(
     io_pid_term: &Term,
     request: Term,
     mode: IoReplyMode,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let ReprView::Pid(io_pid) = io_pid_term.view() else {
         return Err(Exception::badarg_no_interner());
@@ -1001,11 +1010,7 @@ fn send_io_request_to_pid(
         // slot and short-circuits the mailbox (the same intercept as the local
         // path).
         let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
-        if let Some(proc) = table.get_mut(&caller_key) {
-            proc.rare_mut()
-                .io_reply_waiters
-                .insert(erl_ref.clone(), Arc::clone(&slot));
-        }
+        table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
 
         // Monitor the remote io-server so its death / a node disconnect resolves
         // the trap with `{error, terminated}` (the F11 DOWN path) instead of
@@ -1016,19 +1021,7 @@ fn send_io_request_to_pid(
         // PendingDistMonitor's contract) and record `monitors_out[ref]` so the F11
         // `still_subscribed` gate passes and the io_reply demonitor resolves.
         NodeName::parse(io_erl_pid.node().as_str()).map_err(|_| Exception::badarg_no_interner())?;
-        table
-            .pending_dist_monitors
-            .push(dreamvm_process::PendingDistMonitor {
-                watcher: caller.clone(),
-                target: dreamvm_process::DistMonitorTarget::Pid(io_pid.clone()),
-                ref_: erl_ref.clone(),
-            });
-        if let Some(proc) = table.get_mut(&caller_key) {
-            proc.rare_mut().monitors_out.insert(
-                erl_ref.clone(),
-                dreamvm_process::OutgoingMonitorTarget::Pid(io_pid.clone()),
-            );
-        }
+        table.arm_remote_io_monitor(caller.clone(), io_pid.clone(), erl_ref.clone());
 
         let fut: Pin<
             Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
@@ -1051,11 +1044,7 @@ fn send_io_request_to_pid(
 
     // Register reply slot keyed by ref; monitor the io_pid for early death.
     let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
-    if let Some(proc) = table.get_mut(&caller_key) {
-        proc.rare_mut()
-            .io_reply_waiters
-            .insert(erl_ref.clone(), Arc::clone(&slot));
-    }
+    table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
     table.monitor(caller, io_pid, erl_ref);
 
     let fut: Pin<Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>> =
@@ -1122,7 +1111,7 @@ fn format_to_io_pid(
     format: &Term,
     args: &Term,
     original_args: &[&Term],
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     // Function-form io_request: {put_chars, unicode, io_lib, Func, [Format, Args]}.
     // Format and Args are forwarded unevaluated -- the io_server renders them.
@@ -1185,7 +1174,7 @@ fn put_chars_to_io_pid(
     io_pid_term: &Term,
     chars: &Term,
     original_args: &[&Term],
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let request = Term::tuple(vec![
         term_atom("put_chars"),
@@ -1231,14 +1220,14 @@ fn argument_list(args: &[&Term]) -> Term {
 pub fn bif_io_format_1(
     caller: &Pid,
     format: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let empty = nil();
     let caller_ctx = if is_io_server {
-        Some((caller, table as &mut ProcessTable))
+        Some((caller, table as &mut dreamvm_process::ResidentOps<'_>))
     } else {
         None
     };
@@ -1269,13 +1258,13 @@ pub fn bif_io_format_2(
     caller: &Pid,
     format: Term,
     args: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let caller_ctx = if is_io_server {
-        Some((caller, table as &mut ProcessTable))
+        Some((caller, table as &mut dreamvm_process::ResidentOps<'_>))
     } else {
         None
     };
@@ -1309,7 +1298,7 @@ pub fn bif_io_format_3(
     device: Term,
     format: Term,
     args: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     // An explicit Pid device (e.g. a file_io_server returned by a non-raw
     // file:open/2) speaks the io_protocol: forward Format/Args UNEVALUATED as
@@ -1351,7 +1340,7 @@ pub fn bif_io_format_3(
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
-        Some((caller, table as &mut ProcessTable))
+        Some((caller, table as &mut dreamvm_process::ResidentOps<'_>))
     } else {
         None
     };
@@ -1379,14 +1368,14 @@ pub fn bif_io_format_3(
 pub fn bif_io_fwrite_1(
     caller: &Pid,
     format: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let empty = nil();
     let caller_ctx = if is_io_server {
-        Some((caller, table as &mut ProcessTable))
+        Some((caller, table as &mut dreamvm_process::ResidentOps<'_>))
     } else {
         None
     };
@@ -1413,13 +1402,13 @@ pub fn bif_io_fwrite_2(
     caller: &Pid,
     format: Term,
     args: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
     let caller_ctx = if is_io_server {
-        Some((caller, table as &mut ProcessTable))
+        Some((caller, table as &mut dreamvm_process::ResidentOps<'_>))
     } else {
         None
     };
@@ -1447,7 +1436,7 @@ pub fn bif_io_fwrite_3(
     device: Term,
     format: Term,
     args: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     // Pid device -> function-form io_protocol round-trip (see bif_io_format_3).
     // fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
@@ -1479,7 +1468,7 @@ pub fn bif_io_fwrite_3(
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
     let caller_ctx = if is_io_server {
-        Some((caller, table as &mut ProcessTable))
+        Some((caller, table as &mut dreamvm_process::ResidentOps<'_>))
     } else {
         None
     };
@@ -1585,7 +1574,7 @@ fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
 pub fn bif_io_put_chars_1(
     caller: &Pid,
     chars: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     match resolve_gl_device(caller, table) {
         Device::IoServer(gl_pid) => {
@@ -1641,7 +1630,7 @@ pub fn bif_io_put_chars_2(
     caller: &Pid,
     device: Term,
     chars: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     if matches!(device.view(), ReprView::Pid(_)) {
         return put_chars_to_io_pid(caller, &device, &chars, &[&device, &chars], table);
@@ -1702,7 +1691,7 @@ pub fn bif_io_setopts_2(
     caller: &Pid,
     io: Term,
     opts: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
@@ -1746,7 +1735,7 @@ pub fn bif_io_setopts_2(
 pub fn bif_io_setopts_1(
     caller: &Pid,
     opts: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     forward_setopts_to_gl_or_store(caller, opts, table)
 }
@@ -1776,7 +1765,7 @@ pub fn bif_io_setopts_1(
 pub fn bif_io_getopts_1(
     caller: &Pid,
     io: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
@@ -1821,7 +1810,7 @@ pub fn bif_io_getopts_1(
 )]
 pub fn bif_io_getopts_0(
     caller: &Pid,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     forward_getopts_to_gl_or_store(caller, table)
 }
@@ -1841,7 +1830,7 @@ pub fn bif_io_getopts_0(
 fn forward_setopts_to_gl_or_store(
     caller: &Pid,
     opts: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     if let Some(gl) = gl_io_server_target(caller, table) {
         let request = Term::tuple(vec![term_atom("setopts"), opts]);
@@ -1857,7 +1846,7 @@ fn forward_setopts_to_gl_or_store(
 /// (OTP: both resolve `standard_io -> group_leader()`).
 fn forward_getopts_to_gl_or_store(
     caller: &Pid,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     if let Some(gl) = gl_io_server_target(caller, table) {
         return send_io_request_to_pid(
@@ -1877,15 +1866,14 @@ fn forward_getopts_to_gl_or_store(
 /// caller's process slot is fetched via `ProcessTable::get_mut`; an
 /// exiting / unknown caller produces `ok` with no storage effect (matches
 /// the OTP behaviour where an io_request to a dead process is dropped).
-fn apply_setopts(caller: &Pid, opts: &Term, table: &mut ProcessTable) -> Result<Term, Exception> {
+fn apply_setopts(
+    caller: &Pid,
+    opts: &Term,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<Term, Exception> {
     let parsed = parse_setopts_list(opts).ok_or_else(Exception::badarg_no_interner)?;
     let caller_key = local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
-    if let Some(proc) = table.get_mut(&caller_key) {
-        let io_opts = &mut proc.rare_mut().io_opts;
-        for (key, value) in parsed {
-            io_opts.insert(key, value);
-        }
-    }
+    table.set_io_options(&caller_key, parsed);
     Ok(atom_ok())
 }
 
@@ -1941,13 +1929,11 @@ fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
 
 /// Build the `io:getopts` reply list -- per-process stored values overriding
 /// the OTP-faithful defaults.
-fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
+fn build_getopts_reply(caller: &Pid, table: &mut dreamvm_process::ResidentOps<'_>) -> Term {
     let caller_key = local_pid_key(caller, table);
     let stored = caller_key
         .as_ref()
-        .and_then(|caller| table.get(caller))
-        .and_then(|p| p.rare_opt())
-        .map(|r| r.io_opts.clone())
+        .map(|caller| table.io_options(caller))
         .unwrap_or_default();
     let mut entries: Vec<(AtomIndex, Term)> = default_getopts()
         .into_iter()
@@ -1955,14 +1941,14 @@ fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
         .collect();
     // Override defaults with stored values; preserve OTP's key order.
     for (key, value) in entries.iter_mut() {
-        if let Some(v) = stored.get(key) {
-            *value = v.clone();
+        if let Some((_, stored_value)) = stored.iter().find(|(stored_key, _)| stored_key == key) {
+            *value = stored_value.clone();
         }
     }
     // Append any stored keys that are not in the default set so a caller
     // that set a custom key can read it back (defensive; OTP rejects
     // unknown keys at setopts time, so this list is empty in practice).
-    for (key, value) in stored.iter() {
+    for (key, value) in &stored {
         if !entries.iter().any(|(k, _)| k == key) {
             entries.push((key.clone(), value.clone()));
         }
@@ -2054,7 +2040,7 @@ enum IoDeviceTarget {
 }
 
 /// Classify a non-`Pid` `io` device for the `setopts`/`getopts` fast path.
-fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
+fn resolve_io_device(io: &Term, table: &dreamvm_process::ResidentOps<'_>) -> IoDeviceTarget {
     match io.view() {
         // `standard_io` is OTP's alias for `group_leader()`.
         ReprView::Atom(a) if a.atom().as_str() == "standard_io" => IoDeviceTarget::GroupLeader,
@@ -2153,7 +2139,7 @@ fn atom_index(name: &str) -> AtomIndex {
 /// envelope, e.g. `{get_line, unicode, Prompt}`.
 fn send_input_request(
     caller: &Pid,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     request_inner: Term,
 ) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
@@ -2228,11 +2214,7 @@ fn send_input_request(
             let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
             let caller_key =
                 local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
-            if let Some(proc) = table.get_mut(&caller_key) {
-                proc.rare_mut()
-                    .io_reply_waiters
-                    .insert(erl_ref.clone(), Arc::clone(&slot));
-            }
+            table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
 
             let fut: Pin<
                 Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
@@ -2257,7 +2239,7 @@ fn send_input_request(
 fn send_input_request_to_device(
     caller: &Pid,
     device: &Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
     request_inner: Term,
 ) -> Result<NativeOutcome, Exception> {
     if let ReprView::Pid(device_pid) = device.view() {
@@ -2286,11 +2268,7 @@ fn send_input_request_to_device(
 
         let slot: Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(None));
         let caller_key = local_pid_key(caller, table).ok_or_else(Exception::badarg_no_interner)?;
-        if let Some(proc) = table.get_mut(&caller_key) {
-            proc.rare_mut()
-                .io_reply_waiters
-                .insert(erl_ref.clone(), Arc::clone(&slot));
-        }
+        table.register_io_reply_waiter(&caller_key, erl_ref.clone(), Arc::clone(&slot));
         let fut: Pin<
             Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
         > = Box::pin(IoReplyPassthrough { slot });
@@ -2321,7 +2299,7 @@ fn send_input_request_to_device(
 pub fn bif_io_get_line_1(
     caller: &Pid,
     prompt: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let request_inner = Term::tuple(vec![term_atom("get_line"), term_atom("unicode"), prompt]);
     send_input_request(caller, table, request_inner)
@@ -2347,7 +2325,7 @@ pub fn bif_io_get_line_2(
     caller: &Pid,
     device: Term,
     prompt: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let request_inner = Term::tuple(vec![term_atom("get_line"), term_atom("unicode"), prompt]);
     send_input_request_to_device(caller, &device, table, request_inner)
@@ -2376,7 +2354,7 @@ pub fn bif_io_get_chars_2(
     caller: &Pid,
     prompt: Term,
     count: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     check_get_chars_count(&count)?;
     let request_inner = Term::tuple(vec![
@@ -2425,7 +2403,7 @@ pub fn bif_io_get_chars_3(
     device: Term,
     prompt: Term,
     count: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     check_get_chars_count(&count)?;
     let request_inner = Term::tuple(vec![
@@ -2471,7 +2449,7 @@ fn request_geometry(
     caller: &Pid,
     device: &Term,
     what: &str,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let target = match device.view() {
         ReprView::Pid(pid) if pid != caller => Some(device.clone()),
@@ -2510,7 +2488,10 @@ fn request_geometry(
     cost = 1,
     wants_process = true
 )]
-pub fn bif_io_rows_0(caller: &Pid, table: &mut ProcessTable) -> Result<NativeOutcome, Exception> {
+pub fn bif_io_rows_0(
+    caller: &Pid,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<NativeOutcome, Exception> {
     request_geometry(caller, &term_atom("standard_io"), "rows", table)
 }
 
@@ -2527,7 +2508,7 @@ pub fn bif_io_rows_0(caller: &Pid, table: &mut ProcessTable) -> Result<NativeOut
 pub fn bif_io_rows_1(
     caller: &Pid,
     device: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     request_geometry(caller, &device, "rows", table)
 }
@@ -2544,7 +2525,7 @@ pub fn bif_io_rows_1(
 )]
 pub fn bif_io_columns_0(
     caller: &Pid,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     request_geometry(caller, &term_atom("standard_io"), "columns", table)
 }
@@ -2562,7 +2543,7 @@ pub fn bif_io_columns_0(
 pub fn bif_io_columns_1(
     caller: &Pid,
     device: Term,
-    table: &mut ProcessTable,
+    table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     request_geometry(caller, &device, "columns", table)
 }
@@ -3348,7 +3329,7 @@ mod phase4_iter_tests {
             &caller,
             atom("standard_io"),
             opts,
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         ));
         assert_eq!(r, atom("ok"));
     }
@@ -3356,7 +3337,11 @@ mod phase4_iter_tests {
     #[test]
     fn io_setopts_1_stores_and_returns_ok() {
         let (mut table, caller) = make_table_with_caller();
-        let r = unwrap_term(bif_io_setopts_1_inner(&caller, Term::nil(), &mut table));
+        let r = unwrap_term(bif_io_setopts_1_inner(
+            &caller,
+            Term::nil(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         assert_eq!(r, atom("ok"));
     }
 
@@ -3364,11 +3349,15 @@ mod phase4_iter_tests {
     fn setopts_then_getopts_round_trips() {
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![Term::tuple(vec![atom("binary"), atom("true")])]);
-        unwrap_term(bif_io_setopts_1_inner(&caller, opts, &mut table));
+        unwrap_term(bif_io_setopts_1_inner(
+            &caller,
+            opts,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         let reply = unwrap_term(bif_io_getopts_1_inner(
             &caller,
             atom("standard_io"),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         ));
         assert_eq!(
             lookup_opt(&reply, "binary"),
@@ -3380,7 +3369,10 @@ mod phase4_iter_tests {
     #[test]
     fn getopts_returns_otp_defaults_with_no_setopts() {
         let (mut table, caller) = make_table_with_caller();
-        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
+        let reply = unwrap_term(bif_io_getopts_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         // OTP-29 `-noshell` non-tty defaults (differential vs C BEAM's
         // `io:getopts()`): echo/line_history/terminal/stdin/stdout/stderr are
         // all `false`; encoding is latin1; log is none.
@@ -3403,8 +3395,15 @@ mod phase4_iter_tests {
         // `{binary, true}` before storage.
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![atom("binary")]);
-        unwrap_term(bif_io_setopts_1_inner(&caller, opts, &mut table));
-        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
+        unwrap_term(bif_io_setopts_1_inner(
+            &caller,
+            opts,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
+        let reply = unwrap_term(bif_io_getopts_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("true")));
     }
 
@@ -3415,10 +3414,21 @@ mod phase4_iter_tests {
         let (mut table, caller) = make_table_with_caller();
         // First set binary -> true, then `list` should flip it back to false.
         let opts1 = elist(vec![Term::tuple(vec![atom("binary"), atom("true")])]);
-        unwrap_term(bif_io_setopts_1_inner(&caller, opts1, &mut table));
+        unwrap_term(bif_io_setopts_1_inner(
+            &caller,
+            opts1,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         let opts2 = elist(vec![atom("list")]);
-        unwrap_term(bif_io_setopts_1_inner(&caller, opts2, &mut table));
-        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
+        unwrap_term(bif_io_setopts_1_inner(
+            &caller,
+            opts2,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
+        let reply = unwrap_term(bif_io_getopts_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("false")));
     }
 
@@ -3427,8 +3437,15 @@ mod phase4_iter_tests {
         // `expand_encoding([latin1])` -> `[{encoding, latin1}]`.
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![atom("unicode")]);
-        unwrap_term(bif_io_setopts_1_inner(&caller, opts, &mut table));
-        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
+        unwrap_term(bif_io_setopts_1_inner(
+            &caller,
+            opts,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
+        let reply = unwrap_term(bif_io_getopts_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         assert_eq!(lookup_opt(&reply, "encoding"), Some(atom("unicode")));
     }
 
@@ -3442,13 +3459,13 @@ mod phase4_iter_tests {
             &caller,
             atom("standard_io"),
             opts,
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         ));
         assert_eq!(r, atom("ok"));
         let reply = unwrap_term(bif_io_getopts_1_inner(
             &caller,
             atom("standard_io"),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         ));
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("true")));
     }
@@ -3465,7 +3482,7 @@ mod phase4_iter_tests {
             &caller,
             atom("not_a_real_device"),
             opts,
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         ));
         assert_eq!(
             r,
@@ -3493,7 +3510,7 @@ mod phase4_iter_tests {
             &caller,
             Term::pid(server),
             elist(vec![atom("binary")]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("setopts request") else {
             panic!("setopts to a pid must wait for its io_reply");
@@ -3527,7 +3544,7 @@ mod phase4_iter_tests {
         let r = unwrap_term(bif_io_getopts_1_inner(
             &caller,
             atom("not_a_real_device"),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         ));
         assert_eq!(
             r,
@@ -3542,14 +3559,22 @@ mod phase4_iter_tests {
         // nor a {Key, Value} 2-tuple.
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![Term::int(42)]);
-        let r = bif_io_setopts_1_inner(&caller, opts, &mut table);
+        let r = bif_io_setopts_1_inner(
+            &caller,
+            opts,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        );
         assert!(r.is_err(), "non-recognised opt entry must be badarg");
     }
 
     #[test]
     fn setopts_non_list_is_badarg() {
         let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_setopts_1_inner(&caller, atom("not_a_list"), &mut table);
+        let r = bif_io_setopts_1_inner(
+            &caller,
+            atom("not_a_list"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        );
         assert!(r.is_err(), "non-list opts must be badarg");
     }
 
@@ -3596,7 +3621,10 @@ mod phase4_iter_tests {
     #[test]
     fn io_rows_0_without_group_leader_returns_error_enotsup() {
         let (mut table, caller) = make_table_with_caller();
-        let r = unwrap_term(bif_io_rows_0_inner(&caller, &mut table));
+        let r = unwrap_term(bif_io_rows_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         match r.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 match (elems[0].view(), elems[1].view()) {
@@ -3612,7 +3640,10 @@ mod phase4_iter_tests {
     #[test]
     fn io_columns_0_without_group_leader_returns_error_enotsup() {
         let (mut table, caller) = make_table_with_caller();
-        let r = unwrap_term(bif_io_columns_0_inner(&caller, &mut table));
+        let r = unwrap_term(bif_io_columns_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        ));
         match r.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 match (elems[0].view(), elems[1].view()) {
@@ -3631,7 +3662,7 @@ mod phase4_iter_tests {
         let r = unwrap_term(bif_io_rows_1_inner(
             &caller,
             atom("standard_io"),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         ));
         match r.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -3661,9 +3692,11 @@ mod phase4_iter_tests {
             .resident_pid(&caller_erl)
             .expect("spawned caller belongs to this process table");
 
-        let NativeOutcome::Trap(mut future) =
-            bif_io_columns_0_inner(&caller, &mut table).expect("geometry request")
-        else {
+        let NativeOutcome::Trap(mut future) = bif_io_columns_0_inner(
+            &caller,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("geometry request") else {
             panic!("geometry request must wait for its io_reply");
         };
 
@@ -3765,7 +3798,12 @@ mod gl_routing_tests {
     fn format_1_default_gl_fast_path_returns_ok() {
         // No GL set -> GL == self -> fast path: write to stdout, return ok.
         let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_format_1_inner(&caller, estr("hello~n"), &mut table).unwrap();
+        let r = bif_io_format_1_inner(
+            &caller,
+            estr("hello~n"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert_eq!(r, NativeOutcome::Return(atom("ok")));
     }
 
@@ -3777,7 +3815,7 @@ mod gl_routing_tests {
             &caller,
             estr("~w~n"),
             elist(vec![Term::from(42i64)]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .unwrap();
         assert_eq!(r, NativeOutcome::Return(atom("ok")));
@@ -3810,7 +3848,12 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl.clone());
         }
 
-        let r = bif_io_format_1_inner(&caller, estr("hi"), &mut table).unwrap();
+        let r = bif_io_format_1_inner(
+            &caller,
+            estr("hi"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         // io:format with a live local GL returns Trap (not Term(ok)).
         assert!(
             matches!(r, NativeOutcome::Trap(_)),
@@ -3875,7 +3918,7 @@ mod gl_routing_tests {
             &caller,
             estr("~w"),
             elist(vec![Term::from(99i64)]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .unwrap();
         assert!(
@@ -3934,7 +3977,7 @@ mod gl_routing_tests {
             atom("standard_io"),
             estr("ok"),
             elist(vec![]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .unwrap();
         assert!(
@@ -3956,7 +3999,7 @@ mod gl_routing_tests {
             atom("standard_error"),
             estr("err~n"),
             elist(vec![]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .unwrap();
         assert_eq!(r, NativeOutcome::Return(atom("ok")));
@@ -3984,8 +4027,12 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl);
         }
 
-        let error = bif_io_format_1_inner(&caller, estr("lost"), &mut table)
-            .expect_err("OTP o_request raises when its io_server is dead");
+        let error = bif_io_format_1_inner(
+            &caller,
+            estr("lost"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect_err("OTP o_request raises when its io_server is dead");
         assert_eq!(error.value, atom("terminated"));
     }
 
@@ -4016,8 +4063,12 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl.clone());
         }
 
-        let error = bif_io_format_1_inner(&caller, estr("hello"), &mut table)
-            .expect_err("a remote pid cannot reply while distribution is stopped");
+        let error = bif_io_format_1_inner(
+            &caller,
+            estr("hello"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect_err("a remote pid cannot reply while distribution is stopped");
         assert_eq!(error.value, atom("terminated"));
 
         // The io_request must be queued as a pending dist send, not dropped.
@@ -4104,7 +4155,12 @@ mod gl_routing_tests {
         }
 
         // BIF call: returns Trap.
-        let r = bif_io_format_1_inner(&caller, estr("sync~n"), &mut table).unwrap();
+        let r = bif_io_format_1_inner(
+            &caller,
+            estr("sync~n"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let mut trap_future = match r {
             NativeOutcome::Trap(f) => f,
             other => panic!("expected Trap, got {other:?}"),
@@ -4284,7 +4340,11 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl);
         }
 
-        let _ = bif_io_format_1_inner(&caller, estr("msg"), &mut table);
+        let _ = bif_io_format_1_inner(
+            &caller,
+            estr("msg"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        );
         let pending = table.take_pending_dist_sends();
         assert_eq!(pending.len(), 1);
 
@@ -4343,7 +4403,12 @@ mod gl_routing_tests {
         }
 
         // BIF call: local live GL -> returns Trap.
-        let r = bif_io_format_1_inner(&caller, estr("will_be_lost"), &mut table).unwrap();
+        let r = bif_io_format_1_inner(
+            &caller,
+            estr("will_be_lost"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let mut trap_future = match r {
             NativeOutcome::Trap(f) => f,
             other => panic!("expected NativeOutcome::Trap, got {other:?}"),
@@ -4455,7 +4520,12 @@ mod gl_routing_tests {
 
         // BIF call: local live GL -> Trap. This registers a reply slot AND a
         // monitor on the GL (keyed by the reply ref).
-        let r = bif_io_format_1_inner(&caller, estr("hello~n"), &mut table).unwrap();
+        let r = bif_io_format_1_inner(
+            &caller,
+            estr("hello~n"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(r, NativeOutcome::Trap(_)),
             "live local GL must return a Trap"
@@ -4587,7 +4657,12 @@ mod get_line_get_chars_tests {
         // No distinct GL means no input route, so return eof.
         // OTP: noshell group returns eof after buffer exhausted.
         let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_get_line_1_inner(&caller, atom("prompt"), &mut table).unwrap();
+        let r = bif_io_get_line_1_inner(
+            &caller,
+            atom("prompt"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert_eq!(
             r,
             NativeOutcome::Return(atom("eof")),
@@ -4598,8 +4673,13 @@ mod get_line_get_chars_tests {
     #[test]
     fn get_line_2_no_gl_returns_eof() {
         let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_get_line_2_inner(&caller, atom("standard_io"), atom("prompt"), &mut table)
-            .unwrap();
+        let r = bif_io_get_line_2_inner(
+            &caller,
+            atom("standard_io"),
+            atom("prompt"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert_eq!(r, NativeOutcome::Return(atom("eof")));
     }
 
@@ -4608,8 +4688,13 @@ mod get_line_get_chars_tests {
     #[test]
     fn get_chars_2_no_gl_returns_eof() {
         let (mut table, caller) = make_table_with_caller();
-        let r =
-            bif_io_get_chars_2_inner(&caller, atom("prompt"), Term::int(10), &mut table).unwrap();
+        let r = bif_io_get_chars_2_inner(
+            &caller,
+            atom("prompt"),
+            Term::int(10),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert_eq!(r, NativeOutcome::Return(atom("eof")));
     }
 
@@ -4621,7 +4706,7 @@ mod get_line_get_chars_tests {
             atom("standard_io"),
             atom("prompt"),
             Term::int(5),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .unwrap();
         assert_eq!(r, NativeOutcome::Return(atom("eof")));
@@ -4641,8 +4726,13 @@ mod get_line_get_chars_tests {
     fn get_chars_guard_failures_are_function_clause() {
         for count in [atom("notanint"), Term::int(-1), Term::float(1.0)] {
             let (mut table, caller) = make_table_with_caller();
-            let err = bif_io_get_chars_2_inner(&caller, atom("prompt"), count.clone(), &mut table)
-                .expect_err("guard failure");
+            let err = bif_io_get_chars_2_inner(
+                &caller,
+                atom("prompt"),
+                count.clone(),
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+            )
+            .expect_err("guard failure");
             assert_eq!(
                 err.value,
                 atom("function_clause"),
@@ -4655,7 +4745,7 @@ mod get_line_get_chars_tests {
                 atom("standard_io"),
                 atom("prompt"),
                 count.clone(),
-                &mut table,
+                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
             )
             .expect_err("guard failure");
             assert_eq!(err.value, atom("function_clause"));
@@ -4670,8 +4760,13 @@ mod get_line_get_chars_tests {
                 .parse::<num_bigint::BigInt>()
                 .unwrap(),
         );
-        let err = bif_io_get_chars_2_inner(&caller, atom("prompt"), count, &mut table)
-            .expect_err("guard failure");
+        let err = bif_io_get_chars_2_inner(
+            &caller,
+            atom("prompt"),
+            count,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect_err("guard failure");
         assert_eq!(err.value, atom("function_clause"));
     }
 
@@ -4680,8 +4775,13 @@ mod get_line_get_chars_tests {
         let count = Term::bigint("4611686018427387904".parse::<num_bigint::BigInt>().unwrap());
 
         let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_get_chars_2_inner(&caller, atom("prompt"), count.clone(), &mut table)
-            .expect("a bignum satisfies is_integer(N), N >= 0");
+        let r = bif_io_get_chars_2_inner(
+            &caller,
+            atom("prompt"),
+            count.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("a bignum satisfies is_integer(N), N >= 0");
         assert_eq!(r, NativeOutcome::Return(atom("eof")));
 
         let (mut table, caller) = make_table_with_caller();
@@ -4690,7 +4790,7 @@ mod get_line_get_chars_tests {
             atom("standard_io"),
             atom("prompt"),
             count,
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("a bignum satisfies is_integer(N), N >= 0");
         assert_eq!(r, NativeOutcome::Return(atom("eof")));
@@ -4721,7 +4821,12 @@ mod get_line_get_chars_tests {
             proc.group_leader = Some(gl);
         }
 
-        let r = bif_io_get_line_1_inner(&caller, atom("prompt>"), &mut table).unwrap();
+        let r = bif_io_get_line_1_inner(
+            &caller,
+            atom("prompt>"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(r, NativeOutcome::Trap(_)),
             "get_line/1 with live local GL must return NativeOutcome::Trap, got {r:?}"
@@ -4783,7 +4888,12 @@ mod get_line_get_chars_tests {
             proc.group_leader = Some(gl);
         }
 
-        let r = bif_io_get_line_1_inner(&caller, atom(">"), &mut table).unwrap();
+        let r = bif_io_get_line_1_inner(
+            &caller,
+            atom(">"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         let mut fut = match r {
             NativeOutcome::Trap(f) => f,
             other => panic!("expected Trap, got {other:?}"),
@@ -4830,7 +4940,13 @@ mod get_line_get_chars_tests {
             proc.group_leader = Some(gl);
         }
 
-        let r = bif_io_get_chars_2_inner(&caller, atom("read:"), Term::int(8), &mut table).unwrap();
+        let r = bif_io_get_chars_2_inner(
+            &caller,
+            atom("read:"),
+            Term::int(8),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .unwrap();
         assert!(
             matches!(r, NativeOutcome::Trap(_)),
             "get_chars/2 with live GL must return NativeOutcome::Trap"
@@ -4970,13 +5086,17 @@ mod prim_file_fd_routing_tests {
     fn classify_device_3_prim_file_fd_classifies_correctly() {
         // classify_device_3 delegates to classify_device for non-standard_io atoms.
         // A prim_file fd in position 1 of io:format/3 must produce PrimFileFd.
-        let (table, caller) = make_table_with_caller();
+        let (mut table, caller) = make_table_with_caller();
         let fd_term = Term::tuple(vec![
             atom("file_descriptor"),
             atom("prim_file"),
             Term::int(0),
         ]);
-        let dev = classify_device_3(&fd_term, &caller, &table);
+        let dev = classify_device_3(
+            &fd_term,
+            &caller,
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+        );
         assert!(
             matches!(dev, Device::PrimFileFd(_)),
             "classify_device_3 must route prim_file fd as PrimFileFd, got {dev:?}"
@@ -5013,7 +5133,7 @@ mod prim_file_fd_routing_tests {
             fd_term,
             estr("hello ~w~n"),
             elist(vec![Term::from(42i64)]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("io:format/3 must not raise on a valid prim_file fd");
 
@@ -5048,13 +5168,19 @@ mod prim_file_fd_routing_tests {
             fd_term.clone(),
             estr("line1~n"),
             elist(vec![]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("first write must succeed");
 
         // Second write to the same fd.
-        bif_io_format_3_inner(&caller, fd_term, estr("line2~n"), elist(vec![]), &mut table)
-            .expect("second write must succeed");
+        bif_io_format_3_inner(
+            &caller,
+            fd_term,
+            estr("line2~n"),
+            elist(vec![]),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("second write must succeed");
 
         let written = std::fs::read_to_string(&path).expect("read temp file");
         assert_eq!(
@@ -5176,7 +5302,11 @@ mod pid_device_routing_tests {
         let (_sibling_owner, sibling) =
             register_sibling_device(&mut table, atoms, "standard_error");
 
-        match resolve_put_chars_device(&atom("standard_error"), &caller, &table) {
+        match resolve_put_chars_device(
+            &atom("standard_error"),
+            &caller,
+            &dreamvm_process::ResidentOps::bind(&mut table, None),
+        ) {
             Device::IoServer(pid) => assert_eq!(pid, sibling),
             other => panic!("expected the registered io_server, got {other:?}"),
         }
@@ -5194,7 +5324,11 @@ mod pid_device_routing_tests {
             register_sibling_device(&mut table, atoms, "standard_error");
 
         assert_eq!(
-            registered_format_io_server(&atom("standard_error"), &caller, &table),
+            registered_format_io_server(
+                &atom("standard_error"),
+                &caller,
+                &dreamvm_process::ResidentOps::bind(&mut table, None)
+            ),
             Some(sibling)
         );
     }
@@ -5203,14 +5337,22 @@ mod pid_device_routing_tests {
     /// host-stderr write they have always had.
     #[test]
     fn unregistered_standard_error_still_writes_to_the_host() {
-        let (_atoms, table, caller, _device) = make_table_caller_and_device();
+        let (_atoms, mut table, caller, _device) = make_table_caller_and_device();
 
         assert!(matches!(
-            resolve_put_chars_device(&atom("standard_error"), &caller, &table),
+            resolve_put_chars_device(
+                &atom("standard_error"),
+                &caller,
+                &dreamvm_process::ResidentOps::bind(&mut table, None)
+            ),
             Device::Stderr
         ));
         assert_eq!(
-            registered_format_io_server(&atom("standard_error"), &caller, &table),
+            registered_format_io_server(
+                &atom("standard_error"),
+                &caller,
+                &dreamvm_process::ResidentOps::bind(&mut table, None)
+            ),
             None
         );
     }
@@ -5375,9 +5517,14 @@ mod pid_device_routing_tests {
         let fmt = estr("~p~n");
         let args = elist(vec![Term::tuple(vec![atom("tag"), Term::int(1)])]);
 
-        let ret =
-            bif_io_format_3_inner(&caller, device_term, fmt.clone(), args.clone(), &mut table)
-                .expect("format to a live device pid must not error");
+        let ret = bif_io_format_3_inner(
+            &caller,
+            device_term,
+            fmt.clone(),
+            args.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("format to a live device pid must not error");
 
         assert!(
             matches!(ret, NativeOutcome::Trap(_)),
@@ -5416,7 +5563,7 @@ mod pid_device_routing_tests {
             device_term,
             deep_fmt.clone(),
             args.clone(),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect("deep-iolist Format to a pid device must NOT badarg (the bug)");
 
@@ -5445,9 +5592,14 @@ mod pid_device_routing_tests {
         let fmt = estr("~w");
         let args = elist(vec![Term::int(7)]);
 
-        let ret =
-            bif_io_fwrite_3_inner(&caller, device_term, fmt.clone(), args.clone(), &mut table)
-                .expect("fwrite to a live device pid must not error");
+        let ret = bif_io_fwrite_3_inner(
+            &caller,
+            device_term,
+            fmt.clone(),
+            args.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("fwrite to a live device pid must not error");
 
         assert!(
             matches!(ret, NativeOutcome::Trap(_)),
@@ -5464,8 +5616,13 @@ mod pid_device_routing_tests {
         let (_atoms, mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
-        let ret = bif_io_put_chars_2_inner(&caller, device_term, estr("plain\n"), &mut table)
-            .expect("put_chars to a live device pid must not error");
+        let ret = bif_io_put_chars_2_inner(
+            &caller,
+            device_term,
+            estr("plain\n"),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("put_chars to a live device pid must not error");
 
         assert!(
             matches!(ret, NativeOutcome::Trap(_)),
@@ -5489,8 +5646,13 @@ mod pid_device_routing_tests {
 
         // [16#41, 16#E9, 16#20AC] = "A", "é", "€".
         let chars = elist(vec![Term::int(0x41), Term::int(0xE9), Term::int(0x20AC)]);
-        let ret = bif_io_put_chars_2_inner(&caller, device_term, chars, &mut table)
-            .expect("put_chars to a live device pid must not error");
+        let ret = bif_io_put_chars_2_inner(
+            &caller,
+            device_term,
+            chars,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("put_chars to a live device pid must not error");
         assert!(
             matches!(ret, NativeOutcome::Trap(_)),
             "live device pid -> Trap"
@@ -5518,7 +5680,7 @@ mod pid_device_routing_tests {
             Term::pid(dead),
             estr("~p~n"),
             elist(vec![atom("x")]),
-            &mut table,
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
         )
         .expect_err("OTP o_request raises when its io device is dead");
         assert_eq!(error.value, atom("terminated"));
@@ -5584,8 +5746,13 @@ mod pid_device_routing_tests {
 
         let (_in_before, out_before) = read_io_byte_totals();
 
-        let ret = bif_io_put_chars_2_inner(&caller, host_stdout, estr(payload), &mut table)
-            .expect("put_chars to the host sink must not error");
+        let ret = bif_io_put_chars_2_inner(
+            &caller,
+            host_stdout,
+            estr(payload),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .expect("put_chars to the host sink must not error");
         assert!(
             matches!(ret, NativeOutcome::Return(ref t) if matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
             "put_chars to a host sink returns ok, got {ret:?}"

@@ -372,7 +372,7 @@ fn build_info_binary(ctx: &ProcessBifCtx<'_>) -> Vec<u8> {
         .module_table
         .as_ref()
         .map_or(0, |modules| modules.len() as u64);
-    let process_snapshots = ctx.table.process_snapshot();
+    let process_snapshots = ctx.resident_ops.process_snapshots();
     let registered_count = process_snapshots
         .iter()
         .filter(|process| process.registered_name.is_some())
@@ -604,7 +604,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from((usize::BITS / 8) as i64))
         }
         "process_count" => {
-            let count = ctx.table.len() as i64;
+            let count = ctx.resident_ops.resident_count() as i64;
             Some(Term::from(count))
         }
 
@@ -629,7 +629,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // field. Fields DREAM cannot faithfully supply (link lists, stack
         // traces, per-heap-generation counters) are omitted rather than faked.
         "procs" => {
-            let snapshots = ctx.table.process_snapshot();
+            let snapshots = ctx.resident_ops.process_snapshots();
             let bytes = build_procs_binary(&snapshots);
             Some(Term::binary(bytes))
         }
@@ -647,7 +647,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `ProcessTable::DEFAULT_MAX_PROCESSES` is already 1048576 and the table
         // enforces it at spawn time. Reading the live value here means `+P` wiring
         // and `system_info` stay in sync automatically.
-        "process_limit" => Some(Term::from(ctx.table.max_processes() as i64)),
+        "process_limit" => Some(Term::from(ctx.resident_ops.process_limit() as i64)),
         // `schedulers` -- the fixed TOTAL normal-scheduler count (`+S`), never
         // changed by `system_flag(schedulers_online, _)`.
         "schedulers" => {
@@ -1087,21 +1087,21 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP defaults: `H_DEFAULT_SIZE = 233` (`erl_init.c`),
         // `MAX_FULLSWEEP_AFTER = u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
         "min_heap_size" => {
-            let d = ctx.table.spawn_defaults().get();
+            let d = ctx.resident_ops.spawn_defaults();
             Some(tuple(vec![
                 atom("min_heap_size"),
                 Term::from(d.min_heap_size as i64),
             ]))
         }
         "fullsweep_after" => {
-            let d = ctx.table.spawn_defaults().get();
+            let d = ctx.resident_ops.spawn_defaults();
             Some(tuple(vec![
                 atom("fullsweep_after"),
                 Term::from(d.fullsweep_after as i64),
             ]))
         }
         "min_bin_vheap_size" => {
-            let d = ctx.table.spawn_defaults().get();
+            let d = ctx.resident_ops.spawn_defaults();
             Some(tuple(vec![
                 atom("min_bin_vheap_size"),
                 Term::from(d.min_bin_vheap_size as i64),
@@ -1127,7 +1127,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `max_heap_size` here is the BARE integer system default (0 = unlimited),
         // NOT the per-process 4-key map. OTP uses `make_small(H_MAX_SIZE)`.
         "garbage_collection" => {
-            let d = ctx.table.spawn_defaults().get();
+            let d = ctx.resident_ops.spawn_defaults();
             let pair = |k: &str, v: i64| tuple(vec![atom(k), Term::from(v)]);
             let pairs = vec![
                 pair("max_heap_size", d.max_heap_size as i64),

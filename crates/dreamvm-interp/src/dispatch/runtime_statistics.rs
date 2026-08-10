@@ -133,7 +133,7 @@ pub(crate) fn statistics_value(
         // Proxy: process_table.len() is a lower bound (each live process has
         // undergone at least one context switch after the first reduction).
         "context_switches" => {
-            let n = ctx.table.len() as i64;
+            let n = ctx.resident_ops.resident_count() as i64;
             Some(tuple(vec![int(n), int(0)]))
         }
         // `{NumGcs, WordsReclaimed, 0}` -- node-wide GC aggregate.

@@ -923,9 +923,15 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     let target_term = Term::from(target.clone());
     let args = [process_atom, target_term];
 
-    // Call the BIF.  A `ProcessBifFn` is `fn(&Pid, &[Term], &mut ProcessTable)
-    // -> Result<NativeOutcome, Exception>`.
-    let bif_result_br = (monitor_bif.func)(&caller_dvm, &args, &mut n1.proc_table);
+    // Call the BIF through the call-scoped resident authority supplied by the
+    // owning process table.
+    let current_key = n1
+        .proc_table
+        .local_pid_key(&caller_dvm)
+        .expect("watcher must remain seated in node one");
+    let current = dreamvm_process::CurrentResident::new(&caller_dvm, &current_key);
+    let mut resident_ops = dreamvm_process::ResidentOps::bind(&mut n1.proc_table, Some(current));
+    let bif_result_br = (monitor_bif.func)(&caller_dvm, &args, &mut resident_ops);
     let bif_result = match bif_result_br {
         dreamvm_error::NativeOutcome::Return(t) => t,
         dreamvm_error::NativeOutcome::Except(e) => {
