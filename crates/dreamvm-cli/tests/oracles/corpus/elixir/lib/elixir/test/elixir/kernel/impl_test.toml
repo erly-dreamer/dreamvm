@@ -89,246 +89,27 @@ name = "impl_test.exs"
 "test sets @impl to boolean" = "ok"
 "test sets @impl to boolean on manual behaviour" = "ok"
 "test sets @impl to nil" = "ok"
-"test warns correctly of incorrect @impl in overridable callback" = "failed"
-"test warns correctly of missing @impl only for end-user implemented function" = "failed"
-"test warns of @impl false and it is a callback" = "failed"
-"test warns of @impl false and there are no callbacks" = "failed"
-"test warns of @impl module and callback belongs to another known module" = "failed"
-"test warns of @impl module and callback belongs to another unknown module" = "failed"
-"test warns of @impl module and no behaviour" = "failed"
-"test warns of @impl module with callback name not in behaviour" = "failed"
-"test warns of @impl module with macro callback kind not in behaviour" = "failed"
-"test warns of @impl module with macro callback name not in behaviour" = "failed"
-"test warns of @impl true and no behaviour" = "failed"
-"test warns of @impl true with callback kind not in behaviour" = "failed"
-"test warns of @impl true with callback name not in behaviour" = "failed"
-"test warns of @impl true with macro callback name not in behaviour" = "failed"
-"test warns of @impl true with wrong arity" = "failed"
-"test warns of callbacks without impl and @impl has been set after" = "failed"
-"test warns of callbacks without impl and @impl has been set before" = "failed"
-"test warns of undefined behaviour, but does not warn at @impl line" = "failed"
-"test warns of undefined module, but does not warn at @impl line" = "failed"
-"test warns only of generated functions in generated @impl" = "failed"
-"test warns only of non-generated functions in non-generated @impl" = "failed"
-"test warns only of non-generated functions in non-generated @impl in protocols" = "failed"
-"test warns when @impl is set and no function" = "failed"
-"test warns when @impl is set on private function" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test warns correctly of incorrect @impl in overridable callback"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns correctly of missing @impl only for end-user implemented function"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl false and it is a callback"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl false and there are no callbacks"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl module and callback belongs to another known module"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl module and callback belongs to another unknown module"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl module and no behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl module with callback name not in behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl module with macro callback kind not in behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl module with macro callback name not in behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl true and no behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl true with callback kind not in behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl true with callback name not in behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl true with macro callback name not in behaviour"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of @impl true with wrong arity"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of callbacks without impl and @impl has been set after"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of callbacks without impl and @impl has been set before"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of undefined behaviour, but does not warn at @impl line"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns of undefined module, but does not warn at @impl line"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns only of generated functions in generated @impl"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns only of non-generated functions in non-generated @impl"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns only of non-generated functions in non-generated @impl in protocols"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns when @impl is set and no function"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test warns when @impl is set on private function"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
+"test warns correctly of incorrect @impl in overridable callback" = "ok"
+"test warns correctly of missing @impl only for end-user implemented function" = "ok"
+"test warns of @impl false and it is a callback" = "ok"
+"test warns of @impl false and there are no callbacks" = "ok"
+"test warns of @impl module and callback belongs to another known module" = "ok"
+"test warns of @impl module and callback belongs to another unknown module" = "ok"
+"test warns of @impl module and no behaviour" = "ok"
+"test warns of @impl module with callback name not in behaviour" = "ok"
+"test warns of @impl module with macro callback kind not in behaviour" = "ok"
+"test warns of @impl module with macro callback name not in behaviour" = "ok"
+"test warns of @impl true and no behaviour" = "ok"
+"test warns of @impl true with callback kind not in behaviour" = "ok"
+"test warns of @impl true with callback name not in behaviour" = "ok"
+"test warns of @impl true with macro callback name not in behaviour" = "ok"
+"test warns of @impl true with wrong arity" = "ok"
+"test warns of callbacks without impl and @impl has been set after" = "ok"
+"test warns of callbacks without impl and @impl has been set before" = "ok"
+"test warns of undefined behaviour, but does not warn at @impl line" = "ok"
+"test warns of undefined module, but does not warn at @impl line" = "ok"
+"test warns only of generated functions in generated @impl" = "ok"
+"test warns only of non-generated functions in non-generated @impl" = "ok"
+"test warns only of non-generated functions in non-generated @impl in protocols" = "ok"
+"test warns when @impl is set and no function" = "ok"
+"test warns when @impl is set on private function" = "ok"

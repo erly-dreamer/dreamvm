@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 164
+budget_secs = 120
 
 [[suite]]
 name = "errors_test.exs"
@@ -116,10 +116,12 @@ name = "errors_test.exs"
 "test def fails when rescue, else or catch don't have clauses" = "ok"
 "test don't show snippet when error line is empty" = "ok"
 "test duplicate map keys" = "ok"
+"test duplicated @on_load attribute" = "ok"
 "test ensure valid import :except option" = "ok"
 "test ensure valid import :only option" = "ok"
 "test failed remote call stacktrace includes file/line info" = "failed"
 "test function definition with alias" = "ok"
+"test function import conflict" = "ok"
 "test function local conflict" = "ok"
 "test function without definition" = "ok"
 "test guard without definition" = "ok"
@@ -135,6 +137,7 @@ name = "errors_test.exs"
 "test invalid definition" = "ok"
 "test invalid escape" = "ok"
 "test invalid fn args" = "ok"
+"test invalid function head" = "ok"
 "test invalid literal on bitstring" = "ok"
 "test invalid macro" = "ok"
 "test invalid struct field value" = "ok"
@@ -144,12 +147,14 @@ name = "errors_test.exs"
 "test literal on map and struct" = "ok"
 "test macro captured before its definition" = "ok"
 "test macro invoked before its definition" = "ok"
+"test macro local conflict" = "ok"
 "test macro with undefined local" = "ok"
 "test macros compiled callback" = "ok"
 "test macros error stacktrace" = "failed"
 "test macros function clause stacktrace" = "ok"
 "test macros interpreted function clause stacktrace" = "failed"
 "test module imported from the context it was defined in" = "ok"
+"test module imported from the same module" = "ok"
 "test no default arguments in fn" = "ok"
 "test private macro" = "ok"
 "test reserved word used at module top-level" = "ok"
@@ -159,6 +164,7 @@ name = "errors_test.exs"
 "test struct errors bad struct on module conflict" = "ok"
 "test struct errors enforce @enforce_keys" = "ok"
 "test struct errors good struct" = "ok"
+"test struct errors invalid struct" = "ok"
 "test struct errors missing struct key" = "ok"
 "test struct fields on defstruct" = "ok"
 "test typespec attributes set via Module.put_attribute/4" = "ok"
@@ -174,45 +180,9 @@ name = "errors_test.exs"
 # `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
-case = "test duplicated @on_load attribute"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
 case = "test failed remote call stacktrace includes file/line info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test function import conflict"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test invalid function head"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test macro local conflict"
-otp = "ok"
-dream = "absent"
 classification = "UNCLASSIFIED"
 note = """
 
@@ -231,24 +201,6 @@ note = """
 case = "test macros interpreted function clause stacktrace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test module imported from the same module"
-otp = "ok"
-dream = "absent"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test struct errors invalid struct"
-otp = "ok"
-dream = "absent"
 classification = "UNCLASSIFIED"
 note = """
 

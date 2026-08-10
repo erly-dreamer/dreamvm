@@ -15,7 +15,7 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-190 suites, 8442 cases. **8442 actually compared**, of which 8158 agree with C BEAM. 149 suites are fully compared and fully agreeing.
+190 suites, 8448 cases. **8448 actually compared**, of which 8317 agree with C BEAM. 151 suites are fully compared and fully agreeing.
 
 **Coverage: 190 of 191 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
@@ -54,7 +54,7 @@ count is how a suite that measured nothing reports as perfect.
 | `config_test.exs` | `lib/elixir/test/elixir/config_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `dynamic_supervisor_test.exs` | `lib/elixir/test/elixir/dynamic_supervisor_test.exs` | 41 | 41 | 41 | 0 | 0 |
 | `enum_test.exs` | `lib/elixir/test/elixir/enum_test.exs` | 385 | 385 | 385 | 0 | 0 |
-| `exception_test.exs` | `lib/elixir/test/elixir/exception_test.exs` | 89 | 89 | 86 | 3 | 0 |
+| `exception_test.exs` | `lib/elixir/test/elixir/exception_test.exs` | 89 | 89 | 87 | 2 | 0 |
 | `stream_test.exs` | `lib/elixir/test/elixir/file/stream_test.exs` | 19 | 19 | 19 | 0 | 0 |
 | `file_test.exs` | `lib/elixir/test/elixir/file_test.exs` | 163 | 163 | 163 | 0 | 0 |
 | `float_test.exs` | `lib/elixir/test/elixir/float_test.exs` | 47 | 47 | 47 | 0 | 0 |
@@ -77,16 +77,16 @@ count is how a suite that measured nothing reports as perfect.
 | `diagnostics_test.exs` | `lib/elixir/test/elixir/kernel/diagnostics_test.exs` | 54 | 54 | 54 | 0 | 0 |
 | `dialyzer_test.exs` | `lib/elixir/test/elixir/kernel/dialyzer_test.exs` | 20 | 20 | 20 | 0 | 0 |
 | `docs_test.exs` | `lib/elixir/test/elixir/kernel/docs_test.exs` | 11 | 11 | 11 | 0 | 0 |
-| `errors_test.exs` | `lib/elixir/test/elixir/kernel/errors_test.exs` | 63 | 63 | 54 | 9 | 0 |
+| `errors_test.exs` | `lib/elixir/test/elixir/kernel/errors_test.exs` | 69 | 69 | 66 | 3 | 0 |
 | `expansion_test.exs` | `lib/elixir/test/elixir/kernel/expansion_test.exs` | 179 | 179 | 178 | 1 | 0 |
 | `fn_test.exs` | `lib/elixir/test/elixir/kernel/fn_test.exs` | 21 | 21 | 21 | 0 | 0 |
 | `guard_test.exs` | `lib/elixir/test/elixir/kernel/guard_test.exs` | 20 | 20 | 20 | 0 | 0 |
-| `impl_test.exs` | `lib/elixir/test/elixir/kernel/impl_test.exs` | 38 | 38 | 14 | 24 | 0 |
+| `impl_test.exs` | `lib/elixir/test/elixir/kernel/impl_test.exs` | 38 | 38 | 38 | 0 | 0 |
 | `import_test.exs` | `lib/elixir/test/elixir/kernel/import_test.exs` | 28 | 28 | 28 | 0 | 0 |
 | `lexical_tracker_test.exs` | `lib/elixir/test/elixir/kernel/lexical_tracker_test.exs` | 36 | 36 | 36 | 0 | 0 |
 | `macros_test.exs` | `lib/elixir/test/elixir/kernel/macros_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `overridable_test.exs` | `lib/elixir/test/elixir/kernel/overridable_test.exs` | 27 | 27 | 27 | 0 | 0 |
-| `parallel_compiler_test.exs` | `lib/elixir/test/elixir/kernel/parallel_compiler_test.exs` | 24 | 24 | 15 | 9 | 0 |
+| `parallel_compiler_test.exs` | `lib/elixir/test/elixir/kernel/parallel_compiler_test.exs` | 24 | 24 | 23 | 1 | 0 |
 | `parser_test.exs` | `lib/elixir/test/elixir/kernel/parser_test.exs` | 91 | 91 | 91 | 0 | 0 |
 | `quote_test.exs` | `lib/elixir/test/elixir/kernel/quote_test.exs` | 60 | 60 | 60 | 0 | 0 |
 | `raise_test.exs` | `lib/elixir/test/elixir/kernel/raise_test.exs` | 41 | 41 | 40 | 1 | 0 |
@@ -94,7 +94,7 @@ count is how a suite that measured nothing reports as perfect.
 | `special_forms_test.exs` | `lib/elixir/test/elixir/kernel/special_forms_test.exs` | 104 | 104 | 104 | 0 | 0 |
 | `string_tokenizer_test.exs` | `lib/elixir/test/elixir/kernel/string_tokenizer_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `tracers_test.exs` | `lib/elixir/test/elixir/kernel/tracers_test.exs` | 21 | 21 | 21 | 0 | 0 |
-| `warning_test.exs` | `lib/elixir/test/elixir/kernel/warning_test.exs` | 117 | 117 | 3 | 114 | 0 |
+| `warning_test.exs` | `lib/elixir/test/elixir/kernel/warning_test.exs` | 117 | 117 | 117 | 0 | 0 |
 | `with_test.exs` | `lib/elixir/test/elixir/kernel/with_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `kernel_test.exs` | `lib/elixir/test/elixir/kernel_test.exs` | 376 | 376 | 375 | 1 | 0 |
 | `keyword_test.exs` | `lib/elixir/test/elixir/keyword_test.exs` | 102 | 102 | 102 | 0 | 0 |
@@ -233,7 +233,6 @@ still needs proof either way.
 `lib/elixir/test/elixir/exception_test.exs`
 
 - **`test blaming annotates badarg on apply`** — UNCLASSIFIED. 
-- **`test blaming annotates undefined function error with module suggestions`** — UNCLASSIFIED. 
 - **`test error_info system_limit on counters`** — ADDRESS. `counters:new(1 bsl 64, [])` raises `system_limit` on OTP with
 `*** argument 1: counters array size reached a system limit`; DREAM raises
 `badarg` with no explanation, so Elixir's `Exception.format/3` renders a
@@ -255,15 +254,9 @@ before `add/3` ever sees it. See the `error_info` row in
 
 `lib/elixir/test/elixir/kernel/errors_test.exs`
 
-- **`test duplicated @on_load attribute`** — UNCLASSIFIED. 
 - **`test failed remote call stacktrace includes file/line info`** — UNCLASSIFIED. 
-- **`test function import conflict`** — UNCLASSIFIED. 
-- **`test invalid function head`** — UNCLASSIFIED. 
-- **`test macro local conflict`** — UNCLASSIFIED. 
 - **`test macros error stacktrace`** — UNCLASSIFIED. 
 - **`test macros interpreted function clause stacktrace`** — UNCLASSIFIED. 
-- **`test module imported from the same module`** — UNCLASSIFIED. 
-- **`test struct errors invalid struct`** — UNCLASSIFIED. 
 
 ### `expansion_test.exs`
 
@@ -271,173 +264,17 @@ before `add/3` ever sees it. See the `error_info` row in
 
 - **`test handles invalid expressions`** — UNCLASSIFIED. 
 
-### `impl_test.exs`
-
-`lib/elixir/test/elixir/kernel/impl_test.exs`
-
-- **`test warns correctly of incorrect @impl in overridable callback`** — UNCLASSIFIED. 
-- **`test warns correctly of missing @impl only for end-user implemented function`** — UNCLASSIFIED. 
-- **`test warns of @impl false and it is a callback`** — UNCLASSIFIED. 
-- **`test warns of @impl false and there are no callbacks`** — UNCLASSIFIED. 
-- **`test warns of @impl module and callback belongs to another known module`** — UNCLASSIFIED. 
-- **`test warns of @impl module and callback belongs to another unknown module`** — UNCLASSIFIED. 
-- **`test warns of @impl module and no behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl module with callback name not in behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl module with macro callback kind not in behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl module with macro callback name not in behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl true and no behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl true with callback kind not in behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl true with callback name not in behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl true with macro callback name not in behaviour`** — UNCLASSIFIED. 
-- **`test warns of @impl true with wrong arity`** — UNCLASSIFIED. 
-- **`test warns of callbacks without impl and @impl has been set after`** — UNCLASSIFIED. 
-- **`test warns of callbacks without impl and @impl has been set before`** — UNCLASSIFIED. 
-- **`test warns of undefined behaviour, but does not warn at @impl line`** — UNCLASSIFIED. 
-- **`test warns of undefined module, but does not warn at @impl line`** — UNCLASSIFIED. 
-- **`test warns only of generated functions in generated @impl`** — UNCLASSIFIED. 
-- **`test warns only of non-generated functions in non-generated @impl`** — UNCLASSIFIED. 
-- **`test warns only of non-generated functions in non-generated @impl in protocols`** — UNCLASSIFIED. 
-- **`test warns when @impl is set and no function`** — UNCLASSIFIED. 
-- **`test warns when @impl is set on private function`** — UNCLASSIFIED. 
-
 ### `parallel_compiler_test.exs`
 
 `lib/elixir/test/elixir/kernel/parallel_compiler_test.exs`
 
-- **`test compile does not deadlock on missing import/struct dependencies`** — UNCLASSIFIED. 
-- **`test compile does not hang on missing dependencies`** — UNCLASSIFIED. 
-- **`test compile does not use incorrect line number when error originates in another file`** — UNCLASSIFIED. 
-- **`test compile handles deadlocks`** — UNCLASSIFIED. 
 - **`test compile handles pmap compilation`** — UNCLASSIFIED. 
-- **`test compile handles pmap deadlocks`** — UNCLASSIFIED. 
-- **`test compile returns error when fails to expand struct`** — UNCLASSIFIED. 
-- **`test compile with profiling`** — UNCLASSIFIED. 
-- **`test require does not hang on missing dependencies`** — UNCLASSIFIED. 
 
 ### `raise_test.exs`
 
 `lib/elixir/test/elixir/kernel/raise_test.exs`
 
 - **`test normalize badfun error when the function is gone`** — UNCLASSIFIED. 
-
-### `warning_test.exs`
-
-`lib/elixir/test/elixir/kernel/warning_test.exs`
-
-- **`test :__struct__ is ignored when using structs`** — UNCLASSIFIED. 
-- **`test @compile inline no warning for unreachable function`** — UNCLASSIFIED. 
-- **`test attribute with no use`** — UNCLASSIFIED. 
-- **`test catch comes before rescue in def`** — UNCLASSIFIED. 
-- **`test catch comes before rescue in try block`** — UNCLASSIFIED. 
-- **`test clause not match`** — UNCLASSIFIED. 
-- **`test clause with defaults should be first`** — UNCLASSIFIED. 
-- **`test clauses with default should use header`** — UNCLASSIFIED. 
-- **`test conditional alias`** — UNCLASSIFIED. 
-- **`test conditional import`** — UNCLASSIFIED. 
-- **`test conditional require`** — UNCLASSIFIED. 
-- **`test conflicting behaviour`** — UNCLASSIFIED. 
-- **`test conflicting behaviour (but one optional callback)`** — UNCLASSIFIED. 
-- **`test def warns if only clause is else`** — UNCLASSIFIED. 
-- **`test defguard overriding defmacro`** — UNCLASSIFIED. 
-- **`test defmacro overriding defguard`** — UNCLASSIFIED. 
-- **`test defstruct warns with duplicate keys`** — UNCLASSIFIED. 
-- **`test deprecate &module.fun/arity captures with complex expressions as modules`** — UNCLASSIFIED. 
-- **`test deprecate non-quoted variables in bitstring size modifiers`** — UNCLASSIFIED. 
-- **`test deprecate nullary remote zero-arity capture with parens`** — UNCLASSIFIED. 
-- **`test deprecated GenServer super on callbacks`** — UNCLASSIFIED. 
-- **`test deprecated closing sigil delimiter`** — UNCLASSIFIED. 
-- **`test deprecated not left in right`** — UNCLASSIFIED. 
-- **`test deprecated single quotes in atoms warns of single quotes in atoms`** — UNCLASSIFIED. 
-- **`test deprecated single quotes in atoms warns twice of single and unnecessary atom quotes`** — UNCLASSIFIED. 
-- **`test deprecated single quotes in atoms warns twice of single and unnecessary call quotes`** — UNCLASSIFIED. 
-- **`test do+end with not in operator without explicit parentheses`** — UNCLASSIFIED. 
-- **`test do+end with operator without explicit parentheses`** — UNCLASSIFIED. 
-- **`test doc with no function`** — UNCLASSIFIED. 
-- **`test duplicate behaviour`** — UNCLASSIFIED. 
-- **`test duplicate docs across clauses`** — UNCLASSIFIED. 
-- **`test duplicate map keys`** — UNCLASSIFIED. 
-- **`test duplicate pattern`** — UNCLASSIFIED. 
-- **`test duplicated docs in the same clause`** — UNCLASSIFIED. 
-- **`test duplicated function on import options`** — UNCLASSIFIED. 
-- **`test empty behaviours`** — UNCLASSIFIED. 
-- **`test generated clause not match`** — UNCLASSIFIED. 
-- **`test identifier that ends in ! followed by the = operator without a space in between`** — UNCLASSIFIED. 
-- **`test import matches special form`** — UNCLASSIFIED. 
-- **`test keywords without explicit parentheses`** — UNCLASSIFIED. 
-- **`test late function heads`** — UNCLASSIFIED. 
-- **`test late function heads do not warn of meta programming`** — UNCLASSIFIED. 
-- **`test length(list) == 0 in guard`** — UNCLASSIFIED. 
-- **`test length(list) > 0 in guard`** — UNCLASSIFIED. 
-- **`test nested unused variable`** — UNCLASSIFIED. 
-- **`test no effect operator`** — UNCLASSIFIED. 
-- **`test operators formed by many of the same character followed by that character`** — UNCLASSIFIED. 
-- **`test outdented heredoc`** — UNCLASSIFIED. 
-- **`test parens with module attribute`** — UNCLASSIFIED. 
-- **`test parse transform`** — UNCLASSIFIED. 
-- **`test pipe without explicit parentheses`** — UNCLASSIFIED. 
-- **`test registered attribute with no use`** — UNCLASSIFIED. 
-- **`test reserved doc metadata keys`** — UNCLASSIFIED. 
-- **`test shadowing`** — UNCLASSIFIED. 
-- **`test sigil w/W warns on trailing comma at macro expansion time`** — UNCLASSIFIED. 
-- **`test super is allowed on GenServer.child_spec/1`** — UNCLASSIFIED. 
-- **`test try warns if only clause is else`** — UNCLASSIFIED. 
-- **`test typedoc with no type`** — UNCLASSIFIED. 
-- **`test typespecs discouraged types`** — UNCLASSIFIED. 
-- **`test typespecs invalid fun`** — UNCLASSIFIED. 
-- **`test typespecs invalid type annotations`** — UNCLASSIFIED. 
-- **`test typespecs nested type annotations`** — UNCLASSIFIED. 
-- **`test typespecs typedoc on typep`** — UNCLASSIFIED. 
-- **`test typespecs underscored types variables`** — UNCLASSIFIED. 
-- **`test typespecs underspecified opaque types`** — UNCLASSIFIED. 
-- **`test typespecs unused types`** — UNCLASSIFIED. 
-- **`test undefined behaviour`** — UNCLASSIFIED. 
-- **`test undefined function for behaviour`** — UNCLASSIFIED. 
-- **`test undefined function for protocol`** — UNCLASSIFIED. 
-- **`test undefined macro for behaviour`** — UNCLASSIFIED. 
-- **`test undefined module attribute`** — UNCLASSIFIED. 
-- **`test undefined module attribute in function`** — UNCLASSIFIED. 
-- **`test undefined module attribute with file`** — UNCLASSIFIED. 
-- **`test underscored variable on match`** — UNCLASSIFIED. 
-- **`test underscored variable on use`** — UNCLASSIFIED. 
-- **`test ungrouped def name and arity`** — UNCLASSIFIED. 
-- **`test ungrouped defs do not warn of meta programming`** — UNCLASSIFIED. 
-- **`test unicode identifier security warns on LTR-confusables`** — UNCLASSIFIED. 
-- **`test unicode identifier security warns on confusables`** — UNCLASSIFIED. 
-- **`test unknown import`** — UNCLASSIFIED. 
-- **`test unknown remote call`** — UNCLASSIFIED. 
-- **`test unnecessary quotes does not warn of unnecessary quotes in uppercase atoms/keywords`** — UNCLASSIFIED. 
-- **`test unnecessary quotes warns of unnecessary quotes`** — UNCLASSIFIED. 
-- **`test unused alias`** — UNCLASSIFIED. 
-- **`test unused alias when also import`** — UNCLASSIFIED. 
-- **`test unused compiler variable`** — UNCLASSIFIED. 
-- **`test unused default args`** — UNCLASSIFIED. 
-- **`test unused function`** — UNCLASSIFIED. 
-- **`test unused import`** — UNCLASSIFIED. 
-- **`test unused import in defguard`** — UNCLASSIFIED. 
-- **`test unused import inside dynamic module`** — UNCLASSIFIED. 
-- **`test unused import of any of the functions in :only`** — UNCLASSIFIED. 
-- **`test unused import of one of the functions in :only`** — UNCLASSIFIED. 
-- **`test unused macro`** — UNCLASSIFIED. 
-- **`test unused private guard`** — UNCLASSIFIED. 
-- **`test unused require`** — UNCLASSIFIED. 
-- **`test unused variable`** — UNCLASSIFIED. 
-- **`test unused variable because re-declared in a match? pattern`** — UNCLASSIFIED. 
-- **`test unused variable in defguard`** — UNCLASSIFIED. 
-- **`test unused variable in redefined function in different file`** — UNCLASSIFIED. 
-- **`test unused variable that could be pinned`** — UNCLASSIFIED. 
-- **`test unused with local with overridable`** — UNCLASSIFIED. 
-- **`test used import via alias`** — UNCLASSIFIED. 
-- **`test useless attr`** — UNCLASSIFIED. 
-- **`test useless literal`** — UNCLASSIFIED. 
-- **`test useless var`** — UNCLASSIFIED. 
-- **`test variable is being expanded to function call (on_undefined_variable: warn)`** — UNCLASSIFIED. 
-- **`test warning on code point escape`** — UNCLASSIFIED. 
-- **`test warning on unnecessary code point escape`** — UNCLASSIFIED. 
-- **`test warning with overridden file`** — UNCLASSIFIED. 
-- **`test warnings from macro`** — UNCLASSIFIED. 
-- **`test warnings on trailing comma on call`** — UNCLASSIFIED. 
-- **`test warns on :: as atom`** — UNCLASSIFIED. 
-- **`test wrong kind for behaviour`** — UNCLASSIFIED. 
 
 ### `kernel_test.exs`
 

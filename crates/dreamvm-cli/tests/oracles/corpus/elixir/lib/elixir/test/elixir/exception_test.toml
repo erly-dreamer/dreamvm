@@ -173,7 +173,7 @@ name = "exception_test.exs"
 "test blaming annotates undefined function clause error with macro hints" = "ok"
 "test blaming annotates undefined function clause error with nil hints" = "ok"
 "test blaming annotates undefined function clause error with otp obsolete hints" = "ok"
-"test blaming annotates undefined function error with module suggestions" = "failed"
+"test blaming annotates undefined function error with module suggestions" = "ok"
 "test blaming annotates undefined function error with suggestions" = "ok"
 "test blaming does not annotate throws/exits" = "ok"
 "test blaming does not annotate undefined function clause error with callback hints when callback is optional" = "ok"
@@ -221,15 +221,6 @@ name = "exception_test.exs"
 
 [[suite.divergence]]
 case = "test blaming annotates badarg on apply"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test blaming annotates undefined function error with module suggestions"
 otp = "ok"
 dream = "failed"
 classification = "UNCLASSIFIED"

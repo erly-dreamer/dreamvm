@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.3"
 corpus_commit = "6efe0fc7cb471fa6f92bdde41c7541eb4e968781"
 otp_version = "29.0.5"
-budget_secs = 545
+budget_secs = 120
 
 [[suite]]
 name = "parallel_compiler_test.exs"
@@ -65,104 +65,32 @@ name = "parallel_compiler_test.exs"
 "test compile does not crash with pending monitor message" = "ok"
 "test compile does not deadlock from Code.ensure_compiled" = "ok"
 "test compile does not deadlock on missing dependencies" = "ok"
-"test compile does not deadlock on missing import/struct dependencies" = "failed"
-"test compile does not hang on missing dependencies" = "failed"
-"test compile does not use incorrect line number when error originates in another file" = "failed"
+"test compile does not deadlock on missing import/struct dependencies" = "ok"
+"test compile does not hang on missing dependencies" = "ok"
+"test compile does not use incorrect line number when error originates in another file" = "ok"
 "test compile gets both source and file on @file annotations" = "ok"
 "test compile gets correct file+line+column number for SyntaxError" = "ok"
 "test compile gets correct line number for UndefinedFunctionError" = "ok"
 "test compile gets proper beam destinations from dynamic modules" = "ok"
-"test compile handles deadlocks" = "failed"
+"test compile handles deadlocks" = "ok"
 "test compile handles pmap compilation" = "failed"
-"test compile handles pmap deadlocks" = "failed"
+"test compile handles pmap deadlocks" = "ok"
 "test compile immediately loads modules when not writing them to disk" = "ok"
 "test compile lazily loads modules when writing them to disk" = "ok"
-"test compile returns error when fails to expand struct" = "failed"
+"test compile returns error when fails to expand struct" = "ok"
 "test compile returns struct undefined error when local struct is undefined" = "ok"
 "test compile solves dependencies between modules" = "ok"
 "test compile solves dependencies between structs" = "ok"
 "test compile solves dependencies between structs in typespecs" = "ok"
-"test compile with profiling" = "failed"
-"test require does not hang on missing dependencies" = "failed"
+"test compile with profiling" = "ok"
+"test require does not hang on missing dependencies" = "ok"
 "test require returns struct undefined error when local struct is undefined" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
 # `absent` means that engine never ran the case at all.
 
 [[suite.divergence]]
-case = "test compile does not deadlock on missing import/struct dependencies"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test compile does not hang on missing dependencies"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test compile does not use incorrect line number when error originates in another file"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test compile handles deadlocks"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
 case = "test compile handles pmap compilation"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test compile handles pmap deadlocks"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test compile returns error when fails to expand struct"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test compile with profiling"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
-"""
-
-[[suite.divergence]]
-case = "test require does not hang on missing dependencies"
 otp = "ok"
 dream = "failed"
 classification = "UNCLASSIFIED"
