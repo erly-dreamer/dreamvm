@@ -89,22 +89,26 @@ fn getenv_1_returns_false_for_unset_var() {
 }
 
 #[test]
-fn getenv_1_accepts_binary_var_name() {
-    let Some(host_path) = assume_path_is_set() else {
-        eprintln!("skipping: PATH not set");
-        return;
-    };
+fn getenv_1_rejects_a_binary_var_name() {
+    // OTP takes an `os:env_var_name()`, which is a charlist -- a binary is
+    // `badarg`, verified against pinned OTP 29.0.5 by the BIF error_info
+    // enumeration. DREAM used to accept one, on a since-removed rustdoc claim
+    // that release config layers pass binary names; they do not.
     let t = BifTable::new();
     let arg = Term::binary(b"PATH".to_vec());
-    let got = call_os(&t, "getenv", &[arg]).expect("getenv/1");
-    assert_eq!(flatten_charlist(&got).as_deref(), Some(host_path.as_str()));
+    let err = call_os(&t, "getenv", &[arg]).expect_err("a binary name must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
 }
 
 #[test]
-fn getenv_1_empty_charlist_is_badarg() {
+fn getenv_1_empty_charlist_is_false() {
+    // Verified against pinned OTP 29.0.5: `os:getenv([])` answers `false`, the
+    // same as any other name that is not set. It is not `badarg` -- the empty
+    // charlist is a well-formed `os:env_var_name()` that simply matches
+    // nothing. This test asserted `badarg` and was wrong before DREAM was.
     let t = BifTable::new();
-    let err = call_os(&t, "getenv", &[nil()]).expect_err("empty name must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    let got = call_os(&t, "getenv", &[nil()]).expect("an empty name is not an error");
+    assert_eq!(got, atom_term("false"));
 }
 
 #[test]
@@ -508,9 +512,10 @@ fn env_0_includes_a_putenv_pair() {
 }
 
 #[test]
-fn putenv_accepts_binary_key_and_value() {
+fn putenv_rejects_a_binary_key_and_value() {
+    // As `getenv/1`: OTP's `os:putenv/2` takes charlists on both sides.
     let t = BifTable::new();
-    let got = call_os(
+    let err = call_os(
         &t,
         "putenv",
         &[
@@ -518,10 +523,8 @@ fn putenv_accepts_binary_key_and_value() {
             Term::binary(b"bin-val".to_vec()),
         ],
     )
-    .expect("putenv binary");
-    assert_eq!(got, atom_term("true"));
-    let read = call_os(&t, "getenv", &[charlist("DREAMVM_TEST_PUTENV_BIN_44")]).expect("getenv");
-    assert_eq!(flatten_charlist(&read).as_deref(), Some("bin-val"));
+    .expect_err("binary key and value must be badarg");
+    assert_eq!(err.class, dreamvm_error::Class::Error);
 }
 
 // ---------------------------------------------------------------------------
