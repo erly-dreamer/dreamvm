@@ -3365,6 +3365,23 @@ pub struct DreamModule {
     /// `metadata.exports` subset. See
     /// [`DreamModule::resolve_exported_function`].
     exported_function_index: OnceLock<FunctionIndex>,
+    /// Lazily-built ascending `(entry instruction offset, function index)`
+    /// index backing [`DreamModule::function_at_ip`].
+    ///
+    /// `function_at_ip` answers "which function contains this instruction
+    /// offset". Its documented consumer was the exception path, where an O(n)
+    /// scan over `functions` (one `label_offsets` probe each) is immaterial.
+    /// It is not the only consumer: the JIT's local-call hook resolves the
+    /// callee through it on *every* `call` / `call_only` into a non-skipped
+    /// target, so the scan runs per local call and a module with ~200
+    /// functions pays ~200 probes to answer a question with one right answer.
+    ///
+    /// This flattens the scan to a binary search. It is built lazily on first
+    /// use (O(n log n) once per module) and derived purely from `functions` +
+    /// `label_offsets`, both immutable after lowering, so it cannot go stale.
+    /// Two functions sharing one entry offset resolve to the earlier of them,
+    /// matching the scan's strictly-greater (`entry_off > prev`) update rule.
+    entry_ip_index: OnceLock<Vec<(usize, usize)>>,
     /// Per-instruction export-entry cache for static external user calls.
     ///
     /// OTP's external-call path reaches an export entry instead of resolving an
@@ -3532,6 +3549,7 @@ impl DreamModule {
             function_index: OnceLock::new(),
             lambda_index: OnceLock::new(),
             exported_function_index: OnceLock::new(),
+            entry_ip_index: OnceLock::new(),
             export_call_cache: OnceLock::new(),
             jit_skip: OnceLock::new(),
             records: Vec::new(),
@@ -3822,7 +3840,11 @@ impl DreamModule {
     ///   bytecode; signals a lowering bug).
     ///
     /// Used by the stacktrace capture path in `dreamvm-interp` at exception
-    /// raise time.
+    /// raise time, and by the JIT's local-call hook on every `call` /
+    /// `call_only` whose target is not in the per-module JIT skip cache. The
+    /// second consumer is per-call hot, so the entry search is a binary search
+    /// over the lazily-built [`entry_ip_index`](Self::entry_ip_index) rather
+    /// than a scan over `functions`.
     ///
     /// OTP equivalent: `erts_lookup_function_info`, which walks the code index
     /// to map a program counter back to `{Module, Function, Arity}`.
@@ -3848,33 +3870,28 @@ impl DreamModule {
             return Some(func);
         }
 
-        // Build a list of (entry_offset, function_index) pairs and pick the
-        // function with the highest entry_offset that is still <= ip.
-        //
-        // O(n) over self.functions; n <= ~200 even for large modules, so this
-        // is acceptable on the exception path (exceptions are rare).
-        let mut best_offset: Option<usize> = None;
-        let mut best_idx: Option<usize> = None;
-
-        for (idx, func) in self.functions.iter().enumerate() {
-            if let Some(&entry_off) = self.label_offsets.get(&func.entry)
-                && entry_off <= ip
-            {
-                match best_offset {
-                    None => {
-                        best_offset = Some(entry_off);
-                        best_idx = Some(idx);
-                    }
-                    Some(prev) if entry_off > prev => {
-                        best_offset = Some(entry_off);
-                        best_idx = Some(idx);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        best_idx.map(|i| &self.functions[i])
+        // Pick the function with the highest entry offset that is still <= ip,
+        // via one binary search over the ascending entry index.
+        let index = self.entry_ip_index.get_or_init(|| {
+            let mut entries: Vec<(usize, usize)> = self
+                .functions
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, func)| {
+                    self.label_offsets.get(&func.entry).map(|&off| (off, idx))
+                })
+                .collect();
+            // Stable sort keeps code order within one entry offset, and the
+            // dedup then keeps the earliest such function -- the same choice
+            // the strictly-greater scan made.
+            entries.sort_by_key(|&(off, _)| off);
+            entries.dedup_by_key(|&mut (off, _)| off);
+            entries
+        });
+        let upper = index.partition_point(|&(off, _)| off <= ip);
+        index
+            .get(upper.checked_sub(1)?)
+            .map(|&(_, idx)| &self.functions[idx])
     }
 }
 

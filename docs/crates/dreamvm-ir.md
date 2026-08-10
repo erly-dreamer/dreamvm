@@ -412,12 +412,19 @@ identities, without cloning the Arc-backed atom on every resolution.
 
 Module-local caches are derived from immutable module data:
 
-- function, exported-function, and lambda indexes are built lazily;
+- function, exported-function, lambda, and entry-offset indexes are built
+  lazily;
 - dense bounded small-integer `select_val` tables receive an index, while
   small or sparse tables retain their linear representation;
 - external user-code callsites cache an entry offset under both the VM code
   epoch and module-table snapshot identity; and
 - the optional JIT can mark interpreter-only callsites in a monotone bitmap.
+
+The entry-offset index answers `function_at_ip`, which names the function
+owning an instruction offset. Its stated consumer was exception capture, but
+the JIT's local-call hook resolves every non-skipped `call` / `call_only`
+callee through it, so it is a per-call lookup and searches the ascending index
+rather than scanning the function list.
 
 The external-call cache stores integers rather than a module reference. A hit
 is valid only under the caller's current module-table snapshot, so stale slots

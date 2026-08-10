@@ -17562,18 +17562,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             return LeafJitOutcome::NotCompiled;
         }
-        let Some(func) = self.cur_module.function_at_ip(target_ip) else {
+        // Frame-reuse: run the JIT over the process's own register bank (no
+        // per-call frame alloc; the hook grows it lazily iff native code runs).
+        // Clone the `cur_module` Arc so the X bank can be mutably borrowed
+        // without aliasing `self.cur_module`. Resolving the callee through the
+        // clone rather than through `self.cur_module` lets the name stay a
+        // borrow: this runs on every non-skipped local call, and the atom clone
+        // it replaces was a per-call refcount round trip for nothing.
+        let module = Arc::clone(&self.cur_module);
+        let Some(func) = module.function_at_ip(target_ip) else {
             return LeafJitOutcome::NotCompiled;
         };
         if func.arity != arity {
             return LeafJitOutcome::NotCompiled;
         }
-        let name = func.name.clone();
-        // Frame-reuse: run the JIT over the process's own register bank (no
-        // per-call frame alloc; the hook grows it lazily iff native code runs).
-        // Clone the `cur_module` Arc so the X bank can be mutably borrowed
-        // without aliasing `self.cur_module`.
-        let module = Arc::clone(&self.cur_module);
+        let name = &func.name;
         let bif = self
             .process
             .bif_table
@@ -17587,7 +17590,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             with_leaf_jit_hook(|hook| {
                 hook.try_process_call(
                     &module,
-                    &name,
+                    name,
                     arity,
                     x_regs,
                     bif,
@@ -17602,7 +17605,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             with_leaf_jit_hook(|hook| {
                 hook.try_call(
                     &module,
-                    &name,
+                    name,
                     arity,
                     x_regs,
                     bif,
