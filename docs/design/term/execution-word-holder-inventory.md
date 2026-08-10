@@ -374,8 +374,9 @@ train must convert:
    manifest release, and retirement path for all durable holders. Slice 4's
    `AttachedUnique` remains an internal focused proof; no runtime or public 5b
    path mints or uses `AttachedFragment`. The versioned state machine and
-   manifest tests freeze final `SharedImmutable` owner release before C2 tunes
-   policy.
+   manifest tests already freeze final `SharedImmutable` owner release for the
+   tuple-and-cons precursor. Extend that terminal to the remaining admitted
+   families and durable holders before C2 tunes policy.
 6. Exact literal, public `OwnedTerm`, scoped public-call, process-message,
    thread, scheduler, VM, spawn, distribution, ETF, timer, scheduler-I/O, ETS,
    persistent-term, port, socket, native-inbox, resource, configuration,

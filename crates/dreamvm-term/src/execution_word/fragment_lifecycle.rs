@@ -1,12 +1,18 @@
-//! Minimum unique `fragment-v1` owner joined to the structural proof.
+//! Tuple and cons `fragment-v1` ownership joined to the structural proof.
 //!
 //! This packet admits only the tuple and cons scanner family. That family has
 //! no external descriptor positions, so its exact manifest is statically
-//! empty. This module's transfer lifecycle stops at
-//! [`UniqueAttachmentCandidate`]. That value is destination admission
-//! evidence, not an attached Fragment: it reserves no `RegionSet` slot and
-//! grants no projection or storage-install authority. The private RegionSet
-//! module consumes it through the guarded slice 4 transaction.
+//! empty. Unique ownership can either enter the existing transfer precursor or
+//! irreversibly become immutable shared ownership. A shared root capability
+//! always carries both the exact shared owner and its opaque [`RootId`]. The
+//! last shared capability is the sole authority that retires the backing,
+//! root group, manifest, and lifecycle registration.
+//!
+//! The transfer lifecycle still stops at [`UniqueAttachmentCandidate`]. That
+//! value is destination admission evidence, not an attached Fragment: it
+//! reserves no `RegionSet` slot and grants no projection or storage-install
+//! authority. The private RegionSet module consumes it through the guarded
+//! slice 4 transaction. Shared owners have no transfer or attachment path.
 
 use core::convert::Infallible;
 use core::marker::PhantomData;
@@ -62,6 +68,7 @@ fn subtract(counter: &AtomicU64, amount: u64, name: &str) {
 #[cfg(test)]
 std::thread_local! {
     static POST_JOIN_LIFECYCLE_FAULT: Cell<bool> = const { Cell::new(false) };
+    static SHARED_ROOT_PUBLICATION_FAULT_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -76,6 +83,28 @@ fn inject_post_join_lifecycle_fault() {
     if POST_JOIN_LIFECYCLE_FAULT.with(|armed| armed.replace(false)) {
         panic!("deterministic post-join lifecycle fault");
     }
+}
+
+#[cfg(test)]
+fn arm_shared_root_publication_fault_after(published: usize) {
+    SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| {
+        assert!(
+            armed.replace(Some(published)).is_none(),
+            "shared-root publication fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn inject_shared_root_publication_fault(published: usize) -> bool {
+    SHARED_ROOT_PUBLICATION_FAULT_AFTER.with(|armed| {
+        if armed.get() == Some(published) {
+            armed.set(None);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Exact empty manifest for the tuple and cons Fragment family.
@@ -393,6 +422,54 @@ impl fmt::Display for UniqueFragmentTransferRejection {
 
 impl std::error::Error for UniqueFragmentTransferRejection {}
 
+/// Why a consuming unique-to-shared transition was rejected.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FragmentShareRejection {
+    /// The VM identity became terminal before shared publication.
+    VmTerminal,
+}
+
+impl fmt::Display for FragmentShareRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VmTerminal => {
+                formatter.write_str("shared Fragment publication targets a terminal VM")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FragmentShareRejection {}
+
+/// Why one all-roots shared capability publication did not commit.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedRootPublicationRejection {
+    /// The exact root-capability allocation could not be reserved.
+    Storage,
+    /// Root-capability accounting could not represent the complete batch.
+    AccountingOverflow,
+    /// Retained exact-start or owner qualification unexpectedly failed.
+    InvalidRoot,
+    /// A test-only deterministic fault interrupted private preparation.
+    FaultInjected,
+}
+
+impl fmt::Display for SharedRootPublicationRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Storage => "shared Fragment root-capability storage is unavailable",
+            Self::AccountingOverflow => "shared Fragment root-capability accounting is exhausted",
+            Self::InvalidRoot => "shared Fragment root lost exact owner qualification",
+            Self::FaultInjected => "shared Fragment root publication fault was injected",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for SharedRootPublicationRejection {}
+
 /// Why consuming destination admission rejected an in-transit Fragment.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,6 +525,14 @@ pub struct FragmentLifecycleSnapshot {
     pub seals: u64,
     /// Building publications rejected after VM terminalization.
     pub seal_vm_terminal_rejections: u64,
+    /// Unique owners irreversibly published as immutable shared owners.
+    pub shares: u64,
+    /// Unique-to-shared publications rejected after VM terminalization.
+    pub share_vm_terminal_rejections: u64,
+    /// Complete shared root-capability batches published.
+    pub shared_root_publications: u64,
+    /// Root capabilities published across complete shared batches.
+    pub shared_root_capabilities: u64,
     /// Sealed owners consumed into `InTransit`.
     pub transfers: u64,
     /// Destination admission attempts.
@@ -496,6 +581,10 @@ struct FragmentDomainCounters {
     builds: AtomicU64,
     seals: AtomicU64,
     seal_vm_terminal_rejections: AtomicU64,
+    shares: AtomicU64,
+    share_vm_terminal_rejections: AtomicU64,
+    shared_root_publications: AtomicU64,
+    shared_root_capabilities: AtomicU64,
     transfers: AtomicU64,
     admission_attempts: AtomicU64,
     admitted_candidates: AtomicU64,
@@ -666,6 +755,12 @@ impl FragmentVmDomain {
             seal_vm_terminal_rejections: counters
                 .seal_vm_terminal_rejections
                 .load(Ordering::Relaxed),
+            shares: counters.shares.load(Ordering::Relaxed),
+            share_vm_terminal_rejections: counters
+                .share_vm_terminal_rejections
+                .load(Ordering::Relaxed),
+            shared_root_publications: counters.shared_root_publications.load(Ordering::Relaxed),
+            shared_root_capabilities: counters.shared_root_capabilities.load(Ordering::Relaxed),
             transfers: counters.transfers.load(Ordering::Relaxed),
             admission_attempts: counters.admission_attempts.load(Ordering::Relaxed),
             admitted_candidates: counters.admitted_candidates.load(Ordering::Relaxed),
@@ -963,6 +1058,35 @@ impl SealedUniqueFragment {
         self.backing.identity()
     }
 
+    /// Irreversibly publish this unique owner as immutable shared authority.
+    ///
+    /// Every fallible lifecycle check completes before the backing enters its
+    /// one shared `Arc`. The resulting owner has no transfer or attachment
+    /// operation. Root capabilities are published separately as one complete
+    /// batch through [`SharedImmutableFragment::publish_roots`].
+    ///
+    /// # Errors
+    ///
+    /// Consumes and retires the unique owner if its VM became terminal before
+    /// the shared publication boundary.
+    pub fn into_shared(self) -> Result<SharedImmutableFragment, FragmentShareRejection> {
+        let Self { backing } = self;
+        if !backing.vm().accepts_fragment_publication() {
+            increment(
+                &backing.domain().0.counters.share_vm_terminal_rejections,
+                "terminal Fragment share rejection",
+            );
+            return Err(FragmentShareRejection::VmTerminal);
+        }
+        increment(
+            &backing.domain().0.counters.shares,
+            "Fragment shared publication",
+        );
+        Ok(SharedImmutableFragment {
+            backing: Arc::new(backing),
+        })
+    }
+
     /// Consume unique authority into one VM-local transfer.
     ///
     /// # Errors
@@ -1009,6 +1133,192 @@ impl fmt::Debug for SealedUniqueFragment {
         formatter
             .debug_struct("SealedUniqueFragment")
             .field("identity", &self.identity())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Immutable shared authority for one exact Fragment backing.
+///
+/// Cloning this value is the only shared-owner retain operation. Dropping a
+/// non-final clone releases only that `Arc` capability. Dropping the final
+/// clone runs [`SealedFragmentBacking`] retirement once, which releases the
+/// complete root group, manifest, structural backing, and registration. The
+/// type exposes no transfer, attachment, mutation, or raw projection path.
+#[doc(hidden)]
+#[derive(Clone)]
+#[must_use = "a shared Fragment owner retains backing until its final drop"]
+pub struct SharedImmutableFragment {
+    backing: Arc<SealedFragmentBacking>,
+}
+
+impl SharedImmutableFragment {
+    /// Exact Fragment and manifest generations.
+    #[must_use]
+    pub fn identity(&self) -> UniqueFragmentIdentity {
+        self.backing.identity()
+    }
+
+    /// Publish one exact capability for every exported root.
+    ///
+    /// Preparation is bounded by the retained root count and completes in a
+    /// private vector. A reserve failure, invalid retained root, accounting
+    /// exhaustion, or injected test fault drops every partially prepared
+    /// capability before returning. The borrowed shared owner remains
+    /// unchanged and authoritative. Counters advance only for the complete
+    /// returned batch. The reserved vector itself becomes the returned group,
+    /// so commit performs no second allocation after the checked reserve.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection when storage or accounting cannot represent
+    /// the complete batch, retained root qualification fails, or a test-only
+    /// deterministic fault interrupts private preparation.
+    pub fn publish_roots(&self) -> Result<SharedFragmentRootGroup, SharedRootPublicationRejection> {
+        let root_count = usize::try_from(self.backing.root_group.roots.count().get())
+            .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?;
+        let root_count_u64 = u64::try_from(root_count)
+            .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(root_count)
+            .map_err(|_| SharedRootPublicationRejection::Storage)?;
+
+        for index in 0..root_count {
+            let root = self
+                .backing
+                .root_id(index)
+                .ok_or(SharedRootPublicationRejection::InvalidRoot)?;
+            self.backing
+                .resolve_root(&root)
+                .map_err(|_| SharedRootPublicationRejection::InvalidRoot)?;
+            roots.push(SharedFragmentRoot {
+                fragment: self.clone(),
+                root,
+            });
+            #[cfg(test)]
+            if inject_shared_root_publication_fault(roots.len()) {
+                return Err(SharedRootPublicationRejection::FaultInjected);
+            }
+        }
+
+        let counters = &self.backing.domain().0.counters;
+        if !try_add(&counters.shared_root_capabilities, root_count_u64) {
+            return Err(SharedRootPublicationRejection::AccountingOverflow);
+        }
+        if !try_add(&counters.shared_root_publications, 1) {
+            subtract(
+                &counters.shared_root_capabilities,
+                root_count_u64,
+                "shared Fragment root-capability accounting rollback",
+            );
+            return Err(SharedRootPublicationRejection::AccountingOverflow);
+        }
+
+        Ok(SharedFragmentRootGroup { roots })
+    }
+
+    #[cfg(test)]
+    fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.backing)
+    }
+}
+
+impl fmt::Debug for SharedImmutableFragment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SharedImmutableFragment")
+            .field("identity", &self.identity())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One exact shared Fragment owner paired with one opaque exported root.
+///
+/// The `RootId` alone retains neither domain nor backing. This capability's
+/// shared owner supplies the exact backing and generation needed for private
+/// resolution. Clone and drop perform only ordinary shared-owner retain and
+/// release; they never inspect a term word or invoke family dispatch.
+#[doc(hidden)]
+#[derive(Clone)]
+#[must_use = "a shared Fragment root retains its exact owner and root identity"]
+pub struct SharedFragmentRoot {
+    fragment: SharedImmutableFragment,
+    root: RootId,
+}
+
+impl SharedFragmentRoot {
+    /// Exact Fragment and manifest generations retained by this root.
+    #[must_use]
+    pub fn fragment_identity(&self) -> UniqueFragmentIdentity {
+        self.fragment.identity()
+    }
+
+    /// Opaque root identity paired with this exact shared owner.
+    #[must_use]
+    pub const fn root_id(&self) -> &RootId {
+        &self.root
+    }
+
+    #[allow(
+        dead_code,
+        reason = "shared root projection remains private until the 5b scoped facade cut"
+    )]
+    fn resolve(&self) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
+        self.fragment.backing.resolve_root(&self.root)
+    }
+}
+
+impl fmt::Debug for SharedFragmentRoot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SharedFragmentRoot")
+            .field("fragment_identity", &self.fragment_identity())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Complete nonempty publication of one capability per exported root.
+///
+/// The group is move-only so a caller must deliberately clone individual
+/// shared root capabilities. Consuming the group may split those capabilities;
+/// each still carries the exact shared owner and opaque root identity.
+#[doc(hidden)]
+#[must_use = "a shared Fragment root group owns a complete published root batch"]
+pub struct SharedFragmentRootGroup {
+    roots: Vec<SharedFragmentRoot>,
+}
+
+impl SharedFragmentRootGroup {
+    /// Number of exported root capabilities.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// The group is nonempty by the structural Fragment contract.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Borrow one exact shared root capability by zero-based index.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&SharedFragmentRoot> {
+        self.roots.get(index)
+    }
+
+    /// Consume the complete group into its independently droppable roots.
+    #[must_use]
+    pub fn into_roots(self) -> Vec<SharedFragmentRoot> {
+        self.roots
+    }
+}
+
+impl fmt::Debug for SharedFragmentRootGroup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SharedFragmentRootGroup")
+            .field("roots", &self.len())
             .finish_non_exhaustive()
     }
 }
@@ -1216,6 +1526,8 @@ mod tests {
     use std::collections::HashSet;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Weak};
+
+    use proptest::prelude::*;
 
     use super::super::term_domain::{PublicationTargetMarker, SchedulerTermLease, TermDomainOwner};
     use crate::external_manifest::ExternalManifestVmOwner;
@@ -1661,6 +1973,206 @@ mod tests {
     }
 
     #[test]
+    fn shared_root_capabilities_preserve_exact_owner_and_root_identity() {
+        fn assert_shared<T: Clone + Send + Sync>() {}
+        fn assert_group<T: Send + Sync>() {}
+
+        assert_shared::<SharedImmutableFragment>();
+        assert_shared::<SharedFragmentRoot>();
+        assert_group::<SharedFragmentRootGroup>();
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (proof, report, weak) = multi_root_structural_proof();
+        assert_eq!(report.root_count, 2);
+        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let sealed = fragment_domain
+            .begin_tuple_cons(proof, manifest)
+            .unwrap()
+            .seal()
+            .unwrap();
+        let identity = sealed.identity();
+
+        let shared = sealed.into_shared().unwrap();
+        assert_eq!(shared.identity(), identity);
+        assert_eq!(shared.strong_count(), 1);
+        let roots = shared.publish_roots().unwrap();
+        assert_eq!(roots.len(), 2);
+        assert!(!roots.is_empty());
+        assert_eq!(shared.strong_count(), 3);
+
+        let boxed = roots.get(0).unwrap();
+        assert_eq!(boxed.fragment_identity(), identity);
+        assert!(Arc::ptr_eq(&boxed.fragment.backing, &shared.backing));
+        assert!(Weak::ptr_eq(
+            &boxed.root.domain,
+            &shared.backing.root_group.domain
+        ));
+        assert_eq!(boxed.root.ordinal.get(), 1);
+        assert_eq!(boxed.resolve().unwrap().packed_coordinate(), 0);
+        assert_eq!(boxed.resolve().unwrap().shape(), FragmentObjectShape::Tuple);
+        let cons = roots.get(1).unwrap();
+        assert_eq!(cons.fragment_identity(), identity);
+        assert!(Arc::ptr_eq(&cons.fragment.backing, &shared.backing));
+        assert!(Weak::ptr_eq(
+            &cons.root.domain,
+            &shared.backing.root_group.domain
+        ));
+        assert_eq!(cons.root.ordinal.get(), 2);
+        assert_eq!(cons.resolve().unwrap().packed_coordinate(), 1);
+        assert_eq!(cons.resolve().unwrap().shape(), FragmentObjectShape::Cons);
+
+        let boxed_clone = boxed.clone();
+        assert_eq!(shared.strong_count(), 4);
+        assert_eq!(
+            boxed_clone.root_id().generation,
+            identity.fragment_generation()
+        );
+        drop(boxed_clone);
+        assert_eq!(shared.strong_count(), 3);
+        drop(roots);
+        assert_eq!(shared.strong_count(), 1);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 0);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 0);
+
+        drop(shared);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn fragment_shared_miri_partial_publication_and_final_drop_are_exact() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (proof, _report, weak) = multi_root_structural_proof();
+        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let shared = fragment_domain
+            .begin_tuple_cons(proof, manifest)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        assert_eq!(shared.strong_count(), 1);
+
+        arm_shared_root_publication_fault_after(1);
+        assert_eq!(
+            shared.publish_roots().unwrap_err(),
+            SharedRootPublicationRejection::FaultInjected
+        );
+        assert_eq!(shared.strong_count(), 1);
+        let after_fault = fragment_domain.lifecycle_snapshot();
+        assert_eq!(after_fault.shares, 1);
+        assert_eq!(after_fault.shared_root_publications, 0);
+        assert_eq!(after_fault.shared_root_capabilities, 0);
+        assert_eq!(after_fault.live_registrations, 1);
+        assert_eq!(after_fault.retirements, 0);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 0);
+        assert!(weak.upgrade().is_some());
+
+        let roots = shared.publish_roots().unwrap();
+        let mut roots = roots.into_roots();
+        assert_eq!(roots.len(), 2);
+        let final_root = roots[0].clone();
+        assert_eq!(shared.strong_count(), 4);
+        drop(shared);
+        assert_eq!(final_root.fragment.strong_count(), 3);
+        roots.clear();
+        assert_eq!(final_root.fragment.strong_count(), 1);
+        assert_eq!(fragment_domain.lifecycle_snapshot().live_registrations, 1);
+        assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 0);
+        assert_eq!(manifest_domain.conservation().retired_manifests, 0);
+
+        // Holding the admission mutex across final release proves that the
+        // final backing and manifest Drop chain invokes no callback under, or
+        // attempts to reacquire, that internal lock. The tuple/cons manifest
+        // is statically empty, so no carrier callback exists on this path.
+        let admission = fragment_domain
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(final_root);
+        drop(admission);
+
+        let final_snapshot = fragment_domain.lifecycle_snapshot();
+        assert_eq!(final_snapshot.shares, 1);
+        assert_eq!(final_snapshot.shared_root_publications, 1);
+        assert_eq!(final_snapshot.shared_root_capabilities, 2);
+        assert_eq!(final_snapshot.live_registrations, 0);
+        assert_eq!(final_snapshot.retirements, 1);
+        assert!(weak.upgrade().is_none());
+        let conservation = manifest_domain.conservation();
+        assert_eq!(conservation.retired_manifests, 1);
+        assert_eq!(conservation.acquired.total(), 0);
+        assert_eq!(conservation.released.total(), 0);
+        assert!(conservation.is_fully_released());
+    }
+
+    #[test]
+    fn fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch() {
+        for exhaust_publications in [false, true] {
+            let vm = VmIdentityDomain::new();
+            let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+            let (proof, _report, weak) = multi_root_structural_proof();
+            let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let shared = fragment_domain
+                .begin_tuple_cons(proof, manifest)
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let counters = &fragment_domain.0.counters;
+            if exhaust_publications {
+                counters
+                    .shared_root_publications
+                    .store(u64::MAX, Ordering::Relaxed);
+            } else {
+                counters
+                    .shared_root_capabilities
+                    .store(u64::MAX, Ordering::Relaxed);
+            }
+
+            assert_eq!(
+                shared.publish_roots().unwrap_err(),
+                SharedRootPublicationRejection::AccountingOverflow
+            );
+            assert_eq!(shared.strong_count(), 1);
+            assert_eq!(fragment_domain.lifecycle_snapshot().live_registrations, 1);
+            assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 0);
+            if exhaust_publications {
+                assert_eq!(
+                    fragment_domain
+                        .lifecycle_snapshot()
+                        .shared_root_capabilities,
+                    0
+                );
+                counters
+                    .shared_root_publications
+                    .store(0, Ordering::Relaxed);
+            } else {
+                assert_eq!(
+                    fragment_domain
+                        .lifecycle_snapshot()
+                        .shared_root_publications,
+                    0
+                );
+                counters
+                    .shared_root_capabilities
+                    .store(0, Ordering::Relaxed);
+            }
+
+            drop(shared);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 1);
+            assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+        }
+    }
+
+    #[test]
     fn post_join_unwind_retires_storage_manifest_and_registration_exactly_once() {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
@@ -1718,8 +2230,14 @@ mod tests {
             std::mem::size_of::<u64>()
         );
         assert_eq!(
+            std::mem::size_of::<SharedImmutableFragment>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(std::mem::size_of::<SharedFragmentRoot>(), 32);
+        assert_eq!(std::mem::size_of::<SharedFragmentRootGroup>(), 24);
+        assert_eq!(
             std::mem::size_of::<FragmentDomainCounters>(),
-            20 * std::mem::size_of::<AtomicU64>()
+            24 * std::mem::size_of::<AtomicU64>()
         );
     }
 
@@ -1864,6 +2382,27 @@ mod tests {
         assert_eq!(snapshot.transfers, 0);
         assert_eq!(snapshot.retirements, 1);
         assert_eq!(snapshot.live_registrations, 0);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+    }
+
+    #[test]
+    fn terminal_vm_consumes_unique_share_without_publishing_shared_authority() {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) = protocol(vm);
+        let (sealed, weak) = sealed(&fragment_domain);
+        drop(runtime_owner);
+
+        assert_eq!(
+            sealed.into_shared().unwrap_err(),
+            FragmentShareRejection::VmTerminal
+        );
+        let snapshot = fragment_domain.lifecycle_snapshot();
+        assert_eq!(snapshot.shares, 0);
+        assert_eq!(snapshot.share_vm_terminal_rejections, 1);
+        assert_eq!(snapshot.live_registrations, 0);
+        assert_eq!(snapshot.retirements, 1);
         assert!(weak.upgrade().is_none());
         assert_eq!(manifest_domain.conservation().retired_manifests, 1);
     }
@@ -2049,5 +2588,66 @@ mod tests {
         assert_eq!(snapshot.live_backing_requested_bytes, 0);
         assert_eq!(snapshot.live_backing_requested_allocations, 0);
         assert_eq!(manifest_domain.conservation().retired_manifests, 8);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn shared_root_clone_and_drop_order_has_one_final_terminal(
+            operations in proptest::collection::vec(any::<u8>(), 0..48),
+        ) {
+            let vm = VmIdentityDomain::new();
+            let (_manifest_owner, manifest_domain, _fragment_owner, fragment_domain) =
+                protocol(vm);
+            let (proof, _report, weak) = multi_root_structural_proof();
+            let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let shared = fragment_domain
+                .begin_tuple_cons(proof, manifest)
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let roots = shared.publish_roots().unwrap();
+            let mut capabilities = roots.into_roots();
+            for root in &capabilities {
+                prop_assert!(root.resolve().is_ok());
+            }
+            drop(shared);
+
+            for operation in operations {
+                if capabilities.is_empty() {
+                    prop_assert_eq!(fragment_domain.lifecycle_snapshot().retirements, 1);
+                    prop_assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+                    continue;
+                }
+                let index = usize::from(operation) % capabilities.len();
+                if operation & 1 == 0 {
+                    capabilities.push(capabilities[index].clone());
+                } else {
+                    drop(capabilities.swap_remove(index));
+                }
+                let snapshot = fragment_domain.lifecycle_snapshot();
+                if capabilities.is_empty() {
+                    prop_assert_eq!(snapshot.live_registrations, 0);
+                    prop_assert_eq!(snapshot.retirements, 1);
+                    prop_assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+                    prop_assert!(weak.upgrade().is_none());
+                } else {
+                    prop_assert_eq!(snapshot.live_registrations, 1);
+                    prop_assert_eq!(snapshot.retirements, 0);
+                    prop_assert_eq!(manifest_domain.conservation().retired_manifests, 0);
+                    prop_assert!(weak.upgrade().is_some());
+                }
+            }
+
+            capabilities.clear();
+            let snapshot = fragment_domain.lifecycle_snapshot();
+            prop_assert_eq!(snapshot.live_registrations, 0);
+            prop_assert_eq!(snapshot.retirements, 1);
+            prop_assert_eq!(manifest_domain.conservation().retired_manifests, 1);
+            prop_assert!(weak.upgrade().is_none());
+        }
     }
 }

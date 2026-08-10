@@ -362,10 +362,19 @@ RegionSet convergence uses these review boundaries:
   state, code-server values, and every inventory-named durable boundary. Each
   location holds `ExecutionWord`, canonical Fragment, or an exact named owner
   with complete scanner and manifest.
+- [x] Close the tuple-and-cons shared-owner prerequisite: consume
+  `SealedUnique` into `SharedImmutable` authority with ordinary safe `Arc`
+  ownership. Publish only complete batches that pair the exact owner with every
+  `RootId`,
+  roll back partial root preparation without changing the borrowed owner, and
+  let only the final shared capability retire the backing, root group, empty
+  manifest, and registration. Keep transfer, attachment, mutation, storage
+  projection, production holders, and public SDK authority closed.
 - [ ] Close the canonical Fragment correctness lifecycle needed by those
-  boundaries: fallible build, seal, unique and explicit shared ownership,
-  transfer, heap-copy installation, cancellation, exactly-once external
-  manifest release, and retirement. Later policy work may optimize this
+  boundaries. Extend the proven tuple-and-cons shared terminal to every
+  admitted family, then complete fallible build, seal, unique transfer,
+  heap-copy installation, cancellation, external-manifest release, and
+  retirement for every durable holder. Later policy work may optimize this
   lifecycle but cannot complete a missing holder or conversion.
 - [ ] In the same 5b switch, delete production `legacy-owning-term-abi`
   authority and disable every generated route. `LegacyOwningAbi12` may remain

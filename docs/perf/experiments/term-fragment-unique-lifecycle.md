@@ -1,8 +1,9 @@
-# Unique Fragment lifecycle evidence
+# Unique and shared Fragment lifecycle evidence
 
 Status: implemented C1 production-owner precursor through destination
 admission; the precursor remains candidate-only and the private Slice 4
-RegionSet consumer is implemented in its own packet
+RegionSet consumer is implemented in its own packet; tuple-and-cons immutable
+sharing and exact shared root capabilities are also implemented
 
 ## Outcome
 
@@ -10,10 +11,11 @@ The tuple and cons structural proof now moves into
 `CompactTupleConsBackingV1` and joins an exact VM identity, one VM-wide nonzero
 Fragment owner generation, one complete nonempty root group, and one real
 external manifest.
-The resulting owner follows this consuming path:
+The resulting owner follows one of these consuming paths:
 
 ```text
 Building -> SealedUnique -> InTransit -> UniqueAttachmentCandidate
+Building -> SealedUnique -> SharedImmutableFragment -> SharedFragmentRoot
 ```
 
 `UniqueAttachmentCandidate` is intentionally not ADR 0041
@@ -30,6 +32,12 @@ defines real attachment as that RegionSet installation. The
 keeps production and mailbox attachment closed until the later holder, trace,
 quiescence, retirement, and reuse joins exist.
 
+The shared branch is also not an attachment or public term carrier. It moves
+the complete backing into ordinary safe `Arc` ownership after the VM-terminal
+check, and it has no transfer, attachment, mutation, or raw projection method.
+Its root publication returns only a complete batch whose entries pair that
+exact owner with one opaque `RootId`.
+
 ## Owner and generation boundary
 
 The successful structural proof remains non-projecting. The Fragment owner
@@ -40,8 +48,8 @@ retained exact-start and shape index. No join operation exposes a segment
 vector, packed root, raw coordinate, start index, or mutable word.
 Structural seal returns its exact 592-byte report beside the proof. The caller
 may record or discard that report before this join; no `Building`,
-`SealedUnique`, `InTransit`, or `UniqueAttachmentCandidate` retains or projects
-it.
+`SealedUnique`, `InTransit`, `UniqueAttachmentCandidate`, or
+`SharedImmutableFragment` retains or projects it.
 
 Each VM identity domain owns one nonwrapping Fragment-generation cursor.
 Several Fragment protocol domains may bind different manifest protocol
@@ -55,9 +63,11 @@ and retires the registered owner.
 One non-cloneable `FragmentVmOwner` controls new admission for its protocol
 domain. Closing it prevents new manifests and builds while existing owners
 retain ordinary terminal behavior. Every successful build owns one RAII
-lifecycle registration and increments an exact live counter. Final owner drop
-retires it exactly once. There is no live-generation registry, hash table, or
-lookup path; VM-wide cursor uniqueness makes one unnecessary.
+lifecycle registration and increments an exact live counter. Unique states are
+move-only. An explicitly shared backing is retained only by its ordinary safe
+`Arc` owners. Non-final shared drops release no manifest or registration; final
+owner drop retires both exactly once. There is no live-generation registry,
+hash table, or lookup path; VM-wide cursor uniqueness makes one unnecessary.
 
 ## Compact root identity
 
@@ -66,7 +76,8 @@ registration becomes live, the join moves the complete nonempty root table
 into one move-only `RootGroup`. The group and
 `CompactTupleConsBackingV1` remain fields of the same private lifecycle owner
 through Building, SealedUnique, InTransit, and
-`UniqueAttachmentCandidate`. They cannot split publication or retirement.
+`UniqueAttachmentCandidate`. `SharedImmutableFragment` retains that same owner
+behind one `Arc`. Neither branch can split publication from retirement.
 
 Each owned opaque `RootId` contains one weak Fragment protocol-domain stamp,
 the exact Fragment generation, and a checked nonzero root ordinal. The weak
@@ -83,6 +94,17 @@ mutation. Creating or cloning a root ID is confined to the durable boundary and
 does not enter process execution words. An ID alone has no resolver and grants
 no backing, coordinate, word, projection, transfer, or retirement authority.
 Slice 2 deliberately provides no public root carrier or projection handle.
+
+The shared precursor keeps that separation explicit. A
+`SharedFragmentRoot` contains both the exact `SharedImmutableFragment` owner
+and one `RootId`. Publication reserves one vector for the complete nonempty
+root count, revalidates each retained exact start and shape, and prepares every
+capability privately before accounting commits. Allocation, validation,
+accounting, or deterministic partial-construction failure drops the initialized
+prefix and leaves the borrowed shared owner unchanged. The returned move-only
+group is that same checked vector, so commit performs no second allocation.
+Individual capabilities may then be cloned or dropped in any order without
+splitting backing or manifest authority.
 
 ## Exact empty manifest
 
@@ -131,10 +153,11 @@ it, and consumes the candidate before it names the result `AttachedUnique`.
 
 ## Accounting and failure law
 
-Load-tolerant cold-path observation records builds, seals, transfers,
-admission attempts,
-successful candidates, every post-registration transition rejection class,
-final retirements, live registrations, and live requested backing bytes.
+Load-tolerant cold-path observation records builds, seals, unique-to-shared
+publications, complete shared-root batches and capabilities, transfers,
+admission attempts, successful candidates, every post-registration transition
+rejection class, final retirements, live registrations, and live requested
+backing bytes.
 Requested backing bytes are the 56-byte sealed segment records, structural word
 capacity, packed two-bit start indexes, and the complete root group's retained
 packed-root bytes. The matching live allocation count covers the nonempty
@@ -152,9 +175,12 @@ would double count the backing.
 Each counter is exact, while cross-field conservation checks require a
 quiescent snapshot. Lifecycle telemetry uses relaxed atomic updates. Only
 new-build admission uses the Fragment VM owner's close mutex. The fixed
-telemetry is twenty `AtomicU64` values, 160 bytes on the supported 64-bit
-target. Seal, transfer, admission, and retirement perform no registry lookup,
-hash-table operation, or allocation for accounting.
+telemetry is 24 `AtomicU64` values, 192 bytes on the supported 64-bit target.
+Seal, share, transfer, admission, and retirement perform no registry lookup or
+hash-table operation. Shared root publication uses one checked vector
+allocation for the exact root count. Its two accounting updates are
+transactional; exhaustion of the second rolls back the first before the
+private capability batch drops.
 
 The owner stores the real empty manifest and calls its explicit retirement
 terminal from every final drop path. Tests establish:
@@ -184,9 +210,17 @@ and terminal VMs. Multi-root evidence resolves tuple and cons roots after the
 unique owner moves, rejects same-domain cross-generation and different-domain
 equal-generation IDs before ordinal lookup, rejects internal ordinal and target
 forgery, and proves that a stale root ID keeps neither domain state nor backing
-alive. A 513-segment structurally valid proof consumes both proof and manifest
-with no lifecycle registration. Compile-fail evidence prevents safe root-ID or
-compact-backing reconstruction and keeps `RootGroup` move-only.
+alive. Shared-owner evidence proves every published root carries the same exact
+backing plus its qualified ID, partial publication restores the original
+strong-owner count, both accounting-exhaustion branches roll back the batch,
+and arbitrary root clone and drop order reaches one final retirement. The
+final-root test holds the Fragment admission mutex while retirement runs,
+proving that teardown does not reacquire that lock; the statically empty
+manifest has no carrier callback to invoke. A 513-segment structurally valid
+proof consumes both proof and manifest with no lifecycle registration.
+Compile-fail evidence prevents safe root-ID or compact-backing reconstruction,
+keeps `RootGroup` and shared root batches move-only, consumes unique sharing,
+and rejects transfer or projection from shared authority.
 
 ## Remaining production boundary
 
@@ -196,7 +230,8 @@ This precursor packet does not itself implement or claim:
 - `AttachedUnique`, attached root projection, retention, or integration;
 - descriptor-bearing external references or the production `ExternalLease`
   enum;
-- shared Fragment authority;
+- shared Fragment authority for families beyond tuple and cons, a generic
+  owning-term facade, or a public projection surface;
 - process mailbox, signal, `DetachedTerm`, or `OwnedTerm` conversion;
 - arbitrary detached graphs, persistent maps, carrier placement, or GC policy;
   or
@@ -222,4 +257,17 @@ mise exec -- cargo test -p dreamvm-term \
 mise exec -- cargo clippy -p dreamvm-term \
   --no-default-features --features term-heap-kernel-migration \
   --lib --tests -- -D warnings
+mise exec -- cargo test -p dreamvm-term --release \
+  --no-default-features --features term-heap-kernel-migration \
+  --lib fragment_lifecycle
+MIRIFLAGS=-Zmiri-strict-provenance \
+  cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+    --no-default-features --features term-heap-kernel-migration \
+    execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \
+    -- --exact
+MIRIFLAGS=-Zmiri-strict-provenance \
+  cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \
+    --no-default-features --features term-heap-kernel-migration \
+    execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch \
+    -- --exact
 ```

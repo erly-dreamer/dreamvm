@@ -433,7 +433,7 @@ swizzling payload words.
 
 `StructuralFragmentSealSuccess` owns the proof and report only at the return
 boundary. Splitting it leaves no report, work counter, or temporary allocation
-inside the proof. The minimum unique lifecycle joins only the proof and derives
+inside the proof. The tuple-and-cons lifecycle joins only the proof and derives
 exact live bytes from the retained segment records, word capacities, packed
 indexes, and roots. After selecting the VM-wide nonwrapping Fragment generation
 and before registering the lifecycle, it moves the complete nonempty root table
@@ -446,6 +446,18 @@ atomic operation, or counter update. A stale ID retains neither domain state
 nor backing, and the ID alone grants no storage or projection authority. VM
 term-domain publication and private guarded RegionSet attachment are now
 implemented through Slice 4. Production and mailbox attachment remain closed.
+
+The same tuple-and-cons lifecycle now implements the one-way
+`SealedUnique` to `SharedImmutable` publication prerequisite with ordinary safe
+`Arc` ownership. Shared owners cannot transfer, attach, mutate, or project raw
+storage. Publishing roots constructs one complete batch that pairs the exact
+owner with every opaque `RootId`; checked reserve, exact retained-root
+validation, accounting exhaustion, and deterministic partial-construction
+failure all return without changing the borrowed shared owner. Only the final
+shared capability retires the backing, root group, statically empty manifest,
+and registration. This is not the full 5b Fragment lifecycle: general graph
+building, unique transfer consumption, receiver heap-copy installation,
+durable holders, and the remaining scanner families stay open.
 
 Structural failure accounting records consumed candidate storage and temporary
 state. It owns no lease and therefore records no manifest release or
@@ -2062,15 +2074,18 @@ work.
   retains the two-bit O(1) start-kind index while returning the 592-byte report
   separately from runtime backing.
 - The first production-owner join now consumes that proof for descriptor-free
-  tuple and cons storage through `Building`, `SealedUnique`, `InTransit`, and a
-  destination-admitted `UniqueAttachmentCandidate`. It supplies VM-wide owner
-  generation uniqueness, an exact empty manifest, compact backing and root
-  identity, consuming terminals, and registry-free lifecycle and retained-byte
-  accounting. Slice 4 now consumes that candidate, revalidates owner generation
-  and scope epoch, publishes one complete sole-owner Fragment slot, and then
-  mints private `AttachedUnique`. Production holders, complete typed scan,
-  descriptor trace, retirement, and reuse remain blocking for 5b. Mailbox
-  attachment remains a separate possible 5c opening.
+  tuple and cons storage through `Building`, `SealedUnique`, `InTransit`,
+  `SharedImmutableFragment`, and a destination-admitted
+  `UniqueAttachmentCandidate`. It supplies VM-wide owner generation uniqueness,
+  an exact empty manifest, compact backing and root identity, consuming
+  terminals, registry-free lifecycle and retained-byte accounting,
+  transactional shared-root publication, and final-owner shared retirement.
+  Slice 4 now consumes the unique candidate, revalidates owner generation and
+  scope epoch, publishes one complete sole-owner Fragment slot, and then mints
+  private `AttachedUnique`.
+  Production holders, complete typed scan, descriptor trace, retirement, and
+  reuse remain blocking for 5b. Mailbox attachment remains a separate possible
+  5c opening.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The private B5 precursor now proves

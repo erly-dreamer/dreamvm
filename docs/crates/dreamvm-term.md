@@ -247,16 +247,19 @@ graph structure only. It is not a real
 authority. The focused contract and evidence matrix live in the
 [structural seal packet](../perf/experiments/term-fragment-structural-seal.md).
 
-The minimum unique-owner precursor now consumes only that proof for the tuple
-and cons family without publicly projecting or reconstructing its storage or
-retaining the structural report. It joins one
+The tuple-and-cons lifecycle now consumes only that proof without publicly
+projecting or reconstructing its storage or retaining the structural report.
+It joins one
 exact VM identity, one VM-wide nonwrapping Fragment owner generation, and one
 real `ExternalManifest<Infallible>`. That statically empty manifest is exact
 because the admitted scanners have no owner-descriptor positions. A manifest
 from another protocol domain is retired and rejected before registration.
-`Building`, `SealedUnique`, and `InTransit` are move-only states. Their final
-drop releases the manifest and retires one exact RAII lifecycle registration.
-No Fragment generation registry or lookup table is introduced. Live backing
+`Building`, `SealedUnique`, and `InTransit` are move-only states. A consuming
+`SealedUnique` owner may also cross one irreversible publication boundary into
+a `SharedImmutableFragment` with ordinary safe `Arc` ownership. That owner has
+no transfer, attachment, mutation, or raw projection operation. Its final drop
+releases the manifest and retires one exact RAII lifecycle registration. No
+Fragment generation registry or lookup table is introduced. Live backing
 accounting covers requested bytes and allocation counts for sealed segment
 records, retained word capacity, packed start indexes, and packed roots. It is
 derived from the real immutable owners at the cold join and final retirement.
@@ -274,6 +277,21 @@ lookup, atomic operation, or counter update. A stale ID keeps neither domain
 state nor backing alive, and an ID alone grants no backing, coordinate, word,
 projection, or retirement authority. The compact backing, complete group,
 manifest, and lifecycle registration retire as one private unit.
+
+The shared owner publishes root capabilities only as a complete nonempty
+batch. Each capability pairs the exact shared owner with one `RootId`, and
+private construction revalidates the retained exact start and shape before
+commit. Checked reserve, invalid-root, accounting-exhaustion, and deterministic
+partial-construction failures drop the private prefix and leave the borrowed
+shared owner authoritative. The returned vector is the checked allocation, so
+commit needs no second allocation. On the supported 64-bit target, a shared
+owner is 8 bytes, one shared root capability is 32 bytes, and its move-only
+batch is 24 bytes. Focused final-drop evidence releases the last root while the
+Fragment admission mutex is held. Retirement does not reacquire that lock, and
+the statically empty `Infallible` manifest has no carrier callback to invoke.
+This closes tuple-and-cons shared ownership only. Production graph building,
+transfer consumers, heap-copy installation, durable holders, and the remaining
+term families stay open for the direct 5b cutover.
 
 The following destination transaction is private Slice 4 evidence for a
 possible 5c design only. It selects no 5b slot, clock, guard, receipt, or
@@ -1013,14 +1031,16 @@ contains its audited tagged-pointer kernel.
   The tuple and cons
   [unique-owner precursor](../perf/experiments/term-fragment-unique-lifecycle.md)
   then consumes that proof into VM-bound `Building`, `SealedUnique`, and
-  `InTransit` owners plus a pre-install `UniqueAttachmentCandidate`. The same
-  feature's completed Slice 4 owner joins its publication marker, two stable
-  direct spaces, and a lazy cold directory in one private owner. Its guarded
-  append-only transaction publishes a sole-owner Fragment payload, then mints
-  a move-only nonowning capability. Its borrowed projection and immediate
-  tuple-and-cons scan remain private and thread-bound. `ProcessHeap` receives
-  the owner only through the atomic 5b replacement, never through an optional
-  or parallel sidecar.
+  `InTransit` owners plus a pre-install `UniqueAttachmentCandidate`. A second
+  consuming branch publishes `SealedUnique` as `SharedImmutableFragment` and
+  can mint a complete batch of exact owner-plus-`RootId` capabilities. The
+  same feature's completed Slice 4 owner joins its publication marker, two
+  stable direct spaces, and a lazy cold directory in one private owner. Its
+  guarded append-only transaction publishes a sole-owner Fragment payload,
+  then mints a move-only nonowning capability. Its borrowed projection and
+  immediate tuple-and-cons scan remain private and thread-bound. `ProcessHeap`
+  receives the owner only through the atomic 5b replacement, never through an
+  optional or parallel sidecar.
 - `unsafe-region-set-storage-tournament` is the historical direct, default-off
   ADR 0046 evidence feature. It implies `term-heap-kernel-migration`, is not
   forwarded by another crate, and rejects both `unsafe-arena` and
@@ -1334,7 +1354,9 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots \
   execution_word::region_set::storage::tests::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases \
   execution_word::region_set::storage::tests::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes \
-  execution_word::region_set::storage::tests::b5_miri_expanded_build_faults_drop_only_initialized_typed_records
+  execution_word::region_set::storage::tests::b5_miri_expanded_build_faults_drop_only_initialized_typed_records \
+  execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact \
+  execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch
 do
   MIRIFLAGS=-Zmiri-strict-provenance \
     cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \

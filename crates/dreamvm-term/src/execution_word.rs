@@ -24,10 +24,12 @@ use std::rc::Rc;
 
 pub use fragment_lifecycle::{
     FragmentAttachmentDestinationClaim, FragmentBuildRejection, FragmentLifecycleSnapshot,
-    FragmentOwnerGeneration, FragmentVmDomain, FragmentVmOwner, InTransitUniqueFragment, RootGroup,
-    RootId, SealedUniqueFragment, TupleConsFragmentBuilding, TupleConsFragmentManifest,
-    UniqueAttachmentCandidate, UniqueFragmentAdmissionRejection, UniqueFragmentIdentity,
-    UniqueFragmentTransferRejection, UniqueFragmentTransferTicket,
+    FragmentOwnerGeneration, FragmentShareRejection, FragmentVmDomain, FragmentVmOwner,
+    InTransitUniqueFragment, RootGroup, RootId, SealedUniqueFragment, SharedFragmentRoot,
+    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
+    TupleConsFragmentBuilding, TupleConsFragmentManifest, UniqueAttachmentCandidate,
+    UniqueFragmentAdmissionRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
+    UniqueFragmentTransferTicket,
 };
 pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,

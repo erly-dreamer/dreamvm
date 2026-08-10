@@ -1,0 +1,10 @@
+error[E0624]: method `resolve` is private
+ --> tests/ui/fragment_lifecycle/shared_root_no_projection.rs:4:18
+  |
+4 |     let _ = root.resolve();
+  |                  ^^^^^^^ private method
+  |
+ ::: src/execution_word/fragment_lifecycle.rs
+  |
+  |     fn resolve(&self) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
+  |     ---------------------------------------------------------------------------------- private method defined here

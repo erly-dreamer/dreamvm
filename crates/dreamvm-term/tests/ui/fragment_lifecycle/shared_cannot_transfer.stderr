@@ -1,0 +1,11 @@
+error[E0599]: no method named `into_transit` found for struct `dreamvm_term::SharedImmutableFragment` in the current scope
+ --> tests/ui/fragment_lifecycle/shared_cannot_transfer.rs:7:22
+  |
+7 |     let _ = fragment.into_transit(destination);
+  |                      ^^^^^^^^^^^^
+  |
+help: there is a method `into_raw` with a similar name, but with different arguments
+ --> $CARGO/yoke-$VERSION/src/cartable_ptr.rs
+  |
+  |     fn into_raw(self) -> NonNull<Self::Raw>;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

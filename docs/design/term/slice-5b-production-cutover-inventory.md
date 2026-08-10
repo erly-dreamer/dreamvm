@@ -184,11 +184,14 @@ temporary `Vec<Term>`.
 
 Slice 4 and Slice 5a are necessary but insufficient:
 
-- `TupleConsFragmentBuilding`, `SealedUniqueFragment`, and
-  `InTransitUniqueFragment` prove the minimum unique lifecycle for the tuple
-  and cons structural proof. The path currently ends at an attachment
-  candidate and has no production graph builder or receiver heap-copy
-  installer.
+- `TupleConsFragmentBuilding`, `SealedUniqueFragment`,
+  `InTransitUniqueFragment`, and `SharedImmutableFragment` prove the tuple and
+  cons lifecycle precursor. The shared branch is one-way safe `Arc` ownership,
+  publishes complete root-capability batches pairing the exact owner with each
+  `RootId`, rolls back partial preparation, and gives final-owner drop the sole
+  retirement authority. The unique transfer path still ends at an attachment
+  candidate. Neither branch supplies a production graph builder, public owner,
+  durable holder, or receiver heap-copy installer.
 - `RegionSetOwner` can shallow-validate a root word and privately attach one
   unique tuple or cons proof. It cannot allocate production process objects,
   trace complete interiors, rewrite words, or install a copied Fragment root.
