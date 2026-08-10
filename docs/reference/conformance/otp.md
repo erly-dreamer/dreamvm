@@ -20,28 +20,45 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-213 suites, 5039 cases. **4636 actually compared**, of which 3425 agree with C BEAM. 65 suites are fully compared and fully agreeing.
+230 suites, 5268 cases. **4855 actually compared**, of which 3529 agree with C BEAM. 68 suites are fully compared and fully agreeing.
 
-**403 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**413 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**Coverage: 213 of 268 suites in the fetched corpus have a baseline; 55 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 230 of 268 suites in the fetched corpus have a baseline; 38 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
-**12 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**13 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
 | `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 31 | 1 | 1 |
+| `driver_SUITE.erl` | `erts/emulator/test/driver_SUITE.erl` | 54 | 54 | 4 | 50 | 0 |
+| `dump_SUITE.erl` (did not finish) | `erts/emulator/test/dump_SUITE.erl` | 2 | 0 | 0 | 0 | 2 |
+| `efile_SUITE.erl` | `erts/emulator/test/efile_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
+| `erl_debugger_SUITE.erl` | `erts/emulator/test/erl_debugger_SUITE.erl` | 32 | 31 | 2 | 29 | 1 |
+| `erl_drv_thread_SUITE.erl` | `erts/emulator/test/erl_drv_thread_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
+| `erl_link_SUITE.erl` | `erts/emulator/test/erl_link_SUITE.erl` | 18 | 18 | 9 | 9 | 0 |
 | `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 10 | 5 | 5 | 0 |
+| `evil_SUITE.erl` | `erts/emulator/test/evil_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
+| `exception_SUITE.erl` | `erts/emulator/test/exception_SUITE.erl` | 18 | 18 | 15 | 3 | 0 |
+| `float_SUITE.erl` | `erts/emulator/test/float_SUITE.erl` | 19 | 19 | 18 | 1 | 0 |
 | `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 20 | 16 | 4 | 0 |
+| `gc_SUITE.erl` | `erts/emulator/test/gc_SUITE.erl` | 12 | 12 | 8 | 4 | 0 |
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
 | `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 7 | 6 | 6 | 0 | 1 |
+| `hello_SUITE.erl` | `erts/emulator/test/hello_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
+| `hibernate_SUITE.erl` | `erts/emulator/test/hibernate_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
+| `iovec_SUITE.erl` | `erts/emulator/test/iovec_SUITE.erl` | 15 | 15 | 15 | 0 | 0 |
+| `jit_SUITE.erl` | `erts/emulator/test/jit_SUITE.erl` | 8 | 8 | 0 | 8 | 0 |
+| `lcnt_SUITE.erl` | `erts/emulator/test/lcnt_SUITE.erl` | 7 | 0 | 0 | 0 | 7 |
 | `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
+| `module_info_SUITE.erl` | `erts/emulator/test/module_info_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
 | `monitor_SUITE.erl` (did not finish) | `erts/emulator/test/monitor_SUITE.erl` | 22 | 0 | 0 | 0 | 22 |
 | `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 1 | 0 | 23 |
 | `multi_load_SUITE.erl` | `erts/emulator/test/multi_load_SUITE.erl` | 5 | 5 | 3 | 2 | 0 |
 | `native_record_SUITE.erl` | `erts/emulator/test/native_record_SUITE.erl` | 11 | 11 | 7 | 4 | 0 |
 | `nested_SUITE.erl` | `erts/emulator/test/nested_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `nif_SUITE.erl` | `erts/emulator/test/nif_SUITE.erl` | 84 | 84 | 84 | 0 | 0 |
+| `node_container_SUITE.erl` | `erts/emulator/test/node_container_SUITE.erl` | 1 | 1 | 0 | 1 | 0 |
 | `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
 | `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 14 | 0 | 0 |
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
@@ -252,6 +269,13 @@ they are real measurements, but the run measured nothing end to end: none of it
 is counted as agreement anywhere on this page. The abort itself carries a
 register classification, exactly as a divergence does.
 
+### `dump_SUITE.erl`
+
+`erts/emulator/test/dump_SUITE.erl`
+
+- `dream` stopped: **exit**, after 2 case(s).
+
+**UNCLASSIFIED.** 
 ### `monitor_SUITE.erl`
 
 `erts/emulator/test/monitor_SUITE.erl`
@@ -408,6 +432,115 @@ The same `[]` answer is noted at its source in
 `dreamvm-bif-erlang/src/process.rs`, whose comment carries the older and now
 too-general claim.
 
+### `driver_SUITE.erl`
+
+`erts/emulator/test/driver_SUITE.erl`
+
+- **`a_test`** — UNCLASSIFIED. 
+- **`async_blast`** — UNCLASSIFIED. 
+- **`bad_fd_in_pollset`** — UNCLASSIFIED. 
+- **`caller`** — UNCLASSIFIED. 
+- **`consume_timeslice`** — UNCLASSIFIED. 
+- **`driver_monitor`** — UNCLASSIFIED. 
+- **`driver_select_use`** — UNCLASSIFIED. 
+- **`driver_system_info_base_ver`** — UNCLASSIFIED. 
+- **`driver_system_info_current_ver`** — UNCLASSIFIED. 
+- **`driver_system_info_prev_ver`** — UNCLASSIFIED. 
+- **`driver_unloaded`** — UNCLASSIFIED. 
+- **`env`** — UNCLASSIFIED. 
+- **`erl_errno_id`** — UNCLASSIFIED. 
+- **`fd_change`** — UNCLASSIFIED. 
+- **`invalid_extended_marker_drv`** — UNCLASSIFIED. 
+- **`io_ready_exit`** — UNCLASSIFIED. 
+- **`ioq_exit_ready_async`** — UNCLASSIFIED. 
+- **`ioq_exit_ready_input`** — UNCLASSIFIED. 
+- **`ioq_exit_ready_input_async`** — UNCLASSIFIED. 
+- **`ioq_exit_ready_output`** — UNCLASSIFIED. 
+- **`ioq_exit_ready_output_async`** — UNCLASSIFIED. 
+- **`ioq_exit_timeout`** — UNCLASSIFIED. 
+- **`ioq_exit_timeout_async`** — UNCLASSIFIED. 
+- **`larger_major_vsn_drv`** — UNCLASSIFIED. 
+- **`larger_minor_vsn_drv`** — UNCLASSIFIED. 
+- **`lots_of_used_fds_on_boot`** — UNCLASSIFIED. 
+- **`many_events`** — UNCLASSIFIED. 
+- **`missing_callbacks`** — UNCLASSIFIED. 
+- **`otp_6602`** — UNCLASSIFIED. 
+- **`otp_6879`** — UNCLASSIFIED. 
+- **`otp_9302`** — UNCLASSIFIED. 
+- **`outputv_echo`** — UNCLASSIFIED. 
+- **`outputv_errors`** — UNCLASSIFIED. 
+- **`peek_non_existing_queue`** — UNCLASSIFIED. 
+- **`poll_pipe`** — UNCLASSIFIED. 
+- **`queue_echo`** — UNCLASSIFIED. 
+- **`smaller_major_vsn_drv`** — UNCLASSIFIED. 
+- **`smaller_minor_vsn_drv`** — UNCLASSIFIED. 
+- **`smp_select`** — UNCLASSIFIED. 
+- **`steal_control`** — UNCLASSIFIED. 
+- **`thr_free_drv`** — UNCLASSIFIED. 
+- **`thr_msg_blast`** — UNCLASSIFIED. 
+- **`thread_mseg_alloc_cache_clean`** — UNCLASSIFIED. 
+- **`timer_cancel`** — UNCLASSIFIED. 
+- **`timer_change`** — UNCLASSIFIED. 
+- **`timer_delay`** — UNCLASSIFIED. 
+- **`timer_measure`** — UNCLASSIFIED. 
+- **`use_fallback_pollset`** — UNCLASSIFIED. 
+- **`z_test`** — UNCLASSIFIED. 
+- **`zero_extended_marker_garb_drv`** — UNCLASSIFIED. 
+
+### `efile_SUITE.erl`
+
+`erts/emulator/test/efile_SUITE.erl`
+
+- **`iter_max_files`** — UNCLASSIFIED. 
+
+### `erl_debugger_SUITE.erl`
+
+`erts/emulator/test/erl_debugger_SUITE.erl`
+
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`test_all_functions_fail_with_undef`** — UNCLASSIFIED. 
+- **`test_bps_work_with_a_huge_stack_depth_which_should_require_gc`** — UNCLASSIFIED. 
+- **`test_bps_work_with_large_number_of_live_xregs`** — UNCLASSIFIED. 
+- **`test_breakpoints_1_works`** — UNCLASSIFIED. 
+- **`test_breakpoints_3_agrees_with_breakpoints_1`** — UNCLASSIFIED. 
+- **`test_can_toggle_instrumentations`** — UNCLASSIFIED. 
+- **`test_debugger_unregistered_when_dead`** — UNCLASSIFIED. 
+- **`test_hitting_bp_avoids_blocking_debugger`** — UNCLASSIFIED. 
+- **`test_hitting_bp_stops_and_notifies_debugger_process`** — UNCLASSIFIED. 
+- **`test_peek_stack_frame_slot_works`** — UNCLASSIFIED. 
+- **`test_peek_xreg_works`** — UNCLASSIFIED. 
+- **`test_register_and_unregister_debugger`** — UNCLASSIFIED. 
+- **`test_setting_bp_fails_on_module_loaded_without_line_bp_instrumentation`** — UNCLASSIFIED. 
+- **`test_setting_bp_fails_on_module_not_found`** — UNCLASSIFIED. 
+- **`test_setting_bp_fails_on_non_existent_line`** — UNCLASSIFIED. 
+- **`test_setting_bp_fails_on_nonexecutable_line`** — UNCLASSIFIED. 
+- **`test_setting_bp_fails_on_recently_deleted_module`** — UNCLASSIFIED. 
+- **`test_setting_bp_fails_on_unsupported_lines`** — UNCLASSIFIED. 
+- **`test_stack_frames_returns_breakpoint_frame`** — UNCLASSIFIED. 
+- **`test_stack_frames_returns_catch`** — UNCLASSIFIED. 
+- **`test_stack_frames_returns_frames`** — UNCLASSIFIED. 
+- **`test_stack_frames_returns_running_if_not_suspended`** — UNCLASSIFIED. 
+- **`test_stack_frames_returns_y_regs_controlled_by_size`** — UNCLASSIFIED. 
+- **`test_stack_frames_works_with_hibernate`** — UNCLASSIFIED. 
+- **`test_supported_returns_false`** — UNCLASSIFIED. 
+- **`test_supported_returns_true`** — UNCLASSIFIED. 
+- **`test_toggle_instrumentations_validates_input`** — UNCLASSIFIED. 
+
+### `erl_link_SUITE.erl`
+
+`erts/emulator/test/erl_link_SUITE.erl`
+
+- **`busy_dist_port_link`** — UNCLASSIFIED. 
+- **`busy_dist_port_monitor`** — UNCLASSIFIED. 
+- **`dist_links`** — UNCLASSIFIED. 
+- **`dist_process_monitors`** — UNCLASSIFIED. 
+- **`links`** — UNCLASSIFIED. 
+- **`monitor_nodes`** — UNCLASSIFIED. 
+- **`otp_17127_local_link_with_simultaneous_link_unlink`** — UNCLASSIFIED. 
+- **`otp_17127_local_random`** — UNCLASSIFIED. 
+- **`process_monitors`** — UNCLASSIFIED. 
+
 ### `erts_debug_SUITE.erl`
 
 `erts/emulator/test/erts_debug_SUITE.erl`
@@ -418,6 +551,20 @@ too-general claim.
 - **`term_type`** — ADDRESS. erts_debug:term_type/1 reports DREAM's own term classification where the suite expects C BEAM's. Some answers are reproducible from DREAM's representation and some name C BEAM layouts that do not exist here; needs a per-answer comparison before it is split between ADDRESS and OUT-OF-DOMAIN.
 - **`test_size`** — DEFERRED. erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.
 
+### `exception_SUITE.erl`
+
+`erts/emulator/test/exception_SUITE.erl`
+
+- **`error_info`** — UNCLASSIFIED. 
+- **`line_numbers`** — UNCLASSIFIED. 
+- **`top_of_stacktrace`** — UNCLASSIFIED. 
+
+### `float_SUITE.erl`
+
+`erts/emulator/test/float_SUITE.erl`
+
+- **`arith`** — UNCLASSIFIED. 
+
 ### `fun_SUITE.erl`
 
 `erts/emulator/test/fun_SUITE.erl`
@@ -427,17 +574,65 @@ too-general claim.
 - **`spurious_badfun`** — ADDRESS. A fun that OTP calls raises {badfun, _} on DREAM. Not yet isolated.
 - **`t_arity`** — ADDRESS. Not yet isolated.
 
+### `gc_SUITE.erl`
+
+`erts/emulator/test/gc_SUITE.erl`
+
+- **`alias_signals_in_gc`** — UNCLASSIFIED. 
+- **`gc_dirty_exec_proc`** — UNCLASSIFIED. 
+- **`gc_signal_order`** — UNCLASSIFIED. 
+- **`max_heap_size`** — UNCLASSIFIED. 
+
 ### `guard_SUITE.erl`
 
 `erts/emulator/test/guard_SUITE.erl`
 
 - **`type_tests`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
 
+### `hello_SUITE.erl`
+
+`erts/emulator/test/hello_SUITE.erl`
+
+- **`hello`** — UNCLASSIFIED. 
+
+### `hibernate_SUITE.erl`
+
+`erts/emulator/test/hibernate_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`dynamic_call`** — UNCLASSIFIED. 
+- **`in_place`** — UNCLASSIFIED. 
+- **`min_heap_size`** — UNCLASSIFIED. 
+- **`no_heap`** — UNCLASSIFIED. 
+- **`stuck_dirty_hibernate`** — UNCLASSIFIED. 
+
+### `jit_SUITE.erl`
+
+`erts/emulator/test/jit_SUITE.erl`
+
+- **`annotate`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`jmsingle`** — UNCLASSIFIED. 
+- **`named_labels`** — UNCLASSIFIED. 
+- **`perfdirectory_not_set`** — UNCLASSIFIED. 
+- **`perfdirectory_set`** — UNCLASSIFIED. 
+- **`symbols`** — UNCLASSIFIED. 
+
 ### `list_bif_SUITE.erl`
 
 `erts/emulator/test/list_bif_SUITE.erl`
 
 - **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
+
+### `module_info_SUITE.erl`
+
+`erts/emulator/test/module_info_SUITE.erl`
+
+- **`native`** — UNCLASSIFIED. 
+- **`nifs`** — UNCLASSIFIED. 
 
 ### `multi_load_SUITE.erl`
 
@@ -454,6 +649,32 @@ too-general claim.
 - **`dist`** — UNCLASSIFIED. 
 - **`external_term_format`** — UNCLASSIFIED. 
 - **`records_module`** — UNCLASSIFIED. 
+
+### `node_container_SUITE.erl`
+
+`erts/emulator/test/node_container_SUITE.erl`
+
+- **`bad_nc`** — UNCLASSIFIED. 
+- **`cmp`** — UNCLASSIFIED. 
+- **`dist_entry_gc`** — UNCLASSIFIED. 
+- **`dist_link_refc`** — UNCLASSIFIED. 
+- **`dist_monitor_refc`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`ets_refc`** — UNCLASSIFIED. 
+- **`huge_ref`** — UNCLASSIFIED. 
+- **`iter_max_procs`** — UNCLASSIFIED. 
+- **`magic_ref`** — UNCLASSIFIED. 
+- **`match_spec_refc`** — UNCLASSIFIED. 
+- **`node_controller_refc`** — UNCLASSIFIED. 
+- **`node_table_gc`** — UNCLASSIFIED. 
+- **`persistent_term`** — UNCLASSIFIED. 
+- **`pid_wrap`** — UNCLASSIFIED. 
+- **`port_wrap`** — UNCLASSIFIED. 
+- **`ref_eq`** — UNCLASSIFIED. 
+- **`round_trip_eq`** — UNCLASSIFIED. 
+- **`term_to_binary_to_term_eq`** — UNCLASSIFIED. 
+- **`timer_refc`** — UNCLASSIFIED. 
+- **`unique_pid`** — UNCLASSIFIED. 
 
 ### `nofrag_SUITE.erl`
 
