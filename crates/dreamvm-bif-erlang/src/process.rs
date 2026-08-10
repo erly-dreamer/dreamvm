@@ -7074,11 +7074,20 @@ fn bif_registered(
 /// surface so debug instruments and any later boot-path code that calls it
 /// resolve a real list rather than `undef`.
 ///
-/// Order is unspecified per OTP -- the underlying `ProcessTable` iteration
-/// order is the implementation choice.
+/// Order is unspecified per OTP -- the node-wide live-set snapshot order is
+/// the implementation choice.
 ///
-/// OTP source: `erts/emulator/beam/bif.c::processes_0` -- walks the global
-/// process table and collects every live PID.
+/// The answer is node-wide, not scheduler-wide. OTP has one process table for
+/// the whole node; DREAM gives each scheduler its own resident records and
+/// shares one `LiveSet` between them, so `vm_live_pids` is the only source
+/// that sees a process homed on a sibling. Asking the caller's own scheduler
+/// instead returns a plausible non-empty list that silently omits every
+/// process the caller does not share a scheduler with -- and since
+/// `is_process_alive/1` already answers from the shared set, the two BIFs
+/// would disagree about the same pid.
+///
+/// OTP source: `erts/emulator/beam/bif.c::processes_0` -- `erts_ptab_list`
+/// over the global `erts_proc` table.
 #[bif(
     module = "erlang",
     name = "processes",
@@ -7094,7 +7103,7 @@ fn bif_processes(
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
     let pids = table
-        .resident_pids()
+        .vm_live_pids()
         .into_iter()
         .map(Term::pid)
         .collect::<Vec<_>>();
@@ -7118,10 +7127,13 @@ fn bif_processes(
 /// - `IterRef != 0` (already delivered a batch) → return `none` (exhausted).
 ///
 /// The snapshot is a point-in-time collection of live pids at the moment of
-/// the first call; no cursor state is preserved across BIF calls. This is
-/// correct for the single-scheduler DREAM runtime and consistent with the
-/// OTP contract ("all pids alive when `processes_iterator/0` was called and
-/// still alive at some point during iteration will appear in the results").
+/// the first call; no cursor state is preserved across BIF calls. That is
+/// consistent with the OTP contract ("all pids alive when
+/// `processes_iterator/0` was called and still alive at some point during
+/// iteration will appear in the results"), and it must come from the same
+/// node-wide live set `erlang:processes/0` reads -- an iterator that walked
+/// only the caller's scheduler would contradict the list BIF it is the
+/// streaming form of.
 ///
 /// Needs `wants_process = true` for `ProcessTable` access; registered in
 /// `PROCESS_BIF_REGISTRY` rather than the stateless `BifTable`.
@@ -7160,7 +7172,7 @@ fn bif_erts_internal_processes_next(
     // into this BIF until the list is exhausted. On exhaustion it calls with
     // the returned IterRef (1), which hits the `ref_val != 0` branch above.
     let pids = table
-        .resident_pids()
+        .vm_live_pids()
         .into_iter()
         .map(Term::pid)
         .collect::<Vec<_>>();

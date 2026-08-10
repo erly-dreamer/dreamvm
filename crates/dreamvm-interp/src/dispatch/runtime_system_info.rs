@@ -603,8 +603,14 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         "wordsize" | "wordsize_external" | "wordsize_internal" => {
             Some(Term::from((usize::BITS / 8) as i64))
         }
+        // Node-wide, matching `erlang:processes/0`'s length rather than the
+        // calling scheduler's resident count. OTP source:
+        // `erl_bif_info.c::system_info_1` `am_process_count` ->
+        // `erts_ptab_count(&erts_proc)`, the same global table `processes_0`
+        // walks. A per-scheduler count would make `length(processes())` and
+        // `process_count` disagree on a multi-scheduler node.
         "process_count" => {
-            let count = ctx.resident_ops.resident_count() as i64;
+            let count = ctx.resident_ops.vm_live_count() as i64;
             Some(Term::from(count))
         }
 

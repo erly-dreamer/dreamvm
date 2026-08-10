@@ -1465,9 +1465,26 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Return an owned snapshot of every VM-wide live process identity.
+    ///
+    /// This is the enumeration answer for anything that asks about the node
+    /// rather than about one scheduler: `erlang:processes/0`, the
+    /// `processes_iterator/0` batch, and VM-wide fan-out such as code purge.
+    /// [`Self::resident_pids`] answers a strictly narrower question and gives
+    /// a caller that meant "the node" a plausible, silently short list.
     #[must_use]
     pub fn vm_live_pids(&self) -> Vec<Pid> {
         self.table.live_set_handle().snapshot()
+    }
+
+    /// Return the number of VM-wide live processes.
+    ///
+    /// The count peer of [`Self::vm_live_pids`], and what
+    /// `erlang:system_info(process_count)` reports. Counted from the same
+    /// publication shards, so it agrees with the snapshot's length up to
+    /// concurrent lifecycle changes between the two calls.
+    #[must_use]
+    pub fn vm_live_count(&self) -> usize {
+        self.table.live_set_handle().len()
     }
 
     /// Retain a read-only semantic exit probe for an async barrier.
