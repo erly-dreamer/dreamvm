@@ -440,6 +440,69 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Every application's own group leader is a dead pid, so writing through it
+  hangs.** `application_master:init/3` freezes its relay target once, at start:
+  `OldGleader = case group_leader() == whereis(init) of true -> init; false ->
+  group_leader() end`. The `init` ATOM is the case OTP relies on --
+  `relay_to_group_leader/2` then resolves `whereis(user)` per request, and
+  `init.erl`'s own catch-all clause spells out why ("io_requests may end up
+  here from various processes that have init as their group_leader. Most
+  notably all application_master processes have init as their gl"). DREAM
+  registers its `init` stub in `register_kernel_io_processes`, which runs AFTER
+  `run_start_apps`, so at every application master's start `whereis(init)` is
+  `undefined`, the comparison is false, and the master freezes whatever early
+  boot pid was its group leader. Those pids are dead by the time anyone writes:
+  `<0.2.0>` is already gone on an idle node. The send succeeds silently, no
+  `{io_reply, ...}` ever comes, and the caller waits forever.
+
+  Measured: `io:format(GL, "hello~n", [])` where `GL` is `kernel_sup`'s group
+  leader returns `ok` on OTP and never returns on DREAM, for a perfectly valid
+  format string. It is not an error path -- any code whose group leader is its
+  application master hangs on its first write. Most code escapes only because
+  it writes to `user` directly.
+
+  The fix is boot ORDERING, not io: register the `init` sink before the
+  application controller starts and give the boot chain that pid as its group
+  leader, so OTP's own `init`-atom branch takes over. Owner:
+  `crates/dreamvm-cli/src/daemon_cmd.rs`. The eight `{dev=application_master}`
+  rows in `crates/dreamvm-cli/tests/dream_io_device_error_info_diff.rs` are the
+  standing evidence; delete them from `KNOWN_DIVERGENT_MARKERS` when it lands.
+  `dreamvm_user_io:init_sink_loop/0` already relays io_requests to `user`, so
+  the sink is ready to be the target.
+
+- **`io:format/2` with a self group leader writes to stdout where OTP raises
+  `calling_self`.** OTP's `execute_request(Pid, _, ErrorTag) when Pid =:=
+  self()` refuses the request for ANY device that resolves to the caller,
+  including the default-output path through `group_leader()`. DREAM's
+  `resolve_gl_device` fast-paths a group leader equal to the caller straight to
+  host stdout, so the write lands and answers `ok`. Every EXPLICIT device form
+  (`io:put_chars/2`, `io:format/3`, `io:fwrite/3`) already answers
+  `calling_self` via `io_device_precheck`; only the group-leader form is left.
+
+  Closing it means separating "no group leader recorded" from "group leader is
+  explicitly self" in `resolve_gl_device`, which is why it was not folded into
+  the device precheck: DREAM leaves `group_leader` unset on many processes and
+  the two states currently collapse to the same stdout fast path. Owner:
+  `crates/dreamvm-bif-erlang/src/io_format.rs`. Evidence: the `{gl=self}` row
+  in `dream_io_device_error_info_diff.rs`.
+
+- **`io_SUITE` still cannot run to completion under the corpus tier, now
+  wedging in `file_io_server`.** With the io-device hang fixed the suite gets
+  much further, but `cargo xtask corpus regen otp/lib/stdlib/test/io_SUITE.erl`
+  still times out; the stall dump shows a process `TrapWaiting` inside
+  `file_io_server` with the rest of the node idle. That is a different device
+  from the one this lane fixed and needs its own reduction. Until it runs there
+  is no `io_SUITE` baseline, so the 127 `error_info` calls are covered by
+  `dream_io_device_error_info_diff.rs` instead.
+
+- **Three `dreamvm-bif-erlang::os_getenv` unit tests contradict the landed
+  `error_info` fix.** `getenv_1_accepts_binary_var_name`,
+  `putenv_accepts_binary_key_and_value` and `getenv_1_empty_charlist_is_badarg`
+  assert the pre-fix behaviour, which the BIF `error_info` work deliberately
+  changed to OTP's (binaries and an empty name are `badarg`). They fail on
+  `main` and are unrelated to any io change. Update the assertions to the OTP
+  answers the enumeration proved.
+
 - **A `.beam` DREAM compiled with a regex literal in it does not load on
   C BEAM.** `re:compile/2` with `export` is a documented *cross-VM*
   serialisation — the `{re_exported_pattern, Header, Source, Opts, Encoded}`
