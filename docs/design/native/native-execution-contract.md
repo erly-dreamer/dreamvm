@@ -4,8 +4,10 @@
 
 Status: Selected contract for C0. The inactive P1 loader, private caller-scoped
 accounting, P2 `TextArtifact` seal, and bounded VM-local P3 store are
-implemented. The P3 request remains unreachable. Binding and production
-adoption remain absent. The owning work is the
+implemented. The P3 request remains unreachable. The code-server half of P4
+now retains one unissued `CommittedGenerationSeal` only after the complete
+load publication transaction. The service binding directory, `BindingOpen`,
+`CodeBinding`, and production adoption remain absent. The owning work is the
 [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
 Production adoption belongs to C4 and C5.
 
@@ -100,7 +102,12 @@ C4 text ownership crosses four boundaries in order:
 | P4 | Exact-generation `CodeBinding` published in the service directory through one consumed `BindingOpen` | Code-server-owned committed-generation capability, late revalidation, atomic publication, stale-result rejection, and activation- and continuation-owned lease conservation | Service ownership of generation lifecycle or outstanding leases; publication by compile request, digest, address, or current-code lookup |
 
 P1 through P3 now complete the first three rows without adding generated-code
-runtime reachability.
+runtime reachability. P4 is intentionally split at its authority boundary.
+The code server implements the first prerequisite: exact generation records,
+complete-transaction receipts, and one retained unissued seal. The service
+directory half remains absent. In particular, the construction pairing cannot
+query or extract that seal, and no product can bind until C5 selects an
+eligible product and the exact literal/material-owner schema exists.
 The private consumer validates the unpublished draft into a declared
 `TextArtifactDescriptor`, then joins every field to the closed `TextArtifact`
 and actual maps. It moves both maps and the final-owner terminal into one outer
@@ -144,6 +151,13 @@ byte measurements. P3 therefore does not claim complete physical or RSS
 conservation. The request has no production caller, so P3 does not compile or
 map beside the legacy hook and exposes no lookup, address, binding,
 publication, or invocation route.
+
+One native service construction also creates an opaque, move-only provenance
+pair. The concrete backend retains one half and the same VM's code server
+consumes the other half exactly once during `Environment` construction. The
+pair is not a semantic VM identity and exposes no equality, hash, display,
+serialization, store, or query operation. Equal plans in two VMs therefore do
+not create interchangeable receipt or generation authority.
 
 P1 owns each map exactly once by value. The loader inventories every allocated
 section, requires the exact 64-bit little-endian x86_64 ELF target, accepts
@@ -316,6 +330,28 @@ narrow seal/open boundary.
 | Consume open | Revalidate binding table, VM, generation, callable lifecycle, route, product, runtime fingerprints, and provider prefixes, then atomically publish the complete entry/context pair | A stale result may retain text but cannot publish; the token is consumed or abandoned once |
 | Execute and purge | Entry consumes production `RunLease`; every active, helper, exit, statepoint, parent, and suspended use owns the required binding lease. Yield returns the run lease before publication, and resume consumes a fresh one. The code server closes generation admission before the service closes the binding and waits for leases | Text retires only after all activation- and continuation-owned binding leases and text leases are gone |
 
+The current implementation reaches only `Seal generation`. Single and batch
+load routes prevalidate staged tokens and reserve exact generation records,
+container capacity, and complete-batch metadata before opening NIF resource
+rows or performing the first interpreter mutation. A precommit failure rolls
+back opened resource rows and terminal-aborts every exact offered candidate
+after consuming its token, while a stale token cannot remove a newer
+candidate. The scheduler retains the receipt under the code-server lock until
+dispatch, module generation, and epoch publication complete. Finishing then
+moves the already-reserved records into exact current slots without allocating
+or partially sealing a batch. Abandonment leaves committed bytecode callable
+but native-incapable. Raw commit, lookup, mirror, abort, and failed `on_load`
+paths cannot obtain a receipt. Current and old retain separate checked,
+nonwrapping lifecycle records even for identical source bytes.
+
+The code-server entry owns the strong prepared record immediately after its
+interpreter commit. The receipt retains only a weak one-shot reference. Its
+drop and every intervening route change terminalize an unissued record, while
+code-server teardown invalidates the weak reference without being pinned by
+it. Final sealing compares the exact record allocation and still-prepared
+state, so replacement and rollback of the same module allocation cannot form
+an ABA path to native authority.
+
 The code-server candidate counter may protect staging before commit. It is not
 the durable committed generation seal. Likewise, locating a catalog candidate
 by raw source digest is discovery only. Neither operation binds native code to
@@ -411,14 +447,15 @@ dispatch authority.
 
 ## Documentation and activation boundary
 
-The C0 slice selected architecture and deletion evidence. The first C4 slice
-now activates `NativeExecutionProduct`, artifact-key-v2, manifest-v1 joining,
-and typed catalog classification. It does not:
+The C0 slice selected architecture and deletion evidence. Later C4 slices now
+implement `NativeExecutionProduct`, artifact-key-v2, manifest-v1 joining, P1,
+P2, the unreachable P3 store, and the code-server generation-seal half of P4.
+They do not:
 
-- implement `BindingOpen`;
+- implement `BindingOpen`, `CodeBinding`, or a service binding directory;
 - activate ABI major 2 or an `ExecutionWordV1` native product;
-- claim that a VM-local shared text owner or service binding exists;
-- prove P3 store ownership or P4 seal/open publication;
+- make the P3 request or a generation-seal consumer production-reachable;
+- treat `LegacyOwningAbi12` as eligible for a new binding;
 - change a public guide, SDK, or application workflow; or
 - alter term or runtime boundary schemas owned by ADR 0041.
 

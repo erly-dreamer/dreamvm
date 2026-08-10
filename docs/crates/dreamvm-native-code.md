@@ -9,7 +9,10 @@ defines the executable-product and generation-binding join. This crate now
 implements its closed product, persistent key, catalog-classification, and
 opaque VM-local service-lifetime vocabulary. Concrete storage and compilation
 remain backend concerns, while later VM-local binding authorities remain
-outside this slice.
+outside this slice. One service construction now also splits a private
+provenance allocation into move-only backend and code-server halves. That
+pairing is not semantic VM identity and exposes no equality, query,
+serialization, or reconstruction surface.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) selects the
 safe value-only descriptor joined to the private `TextArtifact` seal while
 leaving executable mapping ownership in the Cranelift adapter. This crate now
@@ -21,8 +24,10 @@ VM-local limits, and checked aggregate reservation arithmetic feed an opaque
 move-only service owner. The concrete Cranelift P3 store remains private to
 its backend. This crate exposes only stateless per-VM construction, immutable
 finalized plan facts, and one-way close. It exposes no store, key, artifact,
-address, binding, publication, invocation, or backend query. P4 remains absent
-and public AOT status is unchanged.
+address, binding, publication, invocation, or backend query. The code server's
+P4 generation-seal prerequisite now consumes the one-shot construction grant;
+the P4 service directory and binding-open protocol remain absent, and public
+AOT status is unchanged.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -70,7 +75,10 @@ native code.
   stateless construction policy only. Each build creates one independent
   backend lifetime, while the owner retains only immutable plan facts and a
   one-way close capability. Its fail-safe drop closes once and reveals no
-  concrete backend surface.
+  concrete backend surface. The same build creates an unforgeable paired
+  construction witness. The backend receives one move-only half and the owner
+  can surrender the other half exactly once to its VM's code server. Neither
+  half is cloneable, comparable, inspectable, or usable as a store operation.
 - `ArtifactManifest`, its exact versioned canonical encoding, bounded strict
   decoder, finished-object identity, runtime ABI requirements, complete closed
   definition graph, dense catalog ordinals, rejected BEAM entries, typed
@@ -148,7 +156,9 @@ ADR 0042 assigns this crate the backend-neutral vocabulary for the closed
 catalog classification, and the VM-neutral P2 descriptor schema are
 implemented here. The lower-layer opaque P3 lifetime boundary is implemented,
 and the Cranelift backend privately owns the concrete store. Binding-open and
-production text reachability remain continuation work.
+production text reachability remain continuation work. The construction-only
+pairing retained by the backend and code server supplies provenance for the
+implemented generation-seal prerequisite without creating a service request.
 
 - `LegacyOwningAbi12` is the only executable product. Native ABI major 2 and
   `ExecutionWordV1` are reservations without an exact minor, provider-layout,

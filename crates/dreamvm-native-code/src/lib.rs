@@ -163,6 +163,7 @@ pub use manifest::{
     ArtifactRelocationKind,
 };
 pub use native_code_service::{
+    NativeCodeBackendWitness, NativeCodeCodeServerGrant, NativeCodeCodeServerWitness,
     NativeCodeServiceBackendFactory, NativeCodeServiceFactory, NativeCodeServiceLifecycle,
     NativeCodeServiceOwner,
 };

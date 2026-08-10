@@ -17,10 +17,10 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{BeamSourceIdentity, DreamModule};
 use dreamvm_loader::RawBeamSha256;
 use dreamvm_native_code::{
-    ArtifactKeyDigest, NativeCodeServiceBackendFactory, NativeCodeServiceFactory,
-    NativeCodeServiceLifecycle, VmNativeTextBudgetDimension, VmNativeTextLimits, VmNativeTextPlan,
-    VmNativeTextPrebuildDeclaration, VmNativeTextReservation, VmNativeTextReservationError,
-    VmNativeTextRetainedActual,
+    ArtifactKeyDigest, NativeCodeBackendWitness, NativeCodeServiceBackendFactory,
+    NativeCodeServiceFactory, NativeCodeServiceLifecycle, VmNativeTextBudgetDimension,
+    VmNativeTextLimits, VmNativeTextPlan, VmNativeTextPrebuildDeclaration, VmNativeTextReservation,
+    VmNativeTextReservationError, VmNativeTextRetainedActual,
 };
 
 use crate::safe_artifact_loader::{
@@ -41,8 +41,12 @@ pub fn native_code_service_factory() -> NativeCodeServiceFactory {
 struct CraneliftNativeCodeServiceFactory;
 
 impl NativeCodeServiceBackendFactory for CraneliftNativeCodeServiceFactory {
-    fn build(&self, plan: Arc<VmNativeTextPlan>) -> Box<dyn NativeCodeServiceLifecycle> {
-        Box::new(NativeCodeService::new(plan))
+    fn build(
+        &self,
+        plan: Arc<VmNativeTextPlan>,
+        witness: NativeCodeBackendWitness,
+    ) -> Box<dyn NativeCodeServiceLifecycle> {
+        Box::new(NativeCodeService::new(plan, witness))
     }
 }
 
@@ -1161,14 +1165,24 @@ struct NativeCodeService {
     inner: Arc<ServiceInner>,
     sender: Mutex<Option<SyncSender<BuildCommand>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    _pairing: Option<NativeCodeBackendWitness>,
 }
 
 impl NativeCodeService {
-    fn new(plan: Arc<VmNativeTextPlan>) -> Self {
-        Self::new_with_limits(plan.clone(), plan.limits())
+    fn new(plan: Arc<VmNativeTextPlan>, witness: NativeCodeBackendWitness) -> Self {
+        Self::construct(plan.clone(), plan.limits(), Some(witness))
     }
 
+    #[cfg(test)]
     fn new_with_limits(plan: Arc<VmNativeTextPlan>, limits: VmNativeTextLimits) -> Self {
+        Self::construct(plan, limits, None)
+    }
+
+    fn construct(
+        plan: Arc<VmNativeTextPlan>,
+        limits: VmNativeTextLimits,
+        pairing: Option<NativeCodeBackendWitness>,
+    ) -> Self {
         let physical = StorePhysicalAccounting::default();
         let inner = Arc::new(ServiceInner {
             plan,
@@ -1186,6 +1200,7 @@ impl NativeCodeService {
                 inner,
                 sender: Mutex::new(Some(sender)),
                 worker: Mutex::new(Some(worker)),
+                _pairing: pairing,
             },
             Err(_) => {
                 // Resource exhaustion at VM composition is an unavailable
@@ -1197,6 +1212,7 @@ impl NativeCodeService {
                     inner,
                     sender: Mutex::new(None),
                     worker: Mutex::new(None),
+                    _pairing: pairing,
                 }
             }
         }
@@ -1903,7 +1919,7 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let plan = production_plan(&bif_table);
         let limits = plan.limits();
-        let service = NativeCodeService::new(Arc::clone(&plan));
+        let service = NativeCodeService::new_with_limits(Arc::clone(&plan), plan.limits());
         let module = lowered_fixture_module("arith", &bif_table);
         let expected_key = crate::compiler::static_artifact_key(
             module.metadata.source_identity,
@@ -2125,7 +2141,7 @@ mod tests {
         let bif_table = Arc::new(BifTable::new());
         let plan = production_plan(&bif_table);
         let limits = plan.limits();
-        let service = NativeCodeService::new(plan);
+        let service = NativeCodeService::new_with_limits(plan, limits);
         let waiter = pending(service.request_module(
             empty_module(BeamSourceIdentity::RawBeam(source(15))),
             bif_table,

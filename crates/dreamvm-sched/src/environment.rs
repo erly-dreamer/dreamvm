@@ -816,12 +816,14 @@ impl Environment {
     /// single-assignment `OnceLock`; the normal caller (`Scheduler::build`)
     /// always hands in a freshly constructed `VmRegistries`, so this only
     /// fires if a caller reuses the same `Arc<VmRegistries>` across two
-    /// `Environment::new` calls.
+    /// `Environment::new` calls. It also panics when a configured native-code
+    /// owner has already surrendered its one-shot code-server construction
+    /// grant, because such an owner cannot be paired safely with this VM.
     // These are distinct pre-built VM services. A construction options bag
     // would only obscure their ownership and add another assembly type.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        mut native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         dispatch_table: Arc<
@@ -864,6 +866,16 @@ impl Environment {
             .install_logging(Arc::clone(&logging_backend))
             .unwrap_or_else(|_| panic!("logging backend installed twice during VM construction"));
 
+        let code_server = match native_code_service.as_mut() {
+            Some(owner) => {
+                let grant = owner.take_code_server_grant().expect(
+                    "native-code owner retains its one-shot code-server construction grant",
+                );
+                CodeServer::new_with_native_code(grant)
+            }
+            None => CodeServer::new(),
+        };
+
         Self {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
             atom_table,
@@ -872,7 +884,7 @@ impl Environment {
             modules: RwLock::new(ModuleRegistry::new(dispatch_table, export_registry)),
             module_generation: AtomicU64::new(0),
             code_load_epoch: Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
-            code_server: Arc::new(Mutex::new(CodeServer::new())),
+            code_server: Arc::new(Mutex::new(code_server)),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             autoload: Mutex::new(AutoloadCoordinator::new(identity_domain.clone())),
             code_operations: Arc::new(Mutex::new(crate::code_service::CodeOperationQueue::new())),

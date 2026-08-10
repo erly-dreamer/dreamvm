@@ -1074,6 +1074,7 @@ mod tests {
         fn build(
             &self,
             _plan: std::sync::Arc<dreamvm_native_code::VmNativeTextPlan>,
+            _witness: dreamvm_native_code::NativeCodeBackendWitness,
         ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
             self.builds.fetch_add(1, Ordering::Relaxed);
             Box::new(RecordingNativeService {
@@ -1110,6 +1111,7 @@ mod tests {
         fn build(
             &self,
             _plan: std::sync::Arc<dreamvm_native_code::VmNativeTextPlan>,
+            _witness: dreamvm_native_code::NativeCodeBackendWitness,
         ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
             Box::new(CloseOrderNativeService {
                 environment: std::sync::Arc::clone(&self.environment),
@@ -1158,6 +1160,7 @@ mod tests {
         fn build(
             &self,
             _plan: std::sync::Arc<dreamvm_native_code::VmNativeTextPlan>,
+            _witness: dreamvm_native_code::NativeCodeBackendWitness,
         ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
             Box::new(BlockingNativeService {
                 entered: self.entered.clone(),

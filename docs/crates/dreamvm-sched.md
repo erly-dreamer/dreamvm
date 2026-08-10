@@ -165,6 +165,12 @@ diagnostics. No scheduler dispatch, compilation, loading, lookup, or native
 entry can reach the concrete store. Generic or inexact composition installs no
 owner and remains interpreter-only at this boundary.
 
+When that owner is present, `Environment` consumes its one-shot construction
+grant before storing the owner and gives the resulting opaque witness to its
+sole `CodeServer`. No-store construction still creates an interpreter-only
+code server. The grant is move-only and creates no second service handle,
+semantic VM identity, lookup path, or equality surface.
+
 The current C1 proof precursor adds one `TermDomainState` to this same
 `Environment`. It owns open, closing, and terminal state, nonwrapping
 generation coordination, proof-only publication guard accounting, and
@@ -274,14 +280,23 @@ lowered executable plus `LoadedModuleInfo` into publication.
 See ADR 0034 for the loader entry points that still use the transitional
 immediate path and its explicit pending-authority conflict.
 
-The selected native lifetime handoff begins only after commit, NIF bookkeeping,
-dispatch registration, module-generation increment, and code-cache epoch bump
-all complete. That full transaction may then expose a fresh VM-local committed
-generation seal. A later native publisher requests a non-cloneable, one-shot
-binding open for one sealed callable current or old generation; final
-consumption revalidates generation and lifecycle. Raw source or artifact
-digests never substitute for that authority. These seal and open capabilities
-are C4 contract, not current implementation.
+The selected native lifetime handoff begins at the implemented code-server
+seal transaction. Every autoload, ensure-many, atomic, and finish-loading path
+prevalidates and reserves the complete generation batch before the first
+interpreter commit. It retains one non-cloneable receipt through NIF
+bookkeeping, dispatch registration, module-generation increment, and
+code-cache epoch bump, then consumes it while still holding the code-server
+lock. Successful completion stores one unissued seal in each exact
+code-server generation. Failed `on_load`, abort, direct registration, raw
+lookup, stale completion, abandonment, and batch failure create no seal.
+
+The scheduler receives no generation capability back and cannot query or take
+one by module name. A later native publisher must request a non-cloneable,
+one-shot binding open for one sealed callable current or old generation;
+final consumption must revalidate generation and lifecycle. Raw source or
+artifact digests never substitute for that authority. This service directory,
+binding open, and generated consumer remain unimplemented and blocked on C5
+product and literal/material-owner schemas.
 
 Explicit filesystem-backed `code:*` calls use a second VM-wide coordination
 lane with the same ownership rule. The interpreter submits a normalized

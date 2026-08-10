@@ -12,7 +12,8 @@ applies that contract and
 to every current route that C4 must bind or make incapable of publication.
 Artifact-key-v2 and typed candidate fallback are active. This work preserves
 the current `LegacyOwningAbi12` executable path. It does not activate the
-sealed text owner, generation seal, or binding open.
+sealed text request, binding open, or any generated execution route through
+the new service.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
 the safe closed-object loader, by-value `TextArtifact` maps, bounded VM-local
 store, and P1 through P4 ordering for that continuation. The private P1
@@ -25,7 +26,13 @@ non-default, pointer-free tool diagnostic and the xtask corpus command supply
 the representative evidence behind the selected fixed envelope without
 making the service request seam runtime-reachable. Concurrency limits remain
 explicit conservative admission policy rather than measured corpus facts.
-All of P4 remains unimplemented.
+The backend now retains the move-only half of one construction pairing while
+the same VM's code server retains its other half. The code server implements
+the P4 committed-generation seal prerequisite, but neither that seal nor the
+pairing is visible to this crate. The service has no binding directory,
+`BindingOpen`, generation query, address, publication, or invocation surface.
+`LegacyOwningAbi12` is ineligible for that future binding; a selected C5
+product and exact literal/material-owner schema remain typed blockers.
 
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 

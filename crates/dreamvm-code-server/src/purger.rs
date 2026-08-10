@@ -152,7 +152,10 @@ impl PurgerState {
     ///
     /// Returns [`PendingModuleError`] when the token is stale (belongs to
     /// another code server or an earlier candidate), the candidate was already
-    /// finalized, or its NIF load is still in flight.
+    /// finalized, or its NIF load is still in flight. A successful hook whose
+    /// final commit fails terminal-aborts the exact offered candidate because
+    /// the commit consumed its sole token; stale authority cannot abort a newer
+    /// candidate.
     pub fn finish_staged_after_on_load(
         &self,
         token: StagedModuleToken,

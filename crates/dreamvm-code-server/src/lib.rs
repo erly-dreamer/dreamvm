@@ -118,9 +118,11 @@ pub use embedded::{
 };
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
-    CodeServer, CodeServerError, DeleteResult, EnsureLoaded, LoadResult, LoadedFilename,
-    ModuleEntry, ModuleGeneration, ModuleSnapshot, PendingModule, PendingModuleError,
-    RollbackResult, StageModuleError, StagedModuleToken, kill_pids_in_old,
+    CodeServer, CodeServerError, CommittedGenerationLifecycle, CommittedGenerationSnapshot,
+    DeleteResult, EnsureLoaded, GenerationCommitError, GenerationCommitReceipt,
+    GenerationSealCompletion, GenerationSealError, LoadResult, LoadedFilename, ModuleEntry,
+    ModuleGeneration, ModuleSnapshot, PendingModule, PendingModuleError, RollbackResult,
+    StageModuleError, StagedModuleToken, kill_pids_in_old,
 };
 /// Rustler module-keyed `init!` load-transaction compatibility types.
 ///

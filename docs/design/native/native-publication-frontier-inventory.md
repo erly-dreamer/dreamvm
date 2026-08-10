@@ -24,6 +24,12 @@ call consumes production `RunLease`. Rows below inventory current legacy
 frontiers; they do not authorize legacy publication after 5b or require every
 route to become native before the bridge loses production authority.
 
+The P4 code-server precursor is now current. Exact single and batch load
+transactions retain a non-cloneable receipt through dispatch, module
+generation, and epoch publication, then store one unissued generation seal in
+each exact code-server slot. No native-code crate can query or take that seal.
+The P4 service directory, binding open, and generated consumer remain absent.
+
 The code server remains the sole generation-lifecycle and exact module/literal
 owner. The `NativeCodeService` owns a binding directory keyed by exact
 capabilities from the completed code-server transaction. Its bindings lease
@@ -91,7 +97,9 @@ module-generation capability by itself.
 ## C4 and C5 vocabulary at this frontier
 
 The following names come from ADRs 0042 and 0044. They are selected contract
-roles, not claims that production Rust types exist.
+roles. `CommittedGenerationSeal` now has a Rust implementation that is
+unreachable from native publication; the later binding and lease roles remain
+implementation targets.
 
 - `NativeExecutionProduct` is a closed VM-neutral semantic product identity.
   `LegacyOwningAbi12` is its only current pre-5b executable value. Slice 5b
@@ -150,8 +158,9 @@ The exact product, key-v2, manifest-v1, and static catalog-selection work does
 not itself prove any ADR 0044 packet. Separate inactive P1 and P2
 implementations now prove safe loading, map ownership, artifact sealing, and
 final-owner reclaim. The unreachable P3 proof now adds VM-local store
-ownership without a production request. P4 capability-keyed binding
-publication remains absent. Linked process-image text stays in
+ownership without a production request. The P4 code-server generation seal is
+implemented, but capability-keyed service binding publication remains absent.
+Linked process-image text stays in
 `LegacyPerHookBindingV1`
 only in the current pre-5b era. Slice 5b makes it incapable of publication; a
 later AOT object needs independently owned backing and the new product before
@@ -207,41 +216,51 @@ the service may bind it.
 
 ### N03: code-server stage, commit, abort, and lookup
 
-- Frontier: `TRIGGER`; the current registry has no durable capability. In the
-  selected destination the code server mints and owns the exact post-commit
-  generation capability, but never mints `BindingOpen`.
+- Frontier: `TRIGGER`; the current registry owns a durable, unissued
+  postcommit generation seal but has no route that can open or publish a native
+  binding. The code server never mints `BindingOpen`.
 - Evidence: [`PendingModule`, `StagedModuleToken`, `ModuleEntry`,
   `ModuleGeneration`, `CodeServer::stage_module`,
+  `CodeServer::commit_staged_modules_for_publication`,
+  `CodeServer::finish_generation_publication`,
   `CodeServer::commit_staged_module`, `CodeServer::abort_staged_module`,
   `CodeServer::load_module`, `CodeServer::ensure_loaded`, and
   `CodeServer::lookup_current`](../../../crates/dreamvm-code-server/src/registry.rs).
 - Current authority: the move-only `StagedModuleToken` authorizes finalization
-  of one pending numeric generation in one code server. Commit moves complete
-  current state to old and makes the candidate current. The numeric pending
-  generation is not retained in `ModuleEntry` or returned as a durable callable
-  generation capability after commit.
+  of one pending candidate in one code server. The publication-aware commit
+  prevalidates a complete batch, reserves exact native generation records and
+  container capacity, allocates complete-batch metadata before any NIF row is
+  opened, and returns one non-cloneable receipt after interpreter commit. A
+  precommit failure rolls back opened resource rows and terminal-aborts each
+  exact candidate whose offered token was consumed, without touching a newer
+  candidate behind a stale token. The code-server entry strongly owns the
+  exact prepared record while the receipt holds only a weak one-shot reference.
+  Receipt drop, route change, and teardown therefore fail closed without
+  receipt pinning or same-module-allocation ABA. Only exact postcommit
+  finishing stores the sole seal in `ModuleEntry`; no public operation
+  extracts it.
 - Identity: product none; source is inside `DreamModule`; text none;
-  VM/generation has code-server identity and pending generation only until the
-  token is consumed, then only current/old position and object identity remain.
-- C4/C5 destination: successful code-server commit supplies only one leg of the
-  coordinated load transaction. The scheduler must retain the code-server lock
-  through dispatch registration, increment the VM module generation, and bump
-  the code-cache epoch before the code server mints its durable generation
-  capability. The VM-local service alone mints and consumes `BindingOpen` from
-  that capability. Lookup returns code, not publication authority.
+  VM/generation is the code-server-owned exact record paired to one retained
+  module owner and a checked current, old, replaced, purging, or retired
+  lifecycle. Equal source in one or two VMs does not merge records.
+- C4/C5 destination: retain the current seal transaction. A later exact record
+  and lease handoff lets the VM-local service mint and consume `BindingOpen`
+  without a name-based take method. Lookup continues to return code, not
+  publication authority.
 - Fail closed: wrong code server, stale token, pending `on_load`, NIF load in
   flight, abort, incomplete coordinated publication, generation exhaustion,
-  current/old role mismatch, and shutdown cannot create a seal or later open.
-  Generation exhaustion must become a typed terminal result rather than the
-  current counter panic.
-- Deletion prerequisite: retain stage and commit, but replace native callers'
-  source/epoch inference with the code-server-owned sealed generation
-  capability. Do not delete the staged token until the replacement transaction
-  proves
-  `on_load`, abort, incomplete publication, and stale-result behavior.
+  and current/old role mismatch cannot create a seal. Generation and lifecycle
+  exhaustion are typed, nonwrapping terminals. Shutdown currently leaves only
+  inert code-server state; the later service directory must close open
+  admission before any such record can bind.
+- Deletion prerequisite: retain stage, publication-aware commit, and exact
+  seal finishing. Delete remaining native callers' source/epoch inference only
+  after the service binding transaction consumes the sealed generation through
+  an exact nonforgeable handoff.
 - Multi-VM/density risk: equal source and equal numeric generations in two code
-  servers must remain distinct. One compact generation record per live current,
-  old, and pending module is the density target.
+  servers must remain distinct. One compact generation record per sealed
+  current or old module, plus each bounded pre-reserved postcommit batch member,
+  is the density target.
 
 ### N04: explicit `code` operations
 
@@ -253,24 +272,23 @@ the service may bind it.
   `install_single_code_operation`, `install_ensure_many`, `install_atomic`, and
   `install_finish_loading`](../../../crates/dreamvm-sched/src/code_service.rs).
 - Current authority: scheduler code-service coordination prepares candidates,
-  stages them, runs `on_load`, commits code-server state, publishes scheduler
-  dispatch, increments the VM module generation, and bumps the cache epoch.
+  stages them, runs `on_load`, reserves the complete generation batch, commits
+  code-server state, publishes scheduler dispatch, increments the VM module
+  generation, bumps the cache epoch, and consumes the receipt into exact
+  code-server seals while retaining the code-server lock.
 - Identity: product none; source exact in each candidate; text none;
-  VM/generation is transiently present in staged tokens but not returned from
-  commit to later native publication.
-- C4/C5 destination: each single, many, atomic, and finish-loading transaction
-  creates `CommittedGenerationSeal` only after code-server commit and NIF
-  bookkeeping, dispatch registration under the retained code-server lock, VM
-  module-generation increment, and cache-epoch bump all complete. Native
-  compilation may start early. The service mints `BindingOpen` from the exact
-  code-server capability only on a later publication request.
+  VM/generation is retained in private code-server records and never returned
+  to the scheduler or reconstructed from staged tokens.
+- C4/C5 destination: preserve this exact seal point. Native compilation may
+  start early, but the future service mints `BindingOpen` from an exact
+  code-server record only on a later publication request.
 - Fail closed: partial batch commit, failed `on_load`, stale candidate, sticky
   code, native-import rejection, dispatch failure, missing generation increment,
-  missing epoch bump, or shutdown leaves no seal and publishes no generated
-  target.
-- Deletion prerequisite: delete the split commit-plus-later-inference bridge
-  only after every operation returns or records exact generation authority for
-  C4.
+  or missing epoch bump leaves no seal and publishes no generated target.
+  Shutdown has no generated consumer in this slice.
+- Deletion prerequisite: the split commit-plus-later-inference bridge is closed
+  for these operations. Delete later source or epoch inference after the exact
+  record handoff reaches the service directory.
 - Multi-VM/density risk: batch loading must not create one host-global binding
   domain. Temporary products need bounded ownership and failed batches release
   all unpublished state.
@@ -284,21 +302,23 @@ the service may bind it.
   `publish_current_code_server_module`](../../../crates/dreamvm-sched/src/run_loop/module_load.rs).
 - Current authority: the scheduler deduplicates preparation, uses N03 for a new
   candidate, then publishes the current module into scheduler dispatch. The
-  existing-current path can mirror code-server current state without a fresh
-  staged token.
+  new-candidate path retains its exact commit receipt and finishes the seal only
+  after dispatch, module-generation, and epoch publication. An
+  existing-current compatibility path can publish bytecode dispatch, but it
+  cannot reconstruct a dropped or raw receipt and therefore creates no seal.
 - Identity: product none; source exact or synthetic in `DreamModule`; text none;
-  VM/generation is a flight plus code-server state and epoch snapshot, not a
-  durable native binding capability.
-- C4/C5 destination: both newly committed and already-current autoload outcomes
-  must obtain the code server's `CommittedGenerationSeal`. The service later
-  mints the same role-typed `BindingOpen` from that capability, or the route
-  remains unable to publish generated text.
+  VM/generation is a durable private code-server record, while the autoload
+  flight and numeric epoch remain non-authoritative coordination state.
+- C4/C5 destination: preserve the newly committed seal path. The service later
+  mints the role-typed `BindingOpen` from an exact record handoff. Existing
+  current code without that record remains unable to publish generated text.
 - Fail closed: losing a flight, failed `on_load`, candidate replacement, NIF
   interception not ready, incomplete dispatch registration, missing generation
-  or epoch publication, current lookup change, or shutdown permits bytecode
-  fallback only and creates no seal.
-- Deletion prerequisite: remove current-module mirroring as a native authority
-  after the code server can issue the exact existing-generation capability.
+  or epoch publication, or current lookup change permits bytecode fallback only
+  and creates no seal. Shutdown has no generated consumer in this slice.
+- Deletion prerequisite: current-module mirroring is no longer native
+  authority. Keep it bytecode-only until a later exact record handoff can ask
+  the service for a binding open.
 - Multi-VM/density risk: single-flight state is VM-local. Products may be
   deduplicated later, but waiters cannot share VM generation or binding state.
 
@@ -1406,9 +1426,10 @@ The implementation order forced by this inventory is:
    lookup to product handles belongs to the later production switch, after P4
    and its prerequisites. Retained static lookup stays legacy until it has an
    independently owned backing.
-4. P4 accepts a code-server-owned `CommittedGenerationSeal` only after the
-   complete commit, dispatch, generation-increment, and epoch-bump transaction.
-   The service builds exact `CodeBinding` under late `BindingOpen`, owning
+4. P4's implemented first half creates and retains a code-server-owned
+   `CommittedGenerationSeal` only after the complete commit, dispatch,
+   generation-increment, and epoch-bump transaction. The remaining half lets
+   the service build exact `CodeBinding` under late `BindingOpen`, owning
    imports, helpers, dispatch, statepoint schema, and product definition while
    leasing the code-server-owned literal owner and compatible text. Direct
    assembly enters the complete transaction or remains native-incapable.

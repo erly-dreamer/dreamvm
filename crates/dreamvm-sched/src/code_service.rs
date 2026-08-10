@@ -1492,13 +1492,15 @@ impl Scheduler {
         } else if !staged.is_empty() {
             // A ghost-only ensure has no normal producer to publish. It must
             // not inherit explicit `finish_loading([])`'s code-index flip.
+            let mut tokens = Vec::with_capacity(staged.len());
             let mut committed = Vec::with_capacity(staged.len());
             for (token, module, candidate) in staged {
-                server
-                    .commit_staged_module(token)
-                    .expect("a batch-owned staged candidate remains current");
+                tokens.push(token);
                 committed.push((module, candidate));
             }
+            let (_, generation_receipt) = server
+                .commit_staged_modules_for_publication(tokens)
+                .expect("a batch-owned staged candidate remains current");
             let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             modules.commit_etf_entries_for_modules(
                 committed.iter().map(|(_, candidate)| candidate.as_ref()),
@@ -1517,6 +1519,12 @@ impl Scheduler {
                 .module_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
             self.env.code_load_epoch.bump();
+            if let Err(error) = server.finish_generation_publication(generation_receipt) {
+                tracing::error!(
+                    error = %error,
+                    "ensure-many publication could not retain native generation seals"
+                );
+            }
         }
         drop(server);
         self.continue_ensure_hooks(on_load, errors, reductions);
@@ -1637,16 +1645,23 @@ impl Scheduler {
             self.finish_code_operation(code_reply(Ok(error_list(final_errors)), reductions));
             return;
         }
+        let mut staged = Vec::with_capacity(candidates.len());
         for candidate in &candidates {
-            let result =
-                server.load_module(Arc::clone(&candidate.candidate), candidate.info.clone());
-            assert_ne!(
-                result,
-                dreamvm_code_server::LoadResult::NotPurged,
-                "atomic load changed after final can_load preflight while holding code-server lock"
+            staged.push(
+                server
+                    .stage_module(
+                        Arc::clone(&candidate.candidate),
+                        candidate.info.clone(),
+                        Some(candidate.source.clone()),
+                    )
+                    .expect(
+                        "atomic load changed after final can_load preflight while holding code-server lock",
+                    ),
             );
-            server.set_loaded_filename(&candidate.module, candidate.source.clone());
         }
+        let (_, generation_receipt) = server
+            .commit_staged_modules_for_publication(staged)
+            .expect("an atomic batch's staged candidates remain exact under the code-server lock");
         let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for_modules(
             candidates
@@ -1665,6 +1680,12 @@ impl Scheduler {
             .module_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.env.code_load_epoch.bump();
+        if let Err(error) = server.finish_generation_publication(generation_receipt) {
+            tracing::error!(
+                error = %error,
+                "atomic publication could not retain native generation seals"
+            );
+        }
         drop(modules);
         drop(server);
         self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
@@ -1721,16 +1742,23 @@ impl Scheduler {
             return;
         }
 
+        let mut staged = Vec::with_capacity(candidates.len());
         for candidate in &candidates {
-            let result =
-                server.load_module(Arc::clone(&candidate.candidate), candidate.info.clone());
-            assert_ne!(
-                result,
-                dreamvm_code_server::LoadResult::NotPurged,
-                "finish_loading changed after final can_load preflight while holding code-server lock"
+            staged.push(
+                server
+                    .stage_module(
+                        Arc::clone(&candidate.candidate),
+                        candidate.info.clone(),
+                        Some(candidate.source.clone()),
+                    )
+                    .expect(
+                        "finish_loading changed after final can_load preflight while holding code-server lock",
+                    ),
             );
-            server.set_loaded_filename(&candidate.module, candidate.source.clone());
         }
+        let (_, generation_receipt) = server
+            .commit_staged_modules_for_publication(staged)
+            .expect("finish_loading's staged candidates remain exact under the code-server lock");
         let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for_modules(
             candidates
@@ -1749,6 +1777,12 @@ impl Scheduler {
             .module_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.env.code_load_epoch.bump();
+        if let Err(error) = server.finish_generation_publication(generation_receipt) {
+            tracing::error!(
+                error = %error,
+                "finish_loading publication could not retain native generation seals"
+            );
+        }
         drop(modules);
         drop(server);
         self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));

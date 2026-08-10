@@ -51,6 +51,14 @@ use an explicit transaction:
   current.
 - `commit_staged_module` moves the complete current generation to `old`, when
   present, then publishes the complete candidate as `curr`.
+- `commit_staged_modules_for_publication` prevalidates a complete single or
+  batch transaction, reserves its native generation records and container
+  capacity, allocates metadata for the complete batch, then opens NIF resource
+  rows before the first interpreter mutation. A precommit validation or
+  NIF-publication failure rolls back every opened resource row and
+  terminal-aborts each exact offered candidate whose token the operation
+  consumed. A foreign or stale token cannot abort a newer candidate. Success
+  returns a non-cloneable exact postcommit receipt with the load results.
 - `abort_staged_module` drops only the candidate. A first-load abort leaves no
   registered or callable module; an upgrade abort leaves the previous current
   untouched.
@@ -65,14 +73,35 @@ result contract.
 
 The candidate generation is staging authority, not the durable committed
 generation selected by ADR 0042. Raw BEAM identity is source provenance and
-cannot become either identity. The future durable post-commit capability is
-owned by the code server and becomes mintable only after the coordinated load
-transaction has completed code-server commit, NIF bookkeeping, dispatch
+cannot become either identity. When this VM was constructed with an exact
+native-code service, the code server owns one opaque half of that construction
+pair. It reserves a distinct nonzero generation record for each exact staged
+module before commit. The scheduler carries the resulting non-cloneable
+`GenerationCommitReceipt` through code-server and NIF commit, dispatch
 registration, the VM module-generation increment, and the code-cache epoch
-bump. A pending token or module name cannot mint it. The code server does not
-mint a native `BindingOpen`; the VM-local `NativeCodeService` mints and
-consumes that one-shot open from the exact post-commit capability when it
-publishes its binding entry.
+bump. Only then can `finish_generation_publication` consume the exact receipt
+and retain one unissued `CommittedGenerationSeal` inside the corresponding
+`ModuleEntry`. A dropped receipt leaves the interpreter generation valid but
+native-incapable. A VM built without a native-code owner produces the typed
+`NativeServiceDisabled` terminal and retains no seal.
+
+The exact prepared record is code-server-owned from interpreter commit onward.
+Its receipt holds only a weak, one-shot reference, so retaining a receipt cannot
+pin a torn-down code server, module owner, or VM pairing. Receipt abandonment
+and every route change terminalize a still-unissued record. Finishing compares
+the exact record allocation and its still-prepared state as well as the module
+owner and VM pairing. Replacing and rolling back the same `Arc<DreamModule>`
+therefore cannot resurrect stale publication authority.
+
+The receipt cannot be reconstructed from a module name, current lookup, source
+digest, or numeric epoch. Raw `commit_staged_module`, immediate `load_module`,
+abort, failed `on_load`, registry mirror, and direct scheduler registration do
+not mint it. Batch finishing validates every exact record before installing
+any seal and moves only state reserved before the first commit. Foreign,
+stale, duplicate, abandoned, and exhausted receipts therefore create no
+partial seal set. The code server does not mint `BindingOpen`; that service
+directory protocol remains blocked on a selected C5 product and an exact
+literal/material-owner schema.
 
 The executable module, `LoadedModuleInfo`, and loaded filename move between
 generations together. A linked module-keyed Rustler registration is generation
@@ -93,10 +122,15 @@ Under the selected native execution contract, current and old generations
 receive separate VM-local `CodeBinding` objects even when their raw source
 bytes and compatible `TextArtifact` are identical. The code server owns each
 generation's lifecycle, exact module and literal owner, and post-commit
-capability. The VM-local `NativeCodeService` uses that capability to mint and
-consume a non-cloneable, one-shot `BindingOpen`, revalidates lifecycle, and
-publishes its exact binding entry. Every activation and continuation owns its
-outstanding `CodeBindingLease`. These binding capabilities are C4 work and are
+capability. Its implemented seal record retains the exact `Arc<DreamModule>`,
+including that generation's literal state, and follows distinct `Current`,
+`Old`, `Replaced`, `Purging`, and `Retired` transitions under a checked,
+nonwrapping revision. Identical reload bytes still receive distinct records.
+There is deliberately no name-based or current-lookup API that takes the
+unissued seal. The later VM-local `NativeCodeService` binding directory must
+consume a non-cloneable, one-shot `BindingOpen`, revalidate lifecycle, and
+publish an exact binding entry. Every activation and continuation then owns
+its outstanding `CodeBindingLease`. Those binding and lease capabilities are
 not registry state implemented by this crate today.
 
 A registry entry exists only while the module has a current, old, or pending
@@ -537,11 +571,12 @@ transactional store, not an executor or worker pool.
   transactions.
 - Scheduler dispatch tables, live-frame scans, hook execution, and boot side
   effects belong to `dreamvm-sched` and `dreamvm-interp`.
-- Closed native products, artifact selection, generation seals, binding opens,
-  text lifetime, and binding leases follow the
+- Closed native products, artifact selection, binding opens, text lifetime,
+  and binding leases follow the
   [native execution contract](../design/native/native-execution-contract.md).
-  This crate owns current/old/pending module state but does not infer native
-  generation identity from a source digest or publish native bindings.
+  This crate owns current, old, pending, and sealed generation state but does
+  not infer native generation identity from a source digest, expose its
+  retained seal, or publish native bindings.
 - OTP application lifecycle and release orchestration run as interpreted BEAM
   code. This crate supplies the load, generation, path, and artifact primitives
   those modules call.
@@ -564,7 +599,8 @@ transactional store, not an executor or worker pool.
 
 The crate depends directly on:
 
-- DREAM's term, error, loader, IR, process, and persistent-term crates;
+- DREAM's term, error, loader, IR, native-code, process, and persistent-term
+  crates;
 - `dreamvm-resources` for weak cleanup immediately before a hard process exit;
 - erly's ETF, symbols, boot-script, config, and application-resource crates;
 - `tokio` for the async file-loader seam;
@@ -583,7 +619,10 @@ truth.
 Focused coverage lives in the crate's unit tests and these integration tests:
 
 - registry unit tests cover staged commit, abort, rejection, generation-token
-  safety, and complete code/info/source transitions;
+  safety, complete code/info/source transitions, exact generation sealing,
+  receipt abandonment, precommit resource-row rollback, batch atomicity,
+  lifecycle exhaustion, identical reload, same-owner replacement and rollback,
+  teardown without receipt pinning, and two-VM isolation;
 - `tests/module_replace.rs` covers the immediate two-generation load contract;
 - `tests/purge_module_two_version.rs` covers prepare, complete, and abort;
 - `tests/on_disk_loading.rs` covers filesystem and path-precedence loading;

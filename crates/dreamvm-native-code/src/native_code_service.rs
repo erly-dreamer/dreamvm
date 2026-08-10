@@ -10,6 +10,51 @@ use std::sync::Arc;
 
 use crate::VmNativeTextPlan;
 
+/// Private provenance shared only by the two halves of one VM construction.
+///
+/// This is intentionally not a semantic VM identity. It has no equality,
+/// hashing, display, serialization, or query surface. The two opaque wrappers
+/// below can only be created together by [`NativeCodeServiceFactory::build`].
+struct NativeCodeServicePairing;
+
+/// Backend half of one native-code service/code-server pairing.
+///
+/// The value is move-only and grants no store or publication operation. A
+/// concrete backend retains it solely so a future committed-generation
+/// capability can prove that it came from this service's exact code server.
+#[doc(hidden)]
+pub struct NativeCodeBackendWitness {
+    _pairing: Arc<NativeCodeServicePairing>,
+}
+
+/// One-shot owner-to-code-server construction grant for one VM.
+///
+/// The grant is not cloneable. Consuming it creates the code-server witness;
+/// dropping it creates no generation or publication authority.
+#[doc(hidden)]
+pub struct NativeCodeCodeServerGrant {
+    pairing: Arc<NativeCodeServicePairing>,
+}
+
+impl NativeCodeCodeServerGrant {
+    /// Consume this one-shot grant into the code server's retained witness.
+    #[doc(hidden)]
+    pub fn into_witness(self) -> NativeCodeCodeServerWitness {
+        NativeCodeCodeServerWitness {
+            _pairing: self.pairing,
+        }
+    }
+}
+
+/// Code-server half of one native-code service construction pair.
+///
+/// This move-only value is construction provenance, not a VM identifier. It
+/// has no equality, query, serialization, or reconstruction surface.
+#[doc(hidden)]
+pub struct NativeCodeCodeServerWitness {
+    _pairing: Arc<NativeCodeServicePairing>,
+}
+
 /// Backend lifecycle hidden behind one VM-local native-code owner.
 ///
 /// This is a composition seam, not a service API. Implementations can only
@@ -27,7 +72,11 @@ pub trait NativeCodeServiceLifecycle: Send + Sync + 'static {
 #[doc(hidden)]
 pub trait NativeCodeServiceBackendFactory: Send + Sync + 'static {
     /// Construct one concrete service around this VM's exact finalized plan.
-    fn build(&self, plan: Arc<VmNativeTextPlan>) -> Box<dyn NativeCodeServiceLifecycle>;
+    fn build(
+        &self,
+        plan: Arc<VmNativeTextPlan>,
+        witness: NativeCodeBackendWitness,
+    ) -> Box<dyn NativeCodeServiceLifecycle>;
 }
 
 /// Cloneable application-composition input for constructing per-VM services.
@@ -52,10 +101,17 @@ impl NativeCodeServiceFactory {
     #[doc(hidden)]
     pub fn build(&self, plan: VmNativeTextPlan) -> NativeCodeServiceOwner {
         let plan = Arc::new(plan);
-        let lifecycle = self.backend.build(Arc::clone(&plan));
+        let pairing = Arc::new(NativeCodeServicePairing);
+        let lifecycle = self.backend.build(
+            Arc::clone(&plan),
+            NativeCodeBackendWitness {
+                _pairing: Arc::clone(&pairing),
+            },
+        );
         NativeCodeServiceOwner {
             plan,
             lifecycle,
+            code_server_grant: Some(NativeCodeCodeServerGrant { pairing }),
             close_started: false,
         }
     }
@@ -77,6 +133,7 @@ impl fmt::Debug for NativeCodeServiceFactory {
 pub struct NativeCodeServiceOwner {
     plan: Arc<VmNativeTextPlan>,
     lifecycle: Box<dyn NativeCodeServiceLifecycle>,
+    code_server_grant: Option<NativeCodeCodeServerGrant>,
     close_started: bool,
 }
 
@@ -85,6 +142,16 @@ impl NativeCodeServiceOwner {
     #[doc(hidden)]
     pub fn plan(&self) -> &Arc<VmNativeTextPlan> {
         &self.plan
+    }
+
+    /// Take the sole code-server construction grant for this service.
+    ///
+    /// The shared VM environment calls this exactly once before storing the
+    /// move-only owner. A repeated call returns `None`; it cannot create a
+    /// second code-server witness for the same service.
+    #[doc(hidden)]
+    pub fn take_code_server_grant(&mut self) -> Option<NativeCodeCodeServerGrant> {
+        self.code_server_grant.take()
     }
 
     /// Begin the one-way service close before other VM-owned domains close.
@@ -130,6 +197,7 @@ impl Drop for NativeCodeServiceOwner {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -139,6 +207,7 @@ mod tests {
     struct CountingFactory {
         builds: Arc<AtomicUsize>,
         closes: Arc<AtomicUsize>,
+        witnesses: Arc<Mutex<Vec<NativeCodeBackendWitness>>>,
     }
 
     struct CountingLifecycle {
@@ -146,8 +215,16 @@ mod tests {
     }
 
     impl NativeCodeServiceBackendFactory for CountingFactory {
-        fn build(&self, _plan: Arc<VmNativeTextPlan>) -> Box<dyn NativeCodeServiceLifecycle> {
+        fn build(
+            &self,
+            _plan: Arc<VmNativeTextPlan>,
+            witness: NativeCodeBackendWitness,
+        ) -> Box<dyn NativeCodeServiceLifecycle> {
             self.builds.fetch_add(1, Ordering::Relaxed);
+            self.witnesses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(witness);
             Box::new(CountingLifecycle {
                 closes: Arc::clone(&self.closes),
             })
@@ -180,15 +257,49 @@ mod tests {
     fn factory_builds_independent_move_only_owners_and_drop_closes_once() {
         let builds = Arc::new(AtomicUsize::new(0));
         let closes = Arc::new(AtomicUsize::new(0));
+        let witnesses = Arc::new(Mutex::new(Vec::new()));
         let factory = NativeCodeServiceFactory::new(CountingFactory {
             builds: Arc::clone(&builds),
             closes: Arc::clone(&closes),
+            witnesses: Arc::clone(&witnesses),
         });
 
         let mut first = factory.build(plan());
-        let second = factory.build(plan());
+        let mut second = factory.build(plan());
         assert_eq!(builds.load(Ordering::Relaxed), 2);
         assert!(!Arc::ptr_eq(first.plan(), second.plan()));
+
+        let first_grant = first
+            .take_code_server_grant()
+            .expect("first owner retains one construction grant");
+        assert!(first.take_code_server_grant().is_none());
+        let second_grant = second
+            .take_code_server_grant()
+            .expect("second owner retains a distinct construction grant");
+        let first_code_server = first_grant.into_witness();
+        let second_code_server = second_grant.into_witness();
+        let witnesses = witnesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(Arc::ptr_eq(
+            &witnesses[0]._pairing,
+            &first_code_server._pairing,
+        ));
+        assert!(!Arc::ptr_eq(
+            &witnesses[0]._pairing,
+            &second_code_server._pairing,
+        ));
+        assert!(Arc::ptr_eq(
+            &witnesses[1]._pairing,
+            &second_code_server._pairing,
+        ));
+        assert!(!Arc::ptr_eq(
+            &witnesses[1]._pairing,
+            &first_code_server._pairing,
+        ));
+        drop(witnesses);
+        drop(first_code_server);
+        drop(second_code_server);
 
         first.begin_close();
         first.begin_close();

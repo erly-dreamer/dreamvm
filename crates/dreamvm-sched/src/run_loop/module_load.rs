@@ -465,12 +465,13 @@ impl Scheduler {
             return Err(error);
         }
         let mut code_server = self.env.code_server.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        code_server
-            .commit_staged_module(token)
+        let (_, generation_receipt) = code_server
+            .commit_staged_modules_for_publication(vec![token])
             .map_err(|error| error.to_string())?;
-        // `commit_staged_module` performs NIF-interception bookkeeping. Keep
-        // the code-server guard, but acquire the dispatch lock only after that
-        // work returns so interception never runs while both locks are held.
+        // The staged publication commit performs NIF-interception bookkeeping
+        // and returns the sole postcommit receipt. Keep the code-server guard,
+        // but acquire the dispatch lock only after that work returns so
+        // interception never runs while both locks are held.
         let mut modules = self.env.modules.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         modules.commit_etf_entries_for(&candidate);
         modules.register(candidate);
@@ -478,6 +479,12 @@ impl Scheduler {
             .module_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.env.code_load_epoch.bump();
+        if let Err(error) = code_server.finish_generation_publication(generation_receipt) {
+            tracing::error!(
+                error = %error,
+                "complete module publication could not retain its native generation seal"
+            );
+        }
         Ok(())
     }
 
@@ -1041,12 +1048,32 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
     use crate::autoload::BeginFlight;
 
     const INTERCEPTED_WRAPPER: &str = "dreamvm_sched_uncommitted_nif_wrapper_test";
 
     struct InterceptedWrapperResource;
+
+    struct NoopNativeCodeFactory;
+
+    struct NoopNativeCodeLifecycle;
+
+    impl dreamvm_native_code::NativeCodeServiceBackendFactory for NoopNativeCodeFactory {
+        fn build(
+            &self,
+            _plan: Arc<dreamvm_native_code::VmNativeTextPlan>,
+            _witness: dreamvm_native_code::NativeCodeBackendWitness,
+        ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
+            Box::new(NoopNativeCodeLifecycle)
+        }
+    }
+
+    impl dreamvm_native_code::NativeCodeServiceLifecycle for NoopNativeCodeLifecycle {
+        fn begin_close(&self) {}
+    }
 
     dreamvm_code_server::inventory::submit! {
         dreamvm_code_server::nif_interception::ModuleNifInterception {
@@ -1079,6 +1106,42 @@ mod tests {
             .identity_domain()
             .mint_pid(id, 0)
             .expect("test pid belongs to scheduler VM")
+    }
+
+    fn native_text_plan() -> dreamvm_native_code::VmNativeTextPlan {
+        let runtime = dreamvm_native_code::RuntimeIdentity {
+            otp_release: "28".to_owned(),
+            runtime_profile: "scheduler-generation-seal-test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::Fingerprint::new([1; 32]),
+            bif_abi: dreamvm_native_code::Fingerprint::new([2; 32]),
+        };
+        dreamvm_native_code::VmNativeTextPlanExpectation::new(
+            runtime.clone(),
+            BTreeSet::new(),
+        )
+        .bind_runtime(
+            "28",
+            "scheduler-generation-seal-test",
+            BTreeMap::new(),
+        )
+        .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
+        .expect("exact test runtime produces a native-text plan")
+    }
+
+    fn native_scheduler(bif_table: dreamvm_bif_erlang::BifTable) -> Scheduler {
+        let owner = dreamvm_native_code::NativeCodeServiceFactory::new(
+            NoopNativeCodeFactory,
+        )
+        .build(native_text_plan());
+        Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bif_table,
+            Arc::new(dreamvm_resources::env_store::EnvStore::default()),
+            owner,
+        )
     }
 
     fn prepared_fixture(scheduler: &Scheduler, name: &str) -> PreparedModule {
@@ -1213,6 +1276,134 @@ mod tests {
     }
 
     #[test]
+    fn complete_scheduler_publication_seals_after_dispatch_and_epoch() {
+        let scheduler = native_scheduler(dreamvm_bif_erlang::BifTable::new());
+        let prepared = prepared_fixture(&scheduler, "factorial");
+        let name = prepared.info.name.clone();
+        let token = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .stage_module(
+                Arc::clone(&prepared.candidate),
+                prepared.info,
+                prepared.source,
+            )
+            .expect("candidate stages before complete publication");
+        let module_generation = scheduler
+            .env
+            .module_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let code_load_epoch = scheduler.env.code_load_epoch.load();
+        assert!(!scheduler
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .contains(&prepared.candidate.name));
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .committed_generation_snapshot(
+                    &name,
+                    dreamvm_code_server::ModuleGeneration::Current,
+                ),
+            None,
+        );
+
+        scheduler
+            .commit_autoload_candidate(token, Arc::clone(&prepared.candidate))
+            .expect("complete publication succeeds");
+
+        assert!(scheduler
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .contains(&prepared.candidate.name));
+        assert_eq!(
+            scheduler
+                .env
+                .module_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            module_generation + 1,
+        );
+        assert_eq!(scheduler.env.code_load_epoch.load(), code_load_epoch + 1);
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .committed_generation_snapshot(
+                    &name,
+                    dreamvm_code_server::ModuleGeneration::Current,
+                )
+                .map(|snapshot| snapshot.state),
+            Some(Some(
+                dreamvm_code_server::CommittedGenerationLifecycle::Current,
+            )),
+        );
+    }
+
+    #[test]
+    fn existing_current_publication_cannot_remint_a_raw_generation_receipt() {
+        let scheduler = native_scheduler(dreamvm_bif_erlang::BifTable::new());
+        let prepared = prepared_fixture(&scheduler, "factorial");
+        let name = prepared.info.name.clone();
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .load_module(Arc::clone(&prepared.candidate), prepared.info),
+            dreamvm_code_server::LoadResult::Loaded,
+        );
+        let module_generation = scheduler
+            .env
+            .module_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let code_load_epoch = scheduler.env.code_load_epoch.load();
+
+        scheduler
+            .publish_current_code_server_module(&name)
+            .expect("raw current code can still publish bytecode dispatch");
+
+        assert!(scheduler
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .contains(&prepared.candidate.name));
+        assert_eq!(
+            scheduler
+                .env
+                .module_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            module_generation + 1,
+        );
+        assert_eq!(scheduler.env.code_load_epoch.load(), code_load_epoch + 1);
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .committed_generation_snapshot(
+                    &name,
+                    dreamvm_code_server::ModuleGeneration::Current,
+                ),
+            None,
+            "current lookup and dispatch mirroring cannot reconstruct the dropped receipt",
+        );
+    }
+
+    #[test]
     fn preparation_joins_a_generation_committed_while_worker_was_running() {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
@@ -1315,12 +1506,10 @@ mod tests {
 
     #[test]
     fn failed_on_load_leaves_callback_stub_staged_until_the_next_flip() {
-        let mut scheduler = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        );
+        let mut scheduler = native_scheduler(dreamvm_bif_erlang::BifTable::new());
         let prepared = prepared_fixture(&scheduler, "on_load_fail");
         let module_name = prepared.candidate.name.clone();
+        let module_atom = prepared.info.name.clone();
         let waiter = caller(&scheduler, 20);
         let flight = match scheduler
             .env
@@ -1343,6 +1532,19 @@ mod tests {
             drive_autoload_completion(&mut scheduler, &waiter),
             AutoloadCompletion::Failed(_)
         ));
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .committed_generation_snapshot(
+                    &module_atom,
+                    dreamvm_code_server::ModuleGeneration::Current,
+                ),
+            None,
+            "a failed on_load transaction cannot mint a native generation seal",
+        );
         assert!(!registry.is_etf_entry_active(&staged_module, &staged_function, 0));
 
         let unrelated = prepared_fixture(&scheduler, "factorial").candidate;
@@ -1352,12 +1554,10 @@ mod tests {
 
     #[test]
     fn successful_on_load_promotes_callback_stub_in_its_commit() {
-        let mut scheduler = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            bif_table_with_persistent_term(),
-        );
+        let mut scheduler = native_scheduler(bif_table_with_persistent_term());
         let prepared = prepared_fixture(&scheduler, "on_load_ok");
         let module_name = prepared.candidate.name.clone();
+        let module_atom = prepared.info.name.clone();
         let waiter = caller(&scheduler, 21);
         let flight = match scheduler
             .env
@@ -1381,6 +1581,22 @@ mod tests {
             AutoloadCompletion::Loaded
         ));
         assert!(registry.is_etf_entry_active(&staged_module, &staged_function, 0));
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .committed_generation_snapshot(
+                    &module_atom,
+                    dreamvm_code_server::ModuleGeneration::Current,
+                )
+                .map(|snapshot| snapshot.state),
+            Some(Some(
+                dreamvm_code_server::CommittedGenerationLifecycle::Current,
+            )),
+            "the seal appears only after the successful hook publication",
+        );
     }
 
     #[test]

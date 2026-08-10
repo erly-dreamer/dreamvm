@@ -8,8 +8,13 @@ lifetime, publication, migration, native reconstruction, and code retirement.
 ADR 0043 closes the PID, resident, ingress, wake, close, and transfer portion
 of this target. ADR 0045 closes the same-process Rust-to-BEAM consumer of the
 resident, mailbox, run-lease, root, and binding authorities. This document does
-not describe the current production implementation and does not select a
-tournament layout.
+not generally describe the current production implementation and does not
+select a tournament layout. One named precursor is current: a VM constructed
+with the unreachable P3 service pairs that backend to its sole code server,
+and the code server retains an unissued exact-generation seal only after the
+complete load publication transaction. The service directory, binding open,
+literal/material-owner join, and generated consumer remain target contracts,
+not implemented authority.
 
 ADR 0049 fixes the term portion of this target: coallocated B5 is the sole
 production owner; Slice 5b converts every reachable durable holder and installs

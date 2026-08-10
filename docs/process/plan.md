@@ -211,9 +211,12 @@ committed-generation scheduled local `Call`, `CallOnly`, collapsed `CallLast`,
 and same-binding fused recursion. Entry consumes `RunLease`; yield or
 suspension returns it, and resume consumes a fresh one. Every other route is
 interpreter-only. The service and bounded P3 store are implemented as an
-unreachable VM-local ownership proof with no production request route. The P4
-directory, C5 product, completed C3, and production cutover are not
-implemented. The eventual switch deletes the
+unreachable VM-local ownership proof with no production request route. The
+code server now implements the P4 postcommit generation-record and seal
+prerequisite, but exposes no take-by-name or native consumer. The P4 service
+directory, `BindingOpen`, C5 product, exact literal/material-owner join,
+completed C3, and production cutover are not implemented. The eventual switch
+deletes the
 rejection-only `LegacyOwningAbi12` tag plus residual global, thread-local,
 per-scheduler, raw-target, and graveyard source. Later AOT submits the same
 closed object and manifest through this service.

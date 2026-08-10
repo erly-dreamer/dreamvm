@@ -1751,6 +1751,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-native-code",
  "dreamvm-persistent-term",
  "dreamvm-process",
  "dreamvm-resources",
