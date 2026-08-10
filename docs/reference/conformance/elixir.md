@@ -15,6 +15,11 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
+A suite whose run *did not finish* is a **partial record**, not a baseline. Its
+cases are all counted as Unknown for the same reason: with no completed reference
+run there is nothing to compare against, so a truncated run cannot report
+agreement. Those suites are listed under **Suites that did not finish** below.
+
 190 suites, 8480 cases. **8480 actually compared**, of which 8386 agree with C BEAM. 152 suites are fully compared and fully agreeing.
 
 **Coverage: 190 of 191 suites in the fetched corpus have a baseline; 1 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.

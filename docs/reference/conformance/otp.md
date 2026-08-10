@@ -20,11 +20,11 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-141 suites, 3813 cases. **3600 actually compared**, of which 2871 agree with C BEAM. 54 suites are fully compared and fully agreeing.
+142 suites, 3815 cases. **3609 actually compared**, of which 2870 agree with C BEAM. 54 suites are fully compared and fully agreeing.
 
-**213 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**206 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**Coverage: 141 of 268 suites in the fetched corpus have a baseline; 127 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
+**Coverage: 142 of 268 suites in the fetched corpus have a baseline; 126 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
 
 **1 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
@@ -110,6 +110,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `erl_scan_SUITE.erl` | `lib/stdlib/test/erl_scan_SUITE.erl` | 16 | 16 | 15 | 1 | 0 |
 | `error_logger_h_SUITE.erl` | `lib/stdlib/test/error_logger_h_SUITE.erl` | 6 | 6 | 3 | 3 | 0 |
 | `escript_SUITE.erl` | `lib/stdlib/test/escript_SUITE.erl` | 19 | 19 | 12 | 7 | 0 |
+| `ets_SUITE.erl` | `lib/stdlib/test/ets_SUITE.erl` | 2 | 2 | 0 | 2 | 0 |
 | `ets_property_test_SUITE.erl` | `lib/stdlib/test/ets_property_test_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `ets_tough_SUITE.erl` | `lib/stdlib/test/ets_tough_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `file_sorter_SUITE.erl` | `lib/stdlib/test/file_sorter_SUITE.erl` | 21 | 21 | 21 | 0 | 0 |
@@ -125,7 +126,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `graph_SUITE.erl` | `lib/stdlib/test/graph_SUITE.erl` | 24 | 24 | 24 | 0 | 0 |
 | `id_transform_SUITE.erl` | `lib/stdlib/test/id_transform_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `io_SUITE.erl` | `lib/stdlib/test/io_SUITE.erl` | 59 | 59 | 54 | 5 | 0 |
-| `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 1 | 1 | 0 | 7 |
+| `io_ansi_SUITE.erl` | `lib/stdlib/test/io_ansi_SUITE.erl` | 8 | 8 | 0 | 8 | 0 |
 | `io_proto_SUITE.erl` | `lib/stdlib/test/io_proto_SUITE.erl` | 30 | 1 | 1 | 0 | 29 |
 | `json_SUITE.erl` | `lib/stdlib/test/json_SUITE.erl` | 32 | 32 | 32 | 0 | 0 |
 | `lists_SUITE.erl` | `lib/stdlib/test/lists_SUITE.erl` | 82 | 82 | 80 | 2 | 0 |
@@ -3454,6 +3455,175 @@ event, now that both engines agree on the event itself.
 - **`module_script`** — UNCLASSIFIED. 
 - **`unicode`** — UNCLASSIFIED. 
 
+### `ets_SUITE.erl`
+
+`lib/stdlib/test/ets_SUITE.erl`
+
+- **`bad_table`** — UNCLASSIFIED. 
+- **`baddelete`** — UNCLASSIFIED. 
+- **`badfile`** — UNCLASSIFIED. 
+- **`badinsert`** — UNCLASSIFIED. 
+- **`badlookup`** — UNCLASSIFIED. 
+- **`badnew`** — UNCLASSIFIED. 
+- **`bound_maps`** — UNCLASSIFIED. 
+- **`compress_magic_ref`** — UNCLASSIFIED. 
+- **`default`** — UNCLASSIFIED. 
+- **`delete_elem`** — UNCLASSIFIED. 
+- **`delete_large_named_table`** — UNCLASSIFIED. 
+- **`delete_large_tab`** — UNCLASSIFIED. 
+- **`delete_tab`** — UNCLASSIFIED. 
+- **`delete_unfix_race`** — UNCLASSIFIED. 
+- **`doctests`** — UNCLASSIFIED. 
+- **`dups`** — UNCLASSIFIED. 
+- **`empty`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+- **`ets_all`** — UNCLASSIFIED. 
+- **`evil_delete`** — UNCLASSIFIED. 
+- **`evil_rename`** — UNCLASSIFIED. 
+- **`evil_update_counter`** — UNCLASSIFIED. 
+- **`exit_large_table_owner`** — UNCLASSIFIED. 
+- **`exit_many_large_table_owner`** — UNCLASSIFIED. 
+- **`exit_many_many_tables_owner`** — UNCLASSIFIED. 
+- **`exit_many_tables_owner`** — UNCLASSIFIED. 
+- **`firstnext`** — UNCLASSIFIED. 
+- **`firstnext_concurrent`** — UNCLASSIFIED. 
+- **`firstnext_lookup`** — UNCLASSIFIED. 
+- **`firstnext_lookup_concurrent`** — UNCLASSIFIED. 
+- **`fixtable_insert`** — UNCLASSIFIED. 
+- **`fixtable_iter_bag`** — UNCLASSIFIED. 
+- **`fixtable_next`** — UNCLASSIFIED. 
+- **`fold_badarg`** — UNCLASSIFIED. 
+- **`fold_empty`** — UNCLASSIFIED. 
+- **`foldl`** — UNCLASSIFIED. 
+- **`foldl_ordered`** — UNCLASSIFIED. 
+- **`foldr`** — UNCLASSIFIED. 
+- **`foldr_ordered`** — UNCLASSIFIED. 
+- **`give_away`** — UNCLASSIFIED. 
+- **`grow_pseudo_deleted`** — UNCLASSIFIED. 
+- **`grow_shrink`** — UNCLASSIFIED. 
+- **`hash_clash`** — UNCLASSIFIED. 
+- **`heavy_concurrent`** — UNCLASSIFIED. 
+- **`heavy_lookup`** — UNCLASSIFIED. 
+- **`heavy_lookup_element`** — UNCLASSIFIED. 
+- **`heir`** — UNCLASSIFIED. 
+- **`heir_2`** — UNCLASSIFIED. 
+- **`info`** — UNCLASSIFIED. 
+- **`info_binary_stress`** — UNCLASSIFIED. 
+- **`info_whereis_busy`** — UNCLASSIFIED. 
+- **`insert_trap_delete`** — UNCLASSIFIED. 
+- **`insert_trap_rename`** — UNCLASSIFIED. 
+- **`interface_equality`** — UNCLASSIFIED. 
+- **`keypos2`** — UNCLASSIFIED. 
+- **`lookup_element_default`** — UNCLASSIFIED. 
+- **`lookup_element_mult`** — UNCLASSIFIED. 
+- **`lookup_order`** — UNCLASSIFIED. 
+- **`massive_ets_all`** — UNCLASSIFIED. 
+- **`match1`** — UNCLASSIFIED. 
+- **`match2`** — UNCLASSIFIED. 
+- **`match_delete`** — UNCLASSIFIED. 
+- **`match_delete3`** — UNCLASSIFIED. 
+- **`match_heavy`** — UNCLASSIFIED. 
+- **`match_object`** — UNCLASSIFIED. 
+- **`match_object2`** — UNCLASSIFIED. 
+- **`member`** — UNCLASSIFIED. 
+- **`memory`** — UNCLASSIFIED. 
+- **`meta_lookup_named_read`** — UNCLASSIFIED. 
+- **`meta_lookup_named_write`** — UNCLASSIFIED. 
+- **`meta_lookup_unnamed_read`** — UNCLASSIFIED. 
+- **`meta_lookup_unnamed_write`** — UNCLASSIFIED. 
+- **`meta_newdel_named`** — UNCLASSIFIED. 
+- **`meta_newdel_unnamed`** — UNCLASSIFIED. 
+- **`meta_wb`** — UNCLASSIFIED. 
+- **`misc1`** — UNCLASSIFIED. 
+- **`ms_excessive_nesting`** — UNCLASSIFIED. 
+- **`named`** — UNCLASSIFIED. 
+- **`ordered`** — UNCLASSIFIED. 
+- **`ordered_match`** — UNCLASSIFIED. 
+- **`otp_10182`** — UNCLASSIFIED. 
+- **`otp_5340`** — UNCLASSIFIED. 
+- **`otp_6338`** — UNCLASSIFIED. 
+- **`otp_6842_select_1000`** — UNCLASSIFIED. 
+- **`otp_7665`** — UNCLASSIFIED. 
+- **`otp_8166`** — UNCLASSIFIED. 
+- **`otp_8732`** — UNCLASSIFIED. 
+- **`otp_9423`** — UNCLASSIFIED. 
+- **`otp_9932`** — UNCLASSIFIED. 
+- **`partly_bound`** — UNCLASSIFIED. 
+- **`privacy`** — UNCLASSIFIED. 
+- **`racy_rename`** — UNCLASSIFIED. 
+- **`rename`** — UNCLASSIFIED. 
+- **`rename_unnamed`** — UNCLASSIFIED. 
+- **`safe_fixtable`** — UNCLASSIFIED. 
+- **`select_bound_chunk`** — UNCLASSIFIED. 
+- **`select_fail`** — UNCLASSIFIED. 
+- **`select_fixtab_owner_change`** — UNCLASSIFIED. 
+- **`select_mbuf_trapping`** — UNCLASSIFIED. 
+- **`setbag`** — UNCLASSIFIED. 
+- **`setopts`** — UNCLASSIFIED. 
+- **`shrink_pseudo_deleted`** — UNCLASSIFIED. 
+- **`slot`** — UNCLASSIFIED. 
+- **`smp_fixed_delete`** — UNCLASSIFIED. 
+- **`smp_insert`** — UNCLASSIFIED. 
+- **`smp_ordered_iteration`** — UNCLASSIFIED. 
+- **`smp_select_delete`** — UNCLASSIFIED. 
+- **`smp_select_replace`** — UNCLASSIFIED. 
+- **`smp_unfix_fix`** — UNCLASSIFIED. 
+- **`t_bucket_disappears`** — UNCLASSIFIED. 
+- **`t_delete_all_objects`** — UNCLASSIFIED. 
+- **`t_delete_all_objects_trap`** — UNCLASSIFIED. 
+- **`t_delete_object`** — UNCLASSIFIED. 
+- **`t_ets_dets`** — UNCLASSIFIED. 
+- **`t_init_table`** — UNCLASSIFIED. 
+- **`t_insert_list`** — UNCLASSIFIED. 
+- **`t_insert_list_bag`** — UNCLASSIFIED. 
+- **`t_insert_list_delete_parallel`** — UNCLASSIFIED. 
+- **`t_insert_list_delete_set`** — UNCLASSIFIED. 
+- **`t_insert_list_duplicate_bag`** — UNCLASSIFIED. 
+- **`t_insert_list_insert_order_preserved`** — UNCLASSIFIED. 
+- **`t_insert_list_kill_process`** — UNCLASSIFIED. 
+- **`t_insert_list_parallel`** — UNCLASSIFIED. 
+- **`t_insert_list_set`** — UNCLASSIFIED. 
+- **`t_insert_new`** — UNCLASSIFIED. 
+- **`t_match_spec_run`** — UNCLASSIFIED. 
+- **`t_named_select`** — UNCLASSIFIED. 
+- **`t_repair_continuation`** — UNCLASSIFIED. 
+- **`t_select_delete`** — UNCLASSIFIED. 
+- **`t_select_flatmap_term_copy_bug`** — UNCLASSIFIED. 
+- **`t_select_hashmap_term_copy_bug`** — UNCLASSIFIED. 
+- **`t_select_pam_stack_overflow_bug`** — UNCLASSIFIED. 
+- **`t_select_replace`** — UNCLASSIFIED. 
+- **`t_select_replace_next_bug`** — UNCLASSIFIED. 
+- **`t_select_reverse`** — UNCLASSIFIED. 
+- **`t_test_ms`** — UNCLASSIFIED. 
+- **`t_whitebox`** — UNCLASSIFIED. 
+- **`tab2file`** — UNCLASSIFIED. 
+- **`tab2file2`** — UNCLASSIFIED. 
+- **`tab2list`** — UNCLASSIFIED. 
+- **`tabfile_ext1`** — UNCLASSIFIED. 
+- **`tabfile_ext2`** — UNCLASSIFIED. 
+- **`tabfile_ext3`** — UNCLASSIFIED. 
+- **`tabfile_ext4`** — UNCLASSIFIED. 
+- **`table_leak`** — UNCLASSIFIED. 
+- **`take`** — UNCLASSIFIED. 
+- **`test_decentralized_counters_setting`** — UNCLASSIFIED. 
+- **`test_delete_table_while_size_snapshot`** — UNCLASSIFIED. 
+- **`test_table_memory_concurrency`** — UNCLASSIFIED. 
+- **`test_table_size_concurrency`** — UNCLASSIFIED. 
+- **`test_throughput_benchmark`** — UNCLASSIFIED. 
+- **`types`** — UNCLASSIFIED. 
+- **`update_counter`** — UNCLASSIFIED. 
+- **`update_counter_table_growth`** — UNCLASSIFIED. 
+- **`update_counter_with_default`** — UNCLASSIFIED. 
+- **`update_counter_with_default_bad_default`** — UNCLASSIFIED. 
+- **`update_counter_with_default_bad_pos`** — UNCLASSIFIED. 
+- **`update_element`** — UNCLASSIFIED. 
+- **`update_element_default`** — UNCLASSIFIED. 
+- **`verybadnew`** — UNCLASSIFIED. 
+- **`whereis_table`** — UNCLASSIFIED. 
+- **`write_concurrency`** — UNCLASSIFIED. 
+
 ### `ets_tough_SUITE.erl`
 
 `lib/stdlib/test/ets_tough_SUITE.erl`
@@ -3634,6 +3804,19 @@ suspended BIF reporting the caller's MFA rather than its own.
 - **`io_with_huge_message_queue`** — UNCLASSIFIED. 
 - **`otp_7084`** — UNCLASSIFIED. 
 - **`write_record_latin1_encoding`** — UNCLASSIFIED. 
+
+### `io_ansi_SUITE.erl`
+
+`lib/stdlib/test/io_ansi_SUITE.erl`
+
+- **`doctests`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
+- **`enabled`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
+- **`end_per_suite`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
+- **`format_color_option`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
+- **`format_no_color_env`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
+- **`fwrite`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
+- **`init_per_suite`** — ADDRESS. DREAM's `os:cmd/1` rejects a deep character list. `shell_test_lib:tmux/1` calls `os:cmd(["tmux ", "-V"])`, a two element list of strings, and DREAM raises `badarg` with "argument 1: not a list of characters" where the pinned OTP runs the command. `os:command()` is `atom() | io_lib:chars()`, and `io_lib:chars()` is a deep list, so flattening is the contract and DREAM only accepts an already flat list. `init_per_suite` dies at `shell_test_lib:start_tmux/1` (shell_test_lib.erl:217), which skips the whole suite.
+- **`scan`** — ADDRESS. Not measured on DREAM: `init_per_suite` failed before this case ran, so Common Test skipped it. One root cause, `os:cmd/1` refusing a deep character list (see the `init_per_suite` entry), accounts for all eight rows in this file. This case has never run against DREAM, so its own verdict is still unknown.
 
 ### `lists_SUITE.erl`
 
