@@ -267,6 +267,12 @@ jobs:
             --features unsafe-region-set-storage-tournament -- -D warnings
           cargo +stable test -p dreamvm-term --lib --no-default-features \
             --features unsafe-region-set-storage-tournament storage_kernel
+          cargo +stable test -p dreamvm-term --lib --release \
+            --no-default-features \
+            --features term-heap-kernel-migration persistent_map
+          cargo +stable test -p dreamvm-term --no-default-features \
+            --features term-heap-kernel-migration \
+            --test persistent_root_ui
           cargo +stable test -p dreamvm-term --no-default-features \
             --features unsafe-region-set-storage-tournament \
             --test region_set_storage_allocations
@@ -307,6 +313,8 @@ jobs:
             execution_word::region_set::storage::tests::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact
             execution_word::fragment_lifecycle::tests::fragment_shared_miri_partial_publication_and_final_drop_are_exact
             execution_word::fragment_lifecycle::tests::fragment_shared_miri_accounting_exhaustion_rolls_back_root_batch
+            execution_word::persistent_map::tests::persistent_root_miri_fault_matrix_retires_complete_cohort_once
+            execution_word::persistent_map::tests::persistent_root_miri_clone_drop_preserves_one_cohort_terminal
           )
           for test_name in "${b5_tests[@]}"; do
             cargo +nightly-2026-01-19 miri test -p dreamvm-term --lib \

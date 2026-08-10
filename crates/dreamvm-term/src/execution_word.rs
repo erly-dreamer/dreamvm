@@ -13,6 +13,7 @@
 
 mod fragment_lifecycle;
 mod fragment_storage;
+mod persistent_map;
 mod region_set;
 mod structural_fragment;
 pub(crate) mod term_domain;
@@ -35,6 +36,10 @@ pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,
     FragmentStorageWordError, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, SegmentId, StorageCoordinateError, WordCount, WordOffset,
+};
+pub use persistent_map::{
+    PersistentRoot, PersistentRootPublicationRejection, PortableImmediate,
+    PortableImmediateRejection,
 };
 pub use region_set::{
     AttachedProjection, AttachedUnique, RegionRootLocus, RegionRootScanIdentity,

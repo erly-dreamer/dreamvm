@@ -1,0 +1,677 @@
+//! Closed persistent-root ownership for the detached HAMT design.
+//!
+//! This module implements only the ownership prerequisite selected by
+//! `persistent-map-store-v1`. A compound root is created by consuming one
+//! complete [`SharedFragmentRootGroup`] and selecting one semantic root. The
+//! resulting value retains one canonical shared owner plus that root's opaque
+//! identity. The backing itself still owns the complete [`super::RootGroup`],
+//! so the unselected per-root capabilities are released during publication
+//! instead of becoming redundant `Arc` edges.
+//!
+//! One backing is one unpartitioned retirement cohort. Internal DAG aliases
+//! and multiple exported roots may share it as one declared semantic lifetime
+//! unit. A later `PersistentMapStore` admission packet must reject reuse of
+//! that backing across independently replaceable keys, values, or entries
+//! until a partitioned backing and manifest authority exists. This packet has
+//! no HAMT nodes, semantic equality, routing hash, cursor, process word,
+//! mailbox, or production descriptor.
+
+use std::fmt;
+
+#[cfg(test)]
+use std::cell::Cell;
+
+use erly_symbols::Atom;
+
+use super::fragment_lifecycle::RootResolutionRejection;
+use super::structural_fragment::ResolvedCompactTupleConsRoot;
+use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
+
+/// Rejection from constructing a portable immediate root.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortableImmediateRejection {
+    /// The integer requires a boxed bignum representation.
+    BoxedIntegerRequired {
+        /// Rejected integer.
+        value: i64,
+    },
+}
+
+impl fmt::Display for PortableImmediateRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BoxedIntegerRequired { value } => {
+                write!(
+                    formatter,
+                    "integer {value} does not fit the canonical i61 immediate"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PortableImmediateRejection {}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PortableImmediateRepr {
+    Small(i64),
+    Atom(Atom),
+    Nil,
+}
+
+/// Closed process-independent immediate admitted by a persistent map root.
+///
+/// Small integers are limited to the canonical signed 61-bit execution-word
+/// range. Atoms retain their canonical `erly-symbols` identity rather than a
+/// VM-local packed registry index. Nil is the only special value. Boxed terms,
+/// compounds, and the interpreter non-value have no constructor.
+#[doc(hidden)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct PortableImmediate {
+    repr: PortableImmediateRepr,
+}
+
+impl PortableImmediate {
+    /// Construct one canonical small-integer root.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an integer outside the signed i61 execution-word range.
+    pub fn small(value: i64) -> Result<Self, PortableImmediateRejection> {
+        if !(SMALL_MIN..=SMALL_MAX).contains(&value) {
+            return Err(PortableImmediateRejection::BoxedIntegerRequired { value });
+        }
+        Ok(Self {
+            repr: PortableImmediateRepr::Small(value),
+        })
+    }
+
+    /// Retain one canonical atom identity without a VM-local packed index.
+    #[must_use]
+    pub fn atom(atom: Atom) -> Self {
+        Self {
+            repr: PortableImmediateRepr::Atom(atom),
+        }
+    }
+
+    /// Construct the canonical nil root.
+    #[must_use]
+    pub const fn nil() -> Self {
+        Self {
+            repr: PortableImmediateRepr::Nil,
+        }
+    }
+
+    /// Return the small integer when this is the small arm.
+    #[must_use]
+    pub const fn as_small(&self) -> Option<i64> {
+        match self.repr {
+            PortableImmediateRepr::Small(value) => Some(value),
+            PortableImmediateRepr::Atom(_) | PortableImmediateRepr::Nil => None,
+        }
+    }
+
+    /// Return the canonical atom when this is the atom arm.
+    #[must_use]
+    pub const fn as_atom(&self) -> Option<&Atom> {
+        match &self.repr {
+            PortableImmediateRepr::Atom(atom) => Some(atom),
+            PortableImmediateRepr::Small(_) | PortableImmediateRepr::Nil => None,
+        }
+    }
+
+    /// Whether this is the canonical nil arm.
+    #[must_use]
+    pub const fn is_nil(&self) -> bool {
+        matches!(self.repr, PortableImmediateRepr::Nil)
+    }
+}
+
+impl fmt::Debug for PortableImmediate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.repr {
+            PortableImmediateRepr::Small(value) => formatter
+                .debug_tuple("PortableImmediate::Small")
+                .field(value)
+                .finish(),
+            PortableImmediateRepr::Atom(atom) => formatter
+                .debug_tuple("PortableImmediate::Atom")
+                .field(atom)
+                .finish(),
+            PortableImmediateRepr::Nil => formatter.write_str("PortableImmediate::Nil"),
+        }
+    }
+}
+
+/// Transactional rejection from publishing one Fragment retirement cohort.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistentRootPublicationRejection {
+    /// The closed complete-group type unexpectedly contained no roots.
+    EmptyRootGroup,
+    /// The selected semantic root was outside the complete group.
+    UnknownSemanticRoot {
+        /// Requested zero-based root index.
+        selected: usize,
+        /// Number of roots in the complete group.
+        root_count: usize,
+    },
+    /// A root no longer resolved through the exact owner that published it.
+    InvalidRoot {
+        /// Zero-based root index rejected during validation.
+        index: usize,
+    },
+    /// The complete group contained a root from a different backing.
+    MixedBacking {
+        /// Zero-based root index whose owner differed.
+        index: usize,
+    },
+    /// Deterministic evidence failure after a validation progress boundary.
+    FaultInjected {
+        /// Number of roots validated before the injected failure.
+        validated: usize,
+    },
+}
+
+impl fmt::Display for PersistentRootPublicationRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyRootGroup => formatter.write_str("persistent root group is empty"),
+            Self::UnknownSemanticRoot {
+                selected,
+                root_count,
+            } => write!(
+                formatter,
+                "persistent semantic root {selected} is outside the {root_count}-root cohort"
+            ),
+            Self::InvalidRoot { index } => {
+                write!(formatter, "persistent cohort root {index} is invalid")
+            }
+            Self::MixedBacking { index } => write!(
+                formatter,
+                "persistent cohort root {index} belongs to a different Fragment backing"
+            ),
+            Self::FaultInjected { validated } => write!(
+                formatter,
+                "persistent cohort publication fault after {validated} validated roots"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PersistentRootPublicationRejection {}
+
+#[cfg(test)]
+std::thread_local! {
+    static PUBLICATION_FAULT_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn arm_publication_fault_after(validated: usize) {
+    PUBLICATION_FAULT_AFTER.with(|armed| {
+        assert!(
+            armed.replace(Some(validated)).is_none(),
+            "persistent-root publication fault already armed"
+        );
+    });
+}
+
+#[cfg(test)]
+fn inject_publication_fault(validated: usize) -> bool {
+    PUBLICATION_FAULT_AFTER.with(|armed| {
+        if armed.get() == Some(validated) {
+            armed.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[derive(Clone)]
+enum PersistentRootRepr {
+    Inline(PortableImmediate),
+    Fragment(SharedFragmentRoot),
+}
+
+/// One closed independently retainable root for a future persistent map.
+///
+/// A Fragment arm can be created only by consuming one complete shared root
+/// group. Construction validates every capability against one exact backing,
+/// selects one semantic root, and releases the redundant per-root `Arc`
+/// capabilities before returning. The backing retains its complete root group
+/// and immutable graph. Clones share that same retirement cohort across future
+/// persistent HAMT versions.
+///
+/// This type intentionally implements neither `Eq` nor `Hash`. Root or backing
+/// identity cannot decide BEAM map-key semantics; the later representation-
+/// neutral semantic kernel supplies exact equality and routing hashes.
+#[doc(hidden)]
+#[derive(Clone)]
+#[must_use = "a persistent root retains its immediate or Fragment cohort"]
+pub struct PersistentRoot {
+    repr: PersistentRootRepr,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PortableImmediate>() == 24);
+    assert!(core::mem::align_of::<PortableImmediate>() == 8);
+    assert!(core::mem::size_of::<SharedFragmentRoot>() == 32);
+    assert!(core::mem::align_of::<SharedFragmentRoot>() == 8);
+    assert!(core::mem::size_of::<PersistentRoot>() == 32);
+    assert!(core::mem::align_of::<PersistentRoot>() == 8);
+};
+
+impl PersistentRoot {
+    /// Wrap one already-closed portable immediate.
+    pub const fn inline(immediate: PortableImmediate) -> Self {
+        Self {
+            repr: PersistentRootRepr::Inline(immediate),
+        }
+    }
+
+    /// Consume a complete shared Fragment root group into one cohort root.
+    ///
+    /// All validation and the optional deterministic fault happen before the
+    /// group is collapsed. On every failure, the complete input group is
+    /// dropped and no `PersistentRoot` is published.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an out-of-range selection, any root that no longer resolves
+    /// through its exact owner, or a group containing mixed backing owners.
+    pub fn from_fragment_group(
+        group: SharedFragmentRootGroup,
+        selected: usize,
+    ) -> Result<Self, PersistentRootPublicationRejection> {
+        let root_count = group.len();
+        let Some(canonical) = group.get(0) else {
+            return Err(PersistentRootPublicationRejection::EmptyRootGroup);
+        };
+        if selected >= root_count {
+            return Err(PersistentRootPublicationRejection::UnknownSemanticRoot {
+                selected,
+                root_count,
+            });
+        }
+
+        #[cfg(test)]
+        if inject_publication_fault(0) {
+            return Err(PersistentRootPublicationRejection::FaultInjected { validated: 0 });
+        }
+
+        for index in 0..root_count {
+            let root = group
+                .get(index)
+                .ok_or(PersistentRootPublicationRejection::InvalidRoot { index })?;
+            root.resolve()
+                .map_err(|_| PersistentRootPublicationRejection::InvalidRoot { index })?;
+            if !canonical.shares_backing_with(root) {
+                return Err(PersistentRootPublicationRejection::MixedBacking { index });
+            }
+            #[cfg(test)]
+            if inject_publication_fault(index + 1) {
+                return Err(PersistentRootPublicationRejection::FaultInjected {
+                    validated: index + 1,
+                });
+            }
+        }
+
+        let selected_root = group.into_selected_root(selected).ok_or(
+            PersistentRootPublicationRejection::UnknownSemanticRoot {
+                selected,
+                root_count,
+            },
+        )?;
+        Ok(Self {
+            repr: PersistentRootRepr::Fragment(selected_root),
+        })
+    }
+
+    /// Borrow the portable immediate arm.
+    #[must_use]
+    pub const fn as_inline(&self) -> Option<&PortableImmediate> {
+        match &self.repr {
+            PersistentRootRepr::Inline(immediate) => Some(immediate),
+            PersistentRootRepr::Fragment(_) => None,
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the later store admission compares exact retirement cohorts"
+    )]
+    pub(super) fn shares_fragment_backing_with(&self, other: &Self) -> bool {
+        match (&self.repr, &other.repr) {
+            (PersistentRootRepr::Fragment(left), PersistentRootRepr::Fragment(right)) => {
+                left.shares_backing_with(right)
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the representation-neutral semantic kernel consumes typed projection later"
+    )]
+    pub(super) fn resolve_fragment(
+        &self,
+    ) -> Option<Result<ResolvedCompactTupleConsRoot, RootResolutionRejection>> {
+        match &self.repr {
+            PersistentRootRepr::Inline(_) => None,
+            PersistentRootRepr::Fragment(root) => Some(root.resolve()),
+        }
+    }
+}
+
+impl fmt::Debug for PersistentRoot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.repr {
+            PersistentRootRepr::Inline(immediate) => formatter
+                .debug_tuple("PersistentRoot::Inline")
+                .field(immediate)
+                .finish(),
+            PersistentRootRepr::Fragment(root) => formatter
+                .debug_struct("PersistentRoot::Fragment")
+                .field("fragment_identity", &root.fragment_identity())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::{align_of, needs_drop, size_of};
+    use std::sync::{Arc, Weak};
+
+    use proptest::prelude::*;
+
+    use crate::VmIdentityDomain;
+    use crate::external_manifest::{
+        ExternalManifestDomain, ExternalManifestVmOwner, ManifestConservation,
+    };
+
+    use super::super::{
+        FragmentObjectShape, FragmentRootLocation, FragmentRootShape, FragmentVmDomain,
+        FragmentVmOwner, ObjectKind, SegmentId, StructuralFragmentSegment, WordCount, WordOffset,
+        execution_word_proof,
+    };
+    use super::*;
+
+    struct TestCohort {
+        _manifest_owner: ExternalManifestVmOwner,
+        manifest_domain: ExternalManifestDomain,
+        _fragment_owner: FragmentVmOwner,
+        fragment_domain: FragmentVmDomain,
+        group: Option<SharedFragmentRootGroup>,
+        backing_probe: Weak<()>,
+    }
+
+    impl TestCohort {
+        fn group(&self) -> &SharedFragmentRootGroup {
+            self.group.as_ref().expect("test cohort root group is live")
+        }
+
+        fn group_mut(&mut self) -> &mut SharedFragmentRootGroup {
+            self.group.as_mut().expect("test cohort root group is live")
+        }
+
+        fn take_group(&mut self) -> SharedFragmentRootGroup {
+            self.group.take().expect("test cohort root group is live")
+        }
+    }
+
+    fn multi_root_cohort() -> TestCohort {
+        let vm = VmIdentityDomain::new();
+        let (manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (fragment_owner, fragment_domain) =
+            FragmentVmOwner::new(vm, manifest_domain.clone()).unwrap();
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let tuple_offset = WordOffset::new(0).unwrap();
+        let cons_offset = WordOffset::new(1).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 0).unwrap(),
+            proof.fragment_nil(),
+            proof.fragment_nil(),
+        ];
+        let starts = vec![
+            proof.fragment_object_start(tuple_offset, FragmentObjectShape::Tuple),
+            proof.fragment_object_start(cons_offset, FragmentObjectShape::Cons),
+        ];
+        let segment: StructuralFragmentSegment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(3).unwrap(),
+            words,
+            starts,
+        );
+        let roots: Vec<FragmentRootLocation> = vec![
+            proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, tuple_offset),
+            proof.fragment_root_location(FragmentRootShape::Cons, segment_id, cons_offset),
+        ];
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![segment], roots);
+        let drop_probe = Arc::new(());
+        let backing_probe = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let (storage, _report) = candidate.seal().unwrap().into_parts();
+        let manifest = fragment_domain.empty_tuple_cons_manifest().unwrap();
+        let shared = fragment_domain
+            .begin_tuple_cons(storage, manifest)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let group = shared.publish_roots().unwrap();
+        drop(shared);
+        TestCohort {
+            _manifest_owner: manifest_owner,
+            manifest_domain,
+            _fragment_owner: fragment_owner,
+            fragment_domain,
+            group: Some(group),
+            backing_probe,
+        }
+    }
+
+    fn assert_retired(cohort: &TestCohort) {
+        assert!(cohort.backing_probe.upgrade().is_none());
+        let lifecycle = cohort.fragment_domain.lifecycle_snapshot();
+        assert_eq!(lifecycle.live_registrations, 0);
+        assert_eq!(lifecycle.retirements, 1);
+        let conservation: ManifestConservation = cohort.manifest_domain.conservation();
+        assert_eq!(conservation.retired_manifests, 1);
+        assert!(conservation.conserves());
+        assert!(conservation.is_fully_released());
+    }
+
+    #[test]
+    fn portable_immediate_is_closed_to_i61_atom_and_nil() {
+        let minimum = PortableImmediate::small(SMALL_MIN).unwrap();
+        let maximum = PortableImmediate::small(SMALL_MAX).unwrap();
+        assert_eq!(minimum.as_small(), Some(SMALL_MIN));
+        assert_eq!(maximum.as_small(), Some(SMALL_MAX));
+        assert_eq!(
+            PortableImmediate::small(SMALL_MIN - 1),
+            Err(PortableImmediateRejection::BoxedIntegerRequired {
+                value: SMALL_MIN - 1
+            })
+        );
+        assert_eq!(
+            PortableImmediate::small(SMALL_MAX + 1),
+            Err(PortableImmediateRejection::BoxedIntegerRequired {
+                value: SMALL_MAX + 1
+            })
+        );
+
+        let atom = Atom::known("persistent_root");
+        let immediate = PortableImmediate::atom(atom.clone());
+        assert_eq!(immediate.as_atom(), Some(&atom));
+        assert_eq!(immediate.as_small(), None);
+        assert!(!immediate.is_nil());
+        assert!(PortableImmediate::nil().is_nil());
+    }
+
+    #[test]
+    fn persistent_root_layout_keeps_one_canonical_fragment_capability() {
+        assert_eq!(size_of::<PortableImmediateRepr>(), 24);
+        assert_eq!(align_of::<PortableImmediateRepr>(), 8);
+        assert_eq!(size_of::<PortableImmediate>(), 24);
+        assert_eq!(align_of::<PortableImmediate>(), 8);
+        assert_eq!(size_of::<SharedFragmentRoot>(), 32);
+        assert_eq!(align_of::<SharedFragmentRoot>(), 8);
+        assert_eq!(size_of::<PersistentRootRepr>(), 32);
+        assert_eq!(align_of::<PersistentRootRepr>(), 8);
+        assert_eq!(size_of::<PersistentRoot>(), 32);
+        assert_eq!(align_of::<PersistentRoot>(), 8);
+        assert!(needs_drop::<PortableImmediate>());
+        assert!(needs_drop::<PersistentRoot>());
+
+        let inline = PersistentRoot::inline(PortableImmediate::nil());
+        assert!(inline.as_inline().is_some());
+        let mut cohort = multi_root_cohort();
+        assert_eq!(cohort.group().get(0).unwrap().backing_strong_count(), 2);
+        let root = PersistentRoot::from_fragment_group(cohort.take_group(), 1).unwrap();
+        let PersistentRootRepr::Fragment(fragment) = &root.repr else {
+            panic!("compound cohort published as an inline root");
+        };
+        assert_eq!(fragment.backing_strong_count(), 1);
+        let resolved = root.resolve_fragment().unwrap().unwrap();
+        assert_eq!(resolved.shape(), FragmentObjectShape::Cons);
+        assert!(cohort.backing_probe.upgrade().is_some());
+        drop(root);
+        assert_retired(&cohort);
+    }
+
+    #[test]
+    fn publication_rejects_unknown_invalid_and_mixed_roots_transactionally() {
+        let mut cohort = multi_root_cohort();
+        assert_eq!(
+            PersistentRoot::from_fragment_group(cohort.take_group(), 2).unwrap_err(),
+            PersistentRootPublicationRejection::UnknownSemanticRoot {
+                selected: 2,
+                root_count: 2,
+            }
+        );
+        assert_retired(&cohort);
+
+        let mut cohort = multi_root_cohort();
+        let mut foreign = multi_root_cohort();
+        let foreign_id = foreign.group().get(0).unwrap().root_id().clone();
+        let replaced = cohort
+            .group_mut()
+            .replace_root_id_for_test(1, foreign_id)
+            .unwrap();
+        drop(replaced);
+        assert_eq!(
+            PersistentRoot::from_fragment_group(cohort.take_group(), 0).unwrap_err(),
+            PersistentRootPublicationRejection::InvalidRoot { index: 1 }
+        );
+        assert_retired(&cohort);
+        drop(foreign.take_group());
+        assert_retired(&foreign);
+
+        let mut cohort = multi_root_cohort();
+        let mut foreign = multi_root_cohort();
+        let replacement = foreign.group().get(0).unwrap().clone();
+        let replaced = cohort
+            .group_mut()
+            .replace_root_for_test(1, replacement)
+            .unwrap();
+        drop(replaced);
+        assert_eq!(
+            PersistentRoot::from_fragment_group(cohort.take_group(), 0).unwrap_err(),
+            PersistentRootPublicationRejection::MixedBacking { index: 1 }
+        );
+        assert_retired(&cohort);
+        drop(foreign.take_group());
+        assert_retired(&foreign);
+    }
+
+    #[test]
+    fn same_backing_clones_share_one_retirement_cohort() {
+        fn assert_shared<T: Clone + Send + Sync>() {}
+        assert_shared::<PortableImmediate>();
+        assert_shared::<PersistentRoot>();
+
+        let mut cohort = multi_root_cohort();
+        let root = PersistentRoot::from_fragment_group(cohort.take_group(), 0).unwrap();
+        let clone = root.clone();
+        assert!(root.shares_fragment_backing_with(&clone));
+        drop(root);
+        assert_eq!(cohort.fragment_domain.lifecycle_snapshot().retirements, 0);
+        assert!(cohort.backing_probe.upgrade().is_some());
+        drop(clone);
+        assert_retired(&cohort);
+    }
+
+    #[test]
+    fn persistent_root_miri_fault_matrix_retires_complete_cohort_once() {
+        for validated in 0..=2 {
+            let mut cohort = multi_root_cohort();
+            arm_publication_fault_after(validated);
+            assert_eq!(
+                PersistentRoot::from_fragment_group(cohort.take_group(), 1).unwrap_err(),
+                PersistentRootPublicationRejection::FaultInjected { validated }
+            );
+            assert_retired(&cohort);
+        }
+    }
+
+    #[test]
+    fn persistent_root_miri_clone_drop_preserves_one_cohort_terminal() {
+        let mut cohort = multi_root_cohort();
+        let root = PersistentRoot::from_fragment_group(cohort.take_group(), 1).unwrap();
+        let clones = vec![root.clone(), root.clone(), root.clone()];
+        drop(root);
+        assert_eq!(cohort.fragment_domain.lifecycle_snapshot().retirements, 0);
+        for clone in clones {
+            assert!(clone.resolve_fragment().unwrap().is_ok());
+            drop(clone);
+        }
+        assert_retired(&cohort);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn clone_and_drop_schedules_preserve_one_cohort_terminal(
+            operations in proptest::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let mut cohort = multi_root_cohort();
+            let root = PersistentRoot::from_fragment_group(cohort.take_group(), 0).unwrap();
+            let mut roots = vec![root];
+
+            for operation in operations {
+                if roots.is_empty() {
+                    prop_assert_eq!(cohort.fragment_domain.lifecycle_snapshot().retirements, 1);
+                    prop_assert!(cohort.backing_probe.upgrade().is_none());
+                    continue;
+                }
+                let index = usize::from(operation) % roots.len();
+                if operation & 1 == 0 {
+                    roots.push(roots[index].clone());
+                } else {
+                    drop(roots.swap_remove(index));
+                }
+                let snapshot = cohort.fragment_domain.lifecycle_snapshot();
+                if roots.is_empty() {
+                    prop_assert_eq!(snapshot.live_registrations, 0);
+                    prop_assert_eq!(snapshot.retirements, 1);
+                    prop_assert!(cohort.backing_probe.upgrade().is_none());
+                } else {
+                    prop_assert_eq!(snapshot.live_registrations, 1);
+                    prop_assert_eq!(snapshot.retirements, 0);
+                    prop_assert!(cohort.backing_probe.upgrade().is_some());
+                }
+            }
+
+            roots.clear();
+            prop_assert_eq!(cohort.fragment_domain.lifecycle_snapshot().retirements, 1);
+            prop_assert_eq!(cohort.manifest_domain.conservation().retired_manifests, 1);
+            prop_assert!(cohort.backing_probe.upgrade().is_none());
+        }
+    }
+}

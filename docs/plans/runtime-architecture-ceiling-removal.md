@@ -370,6 +370,15 @@ RegionSet convergence uses these review boundaries:
   let only the final shared capability retire the backing, root group, empty
   manifest, and registration. Keep transfer, attachment, mutation, storage
   projection, production holders, and public SDK authority closed.
+- [x] Close the persistent-root retirement-cohort prerequisite. Admit only
+  canonical i61, atom, and nil immediates. Consume one complete shared Fragment
+  root group, validate every capability against one exact backing, select one
+  semantic root, and collapse publication to one owner plus `RootId` while the
+  backing retains the complete group. Clone that unpartitioned cohort across
+  future store versions, with exact 24-byte immediate and 32-byte root layouts
+  and transactional fault, property, Miri, and UI evidence. Do not add HAMT
+  nodes, semantic equality or hash, cursors, descriptors, process holders, or
+  global entry-placement rules in this packet.
 - [ ] Close the canonical Fragment correctness lifecycle needed by those
   boundaries. Extend the proven tuple-and-cons shared terminal to every
   admitted family, then complete fallible build, seal, unique transfer,

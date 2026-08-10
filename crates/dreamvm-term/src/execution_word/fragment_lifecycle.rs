@@ -1263,8 +1263,17 @@ impl SharedFragmentRoot {
         dead_code,
         reason = "shared root projection remains private until the 5b scoped facade cut"
     )]
-    fn resolve(&self) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
+    pub(super) fn resolve(&self) -> Result<ResolvedCompactTupleConsRoot, RootResolutionRejection> {
         self.fragment.backing.resolve_root(&self.root)
+    }
+
+    pub(super) fn shares_backing_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.fragment.backing, &other.fragment.backing)
+    }
+
+    #[cfg(test)]
+    pub(super) fn backing_strong_count(&self) -> usize {
+        Arc::strong_count(&self.fragment.backing)
     }
 }
 
@@ -1311,6 +1320,32 @@ impl SharedFragmentRootGroup {
     #[must_use]
     pub fn into_roots(self) -> Vec<SharedFragmentRoot> {
         self.roots
+    }
+
+    pub(super) fn into_selected_root(mut self, index: usize) -> Option<SharedFragmentRoot> {
+        (index < self.roots.len()).then(|| self.roots.swap_remove(index))
+    }
+
+    #[cfg(test)]
+    pub(super) fn replace_root_for_test(
+        &mut self,
+        index: usize,
+        replacement: SharedFragmentRoot,
+    ) -> Option<SharedFragmentRoot> {
+        self.roots
+            .get_mut(index)
+            .map(|root| core::mem::replace(root, replacement))
+    }
+
+    #[cfg(test)]
+    pub(super) fn replace_root_id_for_test(
+        &mut self,
+        index: usize,
+        replacement: RootId,
+    ) -> Option<RootId> {
+        self.roots
+            .get_mut(index)
+            .map(|root| core::mem::replace(&mut root.root, replacement))
     }
 }
 

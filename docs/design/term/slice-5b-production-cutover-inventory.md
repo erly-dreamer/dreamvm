@@ -192,6 +192,14 @@ Slice 4 and Slice 5a are necessary but insufficient:
   retirement authority. The unique transfer path still ends at an attachment
   candidate. Neither branch supplies a production graph builder, public owner,
   durable holder, or receiver heap-copy installer.
+- The closed `PersistentRoot` precursor consumes one complete shared root
+  group into one selected semantic root and one canonical shared owner. It
+  preserves the backing's complete root group as one unpartitioned retirement
+  cohort, collapses redundant per-root owner capabilities, and admits only i61,
+  canonical atom, or nil inline roots. It has no semantic kernel, HAMT node,
+  bounded cursor, descriptor, or production consumer. The later store must
+  reject sharing that unpartitioned backing across independently replaceable
+  keys, values, or entries.
 - `RegionSetOwner` can shallow-validate a root word and privately attach one
   unique tuple or cons proof. It cannot allocate production process objects,
   trace complete interiors, rewrite words, or install a copied Fragment root.

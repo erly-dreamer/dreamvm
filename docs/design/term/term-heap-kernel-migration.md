@@ -658,6 +658,38 @@ scanner. An immutable interior may contain only owner-relative values.
 
 #### Persistent map store
 
+The first implemented prerequisite closes root ownership only. A
+`PortableImmediate` stores one canonical i61 integer, canonical
+`erly-symbols` atom, or nil and has no boxed or non-value constructor. A
+compound `PersistentRoot` consumes one complete `SharedFragmentRootGroup`,
+validates every capability against one backing, selects one semantic `RootId`,
+and collapses the batch to that ID plus one canonical shared owner. The backing
+continues to own the complete `RootGroup`, so internal DAG and multi-root
+sharing stays inside one unpartitioned retirement cohort without retaining a
+vector of redundant per-root `Arc` capabilities. Cloning the root shares that
+cohort across future persistent versions. Checked validation, deterministic
+faults, property schedules, strict-provenance Miri, UI boundaries, and exact
+64-bit layout guards cover the precursor. It introduces no HAMT nodes,
+placement policy, equality, routing hash, cursor, descriptor, process holder,
+mailbox path, or 5c authority.
+
+The remaining dependency is structural, not a rename of current storage.
+Production `HamtMapStorage` still owns `imbl::HashMap<Term, Term>`, a local
+`RandomState`, `OnceLock` ordering state, and an O(n) retained default-iteration
+snapshot. Its public `imbl` iterator borrows the map, so it cannot become an
+owning bounded path cursor without a self-reference or a separate node/cursor
+design. The selected store therefore needs the representation-neutral exact
+semantic kernel first, then one private persistent node and bounded cursor
+implementation whose routing hash is equality-consistent but not public
+`phash` or `phash2`. Only after those contracts close can the B5 family table
+replace its typed HAMT dependency rejection. The eventual `0x8b`
+`HamtDescriptor` owns one `Arc<PersistentMapStore>` and no mutable execution
+children; stopped relocation clones that exact store edge once, while store
+roots and Fragment manifests remain detached ownership rather than collector
+word slots. Record locus, owner, scope, slot generation, initialized-prefix
+rollback, and source/candidate terminal laws remain the same B5 laws as every
+other cold descriptor.
+
 HAMT maps use the detached-only exception to these child-owner forms.
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
 process word slots. It presents an immutable HAMT interface under a
@@ -667,10 +699,7 @@ allocation strategy remain private and reversible. `PersistentKey` and
 
 ```text
 PersistentRoot::Inline(PortableImmediate)
-PersistentRoot::FragmentRoot {
-    backing: Arc<SealedFragmentBacking>,
-    root: RootId,
-}
+PersistentRoot::FragmentRoot(SharedFragmentRoot)
 ```
 
 Only portable small integers, atoms, and nil use `Inline`; the interpreter

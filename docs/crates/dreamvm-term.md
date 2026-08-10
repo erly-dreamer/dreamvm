@@ -451,6 +451,23 @@ only within one semantic lifetime unit whose roots retire together. A group
 cannot span backings or split retirement. Sharing across replaceable entries
 requires a later selected partitioned-backing authority.
 
+The implemented persistent-root precursor is narrower than that store. Its
+closed `PortableImmediate` admits only canonical i61 integers, canonical
+`erly-symbols` atoms without a packed VM index, and nil. A compound
+`PersistentRoot` can be minted only by consuming one complete
+`SharedFragmentRootGroup` and selecting one semantic root. Publication
+validates every capability against one exact backing, then retains only one
+canonical shared owner plus the selected `RootId`; the backing already owns
+the complete root group. The 64-bit layouts are 24 bytes for
+`PortableImmediate`, 32 bytes for the Fragment capability, and 32 bytes for
+the complete `PersistentRoot`. Clones share that unpartitioned retirement
+cohort across future persistent-store versions. Fault, property, Miri, and UI
+evidence pins atomic validation, compact collapse, and one final retirement.
+No equality, routing hash, node, cursor, descriptor, process, mailbox, or
+production holder consumes the type yet. Later store admission, not root
+construction, must reject one backing reused across independently replaceable
+semantic units until partitioned backing and manifest authority exists.
+
 The shared iterative semantic kernel names `exact map-key equality` as `=:=`.
 Numeric types and signed float zero remain distinct, compound keys recurse
 exactly, nonfinite floats fail admission, and nested maps ignore representation
