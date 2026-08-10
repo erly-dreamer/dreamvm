@@ -35,7 +35,8 @@ pub enum FakeLoad {
     /// Report `ok`: the wrapper's `-on_load` treats the NIF as already
     /// installed and commits. Used by every package whose `on_load` returns (or
     /// bang-matches) the `load_nif` result (`crypto`, `zstd`, the password
-    /// libs).
+    /// libs), and by `prim_socket`, whose `on_load` commits regardless but
+    /// republishes the result as `socket:info()`'s `load_nif_result`.
     AlreadyLoaded,
     /// Report `{error, {reload, Module}}`: the module's `load/0` has a second
     /// clause that matches a reload result and succeeds, leaving DREAM's native
@@ -269,6 +270,28 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         native_impl: "dreamvm-bif-erlang",
         functions: &[],
         fake_load: FakeLoad::Reload,
+        verified_against: VerifiedAgainst {
+            provenance: "OTP 29.0.5",
+            min: "29.0.5",
+            max: "29.0.5",
+        },
+    },
+    // `prim_socket`'s `on_load/1` commits either way -- it stores the load
+    // result and then runs `init()`, which returns `ok`. What the result
+    // changes is what the module REPORTS: `prim_socket:info()` (and through it
+    // `socket:info()`) publishes it as `load_nif_result`, and OTP's own socket
+    // suites read that key to decide whether an esock backend exists at all.
+    // DREAM's esock backend does exist -- `dreamvm-bif-inet`'s `prim_socket`
+    // BIFs open, bind, send and receive real sockets -- so
+    // `{error, {load, not_supported}}` was a false negative that skipped every
+    // `socket_*_SUITE`.
+    NifInterception {
+        package: "prim_socket",
+        modules: &["prim_socket"],
+        so_basename: "prim_socket",
+        native_impl: "dreamvm-bif-inet",
+        functions: &[],
+        fake_load: FakeLoad::AlreadyLoaded,
         verified_against: VerifiedAgainst {
             provenance: "OTP 29.0.5",
             min: "29.0.5",
@@ -835,7 +858,14 @@ mod tests {
         already.sort_unstable();
         assert_eq!(
             already,
-            ["argon2_nif", "asn1rt_nif", "bcrypt_nif", "crypto", "zstd"]
+            [
+                "argon2_nif",
+                "asn1rt_nif",
+                "bcrypt_nif",
+                "crypto",
+                "prim_socket",
+                "zstd"
+            ]
         );
 
         let reload: Vec<&str> = all()
