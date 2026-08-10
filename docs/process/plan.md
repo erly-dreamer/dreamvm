@@ -149,7 +149,10 @@ authority cuts over directly; repository history supplies comparison and
 rollback. Production shadows, selectors, compatibility backends, and A/B
 scaffolding do not survive a switch. Focused checks and `just gate` prove each
 coherent commit, workspace nextest follows each production switch, and one
-serialized preflight closes the integrated arc.
+serialized preflight closes the integrated arc. The routine integrity tier now
+checks every temporary runtime-shim marker against the strict central ledger,
+including ID uniqueness, exact tracked source paths, and the marker-row
+bijection.
 
 The current C1 term checkpoint has completed Slice 4 and both Slice 5a proof
 packets. A feature-gated term-only `RegionSetOwner` owns the publication

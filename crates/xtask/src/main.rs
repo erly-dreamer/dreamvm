@@ -6,7 +6,8 @@
 //!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
 //!   cfg-gated harnesses the default clippy never compiles), test, the JIT
 //!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
-//!   check-bif-duplicates, check-shim-callers, check-compat-matrix,
+//!   check-bif-duplicates, check-shim-callers, check-runtime-shims,
+//!   check-compat-matrix,
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
 //!   consumers, and
 //!   native SDK lints).
@@ -199,6 +200,9 @@
 //!   `PROCESS_BIF_REGISTRY` field initialisers, the macro crate, and test
 //!   files. The correct pattern for intra-crate cross-BIF chaining is to call
 //!   `bif_X_inner` instead. Wired into `just gate`.
+//! - `check-runtime-shims`: enforce ADR 0048's strict temporary runtime-shim
+//!   ledger schema, source-marker grammar, globally unique IDs, exact tracked
+//!   source paths, and marker-row bijection. Wired into `just gate`.
 //! - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md` against
 //!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
@@ -257,6 +261,7 @@ mod check_compat_matrix;
 mod check_doc_links;
 mod check_doc_style;
 mod check_process_exit_callers;
+mod check_runtime_shims;
 mod check_shim_callers;
 mod check_toolchain_resolution;
 mod corpus;
@@ -370,6 +375,7 @@ fn main() {
         Some("check-doc-links") => exit_on_err(check_doc_links::cmd_check_doc_links()),
         Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
+        Some("check-runtime-shims") => exit_on_err(check_runtime_shims::cmd_check_runtime_shims()),
         Some("check-process-exit-callers") => {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
         }
@@ -569,6 +575,7 @@ fn usage() {
         "  check-shim-callers    detect direct bif_*_shim calls outside registry declarations; \
          fast-fail gate (use bif_X_inner for cross-BIF chaining)"
     );
+    eprintln!("  check-runtime-shims   validate ADR 0048 runtime shim markers and ledger rows");
     eprintln!(
         "  check-process-exit-callers reject scheduler removals that bypass owner revocation"
     );
@@ -965,6 +972,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-shim-callers",
             &["xtask", "check-shim-callers"],
+            None,
+        ),
+        (
+            "xtask check-runtime-shims",
+            &["xtask", "check-runtime-shims"],
             None,
         ),
         (

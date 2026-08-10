@@ -1,0 +1,8 @@
+schema_version = 1
+
+[[shim]]
+id = "term/fixture-shim"
+path = "crates/dreamvm-fixture/src/compat.rs"
+owner = "term-kernel"
+plan = "docs/plans/runtime-architecture-ceiling-removal.md"
+delete_when = "the fixture caller is deleted"

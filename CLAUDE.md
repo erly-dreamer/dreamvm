@@ -312,6 +312,7 @@ JIT                 unsafe-jit clippy, unsafe-jit test, sieve
                     stack-overflow regression (release, unsafe-jit)
 integrity           check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
+                    check-runtime-shims,
                     check-process-exit-callers, check-compat-matrix,
                     check-doc-links, check-doc-style, surface-inventory,
                     check-fixture-provenance, check-trace-oracle

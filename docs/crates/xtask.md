@@ -18,9 +18,9 @@ lives beside the layer map in `main.rs`.
 
 It links the BIF crates as direct dependencies so the registry
 integrity checks (`check-bif-duplicates`, `check-shim-callers`,
-`check-compat-matrix`) can walk the real inventory and the real
-`PROCESS_BIF_REGISTRY`, and it consumes `cargo_metadata` to read the
-workspace dependency graph for layer enforcement.
+`check-runtime-shims`, `check-compat-matrix`) can walk the real inventory and
+`PROCESS_BIF_REGISTRY`. It consumes `cargo_metadata` to read the workspace
+dependency graph for layer enforcement.
 
 ## Scope
 
@@ -45,6 +45,14 @@ Layer + integrity gates (wired into `just gate`):
 - `check-shim-callers`: report any direct `bif_*_shim` call outside
   registry field initialisers, the macro crate, and test files (the
   correct cross-BIF pattern is `bif_X_inner`).
+- `check-runtime-shims`: enumerate indexed plus nonignored untracked
+  production Rust sources under `crates/<crate>/src`, excluding generated and
+  output subtrees, then enforce ADR 0048's byte-exact temporary runtime-shim
+  marker grammar and strict `runtime-shim-ledger.toml` schema. Ledger source
+  and canonical `docs/plans/**/*.md` paths must be indexed. Marker and row IDs
+  must be globally unique and form an exact source-path-matched bijection.
+  Review still owns the semantic judgment that each adapter is one-way and
+  state-free and that its deletion gate is exact.
 - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md`
   against the BIF inventory: missing rows, stale rows, status
   mismatches.
@@ -346,7 +354,7 @@ Reporting + lifecycle:
   every workspace crate is in `layer_map` or the excluded set
   (verified by a unit test).
 - The integrity gates (`check-bif-duplicates`, `check-shim-callers`,
-  `check-compat-matrix`, `check-doc-style`,
+  `check-runtime-shims`, `check-compat-matrix`, `check-doc-style`,
   `check-fixture-provenance`) are wired into `just gate` AND
   `just preflight`, so a green preflight implies a green gate set.
 - `preflight` prepares lock-derived Mix dependencies, fails before the build
@@ -389,8 +397,10 @@ Reporting + lifecycle:
   snippets covering both `#[bif(...)]` and
   `#[dreamvm_bif_macro::bif(...)]` spellings), the provenance
   drift-trigger and hash helpers, the worktree-porcelain parser, the
-  argument parsers, capture output precondition, and the current-worktree
-  protection predicate.
+  argument parsers, capture output precondition, current-worktree protection
+  predicate, and runtime-shim marker, schema, uniqueness, source-boundary,
+  path, and bijection rules. A committed source-and-ledger fixture exercises
+  the complete runtime-shim validator through filesystem reads.
 - **Real native capture.** The committed `jit_bitmatch:sum32/2` fixture is
   loaded and lowered with the complete built-in BIF table. Its static and live
   `.ndg` records are decoded, checked across every required matched dimension,
@@ -451,7 +461,8 @@ never part of any shipped crate's compiled output.
 - `sha2` / `digest`: source-file hashing for fixture provenance.
 - `zip`: inspect ordered runtime and application archives for exact published
   BEAM entries in the offline boot AOT inventory.
-- `toml`: read/write `.provenance.toml`.
+- `toml`: read/write `.provenance.toml` and strictly decode the runtime shim
+  ledger without adding a serialization model.
 - `tempfile`: scratch dirs for the mismatched-module compile path
   and provenance tests.
 - The pinned OTP toolchain (via `mise`) is a runtime prerequisite for

@@ -891,17 +891,20 @@ full comment line `// TEMP_RUNTIME_SHIM(<domain>/<kebab-id>)`. The central
 [runtime shim ledger](runtime-shim-ledger.toml) contains only `[[shim]]` rows
 with `id`, `path`, `owner`, `plan`, and `delete_when`. Deletion rationale lives
 there once. The file has `schema_version = 1`, requires a durable kebab-case
-role as `owner`, and admits no unknown or missing row field. Marker and row IDs
-are unique and form a strict path-checked bijection.
+role as `owner`, and admits no unknown or missing row field. Each `plan` names
+an indexed, canonical `docs/plans/**/*.md` regular file. Marker and row IDs are
+unique and form a strict path-checked bijection.
 
 The implementation commit that first adds a source marker adds its row in the
 same commit. The commit that satisfies `delete_when` removes both. Existing
 production owners waiting for an atomic switch are deletion targets, not
 shims, and permanent OTP, Rustler, wire, or public semantic compatibility does
-not enter this ledger. The existing compatibility root-scan seam now carries
-the one source marker and matching ledger row. No checker exists yet.
+not enter this ledger. The existing compatibility root-scan seam carries the
+one source marker and matching ledger row. `cargo xtask check-runtime-shims`
+now enforces the strict schema, marker grammar, unique IDs, exact tracked
+source paths, and marker-row bijection through the routine integrity paths.
 
-- [ ] Add `cargo xtask check-runtime-shims` in its own reviewed bootstrap
+- [x] Add `cargo xtask check-runtime-shims` in its own reviewed bootstrap
   commit, then route it through `just integrity`, `just gate`, and preflight.
   It validates marker grammar, exact TOML fields, unique IDs, exact source
   paths, and the marker-row bijection. Reviewers enforce each row's exact

@@ -26,6 +26,7 @@
 #                     doctests, launcher compatibility differential, and
 #                     the full `just gate` integrity set (check-layers,
 #                     check-bif-duplicates, check-shim-callers,
+#                     check-runtime-shims,
 #                     check-compat-matrix, surface inventory, fixture and trace
 #                     checks, external Rust consumers, and native SDK lints).
 #                     Run before push
@@ -83,6 +84,7 @@ integrity: _guard-cargo-target
     cargo xtask corpus-status --check
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
+    cargo xtask check-runtime-shims
     cargo xtask check-process-exit-callers
     cargo xtask check-toolchain-resolution
     cargo xtask check-compat-matrix
