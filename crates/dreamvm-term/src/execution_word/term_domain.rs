@@ -538,6 +538,14 @@ impl SchedulerTermLease {
         self.state.snapshot()
     }
 
+    /// Whether this scheduler lease belongs to the exact VM semantic domain.
+    ///
+    /// This is a nonowning comparison used by private term-storage builders;
+    /// it neither clones the VM capability nor creates publication authority.
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.state.vm.same_vm(vm)
+    }
+
     #[cfg(test)]
     fn set_unissued_clock_starts(
         &self,
@@ -834,6 +842,17 @@ impl PublicationTargetMarker {
             epoch: self.epoch,
             _not_sync: PhantomData,
         }
+    }
+
+    /// Whether this live marker belongs to the exact VM semantic domain.
+    ///
+    /// Upgrading the weak term-domain edge only for the comparison preserves
+    /// the marker's nonowning law. A retired domain cannot validate a detached
+    /// owner for relocation or projection.
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.domain
+            .upgrade()
+            .is_some_and(|state| state.vm.same_vm(vm))
     }
 
     pub(super) fn claim(

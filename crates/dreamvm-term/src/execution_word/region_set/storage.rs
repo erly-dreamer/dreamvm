@@ -6,9 +6,11 @@
 //! The packet closes fresh allocation, checked spare capacity, qualified
 //! cold-record projection, stopped growth and relocation for tuple, cons, and
 //! the exact typed big-int, float, ref, port, pid, flat-map, and native-record
-//! descriptor subset, plus ordinary binary leases, windows, and match contexts,
-//! pre-swap rollback, and terminal teardown. It deliberately does not claim
-//! collection, attachment, unrestricted graph admission, or complete
+//! resident descriptor subset, plus the detached `PersistentMapStore` HAMT
+//! record, ordinary binary leases, windows, and match contexts, pre-swap
+//! rollback, and terminal teardown. Broad HAMT semantic admission remains
+//! deferred until its full family adapters close. This module deliberately does
+//! not claim collection, attachment, unrestricted graph admission, or complete
 //! term-family coverage.
 
 #![allow(
@@ -29,6 +31,9 @@ use crate::{
     Port, Ref,
 };
 
+use super::super::persistent_map_store::{
+    PersistentMapObservation, PersistentMapRejection, PersistentMapStore,
+};
 use super::super::term_domain::{
     PublicationTargetMarker, SchedulerTermLease, TermDomainClockRejection,
 };
@@ -384,6 +389,60 @@ impl ResidentNativeRecordDescriptor {
     }
 }
 
+/// Detached immutable HAMT owner selected by `persistent-map-store-v1`.
+///
+/// The raw B5 record owns exactly one strong edge to the already-validated
+/// store. It has no resident execution-word children and relocation clones
+/// only this edge, never the store value or its HAMT nodes.
+#[repr(transparent)]
+struct HamtDescriptor {
+    store: Arc<PersistentMapStore>,
+}
+
+impl HamtDescriptor {
+    fn new(store: Arc<PersistentMapStore>) -> Self {
+        Self { store }
+    }
+
+    fn validate_vm(&self, marker: &PublicationTargetMarker) -> Result<(), HamtDescriptorRejection> {
+        if marker.belongs_to_vm(self.store.vm_domain()) {
+            Ok(())
+        } else {
+            Err(HamtDescriptorRejection::ForeignVm)
+        }
+    }
+
+    fn observe(&self) -> Result<HamtDescriptorObservation, PersistentMapRejection> {
+        Ok(HamtDescriptorObservation {
+            descriptor_record_bytes: size_of::<Self>(),
+            store_arc_edges: 1,
+            store_allocations: 1,
+            known_store_payload_bytes: size_of::<PersistentMapStore>(),
+            arc_header_bytes_unavailable: true,
+            allocator_header_bytes_unavailable: true,
+            rss_unavailable: true,
+            store: self.store.observe()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HamtDescriptorRejection {
+    ForeignVm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HamtDescriptorObservation {
+    descriptor_record_bytes: usize,
+    store_arc_edges: usize,
+    store_allocations: usize,
+    known_store_payload_bytes: usize,
+    arc_header_bytes_unavailable: bool,
+    allocator_header_bytes_unavailable: bool,
+    rss_unavailable: bool,
+    store: PersistentMapObservation,
+}
+
 /// Preparation-only carrier for separately typed resident records.
 ///
 /// The enum is consumed while the raw allocation is private. The published
@@ -429,19 +488,21 @@ enum DescriptorRecordKind {
     ResidentPort = 0x86,
     ResidentPid = 0x88,
     ResidentFlatMap = 0x8a,
+    HamtMap = 0x8b,
     ResidentBinaryLease = 0x8c,
     ResidentMatchContext = 0x8e,
     ResidentNativeRecord = 0x8f,
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::ResidentBigInt,
         Self::ResidentFloat,
         Self::ResidentRef,
         Self::ResidentPort,
         Self::ResidentPid,
         Self::ResidentFlatMap,
+        Self::HamtMap,
         Self::ResidentBinaryLease,
         Self::ResidentMatchContext,
         Self::ResidentNativeRecord,
@@ -466,6 +527,7 @@ impl DescriptorRecordKind {
             Self::ResidentPort => Layout::new::<ResidentPortDescriptor>(),
             Self::ResidentPid => Layout::new::<ResidentPidDescriptor>(),
             Self::ResidentFlatMap => Layout::new::<ResidentFlatMapDescriptor>(),
+            Self::HamtMap => Layout::new::<HamtDescriptor>(),
             Self::ResidentBinaryLease => Layout::new::<ResidentBinaryLeaseDescriptor>(),
             Self::ResidentMatchContext => Layout::new::<ResidentMatchContextDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
@@ -479,7 +541,7 @@ enum DeferredFamilyDependency {
     ConcreteMagicManifestCarrier,
     CallableGenerationCodeLease,
     ConcreteResourceManifestCarrier,
-    PersistentMapStore,
+    CompletePersistentMapFamilyClosure,
 }
 
 /// Closed B5 placement decision for every current term family.
@@ -525,9 +587,9 @@ const fn b5_family_admission(family: MigrationTermFamily) -> B5FamilyAdmission {
         MigrationTermFamily::FlatMap => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap)
         }
-        MigrationTermFamily::HamtMap => {
-            B5FamilyAdmission::Deferred(DeferredFamilyDependency::PersistentMapStore)
-        }
+        MigrationTermFamily::HamtMap => B5FamilyAdmission::Deferred(
+            DeferredFamilyDependency::CompletePersistentMapFamilyClosure,
+        ),
         MigrationTermFamily::Binary | MigrationTermFamily::BitBinary => {
             B5FamilyAdmission::DirectBinaryWindow
         }
@@ -618,6 +680,7 @@ const _: () = {
     assert!(
         DescriptorRecordKind::ResidentFlatMap as u8 == OwnerDescriptorFamilyCode::FlatMap as u8
     );
+    assert!(DescriptorRecordKind::HamtMap as u8 == OwnerDescriptorFamilyCode::HamtMap as u8);
     assert!(
         DescriptorRecordKind::ResidentBinaryLease as u8 == OwnerDescriptorFamilyCode::Binary as u8
     );
@@ -640,6 +703,8 @@ const _: () = {
     assert!(size_of::<ResidentPortDescriptor>() == 24);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
+    assert!(size_of::<HamtDescriptor>() == 8);
+    assert!(align_of::<HamtDescriptor>() == 8);
     assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 24);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
     assert!(size_of::<ResidentNativeRecordDescriptor>() == 88);
@@ -823,8 +888,30 @@ impl FreshDirectInput {
 struct FreshB5Input {
     young: FreshDirectInput,
     old: FreshDirectInput,
-    descriptors: Box<[Option<ResidentDescriptorInput>]>,
+    resident_descriptors: Box<[Option<ResidentDescriptorInput>]>,
+    hamt_descriptors: Box<[FreshHamtDescriptorInput]>,
     descriptor_capacity: usize,
+}
+
+/// Copy-only preparation metadata identifying one typed input inventory.
+///
+/// The metadata never owns a descriptor. Resident records and detached HAMT
+/// owners therefore retain their distinct access and auto-trait laws through
+/// the complete fallible build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreshDescriptorInputIndex {
+    Resident(usize),
+    Hamt(usize),
+}
+
+/// One detached-only input and its final dense-directory position.
+///
+/// The inventory is sorted by `slot_index`; all other positions are occupied
+/// by the resident inventory in its existing order. This preserves arbitrary
+/// physical record order without putting either owner form in an owning enum.
+struct FreshHamtDescriptorInput {
+    slot_index: usize,
+    descriptor: Option<HamtDescriptor>,
 }
 
 impl FreshB5Input {
@@ -832,13 +919,91 @@ impl FreshB5Input {
         Self {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            descriptors: Box::new([]),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         }
     }
 
     fn is_header_only(&self) -> bool {
         self.young.capacity() == 0 && self.old.capacity() == 0 && self.descriptor_capacity == 0
+    }
+
+    fn descriptor_len(&self) -> Result<usize, B5BuildRejection> {
+        self.resident_descriptors
+            .len()
+            .checked_add(self.hamt_descriptors.len())
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)
+    }
+
+    fn descriptor_input_index(&self, index: usize) -> Option<FreshDescriptorInputIndex> {
+        if let Some((hamt_index, _)) = self
+            .hamt_descriptors
+            .iter()
+            .enumerate()
+            .find(|(_, input)| input.slot_index == index)
+        {
+            return Some(FreshDescriptorInputIndex::Hamt(hamt_index));
+        }
+        let preceding_hamts = self
+            .hamt_descriptors
+            .iter()
+            .take_while(|input| input.slot_index < index)
+            .count();
+        index
+            .checked_sub(preceding_hamts)
+            .filter(|index| *index < self.resident_descriptors.len())
+            .map(FreshDescriptorInputIndex::Resident)
+    }
+
+    fn validate_descriptor_order(&self) -> Result<(), B5BuildRejection> {
+        let descriptor_len = self.descriptor_len()?;
+        let mut previous: Option<usize> = None;
+        for input in &self.hamt_descriptors {
+            if input.slot_index >= descriptor_len {
+                return Err(B5BuildRejection::HamtDescriptorSlotOutOfBounds {
+                    slot_index: input.slot_index,
+                    descriptor_len,
+                });
+            }
+            if let Some(previous_slot_index) = previous
+                && input.slot_index <= previous_slot_index
+            {
+                return Err(B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing {
+                    previous_slot_index,
+                    slot_index: input.slot_index,
+                });
+            }
+            if input.descriptor.is_none() {
+                return Err(B5BuildRejection::MissingHamtDescriptor {
+                    slot_index: input.slot_index,
+                });
+            }
+            previous = Some(input.slot_index);
+        }
+        Ok(())
+    }
+
+    fn validate_hamt_domains(&self, lease: &SchedulerTermLease) -> Result<(), B5BuildRejection> {
+        self.validate_descriptor_order()?;
+        for input in &self.hamt_descriptors {
+            let descriptor =
+                input
+                    .descriptor
+                    .as_ref()
+                    .ok_or(B5BuildRejection::MissingHamtDescriptor {
+                        slot_index: input.slot_index,
+                    })?;
+            if !lease.belongs_to_vm(descriptor.store.vm_domain()) {
+                return Err(B5BuildRejection::ForeignPersistentMapStore {
+                    one_based_slot: input
+                        .slot_index
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -865,9 +1030,11 @@ impl B5LayoutPlan {
     fn prepare(input: &FreshB5Input) -> Result<Self, B5BuildRejection> {
         validate_direct_input(&input.young, DirectSpace::Young)?;
         validate_direct_input(&input.old, DirectSpace::Old)?;
-        if input.descriptors.len() > input.descriptor_capacity {
+        let descriptor_len = input.descriptor_len()?;
+        input.validate_descriptor_order()?;
+        if descriptor_len > input.descriptor_capacity {
             return Err(B5BuildRejection::ColdLengthExceedsCapacity {
-                len: input.descriptors.len(),
+                len: descriptor_len,
                 capacity: input.descriptor_capacity,
             });
         }
@@ -882,20 +1049,33 @@ impl B5LayoutPlan {
             young_capacity: input.young.capacity(),
             old_len: input.old.len(),
             old_capacity: input.old.capacity(),
-            cold_len: input.descriptors.len(),
+            cold_len: descriptor_len,
             cold_capacity: input.descriptor_capacity,
         });
         let mut kinds = Vec::new();
         kinds
-            .try_reserve_exact(input.descriptors.len())
+            .try_reserve_exact(descriptor_len)
             .map_err(|_| B5BuildRejection::AllocationFailure)?;
-        for input_record in &input.descriptors {
-            kinds.push(
-                input_record
-                    .as_ref()
-                    .ok_or(B5BuildRejection::MissingDescriptorInput)?
-                    .kind(),
-            );
+        for index in 0..descriptor_len {
+            match input
+                .descriptor_input_index(index)
+                .ok_or(B5BuildRejection::MissingDescriptorInput)?
+            {
+                FreshDescriptorInputIndex::Resident(index) => kinds.push(
+                    input.resident_descriptors[index]
+                        .as_ref()
+                        .ok_or(B5BuildRejection::MissingDescriptorInput)?
+                        .kind(),
+                ),
+                FreshDescriptorInputIndex::Hamt(index) => {
+                    input.hamt_descriptors[index].descriptor.as_ref().ok_or(
+                        B5BuildRejection::MissingHamtDescriptor {
+                            slot_index: input.hamt_descriptors[index].slot_index,
+                        },
+                    )?;
+                    kinds.push(DescriptorRecordKind::HamtMap);
+                }
+            }
         }
         Self::prepare_descriptor(descriptor, &kinds)
     }
@@ -987,7 +1167,9 @@ impl B5LayoutPlan {
             young_capacity: input.young.capacity(),
             old_len: input.old.len(),
             old_capacity: input.old.capacity(),
-            cold_len: input.descriptors.len(),
+            cold_len: input
+                .descriptor_len()
+                .expect("a prepared input retains its checked descriptor length"),
             cold_capacity: input.descriptor_capacity,
         })
     }
@@ -1362,6 +1544,13 @@ impl<'owner> LiveB5Source<'owner> {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // the concrete initialized payload.
                 unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() }.validate()?;
+            }
+            DescriptorRecordKind::HamtMap => {
+                // SAFETY: the trusted slot kind and exact record plan select
+                // this complete detached store edge.
+                unsafe { &*record.cast::<HamtDescriptor>().as_ptr() }
+                    .validate_vm(self.marker())
+                    .map_err(DescriptorPayloadRejection::HamtMap)?;
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
@@ -1861,6 +2050,7 @@ enum DescriptorPayloadRejection {
     BigInt(BigIntPayloadRejection),
     Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
+    HamtMap(HamtDescriptorRejection),
     BinaryLease(BinaryLeasePayloadRejection),
     BinaryWindow(BinaryWindowPayloadRejection),
     MatchContext(MatchContextPayloadRejection),
@@ -1950,6 +2140,20 @@ enum B5BuildRejection {
         capacity: usize,
     },
     ColdSlotLimitExceeded(usize),
+    ForeignPersistentMapStore {
+        one_based_slot: usize,
+    },
+    HamtDescriptorSlotOutOfBounds {
+        slot_index: usize,
+        descriptor_len: usize,
+    },
+    HamtDescriptorSlotsNotStrictlyIncreasing {
+        previous_slot_index: usize,
+        slot_index: usize,
+    },
+    MissingHamtDescriptor {
+        slot_index: usize,
+    },
     MissingDescriptorInput,
     UnsupportedRecordAlignment {
         kind: DescriptorRecordKind,
@@ -1990,6 +2194,9 @@ enum B5ProjectionRejection {
     RecordKindMismatch {
         expected: DescriptorRecordKind,
         observed: DescriptorRecordKind,
+    },
+    DetachedDescriptorRequiresTypedProjection {
+        kind: DescriptorRecordKind,
     },
     DescriptorControl(DescriptorControlRejection),
     DescriptorPayload(DescriptorPayloadRejection),
@@ -2038,6 +2245,7 @@ enum B5RelocationRejection {
     BinaryVHeapAccountingOverflow {
         generation: BinaryLeaseGeneration,
     },
+    PersistentMapExternalLeaseClosureRequired,
     DirectFamilyRequiresDescriptor {
         space: DirectSpace,
         index: usize,
@@ -2493,6 +2701,7 @@ impl B5Owner {
         mut input: FreshB5Input,
         faults: FaultSelector,
     ) -> Result<Self, B5BuildRejection> {
+        input.validate_hamt_domains(lease)?;
         let plan = B5LayoutPlan::prepare(&input)?;
         let expected_descriptor = plan.canonical_descriptor(&input);
         let marker = lease
@@ -2562,12 +2771,33 @@ impl B5Owner {
 
         for index in 0..draft.plan.records.len() {
             let record_plan = draft.plan.records[index];
-            let record = input.descriptors[index]
-                .take()
+            let input_index = input
+                .descriptor_input_index(index)
                 .ok_or(B5BuildRejection::MissingDescriptorInput)?;
-            // SAFETY: the checked record plan reserves an exact, aligned
-            // extent for this concrete input and no prior record uses it.
-            unsafe { write_descriptor_record(draft.base(), record_plan, record) };
+            match input_index {
+                FreshDescriptorInputIndex::Resident(input_index) => {
+                    let record = input.resident_descriptors[input_index]
+                        .take()
+                        .ok_or(B5BuildRejection::MissingDescriptorInput)?;
+                    // SAFETY: the checked record plan reserves an exact,
+                    // aligned extent for this concrete resident input and no
+                    // prior record uses it.
+                    unsafe {
+                        write_resident_descriptor_record(draft.base(), record_plan, record);
+                    }
+                }
+                FreshDescriptorInputIndex::Hamt(input_index) => {
+                    let record = input.hamt_descriptors[input_index]
+                        .descriptor
+                        .take()
+                        .ok_or(B5BuildRejection::MissingHamtDescriptor {
+                            slot_index: input.hamt_descriptors[input_index].slot_index,
+                        })?;
+                    // SAFETY: the checked record plan fixes the HamtMap kind,
+                    // alignment, extent, and one-time initialization.
+                    unsafe { write_hamt_descriptor_record(draft.base(), record_plan, record) };
+                }
+            }
             draft.descriptor_records_initialized += 1;
             #[cfg(test)]
             faults.check(BuildFaultPoint::AfterDescriptorRecord(index + 1))?;
@@ -2987,6 +3217,11 @@ impl B5Owner {
                 descriptor.validate()?;
                 Ok(ResidentDescriptorView::FlatMap(descriptor))
             }
+            DescriptorRecordKind::HamtMap => Err(
+                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                    kind: observed_kind,
+                },
+            ),
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the qualified slot kind and checked record extent
                 // select one concrete ordinary lease.
@@ -3023,6 +3258,52 @@ impl B5Owner {
     ) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
         let source = LiveB5Source::open(self)?;
         scan_reachable_binary_leases(&source, roots)
+    }
+
+    fn project_hamt_descriptor(
+        &self,
+        reference: DescriptorReference,
+    ) -> Result<&HamtDescriptor, B5ProjectionRejection> {
+        let (owner_generation, scope_epoch) = self.owner_identity()?;
+        if owner_generation != reference.owner_generation {
+            return Err(B5ProjectionRejection::OwnerGenerationMismatch {
+                expected: reference.owner_generation,
+                observed: owner_generation,
+            });
+        }
+        if scope_epoch != reference.scope_epoch {
+            return Err(B5ProjectionRejection::ScopeEpochMismatch {
+                expected: reference.scope_epoch,
+                observed: scope_epoch,
+            });
+        }
+        let (slot, observed_kind, record) =
+            self.validated_descriptor_locus(reference.one_based_slot)?;
+        if slot.generation != reference.generation {
+            return Err(B5ProjectionRejection::SlotGenerationMismatch {
+                expected: reference.generation,
+                observed: slot.generation,
+            });
+        }
+        if observed_kind != reference.kind {
+            return Err(B5ProjectionRejection::RecordKindMismatch {
+                expected: reference.kind,
+                observed: observed_kind,
+            });
+        }
+        if observed_kind != DescriptorRecordKind::HamtMap {
+            return Err(B5ProjectionRejection::RecordKindMismatch {
+                expected: DescriptorRecordKind::HamtMap,
+                observed: observed_kind,
+            });
+        }
+        // SAFETY: the qualified slot kind, exact checked record start,
+        // alignment, and complete extent select this detached owner.
+        let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+        descriptor
+            .validate_vm(self.publication_marker()?)
+            .map_err(DescriptorPayloadRejection::HamtMap)?;
+        Ok(descriptor)
     }
 
     fn validated_descriptor_locus(
@@ -3137,6 +3418,12 @@ impl B5Owner {
         // SAFETY: a live handle names the complete immutable leading header.
         let header = unsafe { &*handle.0.as_ptr() };
         Ok((header.marker.generation(), header.marker.epoch()))
+    }
+
+    fn publication_marker(&self) -> Result<&PublicationTargetMarker, B5ProjectionRejection> {
+        let handle = self.handle.ok_or(B5ProjectionRejection::Closed)?;
+        // SAFETY: a live handle names the complete immutable leading header.
+        Ok(unsafe { &(*handle.0.as_ptr()).marker })
     }
 
     #[cfg(test)]
@@ -3287,6 +3574,7 @@ impl B5Owner {
             | DescriptorRecordKind::ResidentRef
             | DescriptorRecordKind::ResidentPort
             | DescriptorRecordKind::ResidentPid
+            | DescriptorRecordKind::HamtMap
             | DescriptorRecordKind::ResidentBinaryLease => {
                 return Err(B5ProjectionRejection::IndexOutOfBounds);
             }
@@ -3824,6 +4112,31 @@ fn initialize_relocated_descriptors(
         .expect("a one-based descriptor slot is nonzero");
         faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(index + 1))?;
         let (source_slot, source_plan, source_record) = source.record_pointer(index)?;
+        if source_plan.kind == DescriptorRecordKind::HamtMap {
+            // SAFETY: the validated source plan selects this complete detached
+            // store edge for the duration of the source borrow.
+            let source_descriptor = unsafe { &*source_record.cast::<HamtDescriptor>().as_ptr() };
+            source_descriptor
+                .validate_vm(source.marker())
+                .map_err(DescriptorPayloadRejection::HamtMap)?;
+            let record = HamtDescriptor::new(Arc::clone(&source_descriptor.store));
+            faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(index + 1))?;
+
+            let destination_plan = draft.plan.records[index];
+            // SAFETY: the replacement plan reserves this exact detached record
+            // and the initialized prefix excludes it so far.
+            unsafe { write_hamt_descriptor_record(draft.base(), destination_plan, record) };
+            draft.descriptor_records_initialized += 1;
+            faults.check(RelocationFaultPoint::AfterDescriptorRecord(index + 1))?;
+            initialize_relocated_descriptor_slot(
+                draft,
+                index,
+                source_slot,
+                destination_plan,
+                faults,
+            )?;
+            continue;
+        }
         let record = match source_plan.kind {
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the validated source plan selects this complete
@@ -3899,6 +4212,9 @@ fn initialize_relocated_descriptors(
                     pair_count: source_descriptor.pair_count,
                     order: source_descriptor.order,
                 })
+            }
+            DescriptorRecordKind::HamtMap => {
+                unreachable!("the detached HAMT record takes the separate typed path")
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the validated source plan selects this complete
@@ -3998,36 +4314,45 @@ fn initialize_relocated_descriptors(
         let destination_plan = draft.plan.records[index];
         // SAFETY: the replacement plan reserves one exact concrete record at
         // this offset and the initialized-record prefix excludes it so far.
-        unsafe { write_descriptor_record(draft.base(), destination_plan, record) };
+        unsafe { write_resident_descriptor_record(draft.base(), destination_plan, record) };
         draft.descriptor_records_initialized += 1;
         faults.check(RelocationFaultPoint::AfterDescriptorRecord(index + 1))?;
-
-        let slot = ColdDescriptorSlot {
-            generation: source_slot.generation,
-            locator: PackedDescriptorRecordLocator::new(
-                destination_plan.kind,
-                destination_plan.offset,
-            )?,
-        };
-        let slots_offset = draft
-            .plan
-            .cold_slots_offset
-            .expect("an inhabited relocation has a cold directory");
-        // SAFETY: the checked replacement directory reserves this dense-prefix
-        // slot and no earlier write touched it.
-        unsafe {
-            draft
-                .base()
-                .as_ptr()
-                .add(slots_offset)
-                .cast::<ColdDescriptorSlot>()
-                .add(index)
-                .write(slot);
-        }
-        draft.descriptor_slots_initialized += 1;
-        faults.check(RelocationFaultPoint::AfterDescriptorSlot(index + 1))?;
+        initialize_relocated_descriptor_slot(draft, index, source_slot, destination_plan, faults)?;
     }
     Ok(())
+}
+
+fn initialize_relocated_descriptor_slot(
+    draft: &mut B5Draft,
+    index: usize,
+    source_slot: ColdDescriptorSlot,
+    destination_plan: DescriptorRecordPlan,
+    faults: &RelocationFaultSelector,
+) -> Result<(), B5RelocationRejection> {
+    let slot = ColdDescriptorSlot {
+        generation: source_slot.generation,
+        locator: PackedDescriptorRecordLocator::new(
+            destination_plan.kind,
+            destination_plan.offset,
+        )?,
+    };
+    let slots_offset = draft
+        .plan
+        .cold_slots_offset
+        .expect("an inhabited relocation has a cold directory");
+    // SAFETY: the checked replacement directory reserves this dense-prefix
+    // slot and no earlier write touched it.
+    unsafe {
+        draft
+            .base()
+            .as_ptr()
+            .add(slots_offset)
+            .cast::<ColdDescriptorSlot>()
+            .add(index)
+            .write(slot);
+    }
+    draft.descriptor_slots_initialized += 1;
+    faults.check(RelocationFaultPoint::AfterDescriptorSlot(index + 1))
 }
 
 #[allow(
@@ -4333,6 +4658,19 @@ fn scan_reachable_binary_leases(
                             )?;
                         }
                     }
+                    DescriptorRecordKind::HamtMap => {
+                        // SAFETY: checked record kind and extent select this
+                        // complete detached store edge.
+                        let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+                        descriptor
+                            .validate_vm(source.marker())
+                            .map_err(DescriptorPayloadRejection::HamtMap)?;
+                        if descriptor.store.external_lease_observation() != Default::default() {
+                            return Err(
+                                B5RelocationRejection::PersistentMapExternalLeaseClosureRequired,
+                            );
+                        }
+                    }
                     DescriptorRecordKind::ResidentBinaryLease => {
                         unreachable!("support-only leases are rejected before visitation")
                     }
@@ -4412,6 +4750,18 @@ fn binary_scan_traversal_bound(
                 let descriptor = unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
                 descriptor.validate()?;
                 descriptor.children.len()
+            }
+            DescriptorRecordKind::HamtMap => {
+                // SAFETY: checked record kind and extent select this complete
+                // detached store edge.
+                let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+                descriptor
+                    .validate_vm(source.marker())
+                    .map_err(DescriptorPayloadRejection::HamtMap)?;
+                if descriptor.store.external_lease_observation() != Default::default() {
+                    return Err(B5RelocationRejection::PersistentMapExternalLeaseClosureRequired);
+                }
+                0
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: checked concrete-record premise.
@@ -4655,7 +5005,7 @@ fn validate_record_extent(
     Ok(())
 }
 
-unsafe fn write_descriptor_record(
+unsafe fn write_resident_descriptor_record(
     base: NonNull<u8>,
     plan: DescriptorRecordPlan,
     record: ResidentDescriptorInput,
@@ -4754,6 +5104,26 @@ unsafe fn write_descriptor_record(
     }
 }
 
+unsafe fn write_hamt_descriptor_record(
+    base: NonNull<u8>,
+    plan: DescriptorRecordPlan,
+    record: HamtDescriptor,
+) {
+    assert_eq!(
+        plan.kind,
+        DescriptorRecordKind::HamtMap,
+        "the safe preparation plan fixes the detached HAMT record kind"
+    );
+    // SAFETY: caller validated the HamtMap kind, exact offset, alignment,
+    // extent, and one-time initialization.
+    unsafe {
+        base.as_ptr()
+            .add(plan.offset)
+            .cast::<HamtDescriptor>()
+            .write(record);
+    }
+}
+
 unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) {
     match plan.kind {
         DescriptorRecordKind::ResidentBigInt => {
@@ -4809,6 +5179,16 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
                 base.as_ptr()
                     .add(plan.offset)
                     .cast::<ResidentFlatMapDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::HamtMap => {
+            // SAFETY: caller's exact initialized prefix proves this detached
+            // owner edge remains live at the checked record start.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<HamtDescriptor>()
                     .drop_in_place();
             }
         }
@@ -4908,13 +5288,19 @@ unsafe fn retire_handle(handle: B5Handle) {
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU64;
+    use std::sync::Weak;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use erly_symbols::Atom;
     use proptest::prelude::*;
 
-    use super::super::super::ObjectKind;
+    use super::super::super::persistent_map::{PersistentRoot, PortableImmediate};
+    use super::super::super::{
+        FragmentObjectShape, FragmentRootShape, FragmentVmDomain, FragmentVmOwner, ObjectKind,
+        SegmentId, WordCount, WordOffset, execution_word_proof,
+    };
     use super::*;
+    use crate::external_manifest::ExternalManifestVmOwner;
     use crate::{VmIdentityDomain, VmIdentityRuntimeOwner};
 
     struct TestNativeAllocation {
@@ -4997,6 +5383,74 @@ mod tests {
     impl Drop for Domain {
         fn drop(&mut self) {
             self.owner.begin_close();
+        }
+    }
+
+    struct HamtFragmentDomain {
+        _manifest_owner: ExternalManifestVmOwner,
+        _fragment_owner: FragmentVmOwner,
+        fragment_domain: FragmentVmDomain,
+    }
+
+    impl HamtFragmentDomain {
+        fn new(vm: &VmIdentityDomain) -> Self {
+            let (manifest_owner, manifest_domain) =
+                ExternalManifestVmOwner::new(vm.clone()).unwrap();
+            let (fragment_owner, fragment_domain) =
+                FragmentVmOwner::new(vm.clone(), manifest_domain).unwrap();
+            Self {
+                _manifest_owner: manifest_owner,
+                _fragment_owner: fragment_owner,
+                fragment_domain,
+            }
+        }
+
+        fn tuple_root(&self, values: &[i64]) -> (PersistentRoot, Weak<()>) {
+            let proof = execution_word_proof();
+            let segment = SegmentId::new(1).unwrap();
+            let mut words = vec![
+                proof
+                    .fragment_header(ObjectKind::Tuple, u64::try_from(values.len()).unwrap())
+                    .unwrap(),
+            ];
+            words.extend(
+                values
+                    .iter()
+                    .map(|value| proof.fragment_small(*value).unwrap()),
+            );
+            let extent = WordCount::new(u64::try_from(words.len()).unwrap()).unwrap();
+            let structural = proof.structural_fragment_segment(
+                segment,
+                extent,
+                words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Tuple,
+                )],
+            );
+            let root = proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            );
+            let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+            let drop_probe = Arc::new(());
+            let weak = Arc::downgrade(&drop_probe);
+            candidate.install_drop_probe(drop_probe);
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            let manifest = self.fragment_domain.empty_tuple_cons_manifest().unwrap();
+            let shared = self
+                .fragment_domain
+                .begin_tuple_cons(storage, manifest)
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_shared()
+                .unwrap();
+            let group = shared.publish_roots().unwrap();
+            drop(shared);
+            let root = PersistentRoot::from_fragment_group(group, 0).unwrap();
+            (root, weak)
         }
     }
 
@@ -5185,11 +5639,71 @@ mod tests {
         )
     }
 
+    fn persistent_small(value: i64) -> PersistentRoot {
+        PersistentRoot::inline(PortableImmediate::small(value).unwrap())
+    }
+
+    fn persistent_store(domain: &Domain) -> Arc<PersistentMapStore> {
+        Arc::new(
+            PersistentMapStore::from_pairs_last_wins(
+                domain.vm.clone(),
+                [(persistent_small(1), persistent_small(10))],
+            )
+            .unwrap(),
+        )
+    }
+
+    fn fragment_persistent_store(
+        domain: &Domain,
+        fragments: &HamtFragmentDomain,
+    ) -> (Arc<PersistentMapStore>, Weak<()>) {
+        let (key, backing_probe) = fragments.tuple_root(&[1, 2, 3]);
+        let store = PersistentMapStore::from_pairs_last_wins(
+            domain.vm.clone(),
+            [(key, persistent_small(10))],
+        )
+        .unwrap();
+        (Arc::new(store), backing_probe)
+    }
+
+    fn hamt_descriptor_for_store(
+        store: &Arc<PersistentMapStore>,
+        slot_index: usize,
+    ) -> FreshHamtDescriptorInput {
+        FreshHamtDescriptorInput {
+            slot_index,
+            descriptor: Some(HamtDescriptor::new(Arc::clone(store))),
+        }
+    }
+
+    fn hamt_descriptor(domain: &Domain, slot_index: usize) -> FreshHamtDescriptorInput {
+        hamt_descriptor_for_store(&persistent_store(domain), slot_index)
+    }
+
+    fn hamt_only_input(
+        store: &Arc<PersistentMapStore>,
+        descriptor_count: usize,
+        descriptor_capacity: usize,
+    ) -> FreshB5Input {
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: (0..descriptor_count)
+                .map(|slot_index| hamt_descriptor_for_store(store, slot_index))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            descriptor_capacity,
+        }
+    }
+
     fn inhabited_input() -> FreshB5Input {
         FreshB5Input {
             young: direct_input(2, DirectStartShape::Boxed),
             old: direct_input(2, DirectStartShape::Cons),
-            descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
+            resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))]
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 2,
         }
     }
@@ -5201,7 +5715,7 @@ mod tests {
         FreshB5Input {
             young,
             old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
-            descriptors: vec![
+            resident_descriptors: vec![
                 Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
                 Some(float(42.25)),
                 Some(reference(domain, [7, 8, 9])),
@@ -5218,6 +5732,7 @@ mod tests {
                 Some(native_record(2)),
             ]
             .into_boxed_slice(),
+            hamt_descriptors: vec![hamt_descriptor(domain, 6)].into_boxed_slice(),
             descriptor_capacity: 11,
         }
     }
@@ -5242,7 +5757,9 @@ mod tests {
         let input = FreshB5Input {
             young: direct_input_with_capacity(4, 6, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
-            descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
+            resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))]
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         };
         let mut owner = B5Owner::build(&domain.lease, input).unwrap();
@@ -5319,8 +5836,8 @@ mod tests {
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(8);
-        let native_record = external_word(9);
+        let match_context = external_word(9);
+        let native_record = external_word(10);
 
         owner
             .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
@@ -5350,13 +5867,13 @@ mod tests {
             .overwrite_descriptor_child_for_test(NonZeroU32::new(6).unwrap(), 3, flat_map)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(8).unwrap(), 0, binary)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 0, binary)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 0, young)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(10).unwrap(), 0, young)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 1, flat_map)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(10).unwrap(), 1, flat_map)
             .unwrap();
 
         let roots = vec![
@@ -5433,7 +5950,7 @@ mod tests {
         let input = FreshB5Input {
             young,
             old,
-            descriptors: vec![
+            resident_descriptors: vec![
                 Some(binary_lease(
                     BinaryLeaseGeneration::Young,
                     Arc::clone(&payload),
@@ -5448,6 +5965,7 @@ mod tests {
                 Some(flat_map(2)),
             ]
             .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 6,
         };
         let mut owner = B5Owner::build(&domain.lease, input).unwrap();
@@ -5557,7 +6075,7 @@ mod tests {
             FreshB5Input {
                 young,
                 old: FreshDirectInput::empty(),
-                descriptors: vec![
+                resident_descriptors: vec![
                     Some(native_resource_binary_descriptor(
                         BinaryLeaseGeneration::Young,
                         lease.clone(),
@@ -5567,6 +6085,7 @@ mod tests {
                     )),
                 ]
                 .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 3,
             },
         )
@@ -5618,6 +6137,11 @@ mod tests {
             pair_count: usize,
             order: FlatMapPhysicalOrder,
             children: Box<[ExecutionWord]>,
+        },
+        HamtMap {
+            reference: DescriptorReference,
+            store_address: usize,
+            observation: HamtDescriptorObservation,
         },
         BinaryLease {
             reference: DescriptorReference,
@@ -5672,6 +6196,15 @@ mod tests {
         for index in 0..source.descriptor.cold_len {
             let one_based_slot = NonZeroU32::new((index + 1) as u32).unwrap();
             let reference = owner.descriptor_reference(one_based_slot).unwrap();
+            if reference.kind == DescriptorRecordKind::HamtMap {
+                let descriptor = owner.project_hamt_descriptor(reference).unwrap();
+                descriptors.push(DescriptorProjectionState::HamtMap {
+                    reference,
+                    store_address: Arc::as_ptr(&descriptor.store).addr(),
+                    observation: descriptor.observe().unwrap(),
+                });
+                continue;
+            }
             descriptors.push(match owner.project_descriptor(reference).unwrap() {
                 ResidentDescriptorView::BigInt(descriptor) => DescriptorProjectionState::BigInt {
                     reference,
@@ -5834,7 +6367,9 @@ mod tests {
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
                 B5FamilyAdmission::DirectTuple,
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap),
-                B5FamilyAdmission::Deferred(DeferredFamilyDependency::PersistentMapStore),
+                B5FamilyAdmission::Deferred(
+                    DeferredFamilyDependency::CompletePersistentMapFamilyClosure,
+                ),
                 B5FamilyAdmission::DirectBinaryWindow,
                 B5FamilyAdmission::DirectBinaryWindow,
                 B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMatchContext,),
@@ -5843,7 +6378,7 @@ mod tests {
         );
         assert_eq!(
             DescriptorRecordKind::ALL.map(DescriptorRecordKind::code),
-            [0x81, 0x82, 0x83, 0x86, 0x88, 0x8a, 0x8c, 0x8e, 0x8f]
+            [0x81, 0x82, 0x83, 0x86, 0x88, 0x8a, 0x8b, 0x8c, 0x8e, 0x8f]
         );
 
         let domain = Domain::new();
@@ -5860,6 +6395,384 @@ mod tests {
             assert_eq!(record.offset % record.kind.layout().align(), 0);
             assert!(record.offset + record.kind.layout().size() <= plan.allocation.size());
         }
+    }
+
+    #[test]
+    fn b5_hamt_input_validation_precedes_clocks_allocation_and_publication() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let original_clock = domain.lease.lifecycle_snapshot();
+
+        let mut out_of_bounds = hamt_only_input(&store, 1, 1);
+        out_of_bounds.hamt_descriptors[0].slot_index = 1;
+        reset_test_lifecycle();
+        assert!(matches!(
+            B5Owner::build(&domain.lease, out_of_bounds).err().unwrap(),
+            B5BuildRejection::HamtDescriptorSlotOutOfBounds {
+                slot_index: 1,
+                descriptor_len: 1,
+            }
+        ));
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(domain.lease.lifecycle_snapshot(), original_clock);
+        assert_eq!(test_lifecycle().allocation_attempts, 0);
+
+        let mut duplicate = hamt_only_input(&store, 2, 2);
+        duplicate.hamt_descriptors[1].slot_index = 0;
+        reset_test_lifecycle();
+        assert!(matches!(
+            B5Owner::build(&domain.lease, duplicate).err().unwrap(),
+            B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing {
+                previous_slot_index: 0,
+                slot_index: 0,
+            }
+        ));
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(domain.lease.lifecycle_snapshot(), original_clock);
+        assert_eq!(test_lifecycle().allocation_attempts, 0);
+
+        let mut missing = hamt_only_input(&store, 1, 1);
+        missing.hamt_descriptors[0].descriptor = None;
+        reset_test_lifecycle();
+        assert!(matches!(
+            B5Owner::build(&domain.lease, missing).err().unwrap(),
+            B5BuildRejection::MissingHamtDescriptor { slot_index: 0 }
+        ));
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(domain.lease.lifecycle_snapshot(), original_clock);
+        assert_eq!(test_lifecycle().allocation_attempts, 0);
+
+        let foreign_domain = Domain::new();
+        let foreign_store = persistent_store(&foreign_domain);
+        reset_test_lifecycle();
+        assert!(matches!(
+            B5Owner::build(&domain.lease, hamt_only_input(&foreign_store, 1, 1))
+                .err()
+                .unwrap(),
+            B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 }
+        ));
+        assert_eq!(Arc::strong_count(&foreign_store), 1);
+        assert_eq!(domain.lease.lifecycle_snapshot(), original_clock);
+        assert_eq!(test_lifecycle().allocation_attempts, 0);
+    }
+
+    #[test]
+    fn b5_hamt_descriptor_layout_projection_accounting_and_zero_lease_scan_are_exact() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<HamtDescriptor>();
+        assert_eq!(size_of::<HamtDescriptor>(), 8);
+        assert_eq!(align_of::<HamtDescriptor>(), 8);
+
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let expected_store_observation = store.observe().unwrap();
+        let input = hamt_only_input(&store, 2, 4);
+        let plan = B5LayoutPlan::prepare(&input).unwrap();
+        assert_eq!(plan.records.len(), 2);
+        assert!(
+            plan.records
+                .iter()
+                .all(|record| record.kind == DescriptorRecordKind::HamtMap)
+        );
+        assert_eq!(plan.records[1].offset - plan.records[0].offset, 8);
+
+        let owner = B5Owner::build(&domain.lease, input).unwrap();
+        assert_eq!(owner.requested_bytes().unwrap(), plan.allocation.size());
+        assert_eq!(Arc::strong_count(&store), 3);
+        let first = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let second = owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        assert_eq!(first.kind, DescriptorRecordKind::HamtMap);
+        assert_eq!(second.kind, DescriptorRecordKind::HamtMap);
+        assert!(matches!(
+            owner.project_descriptor(first),
+            Err(
+                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                    kind: DescriptorRecordKind::HamtMap,
+                }
+            )
+        ));
+
+        for reference in [first, second] {
+            let descriptor = owner.project_hamt_descriptor(reference).unwrap();
+            assert!(Arc::ptr_eq(&descriptor.store, &store));
+            assert_eq!(
+                descriptor.observe().unwrap(),
+                HamtDescriptorObservation {
+                    descriptor_record_bytes: 8,
+                    store_arc_edges: 1,
+                    store_allocations: 1,
+                    known_store_payload_bytes: 40,
+                    arc_header_bytes_unavailable: true,
+                    allocator_header_bytes_unavailable: true,
+                    rss_unavailable: true,
+                    store: expected_store_observation,
+                }
+            );
+        }
+        assert_eq!(
+            owner
+                .scan_binary_vheap(&[external_word(1), external_word(2), external_word(1)])
+                .unwrap(),
+            B5BinaryVHeapScan::default()
+        );
+
+        let stale = DescriptorReference {
+            generation: first.generation.successor().unwrap(),
+            ..first
+        };
+        assert!(matches!(
+            owner.project_hamt_descriptor(stale),
+            Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
+        ));
+        let wrong_kind = DescriptorReference {
+            kind: DescriptorRecordKind::ResidentFlatMap,
+            ..first
+        };
+        assert!(matches!(
+            owner.project_hamt_descriptor(wrong_kind),
+            Err(B5ProjectionRejection::RecordKindMismatch { .. })
+        ));
+
+        let foreign_owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        assert!(matches!(
+            foreign_owner.project_hamt_descriptor(first),
+            Err(B5ProjectionRejection::OwnerGenerationMismatch { .. })
+        ));
+        let foreign_reference = foreign_owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let wrong_scope = DescriptorReference {
+            scope_epoch: foreign_reference.scope_epoch,
+            ..first
+        };
+        assert!(matches!(
+            owner.project_hamt_descriptor(wrong_scope),
+            Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        foreign_owner.close();
+        assert_eq!(Arc::strong_count(&store), 3);
+        owner.close();
+        assert_eq!(Arc::strong_count(&store), 1);
+    }
+
+    #[test]
+    fn b5_hamt_descriptor_retires_once_for_close_drop_and_exhaustion() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+
+        for terminal in [
+            TerminalReason::Close,
+            TerminalReason::Drop,
+            TerminalReason::Exhaustion,
+        ] {
+            reset_test_lifecycle();
+            let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+            match terminal {
+                TerminalReason::Close => owner.close(),
+                TerminalReason::Drop => drop(owner),
+                TerminalReason::Exhaustion => owner.terminalize_exhausted(),
+            }
+            assert_eq!(Arc::strong_count(&store), 1);
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.allocations, 1);
+            assert_eq!(snapshot.deallocations, 1);
+            assert_eq!(snapshot.initialized_records_dropped, 1);
+            assert_eq!(
+                (
+                    snapshot.close_terminalizations,
+                    snapshot.drop_terminalizations,
+                    snapshot.exhaustion_terminalizations,
+                ),
+                match terminal {
+                    TerminalReason::Close => (1, 0, 0),
+                    TerminalReason::Drop => (0, 1, 0),
+                    TerminalReason::Exhaustion => (0, 0, 1),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn b5_miri_hamt_alias_fault_commit_and_fragment_teardown_are_exact() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+
+        for (fault, expected_drops) in [
+            (BuildFaultPoint::AfterDescriptorRecord(1), 1),
+            (BuildFaultPoint::AfterDescriptorSlot(1), 1),
+            (BuildFaultPoint::AfterDescriptorRecord(2), 2),
+            (BuildFaultPoint::AfterDescriptorSlot(2), 2),
+            (BuildFaultPoint::BeforePublication, 2),
+        ] {
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
+            reset_test_lifecycle();
+            let rejection =
+                B5Owner::build_with_fault(&domain.lease, hamt_only_input(&store, 2, 2), fault)
+                    .err()
+                    .expect("every selected detached build boundary is prepublication");
+            assert!(matches!(
+                rejection,
+                B5BuildRejection::Injected(observed) if observed == fault
+            ));
+            assert_eq!(Arc::strong_count(&store), 1);
+            assert!(backing_probe.upgrade().is_some());
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.allocation_attempts, 1);
+            assert_eq!(snapshot.allocations, 1);
+            assert_eq!(snapshot.deallocations, 1);
+            assert_eq!(snapshot.initialized_records_dropped, expected_drops);
+            assert_eq!(snapshot.close_terminalizations, 0);
+            assert_eq!(snapshot.drop_terminalizations, 0);
+            assert_eq!(snapshot.exhaustion_terminalizations, 0);
+            drop(store);
+            assert!(backing_probe.upgrade().is_none());
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+        }
+
+        for (fault, expected_candidate_drops) in [
+            (RelocationFaultPoint::BeforeDescriptorAllocation(1), 0),
+            (RelocationFaultPoint::AfterDescriptorPayloadClone(1), 0),
+            (RelocationFaultPoint::AfterDescriptorRecord(1), 1),
+            (RelocationFaultPoint::AfterDescriptorSlot(1), 1),
+            (RelocationFaultPoint::BeforeDescriptorAllocation(2), 1),
+            (RelocationFaultPoint::AfterDescriptorPayloadClone(2), 1),
+            (RelocationFaultPoint::AfterDescriptorRecord(2), 2),
+            (RelocationFaultPoint::AfterDescriptorSlot(2), 2),
+            (RelocationFaultPoint::BeforeSwap, 2),
+        ] {
+            let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+            let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
+            let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
+            let roots =
+                vec![external_word(1), external_word(2), external_word(1)].into_boxed_slice();
+            let original_roots = roots.clone();
+            let original_roots_address = roots.as_ptr().addr();
+            let source = owner_projection_state(&owner);
+            assert_eq!(Arc::strong_count(&store), 3);
+            reset_test_lifecycle();
+
+            let B5RelocationFailure {
+                owner,
+                roots,
+                rejection,
+            } = owner
+                .grow_stopped_with_fault(
+                    roots,
+                    B5Growth {
+                        young_capacity: 0,
+                        old_capacity: 0,
+                        cold_capacity: 4,
+                    },
+                    fault,
+                )
+                .err()
+                .expect("every selected detached relocation boundary is pre-swap");
+            assert!(matches!(
+                rejection,
+                B5RelocationRejection::Injected(observed) if observed == fault
+            ));
+            assert_eq!(roots, original_roots);
+            assert_eq!(roots.as_ptr().addr(), original_roots_address);
+            assert_eq!(owner_projection_state(&owner), source);
+            assert_eq!(Arc::strong_count(&store), 3);
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.allocations, 1);
+            assert_eq!(snapshot.deallocations, 1);
+            assert_eq!(
+                snapshot.initialized_records_dropped,
+                expected_candidate_drops
+            );
+            assert_eq!(snapshot.relocation_attempts, 1);
+            assert_eq!(snapshot.relocation_commits, 0);
+
+            owner.close();
+            assert_eq!(Arc::strong_count(&store), 1);
+            let snapshot = test_lifecycle();
+            assert_eq!(snapshot.deallocations, 2);
+            assert_eq!(
+                snapshot.initialized_records_dropped,
+                expected_candidate_drops + 2
+            );
+            assert_eq!(snapshot.close_terminalizations, 1);
+            drop(store);
+            assert!(backing_probe.upgrade().is_none());
+            assert_eq!(
+                fragments.fragment_domain.lifecycle_snapshot().retirements,
+                retirements + 1
+            );
+        }
+
+        let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+        let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
+        let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
+        let first = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let second = owner
+            .descriptor_reference(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        let roots = vec![external_word(1), external_word(2), external_word(1)].into_boxed_slice();
+        let source_roots_address = roots.as_ptr().addr();
+        assert_eq!(Arc::strong_count(&store), 3);
+        reset_test_lifecycle();
+        let success = owner
+            .grow_stopped(
+                roots,
+                B5Growth {
+                    young_capacity: 0,
+                    old_capacity: 0,
+                    cold_capacity: 4,
+                },
+            )
+            .ok()
+            .expect("the detached alias graph commits with one owner swap");
+        assert_ne!(success.roots.as_ptr().addr(), source_roots_address);
+        assert_eq!(
+            success.roots.as_ref(),
+            [external_word(1), external_word(2), external_word(1)]
+        );
+        for reference in [first, second] {
+            assert!(Arc::ptr_eq(
+                &success
+                    .owner
+                    .project_hamt_descriptor(reference)
+                    .unwrap()
+                    .store,
+                &store
+            ));
+        }
+        assert_eq!(
+            success.owner.scan_binary_vheap(&success.roots).unwrap(),
+            B5BinaryVHeapScan::default()
+        );
+        assert_eq!(Arc::strong_count(&store), 3);
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.allocations, 1);
+        assert_eq!(snapshot.deallocations, 1);
+        assert_eq!(snapshot.initialized_records_dropped, 2);
+        assert_eq!(snapshot.relocation_attempts, 1);
+        assert_eq!(snapshot.relocation_commits, 1);
+        drop(store);
+        assert!(backing_probe.upgrade().is_some());
+        success.owner.close();
+        assert!(backing_probe.upgrade().is_none());
+        let snapshot = test_lifecycle();
+        assert_eq!(snapshot.deallocations, 2);
+        assert_eq!(snapshot.initialized_records_dropped, 4);
+        assert_eq!(snapshot.close_terminalizations, 1);
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            retirements + 1
+        );
     }
 
     #[test]
@@ -6089,7 +7002,7 @@ mod tests {
         let original_roots_address = roots.as_ptr().addr();
         let original_external_roots =
             [3, 4, 5, 6, 7, 8, 10, 11, 12].map(|index| (index, roots[index]));
-        let references = (1..=9)
+        let references = (1..=10)
             .map(|slot| {
                 owner
                     .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -6110,6 +7023,7 @@ mod tests {
         assert_ne!(after.base_address, original_base);
         assert_ne!(roots.as_ptr().addr(), original_roots_address);
         assert_eq!(&after.descriptors[..5], &before.descriptors[..5]);
+        assert_eq!(after.descriptors[6], before.descriptors[6]);
         assert_eq!(roots[0], roots[1]);
         for (index, original) in original_external_roots {
             assert_eq!(roots[index], original);
@@ -6126,8 +7040,8 @@ mod tests {
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(8);
-        let native_record = external_word(9);
+        let match_context = external_word(9);
+        let native_record = external_word(10);
         assert_eq!(roots[0], young);
         assert_eq!(roots[2], old);
         assert_eq!(execution_at(&owner, DirectSpace::Young, 1), old);
@@ -6221,7 +7135,19 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[6]).unwrap() {
+        let hamt_before = match &before.descriptors[6] {
+            DescriptorProjectionState::HamtMap {
+                store_address,
+                observation,
+                ..
+            } => (*store_address, *observation),
+            _ => panic!("wrong detached descriptor"),
+        };
+        let hamt = owner.project_hamt_descriptor(references[6]).unwrap();
+        assert_eq!(Arc::as_ptr(&hamt.store).addr(), hamt_before.0);
+        assert_eq!(hamt.observe().unwrap(), hamt_before.1);
+
+        match owner.project_descriptor(references[7]).unwrap() {
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 assert_eq!(descriptor.source.as_slice().len(), 1024);
                 assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
@@ -6235,7 +7161,7 @@ mod tests {
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[7]).unwrap() {
+        match owner.project_descriptor(references[8]).unwrap() {
             ResidentDescriptorView::MatchContext(descriptor) => {
                 assert_eq!(descriptor.source, binary);
                 assert_eq!(descriptor.bit_position, 0);
@@ -6250,7 +7176,7 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[8]).unwrap() {
+        match owner.project_descriptor(references[9]).unwrap() {
             ResidentDescriptorView::NativeRecord(descriptor) => {
                 assert_eq!(descriptor.children.slots.as_ref(), [young, flat_map]);
             }
@@ -6273,13 +7199,13 @@ mod tests {
         assert_eq!(snapshot.allocation_attempts, 1);
         assert_eq!(snapshot.allocations, 1);
         assert_eq!(snapshot.deallocations, 1);
-        assert_eq!(snapshot.initialized_records_dropped, 9);
+        assert_eq!(snapshot.initialized_records_dropped, 10);
         assert_eq!(snapshot.relocation_attempts, 1);
         assert_eq!(snapshot.relocation_commits, 1);
         owner.close();
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.deallocations, 2);
-        assert_eq!(snapshot.initialized_records_dropped, 18);
+        assert_eq!(snapshot.initialized_records_dropped, 20);
         assert_eq!(snapshot.close_terminalizations, 1);
     }
 
@@ -6409,7 +7335,7 @@ mod tests {
             FreshB5Input {
                 young,
                 old: FreshDirectInput::empty(),
-                descriptors: vec![
+                resident_descriptors: vec![
                     Some(native_resource_binary_descriptor(
                         BinaryLeaseGeneration::Young,
                         first.clone(),
@@ -6420,6 +7346,7 @@ mod tests {
                     )),
                 ]
                 .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
             },
         )
@@ -6548,11 +7475,12 @@ mod tests {
                 FreshB5Input {
                     young,
                     old: FreshDirectInput::empty(),
-                    descriptors: vec![Some(binary_lease(
+                    resident_descriptors: vec![Some(binary_lease(
                         BinaryLeaseGeneration::Young,
                         Arc::from(vec![0x5a; 65]),
                     ))]
                     .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
                     descriptor_capacity: 1,
                 },
             )
@@ -6604,7 +7532,7 @@ mod tests {
             FreshB5Input {
                 young,
                 old: FreshDirectInput::empty(),
-                descriptors: vec![
+                resident_descriptors: vec![
                     Some(binary_lease(
                         BinaryLeaseGeneration::Young,
                         Arc::from(vec![0x5a; 65]),
@@ -6614,6 +7542,7 @@ mod tests {
                     )),
                 ]
                 .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
             },
         )
@@ -7214,7 +8143,8 @@ mod tests {
                 capacity: 3,
             },
             old: FreshDirectInput::empty(),
-            descriptors: Box::new([]),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         };
         let unsupported_owner = B5Owner::build(&domain.lease, unsupported_input).unwrap();
@@ -7261,7 +8191,8 @@ mod tests {
                 capacity: 2,
             },
             old: FreshDirectInput::empty(),
-            descriptors: Box::new([]),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         };
         let growth = B5Growth {
@@ -7355,7 +8286,7 @@ mod tests {
             (
                 ObjectKind::HamtMap,
                 MigrationTermFamily::HamtMap,
-                DeferredFamilyDependency::PersistentMapStore,
+                DeferredFamilyDependency::CompletePersistentMapFamilyClosure,
             ),
         ] {
             let owner = B5Owner::build(&domain.lease, input_for(kind)).unwrap();
@@ -7482,7 +8413,7 @@ mod tests {
     fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=9 {
+        for one_based_slot in 1..=10 {
             faults.push((
                 RelocationFaultPoint::BeforeDescriptorAllocation(one_based_slot),
                 one_based_slot - 1,
@@ -7539,7 +8470,7 @@ mod tests {
             assert_eq!(snapshot.deallocations, 2);
             assert_eq!(
                 snapshot.initialized_records_dropped,
-                expected_candidate_drops + 9
+                expected_candidate_drops + 10
             );
             assert_eq!(snapshot.close_terminalizations, 1);
         }
@@ -7549,7 +8480,7 @@ mod tests {
     fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=9 {
+        for one_based_slot in 1..=10 {
             faults.push((
                 BuildFaultPoint::AfterDescriptorRecord(one_based_slot),
                 one_based_slot,
@@ -7559,7 +8490,7 @@ mod tests {
                 one_based_slot,
             ));
         }
-        faults.push((BuildFaultPoint::BeforePublication, 9));
+        faults.push((BuildFaultPoint::BeforePublication, 10));
 
         for (fault, expected_drops) in faults {
             reset_test_lifecycle();
@@ -7806,13 +8737,85 @@ mod tests {
 
     proptest! {
         #[test]
+        fn b5_hamt_alias_patterns_preserve_exact_store_identity_across_growth(
+            alias_pattern in prop::collection::vec(0_u8..3, 1..16),
+        ) {
+            let domain = Domain::new();
+            let stores = [
+                persistent_store(&domain),
+                persistent_store(&domain),
+                persistent_store(&domain),
+            ];
+            let expected_addresses = alias_pattern
+                .iter()
+                .map(|selection| Arc::as_ptr(&stores[usize::from(*selection)]).addr())
+                .collect::<Vec<_>>();
+            let input = FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: alias_pattern
+                    .iter()
+                    .enumerate()
+                    .map(|(slot_index, selection)| {
+                        hamt_descriptor_for_store(
+                            &stores[usize::from(*selection)],
+                            slot_index,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                descriptor_capacity: alias_pattern.len(),
+            };
+            let owner = B5Owner::build(&domain.lease, input).unwrap();
+            let references = (1..=alias_pattern.len())
+                .map(|one_based_slot| {
+                    owner
+                        .descriptor_reference(
+                            NonZeroU32::new(u32::try_from(one_based_slot).unwrap()).unwrap(),
+                        )
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let roots = references
+                .iter()
+                .map(|reference| external_word(reference.one_based_slot.get()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let original_roots = roots.clone();
+            let success = owner
+                .grow_stopped(
+                    roots,
+                    B5Growth {
+                        young_capacity: 0,
+                        old_capacity: 0,
+                        cold_capacity: alias_pattern.len() + 3,
+                    },
+                )
+                .ok()
+                .expect("every checked detached alias pattern relocates");
+            prop_assert_eq!(success.roots.as_ref(), original_roots.as_ref());
+            for (index, reference) in references.into_iter().enumerate() {
+                let descriptor = success.owner.project_hamt_descriptor(reference).unwrap();
+                prop_assert_eq!(
+                    Arc::as_ptr(&descriptor.store).addr(),
+                    expected_addresses[index]
+                );
+            }
+            success.owner.close();
+            for store in stores {
+                prop_assert_eq!(Arc::strong_count(&store), 1);
+            }
+        }
+
+        #[test]
         fn b5_checked_layout_and_projection_match_safe_inputs(
             young_len in 0_usize..32,
             old_len in 0_usize..32,
             flat_pairs in prop::collection::vec(0_usize..8, 0..6),
         ) {
             let domain = Domain::new();
-            let descriptors = flat_pairs
+            let resident_descriptors = flat_pairs
                 .iter()
                 .copied()
                 .map(|pairs| Some(flat_map(pairs)))
@@ -7821,7 +8824,8 @@ mod tests {
             let input = FreshB5Input {
                 young: direct_input(young_len, DirectStartShape::Boxed),
                 old: direct_input(old_len, DirectStartShape::Boxed),
-                descriptors,
+                resident_descriptors,
+                hamt_descriptors: Box::new([]),
                 descriptor_capacity: flat_pairs.len(),
             };
             let expected_size = B5LayoutPlan::prepare(&input).unwrap().allocation.size();
@@ -7876,7 +8880,7 @@ mod tests {
             let young_capacity = young_len + young_spare;
             let old_capacity = old_len + old_spare;
             let cold_capacity = flat_pairs.len() + cold_spare;
-            let descriptors = flat_pairs
+            let resident_descriptors = flat_pairs
                 .iter()
                 .copied()
                 .map(|pairs| Some(flat_map(pairs)))
@@ -7893,7 +8897,8 @@ mod tests {
                     old_capacity,
                     DirectStartShape::Boxed,
                 ),
-                descriptors,
+                resident_descriptors,
+                hamt_descriptors: Box::new([]),
                 descriptor_capacity: cold_capacity,
             };
             let owner = B5Owner::build(&domain.lease, input).unwrap();
@@ -7988,8 +8993,8 @@ mod tests {
                 ResidentBigIntSign::Negative
             };
             let mut input = all_admitted_input(&domain);
-            input.descriptors[0] = Some(big_int(sign, &limbs));
-            input.descriptors[1] = Some(float(f64::from_bits(float_bits)));
+            input.resident_descriptors[0] = Some(big_int(sign, &limbs));
+            input.resident_descriptors[1] = Some(float(f64::from_bits(float_bits)));
             let mut owner = B5Owner::build(&domain.lease, input).unwrap();
             let young = owner
                 .direct_execution_word_for_test(
@@ -8007,7 +9012,7 @@ mod tests {
                 .unwrap();
             owner
                 .overwrite_descriptor_child_for_test(
-                    NonZeroU32::new(8).unwrap(),
+                    NonZeroU32::new(9).unwrap(),
                     0,
                     binary,
                 )
@@ -8021,8 +9026,8 @@ mod tests {
                 external_word(5),
                 external_word(6),
                 binary,
-                external_word(8),
                 external_word(9),
+                external_word(10),
             ]
             .into_boxed_slice();
             let success = owner
@@ -8112,11 +9117,12 @@ mod tests {
                 FreshB5Input {
                     young,
                     old: FreshDirectInput::empty(),
-                    descriptors: vec![Some(binary_lease(
+                    resident_descriptors: vec![Some(binary_lease(
                         BinaryLeaseGeneration::Young,
                         Arc::clone(&payload),
                     ))]
                     .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
                     descriptor_capacity: 2,
                 },
             )
@@ -8222,11 +9228,12 @@ mod tests {
                 FreshB5Input {
                     young,
                     old: FreshDirectInput::empty(),
-                    descriptors: vec![Some(native_resource_binary_descriptor(
+                    resident_descriptors: vec![Some(native_resource_binary_descriptor(
                         BinaryLeaseGeneration::Young,
                         lease.clone(),
                     ))]
                     .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
                     descriptor_capacity: 2,
                 },
             )
@@ -8348,7 +9355,8 @@ mod tests {
                 capacity: 1,
             },
             old: FreshDirectInput::empty(),
-            descriptors: Box::new([]),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         };
         assert!(matches!(
@@ -8366,7 +9374,8 @@ mod tests {
                 capacity: 1,
             },
             old: FreshDirectInput::empty(),
-            descriptors: Box::new([]),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         };
         assert!(matches!(

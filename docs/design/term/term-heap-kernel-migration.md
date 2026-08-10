@@ -643,9 +643,9 @@ and one 64-byte retained wrapper on the pinned toolchain, without changing
 `ProcessHeap` or production binary-vheap authority.
 
 Fun remains deferred until the final callable-generation and code lease exists;
-magic refs and resources need concrete manifest carriers, and HAMTs need the
-B5 descriptor plus full semantic adapters around `PersistentMapStore`. This is
-current private implementation evidence, not a
+magic refs and resources need concrete manifest carriers. HAMTs now have their
+physical B5 descriptor but still need full semantic adapters around
+`PersistentMapStore`. This is current private implementation evidence, not a
 production constructor, holder cutover, resource or magic-ref family carrier,
 or claim of unrestricted family closure. Production usage accounting,
 cross-owner destination-lease minting, Fragment and message transfer,
@@ -705,15 +705,23 @@ and length for the admitted universe.
 
 Production `HamtMapStorage` still owns `imbl::HashMap<Term, Term>`, a local
 `RandomState`, `OnceLock` ordering state, and an O(n) retained default-iteration
-snapshot. The eventual `0x8b`
-`HamtDescriptor` owns one `Arc<PersistentMapStore>` and no mutable execution
-children; stopped relocation clones that exact store edge once, while store
-roots and Fragment manifests remain detached ownership rather than collector
-word slots. The B5 family table therefore continues to reject HAMT until that
-descriptor and the remaining semantic adapters land. Record locus, owner,
-scope, slot generation, initialized-prefix
-rollback, and source/candidate terminal laws remain the same B5 laws as every
-other cold descriptor.
+snapshot. The private `0x8b` `HamtDescriptor` now owns one
+`Arc<PersistentMapStore>` and no mutable execution children. Stopped relocation
+clones that exact store edge once per descriptor, while repeated descriptors
+preserve store aliases and Fragment manifests remain detached ownership rather
+than collector word slots. Record locus, owner, scope, slot generation,
+initialized-prefix rollback, and source/candidate terminal laws use the same B5
+checks as every other cold descriptor. The B5 family table continues to reject
+broad HAMT admission until the remaining semantic adapters land.
+
+The physical join keeps detached HAMT inputs separate from resident descriptor
+inputs and validates input order and exact VM provenance before clocks or raw
+allocation. Its current admitted roots cannot own a binary lease, so the
+binary-vheap scanner records zero for a reachable HAMT descriptor. This is a
+closed-universe result: a future root admission that reports any external lease
+fails with a typed closure requirement until the scanner can enumerate and
+deduplicate exact qualified lease identities. Raw B5 requested bytes remain
+separate from the descriptor's one store allocation and `Arc` edge.
 
 HAMT maps use the detached-only exception to these child-owner forms.
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
@@ -2101,13 +2109,13 @@ work.
   representation, and deletes the rejected implementation and tournament
   surface. Its private selected precursor now supplies checked fresh
   and spare-capacity layout plus consuming stopped growth for tuple and cons
-  direct storage and exact big-int, float, ref, port, pid, flat-map, and
-  native-record descriptors. Its exhaustive table gives each deferred family
-  an exact dependency rejection. The admitted scanner handles mixed cycles and
-  DAG aliases with checked bounded nonrecursive work, derives replacement
-  pointers from live candidate provenance, preserves the three clocks, and
-  leaves source owner projections and original roots unchanged on every
-  pre-swap failure. Unrestricted valid-graph and deferred family coverage,
+  direct storage and exact big-int, float, ref, port, pid, flat-map,
+  native-record, and detached HAMT descriptors. Its exhaustive table gives each
+  deferred family an exact dependency rejection. The admitted scanner handles
+  mixed cycles and DAG aliases with checked bounded nonrecursive work, derives
+  replacement pointers from live candidate provenance, preserves the three
+  clocks, and leaves source owner projections and original roots unchanged on
+  every pre-swap failure. Unrestricted valid-graph and deferred family coverage,
   collection, all five binary-vheap policy laws, final density, and allocator
   evidence remain before the durable-owner proof can close. The maintained
   64-byte heap-policy model is a layout obligation only. The atomic heap-only
@@ -2139,9 +2147,10 @@ work.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The private B5 precursor now proves
-  resident flat-map and native-record child layouts, but the fun code lease and
-  detached-only `PersistentMapStore` HAMT bridge must exist before arbitrary
-  nested values can cross. Persistent keys and independently replaceable
+  resident flat-map and native-record child layouts plus the detached-only
+  `PersistentMapStore` HAMT bridge, but the fun code lease and complete HAMT
+  semantic adapters must exist before arbitrary nested values can cross.
+  Persistent keys and independently replaceable
   values must use independently retireable Fragment backings and manifests.
 - Private exact ref, port, and pid records now retain their concrete identity
   leases. Private ordinary and native-resource binary windows, match contexts,
@@ -2209,8 +2218,9 @@ smallest alternative that can satisfy it.
   [term heap word packet](../../perf/experiments/term-heap-word-proof.md).
 - The one-way compile-time family boundary classifies ownership and scanner
   obligations for every current physical family. Process HAMTs fail admission
-  until detached, all ordinary container slots are exposed, and future
-  external leaves retain their exact manifest kinds. Fresh per-callback brands
+  until their detached semantic adapters close, all ordinary container slots
+  are exposed, and future external leaves retain their exact manifest kinds.
+  Fresh per-callback brands
   prevent an admitted owner from escaping or entering a different heap's
   scope. Its current owning wrappers must be replaced by the separated
   resident and immutable descriptor child owners before production use. The

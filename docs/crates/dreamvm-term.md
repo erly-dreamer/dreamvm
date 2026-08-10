@@ -370,8 +370,10 @@ pre-swap rollback for tuple and cons direct objects plus exact typed big-int,
 float, ref, port, pid, flat-map, and native-record descriptors. The descriptor
 codes match `owner-descriptor-v1`; identity records retain their exact VM or
 external-node lease, while flat-map and native-record records expose every
-resident child. The ordinary-binary prerequisite adds a concrete
-`BinaryLease` whose qualified cold slot is owner-local lease identity and whose
+resident child. A detached `0x8b` HAMT record owns one exact
+`Arc<PersistentMapStore>` and no execution-word children. The ordinary-binary
+prerequisite adds a concrete `BinaryLease` whose qualified cold slot is
+owner-local lease identity and whose
 `Arc<[u8]>` is only shared payload identity. The same descriptor has a closed
 native-resource source variant carrying `NativeResourceBinaryLease`; its lease
 identity remains distinct from the exact retained allocation identity. Direct
@@ -387,13 +389,16 @@ authority without an opaque owner.
 
 The exhaustive family table now admits ordinary and native-resource binary
 windows and match contexts while retaining exact dependency rejections for
-magic refs, funs, resources, and HAMTs. The admitted transaction validates
-every root and interior reference, rewrites mixed cycles and DAG aliases from
-replacement provenance without recursive traversal, preserves the three
-clocks and descriptor generations, and commits with one owner-handle
-replacement only after complete candidate validation. The source owner and
-original roots remain authoritative on every failure. The precursor remains
-unreachable from `ProcessHeap` and exposes no production constructor.
+magic refs, funs, resources, and complete HAMT family semantics. A dedicated
+private input can already install the physical HAMT record, but the broad HAMT
+family remains deferred until its remaining semantic adapters close. The
+admitted transaction validates every root and interior reference, rewrites
+mixed cycles and DAG aliases from replacement provenance without recursive
+traversal, preserves the three clocks and descriptor generations, and commits
+with one owner-handle replacement only after complete candidate validation. The
+source owner and original roots remain authoritative on every failure. The
+precursor remains unreachable from `ProcessHeap` and exposes no production
+constructor.
 Unrestricted valid-graph admission, collection, the remaining deferred
 families, cross-owner destination-lease minting, Fragment and message transfer,
 production binary-vheap accounting, and final density, allocator, and workload
@@ -460,8 +465,29 @@ work, stack and hash-table peak lengths and capacities, and the known payload
 lower bound. Hash-table bucket and control layout and allocator headers remain
 typed unavailable; this packet makes no RSS claim. Fault, property, optimized,
 strict-provenance Miri, UI, pinned-OTP vector, and lifecycle evidence cover the
-private precursor. No B5 descriptor, process heap, mailbox, 5c attachment, or
-public constructor consumes it.
+private precursor.
+
+The private B5 join stores one HAMT `Arc` in an exact eight-byte record and
+keeps detached inputs in a separate inventory from resident descriptors. Build
+validates exact VM provenance and input order before advancing term-domain
+clocks or allocating. Qualified projection revalidates owner generation, scope
+epoch, slot generation, kind, record locus, and VM. Stopped relocation clones
+each descriptor edge, so repeated slots over one store preserve their alias
+identity while candidate rollback restores the source strong count. Raw B5
+requested bytes exclude the detached store allocation; descriptor observation
+reports the one known 40-byte store payload and one `Arc` edge separately while
+leaving the `Arc` header, allocator header, and RSS typed unavailable.
+
+The current closed root universe contains only portable immediates and compact
+tuple or cons Fragment cohorts, so a HAMT record contributes no binary-vheap
+lease and exposes no execution-word child. That zero result is a current
+admission proof, not a promise about future root families. The B5 scanner
+returns a typed closure requirement if the store reports a nonzero external
+lease before complete qualified lease enumeration lands. Build and relocation
+fault matrices, strict-provenance Miri, randomized alias schedules, Fragment
+final-drop probes, optimized tests, and UI evidence cover this physical join.
+No `ProcessHeap`, mailbox, 5c attachment, public constructor, current-`Term`
+production adapter, or unrestricted HAMT family consumes it.
 
 Strict-provenance Miri covers the new Fragment, store, path-copy, observation,
 rollback, and teardown paths. The test-only current-`Term` adapter runs in the
@@ -1333,6 +1359,7 @@ for test_name in \
   execution_word::region_set::storage::tests::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases \
   execution_word::region_set::storage::tests::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes \
   execution_word::region_set::storage::tests::b5_miri_expanded_build_faults_drop_only_initialized_typed_records \
+  execution_word::region_set::storage::tests::b5_miri_hamt_alias_fault_commit_and_fragment_teardown_are_exact \
   execution_word::region_set::storage::tests::b5_miri_binary_lease_scan_distinguishes_aliases_from_shared_payload \
   execution_word::region_set::storage::tests::b5_miri_binary_match_context_only_root_retains_exact_lease \
   execution_word::region_set::storage::tests::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority \

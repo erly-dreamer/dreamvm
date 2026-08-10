@@ -155,7 +155,7 @@ const fn persistent_map_family_admission(
 
 /// Exact failure before publication of a new immutable map version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PersistentMapRejection {
+pub(super) enum PersistentMapRejection {
     ForeignStoreScope,
     ForeignFragmentRoot,
     InvalidFragmentRoot,
@@ -244,7 +244,7 @@ impl From<FragmentStorageWordError> for PersistentMapRejection {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PersistentMapFault {
+pub(super) enum PersistentMapFault {
     AfterSemanticValidation,
     AfterEntryConstruction,
     RebuildLevel(usize),
@@ -1217,7 +1217,7 @@ struct PersistentMapMutation {
 
 /// One private immutable HAMT over closed portable roots.
 #[derive(Clone)]
-struct PersistentMapStore {
+pub(super) struct PersistentMapStore {
     vm: VmIdentityDomain,
     routing: RandomState,
     root: Option<Arc<PersistentNode>>,
@@ -1241,7 +1241,7 @@ impl PersistentMapStore {
         }
     }
 
-    fn from_pairs_last_wins<I>(
+    pub(super) fn from_pairs_last_wins<I>(
         vm: VmIdentityDomain,
         pairs: I,
     ) -> Result<Self, PersistentMapRejection>
@@ -1292,7 +1292,7 @@ impl PersistentMapStore {
         &'store self,
         vm: &'vm VmIdentityDomain,
     ) -> Result<PersistentMapScope<'store, 'vm>, PersistentMapRejection> {
-        if !self.vm.same_vm(vm) {
+        if !self.belongs_to_vm(vm) {
             return Err(PersistentMapRejection::ForeignStoreScope);
         }
         Ok(PersistentMapScope { store: self, vm })
@@ -1302,8 +1302,28 @@ impl PersistentMapStore {
         PersistentMapCursor::new(self.root.clone())
     }
 
-    fn observe(&self) -> Result<PersistentMapObservation, PersistentMapRejection> {
+    pub(super) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.vm.same_vm(vm)
+    }
+
+    pub(super) fn vm_domain(&self) -> &VmIdentityDomain {
+        &self.vm
+    }
+
+    pub(super) fn observe(&self) -> Result<PersistentMapObservation, PersistentMapRejection> {
         PersistentMapObservation::measure(self)
+    }
+
+    /// External leases reachable through the currently closed root universe.
+    ///
+    /// `PersistentRoot` can currently contain only portable immediates or the
+    /// exact compact tuple and cons Fragment backing. Neither form has a
+    /// binary-vheap lease. This explicit result is the seam the B5 scanner
+    /// consumes; admitting another root form must update this proof before the
+    /// broad HAMT family can leave typed deferral.
+    pub(super) fn external_lease_observation(&self) -> PersistentMapExternalLeaseObservation {
+        let _ = self;
+        PersistentMapExternalLeaseObservation::default()
     }
 }
 
@@ -1760,7 +1780,7 @@ impl PersistentMapCursor {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PersistentMapObservation {
+pub(super) struct PersistentMapObservation {
     entries: usize,
     node_allocations: usize,
     key_allocations: usize,
@@ -1778,6 +1798,15 @@ struct PersistentMapObservation {
     fragment_requested_bytes: u64,
     fragment_requested_allocations: u64,
     cursor_reserved_bytes: usize,
+}
+
+/// Closed external-lease result for one immutable persistent store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PersistentMapExternalLeaseObservation {
+    pub(super) young_binary_words: usize,
+    pub(super) old_binary_words: usize,
+    pub(super) young_binary_leases: usize,
+    pub(super) old_binary_leases: usize,
 }
 
 impl PersistentMapObservation {
