@@ -378,6 +378,22 @@ attention. The rule above exists to stop it recurring at the version level.
 
 ## Known blockers found while harvesting
 
+- **`io_SUITE` cannot be recorded at all, so it has no baseline to hold its own
+  findings.** With the io-device hang fixed the suite gets much further, but
+  `cargo xtask corpus regen otp/lib/stdlib/test/io_SUITE.erl` still times out;
+  the stall dump shows a process `TrapWaiting` inside `file_io_server` with the
+  rest of the node idle. That is a different device from the one the io lane
+  fixed and needs its own reduction. Its 127 `error_info` calls are covered by
+  `dream_io_device_error_info_diff.rs` in the meantime.
+
+  Worth stating as a gap in the tier's own design rather than only as a suite
+  status. The corpus plan says a suite DREAM cannot run is not a special case: that
+  is data about the suite, so it belongs in the suite's own baseline with a
+  register classification. But `corpus regen` writes no file when the
+  run does not complete, so precisely the suites with the most to say have
+  nowhere suite-local to say it. Until that is closed, a non-recordable suite's
+  findings land here.
+
 - **RESOLVED: `binary_module_SUITE` and `ref_SUITE` are baselined.** Both were
   recorded here as aborting on `dreamvm_boot_driver:run/1 exceeded slot budget
   (1000000)`, and the hunt for a triggering case never found one because there
