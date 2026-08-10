@@ -1824,6 +1824,14 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 /// instructions per call, so a function would have to run tens of thousands of
 /// consecutive call-free instructions to notice this at all; only a genuine
 /// call-free cycle runs forever into it.
+///
+/// It does bound a slot even when the budget would allow more, and a caller
+/// that seeds an artificially large `fcalls` can see that: a `fib(25)` at a
+/// hundred-million-reduction budget ends its slot here rather than on the
+/// counter. The JIT has no equivalent, and needs none for the shape this
+/// guards: it compiles acyclic regions and self-tail loops, and its self-tail
+/// backedge charges a reduction, so a call-free cycle is not a shape it
+/// produces native code for at all.
 const SLOT_STEP_CAP: u32 = 500_000;
 
 // ---------------------------------------------------------------------------
