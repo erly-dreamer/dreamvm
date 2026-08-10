@@ -2357,6 +2357,25 @@ fn resolve_capture_spec(spec: &CaptureSpec, regex: &Regex) -> CaptureSpec {
     }
 }
 
+/// Whether this capture spec asks for nothing to be captured, in either of
+/// the two spellings OTP accepts.
+///
+/// `re.erl`'s `run/3` documentation: "Disabling capturing can be done either
+/// by specifying `none` or an empty list as `ValueSpec`." Both reach the same
+/// `postprocess({match,_},none,_,_,_) -> match` clause, because
+/// `process_parameters/5` folds an empty `ValueSpec` list into `none` before
+/// post-processing runs.
+fn captures_nothing(spec: &CaptureSpec) -> bool {
+    match spec {
+        CaptureSpec::None => true,
+        CaptureSpec::Named(keys) => keys.is_empty(),
+        CaptureSpec::All
+        | CaptureSpec::First
+        | CaptureSpec::AllButFirst
+        | CaptureSpec::AllNames => false,
+    }
+}
+
 fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
     // Materialise `{capture, all_names}` against this regex's name table.
     let resolved_spec = resolve_capture_spec(&opts_in.capture_spec, regex);
@@ -2376,6 +2395,13 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
         let matches = global_matches(regex, &group_names, subj, opts);
         if matches.is_empty() {
             atom_named("nomatch")
+        } else if captures_nothing(&opts.capture_spec) {
+            // OTP's `postprocess({match,_},none,_,_,_) -> match` sits above
+            // every other post-processing clause, so it answers for a `global`
+            // run exactly as it does for a single one. Building the reply
+            // first and asking afterwards produced one empty capture list per
+            // match instead.
+            atom_named("match")
         } else {
             let list = matches
                 .into_iter()
@@ -2386,7 +2412,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
     } else {
         match find_match(regex, &subj.text, opts.notempty) {
             Some(caps) => {
-                if matches!(opts.capture_spec, CaptureSpec::None) {
+                if captures_nothing(&opts.capture_spec) {
                     atom_named("match")
                 } else {
                     let captures_term = build_captures_term(&group_names, &caps, subj, opts);
