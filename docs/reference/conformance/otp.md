@@ -15,7 +15,7 @@ DREAM's behaviour there cannot be called right or wrong — even if DREAM ran th
 case and produced a confident-looking answer. Folding those into the agreement
 count is how a suite that measured nothing reports as perfect.
 
-113 suites, 2611 cases. **2136 actually compared**, of which 1840 agree with C BEAM. 43 suites are fully compared and fully agreeing.
+113 suites, 2611 cases. **2136 actually compared**, of which 1841 agree with C BEAM. 43 suites are fully compared and fully agreeing.
 
 **475 case(s) are Unknown: the upstream engine skipped them, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -109,7 +109,7 @@ count is how a suite that measured nothing reports as perfect.
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 0 | 0 | 0 | 74 |
 | `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 15 | 18 | 0 |
 | `random_SUITE.erl` | `lib/stdlib/test/random_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
-| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 12 | 26 | 1 |
+| `re_SUITE.erl` | `lib/stdlib/test/re_SUITE.erl` | 39 | 38 | 13 | 25 | 1 |
 | `records_SUITE.erl` | `lib/stdlib/test/records_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
 | `select_SUITE.erl` | `lib/stdlib/test/select_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `sets_SUITE.erl` | `lib/stdlib/test/sets_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
@@ -763,15 +763,127 @@ the NIF.
 
 `lib/kernel/test/rpc_SUITE.erl`
 
-- **`block_call`** — UNCLASSIFIED. 
-- **`call`** — UNCLASSIFIED. 
-- **`call_benchmark`** — UNCLASSIFIED. 
-- **`call_reqtmo`** — UNCLASSIFIED. 
-- **`called_dies`** — UNCLASSIFIED. 
-- **`called_node_dies`** — UNCLASSIFIED. 
-- **`called_throws`** — UNCLASSIFIED. 
-- **`multicall_mix`** — UNCLASSIFIED. 
-- **`timeout_limit`** — UNCLASSIFIED. 
+- **`block_call`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
+
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
+- **`call`** — ADDRESS. Three separate `rpc` gaps that share no cause beyond the module.
+
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
+- **`call_benchmark`** — ADDRESS. Three separate `rpc` gaps that share no cause beyond the module.
+
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
+- **`call_reqtmo`** — ADDRESS. Three separate `rpc` gaps that share no cause beyond the module.
+
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
+- **`called_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
+
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
+- **`called_node_dies`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
+
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
+- **`called_throws`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
+
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
+- **`multicall_mix`** — ADDRESS. `gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
+
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
+- **`timeout_limit`** — ADDRESS. The case reports
+`"The ?MAX_INT_TIMEOUT define in rpc.erl needs to be updated to reflect max
+timeout value in a receive/after..."`, which is how the suite says the largest
+timeout a `receive ... after` accepts differs from what `rpc` was built
+against.
+
+ADDRESS, not yet isolated to the boundary value. What settles it is one
+comparison: the largest integer `receive after N` accepts before raising
+`timeout_value` on each engine. OTP's ceiling is a documented emulator limit
+that `rpc:call/4`'s own timeout handling is written around, so a different
+ceiling here changes which timeouts `rpc` treats as infinite.
 
 ### `sendfile_SUITE.erl`
 
@@ -2971,7 +3083,15 @@ every case in this group a real verdict.
 
 `lib/kernel/test/zzz_SUITE.erl`
 
-- **`lc_graph`** — UNCLASSIFIED. 
+- **`lc_graph`** — OUT-OF-DOMAIN. `erts_debug:lc_graph/0` raises `badarg`. The case dumps the C emulator's
+lock-checker graph, which only exists in a build compiled with lock checking
+(`--enable-lock-checking`), and writes it for later analysis.
+
+OUT-OF-DOMAIN. C BEAM lock ordering and the lock-checker that validates it are
+emulator internals with no counterpart in DREAM, and ADR 0016 puts that whole
+surface (lock counting, `runnable_ports`, DTrace/SystemTap) outside the
+project's ownership. Both the `kernel` and `stdlib` copies of `zzz_SUITE`
+carry the same case for the same reason.
 
 ### `beam_lib_SUITE.erl`
 
@@ -3075,15 +3195,51 @@ closing condition as `copy` and `longest_common_trap`.
 
 `lib/stdlib/test/digraph_utils_SUITE.erl`
 
-- **`traversals`** — UNCLASSIFIED. 
+- **`traversals`** — ADDRESS. `digraph_utils` traversal ORDER differs. The case asserts an exact vertex list
+from a traversal and DREAM answers `[a,b,c,d,e,1,2,0]`
+(`digraph_utils_SUITE.erl:272`), so the same vertices come back in a different
+sequence.
+
+ADDRESS. `digraph` keeps its vertices and edges in ETS tables and the
+traversal functions fold over them, so the order a caller sees is the order
+the underlying table yields. OTP does not document an order for
+`digraph_utils:postorder/1` and friends, but the value is observable and
+upstream's own suite pins it, and DREAM's aim is behavioural equivalence on
+the same input rather than equivalence up to an undocumented reordering. The
+comparison to make is DREAM's ETS traversal order against C BEAM's for the
+same insert sequence, which also decides whether anything else built on `ets`
+ordering diverges.
 
 ### `edlin_expand_SUITE.erl`
 
 `lib/stdlib/test/edlin_expand_SUITE.erl`
 
-- **`binding_completion`** — UNCLASSIFIED. 
-- **`function_parameter_completion`** — UNCLASSIFIED. 
-- **`type_completion`** — UNCLASSIFIED. 
+- **`binding_completion`** — ADDRESS. Shell completion does not offer a variable binding. The case sets a binding in
+the shell's environment and expects `edlin_expand:expand/2` to complete its
+name; DREAM answers `{no, [], []}` (`edlin_expand_SUITE.erl:235`), the "no
+completion" result.
+
+ADDRESS. Binding completion is the shell feature that makes a long variable
+name usable interactively, and `{no,[],[]}` is a silent miss rather than an
+error, so the shell simply does nothing when the user presses Tab. The rest of
+this suite's completion cases pass, so the gap is the binding source
+specifically rather than the completion machinery.
+- **`function_parameter_completion`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
+
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
+- **`get_coverage`** — VERIFY. Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
+
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
 
 ### `erl_eval_SUITE.erl`
 
@@ -3118,13 +3274,33 @@ producers, an interpreted fun and a local function call under
 
 `lib/stdlib/test/erl_pp_SUITE.erl`
 
-- **`otp_10820`** — UNCLASSIFIED. 
+- **`otp_10820`** — ADDRESS. `erl_pp` pretty-prints a form that then fails to recompile. The case
+round-trips generated forms through `erl_pp` and back through the compiler,
+and DREAM's run gets `{error, [{File, _}]}` where OTP gets a clean compile.
+
+ADDRESS, not yet isolated: the case generates many forms and reports only the
+first failure, so isolating it means bisecting the generated set. The two
+candidate layers are `erl_pp`'s output and the compiler's acceptance of it,
+and they are separable by printing the offending form and compiling it by
+hand, which the case's own log already carries.
 
 ### `erl_scan_SUITE.erl`
 
 `lib/stdlib/test/erl_scan_SUITE.erl`
 
-- **`otp_7810`** — UNCLASSIFIED. 
+- **`otp_7810`** — ADDRESS. `erl_scan` token text and location do not survive compaction. The case fails
+with
+`{compaction_error, {white_space, [{text,"\n"}, {location,{2,1}}], "\n"}}`
+(`erl_scan_SUITE.erl:1754`): a white-space token carries both a `text`
+annotation and a `location` where the compacted form should carry only one of
+them.
+
+ADDRESS. `erl_scan`'s annotations are a documented value that every tool
+reading Erlang source consumes (the compiler, `erl_pp`, formatters, language
+servers), and `erl_anno` compaction is what keeps a token's annotation small
+when the text can be recovered from the location. A token that does not
+compact is observable through `erl_anno:text/1` and `erl_scan:tokens/3`
+output, not only internally.
 
 ### `error_logger_h_SUITE.erl`
 
@@ -3179,7 +3355,17 @@ and a fix has to satisfy both.
 
 `lib/stdlib/test/ets_tough_SUITE.erl`
 
-- **`ex1`** — UNCLASSIFIED. 
+- **`ex1`** — ADDRESS. `ets_tough_SUITE:ex1` fails with a bare `failed`, which is what the case
+reports when its generated ETS workload disagrees with the expected result.
+The case builds a large mixed sequence of inserts, lookups, deletes and
+`match`/`select` traversals over several table types and compares against a
+model.
+
+ADDRESS, not yet isolated. The suite is deliberately whole-workload rather
+than per-operation, so the useful next step is to shrink it: it seeds from a
+fixed sequence, so re-running with the sequence truncated bisects to a single
+operation. Every other `ets` case in this corpus passes, which says the gap is
+in a combination rather than in one primitive.
 
 ### `filelib_SUITE.erl`
 
@@ -3708,7 +3894,6 @@ explanation is absent or blames the wrong argument. That row also separates the
 which are a `c-pcre2` matter rather than an `error_info` one; this case counts
 both kinds together, so closing the `error_info` half will lower the number
 without taking it to zero.
-- **`global_capture`** — UNCLASSIFIED. 
 - **`import`** — ADDRESS. `re:import/1` does not rebuild a working pattern from an exported one.
 `import_do/2` exports a compiled pattern, re-imports it, and asserts
 `match = re:run("exported", Imported, [{capture,none}])`; DREAM answers
@@ -4089,13 +4274,44 @@ log, so the next step is reading them rather than instrumenting anything.
 
 `lib/stdlib/test/supervisor_SUITE.erl`
 
-- **`simple_one_for_one_corruption`** — UNCLASSIFIED. 
+- **`simple_one_for_one_corruption`** — ADDRESS. A supervisor's heap does not shrink to OTP's size after an explicit
+`erlang:garbage_collect/1`. The case starts a temporary `simple_one_for_one`
+child with a 50,000-byte argument list, forces a GC on the supervisor, and
+fails if `process_info(SupPid, total_heap_size)` exceeds `2*N`, i.e. 100,000
+words. DREAM reports 121,536.
+
+ADDRESS, with one discriminator still open, and the discriminator matters
+because the two candidates get different classifications:
+
+- The supervisor is RETAINING the temporary child's argument list, which is
+  the leak the case was written to catch. That is a defect.
+- Or the term is gone and the heap is merely larger, which is the
+  post-fullsweep sizing headroom the parity register already carries as
+  DEFERRED: DREAM grows to fit twice the survivor count where OTP passes it
+  undoubled, and 121,536 against a 100,000 threshold is inside that factor.
+
+`total_heap_size` cannot tell them apart. What settles it is whether the
+50,000-element list is still reachable from the supervisor's state after the
+GC, which one heap walk answers. Recorded as ADDRESS until then, because a
+retention would be silent and unbounded, while the headroom reading only makes
+this entry noise.
 
 ### `tar_SUITE.erl`
 
 `lib/stdlib/test/tar_SUITE.erl`
 
-- **`unicode`** — UNCLASSIFIED. 
+- **`unicode`** — ADDRESS. A filename with a non-ASCII character does not round-trip:
+`{badmatch, {error, {"unicöde", enoent}}}` at `tar_SUITE.erl:1017`, so the
+file the case created a moment earlier cannot be found again by the same name.
+
+ADDRESS. The suite runs this case on a peer started with an explicit
+filename-encoding setting precisely because the answer depends on how the
+runtime converts between Erlang character data and the bytes it hands the
+operating system, so a mismatch means DREAM encodes on the way in and decodes
+differently on the way out (or vice versa). The consequence reaches well past
+`erl_tar`: any file whose name is not seven-bit ASCII is affected, and the
+failure mode is `enoent` on a file that exists, which reads as a missing file
+rather than as an encoding problem.
 
 ### `unicode_SUITE.erl`
 
@@ -4148,5 +4364,13 @@ backend question.
 
 `lib/stdlib/test/zzz_SUITE.erl`
 
-- **`lc_graph`** — UNCLASSIFIED. 
+- **`lc_graph`** — OUT-OF-DOMAIN. `erts_debug:lc_graph/0` raises `badarg`. The case dumps the C emulator's
+lock-checker graph, which only exists in a build compiled with lock checking
+(`--enable-lock-checking`), and writes it for later analysis.
+
+OUT-OF-DOMAIN. C BEAM lock ordering and the lock-checker that validates it are
+emulator internals with no counterpart in DREAM, and ADR 0016 puts that whole
+surface (lock counting, `runnable_ports`, DTrace/SystemTap) outside the
+project's ownership. Both the `kernel` and `stdlib` copies of `zzz_SUITE`
+carry the same case for the same reason.
 

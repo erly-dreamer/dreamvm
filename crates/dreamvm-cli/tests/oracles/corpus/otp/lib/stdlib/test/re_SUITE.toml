@@ -82,7 +82,7 @@ name = "re_SUITE.erl"
 "end_per_suite" = "ok"
 "error_handling" = "failed"
 "error_info" = "failed"
-"global_capture" = "failed"
+"global_capture" = "ok"
 "global_unicode_validation" = "ok"
 "import" = "failed"
 "init_per_suite" = "ok"
@@ -195,15 +195,6 @@ explanation is absent or blames the wrong argument. That row also separates the
 which are a `c-pcre2` matter rather than an `error_info` one; this case counts
 both kinds together, so closing the `error_info` half will lower the number
 without taking it to zero.
-"""
-
-[[suite.divergence]]
-case = "global_capture"
-otp = "ok"
-dream = "failed"
-classification = "UNCLASSIFIED"
-note = """
-
 """
 
 [[suite.divergence]]

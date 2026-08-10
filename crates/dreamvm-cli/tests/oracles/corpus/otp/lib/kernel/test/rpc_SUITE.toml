@@ -87,79 +87,191 @@ name = "rpc_SUITE.erl"
 case = "block_call"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
 
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
 """
 
 [[suite.divergence]]
 case = "call"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three separate `rpc` gaps that share no cause beyond the module.
 
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
 """
 
 [[suite.divergence]]
 case = "call_benchmark"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three separate `rpc` gaps that share no cause beyond the module.
 
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
 """
 
 [[suite.divergence]]
 case = "call_reqtmo"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Three separate `rpc` gaps that share no cause beyond the module.
 
+`call` raises `badarg` inside `rpc:rpcify_exception/2` (`rpc.erl:563`), which
+is the function that turns a remote exception into the `{badrpc, _}` the
+caller sees, so a failing remote call fails again while being reported.
+
+`call_reqtmo` gets a bare `#Ref<0.0.0.1540>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`).
+
+`call_benchmark` never reaches its measurement:
+`erlang:system_info(modified_timing_level)` raises
+`*** argument 1: invalid system info item` where OTP answers `undefined`.
+That key exists on every OTP build, returning `undefined` unless the emulator
+was started with `+T`, so answering `undefined` closes it.
 """
 
 [[suite.divergence]]
 case = "called_dies"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
 
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
 """
 
 [[suite.divergence]]
 case = "called_node_dies"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
 
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
 """
 
 [[suite.divergence]]
 case = "called_throws"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
 
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
 """
 
 [[suite.divergence]]
 case = "multicall_mix"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_server:call({rex, PeerNode}, _)` answers `noproc` although `rex` is
+running on the peer. Four cases fail identically with
+`{badrpc, {'EXIT', {noproc, {gen_server,call,[{rex, 'rpc_SUITE-...@cidergum'},
+...]}}}}`, and `multicall_mix` sees the same nodes split between the answered
+and unanswered lists.
 
+ADDRESS. `gen_server:call/2,3` to a `{Name, Node}` target resolves the name by
+sending to it and monitoring it, so a spurious `noproc` means the remote
+registered-name monitor fired for a process that exists. That makes it a
+distribution defect rather than an `rpc` one, which matters for scope: every
+`gen_server:call({Name, Node}, _)` in every OTP application takes this path,
+and `rpc` is only where the corpus reached it first. `rex` itself starts here,
+so the target is present.
 """
 
 [[suite.divergence]]
 case = "timeout_limit"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The case reports
+`"The ?MAX_INT_TIMEOUT define in rpc.erl needs to be updated to reflect max
+timeout value in a receive/after..."`, which is how the suite says the largest
+timeout a `receive ... after` accepts differs from what `rpc` was built
+against.
 
+ADDRESS, not yet isolated to the boundary value. What settles it is one
+comparison: the largest integer `receive after N` accepts before raising
+`timeout_value` on each engine. OTP's ceiling is a documented emulator limit
+that `rpc:call/4`'s own timeout handling is written around, so a different
+ceiling here changes which timeouts `rpc` treats as infinite.
 """

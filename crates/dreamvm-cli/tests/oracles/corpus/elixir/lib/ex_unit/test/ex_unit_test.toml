@@ -145,61 +145,180 @@ name = "ex_unit_test.exs"
 case = "test :max_failures :max_failures is not reached"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
 
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 """
 
 [[suite.divergence]]
 case = "test :max_failures warns and errors when context is not a map"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
 
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 """
 
 [[suite.divergence]]
 case = "test does not raise on reserved tag in setup_all (lower priority)"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
 
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 """
 
 [[suite.divergence]]
 case = "test doesn't hang on exits"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
 
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 """
 
 [[suite.divergence]]
 case = "test filtering cases with tags"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
 
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 """
 
 [[suite.divergence]]
 case = "test filters to the given test IDs when the :only_test_ids option is provided"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
 
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 """
 
 [[suite.divergence]]
 case = "test reports capture log crashes"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
 
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 """

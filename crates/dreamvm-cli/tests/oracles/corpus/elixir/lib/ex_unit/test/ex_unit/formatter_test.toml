@@ -129,7 +129,27 @@ name = "formatter_test.exs"
 case = "test formats assertions with binary matching without diffing"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "DEFERRED"
 note = """
+Small-map iteration order differs, which changes how a map INSPECTS. The case
+compares formatter output and gets `%{bar: 3, foo: "!"}` where OTP renders
+`%{foo: "!", bar: 3}`.
 
+Measured underneath it on both engines: `maps:to_list(#{foo => 1, bar => 2})`
+is `[{foo,1},{bar,2}]` on OTP 29.0.5 and `[{bar,2},{foo,1}]` here, and
+`maps:to_list(maps:from_list([{z,1},{a,2},{m,3}]))` is `[{m,3},{a,2},{z,1}]`
+there and `[{a,2},{m,3},{z,1}]` here. DREAM yields keys in term order; OTP
+yields its internal flatmap order, which is neither insertion order nor term
+order.
+
+DEFERRED, on the same constraint the parity register already records for
+`erts_internal:map_next/3` path values: DREAM's map is a persistent structure
+with different internal geometry, and reproducing C BEAM's small-map key order
+means reproducing the C flatmap layout and its atom-index comparison rather
+than adding a sort. OTP documents no order for `maps:to_list/1` and `maps` is
+explicitly an unordered type, so nothing is promised here.
+
+Worth revisiting if it turns up again: the order is not private, because
+`inspect/1` output on a map is text users and tests compare, and this case is
+what a suite asserting that text looks like.
 """

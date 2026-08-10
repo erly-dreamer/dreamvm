@@ -117,7 +117,26 @@ name = "duplicate_test.exs"
 case = "test links and unlinks on register/unregister"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`unlink/1` does not remove the peer from the CALLER's own link set. Measured
+on both engines:
 
+    P = spawn(fun() -> receive stop -> ok end end),
+    link(P), unlink(P),
+    {links, L} = process_info(self(), links),
+    lists:member(P, L)          % false on OTP 29.0.5, true here
+
+The peer side is correct: after the same `unlink/1`, the peer's own
+`process_info(_, links)` no longer lists the caller on either engine. So the
+link is torn down asymmetrically, and only the initiator keeps a stale entry.
+
+That is exactly what both Registry cases assert. They register a process,
+unregister it, and `refute pid in links` for the registry partition process;
+DREAM still lists it.
+
+ADDRESS, and wider than `Registry`: `process_info(_, links)` is the documented
+way to inspect a supervision or ownership graph, so a stale entry misleads
+every tool built on it, and code that unlinks to stop caring about a process
+still appears linked to it.
 """

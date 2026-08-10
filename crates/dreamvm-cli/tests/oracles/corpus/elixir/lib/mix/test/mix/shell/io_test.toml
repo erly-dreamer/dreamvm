@@ -63,16 +63,46 @@ name = "io_test.exs"
 case = "test raises when device cannot prompt"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A device that cannot be read from does not report the failure. Both cases open
+a device with no readable side and drive `Mix.shell()` through it:
+`Mix.shell().prompt/1` must raise
+`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
+here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
+answers `false` here.
 
+ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
+answered" and "this device cannot answer" by matching `IO.gets/2`'s return
+against `{:error, _}`, so a device that answers something else silently looks
+like a user who declined. The direct comparison to make is `IO.gets/2` against
+a device with no read side on each engine.
+
+This is the read-side sibling of the `io` device rows the parity register
+already carries on the write side, where an unrecognised device is accepted
+instead of refused.
 """
 
 [[suite.divergence]]
 case = "test uses default when device cannot read"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A device that cannot be read from does not report the failure. Both cases open
+a device with no readable side and drive `Mix.shell()` through it:
+`Mix.shell().prompt/1` must raise
+`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
+here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
+answers `false` here.
 
+ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
+answered" and "this device cannot answer" by matching `IO.gets/2`'s return
+against `{:error, _}`, so a device that answers something else silently looks
+like a user who declined. The direct comparison to make is `IO.gets/2` against
+a device with no read side on each engine.
+
+This is the read-side sibling of the `io` device rows the parity register
+already carries on the write side, where an unrecognised device is accepted
+instead of refused.
 """

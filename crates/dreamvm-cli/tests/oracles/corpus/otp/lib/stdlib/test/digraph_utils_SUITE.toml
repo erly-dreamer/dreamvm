@@ -67,7 +67,20 @@ name = "digraph_utils_SUITE.erl"
 case = "traversals"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`digraph_utils` traversal ORDER differs. The case asserts an exact vertex list
+from a traversal and DREAM answers `[a,b,c,d,e,1,2,0]`
+(`digraph_utils_SUITE.erl:272`), so the same vertices come back in a different
+sequence.
 
+ADDRESS. `digraph` keeps its vertices and edges in ETS tables and the
+traversal functions fold over them, so the order a caller sees is the order
+the underlying table yields. OTP does not document an order for
+`digraph_utils:postorder/1` and friends, but the value is observable and
+upstream's own suite pins it, and DREAM's aim is behavioural equivalence on
+the same input rather than equivalence up to an undocumented reordering. The
+comparison to make is DREAM's ETS traversal order against C BEAM's for the
+same insert sequence, which also decides whether anything else built on `ets`
+ordering diverges.
 """

@@ -51,7 +51,17 @@ name = "ets_tough_SUITE.erl"
 case = "ex1"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`ets_tough_SUITE:ex1` fails with a bare `failed`, which is what the case
+reports when its generated ETS workload disagrees with the expected result.
+The case builds a large mixed sequence of inserts, lookups, deletes and
+`match`/`select` traversals over several table types and compares against a
+model.
 
+ADDRESS, not yet isolated. The suite is deliberately whole-workload rather
+than per-operation, so the useful next step is to shrink it: it seeds from a
+fixed sequence, so re-running with the sequence truncated bisects to a single
+operation. Every other `ets` case in this corpus passes, which says the gap is
+in a combination rather than in one primitive.
 """

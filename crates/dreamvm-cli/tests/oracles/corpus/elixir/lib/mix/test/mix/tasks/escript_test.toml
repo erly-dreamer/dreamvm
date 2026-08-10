@@ -79,16 +79,46 @@ name = "escript_test.exs"
 case = "test generate escript"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An escript built by `mix escript.build` cannot see its applications' paths or
+`priv` directories. Both cases build an escript and then RUN it, comparing its
+own output:
 
+  --app-paths  {true, true, true} on OTP, {true, false, false} here
+  --list-priv  {:ok, [~c"hello"]} on OTP, :error here
+
+so inside the escript the first application resolves and the others do not,
+and `:code.priv_dir/1` fails for an application whose `priv` was archived.
+
+ADDRESS, and the archive is the thing to check first: an escript embeds its
+applications as a zip archive that the code server reads through
+`erl_prim_loader`, and both symptoms are what a partially-populated or
+differently-laid-out archive produces. The `--app-paths` result is the sharper
+probe of the two because it says one application is found and two are not,
+which is a layout question rather than an all-or-nothing one.
 """
 
 [[suite.divergence]]
 case = "test generate escript with priv"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An escript built by `mix escript.build` cannot see its applications' paths or
+`priv` directories. Both cases build an escript and then RUN it, comparing its
+own output:
 
+  --app-paths  {true, true, true} on OTP, {true, false, false} here
+  --list-priv  {:ok, [~c"hello"]} on OTP, :error here
+
+so inside the escript the first application resolves and the others do not,
+and `:code.priv_dir/1` fails for an application whose `priv` was archived.
+
+ADDRESS, and the archive is the thing to check first: an escript embeds its
+applications as a zip archive that the code server reads through
+`erl_prim_loader`, and both symptoms are what a partially-populated or
+differently-laid-out archive produces. The `--app-paths` result is the sharper
+probe of the two because it says one application is found and two are not,
+which is a layout question rather than an all-or-nothing one.
 """

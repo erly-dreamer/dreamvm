@@ -558,6 +558,25 @@ fn toml_key(name: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// The body of a TOML multi-line basic string, escaped so it survives a
+/// round trip.
+///
+/// Classification notes quote what DREAM actually did, and what DREAM did is
+/// often a regex (`\X`), an escape (`\n`) or a binary literal, so a note
+/// carrying a backslash is the normal case rather than an exotic one. A
+/// multi-line basic string interprets backslash escapes, so writing such a
+/// note verbatim produces a file TOML will not parse -- and because
+/// `write_baseline` READS the previous notes and writes them back, an
+/// unescaped note breaks on the NEXT re-record rather than on the one that
+/// wrote it. That failure takes out every command that reads baselines, which
+/// is the same reason `toml_key` above escapes.
+///
+/// A literal string (`'''`) would avoid the escaping, but it cannot contain
+/// an apostrophe, and notes are prose.
+fn toml_multiline(body: &str) -> String {
+    body.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
+}
+
 /// Split an absolute suite path into the app directory to run from and the
 /// path relative to it.
 ///
@@ -907,7 +926,8 @@ pub(crate) fn write_baseline(
             "\n# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one\n\
              # structural reason, so its divergences are not reviewed case by case.\n\
              suite_classification = \"{classification}\"\n\
-             suite_classification_note = \"\"\"\n{note}\n\"\"\"\n"
+             suite_classification_note = \"\"\"\n{}\n\"\"\"\n",
+            toml_multiline(&note)
         ));
     }
     body.push('\n');
@@ -960,10 +980,11 @@ pub(crate) fn write_baseline(
                 .unwrap_or_else(|| ("UNCLASSIFIED".to_owned(), String::new()));
             body.push_str(&format!(
                 "\n[[suite.divergence]]\ncase = {}\notp = \"{}\"\ndream = \"{}\"\n\
-                 classification = \"{classification}\"\nnote = \"\"\"\n{note}\n\"\"\"\n",
+                 classification = \"{classification}\"\nnote = \"\"\"\n{}\n\"\"\"\n",
                 toml_key(case),
                 otp.get(*case).map_or("absent", |v| v.as_str()),
                 dream.get(*case).map_or("absent", |v| v.as_str()),
+                toml_multiline(&note),
             ));
         }
     }

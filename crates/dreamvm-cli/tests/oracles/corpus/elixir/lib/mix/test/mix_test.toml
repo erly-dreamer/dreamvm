@@ -99,16 +99,48 @@ name = "mix_test.exs"
 case = "test install custom compilers"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`Protocol.consolidated?/1` answers `false` for a protocol Mix has just
+consolidated. Both cases run `Mix.install/2` and then assert
+`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
+and every other assertion in the case passes.
 
+ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
+`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
+actually loaded: either consolidation did not produce a consolidated module,
+or it produced one and the ORIGINAL is still the loaded copy. The two are
+distinguishable by looking at what `code:which/1` reports for the protocol
+after the install, which is worth doing alongside the `multi_load_SUITE` entry
+in this corpus, where `code:which/1` answers `preloaded` after a load from a
+binary.
+
+The consequence is a silent performance cliff rather than a wrong answer:
+unconsolidated protocol dispatch works, it just goes the slow way, so nothing
+fails until someone measures.
 """
 
 [[suite.divergence]]
 case = "test install default options"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`Protocol.consolidated?/1` answers `false` for a protocol Mix has just
+consolidated. Both cases run `Mix.install/2` and then assert
+`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
+and every other assertion in the case passes.
 
+ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
+`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
+actually loaded: either consolidation did not produce a consolidated module,
+or it produced one and the ORIGINAL is still the loaded copy. The two are
+distinguishable by looking at what `code:which/1` reports for the protocol
+after the install, which is worth doing alongside the `multi_load_SUITE` entry
+in this corpus, where `code:which/1` answers `preloaded` after a load from a
+binary.
+
+The consequence is a silent performance cliff rather than a wrong answer:
+unconsolidated protocol dispatch works, it just goes the slow way, so nothing
+fails until someone measures.
 """

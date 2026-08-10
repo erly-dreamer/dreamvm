@@ -108,9 +108,20 @@ note = """
 case = "test handles dependencies with cycles and overridden deps"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Dependency-converger ORDER differs: the case asserts
+`Enum.map(Mix.Dep.Converger.converge([]), & &1.app) == [:a, :b, :bar, :foo]`
+and DREAM answers `[:b, :a, :bar, :foo]`, so two siblings that are unordered
+with respect to each other come back the other way round.
 
+ADDRESS, with a likely shared cause worth checking first: this corpus also
+records DREAM's small-map iteration order differing from C BEAM's
+(`maps:to_list(#{foo => 1, bar => 2})` is `[{foo,1},{bar,2}]` on OTP and
+`[{bar,2},{foo,1}]` here), and the converger walks a map of dependencies. If
+that is the cause, this entry and the `ex_unit` formatter entry are the same
+finding seen twice, and this one is the more consequential of the pair because
+build order is not only about how a value prints.
 """
 
 [[suite.divergence]]
@@ -126,9 +137,18 @@ note = """
 case = "test reconsolidates after path dependency changes"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Protocol consolidation output is not produced for an umbrella path
+dependency: the case asserts
+`File.regular?("_build/dev/lib/bar/consolidated/Elixir.Foo.beam")` after a
+path dependency changes, and no such file exists.
 
+ADDRESS, and the same subject as the two `mix_test` install entries in this
+corpus, where `Protocol.consolidated?/1` answers `false` after `Mix.install/2`.
+Together they say consolidation is not completing rather than not being
+detected: this case looks at the FILE on disk rather than at the loaded
+module, and the file is absent.
 """
 
 [[suite.divergence]]

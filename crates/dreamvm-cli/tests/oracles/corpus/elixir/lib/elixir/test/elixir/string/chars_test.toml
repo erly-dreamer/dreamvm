@@ -83,7 +83,19 @@ name = "chars_test.exs"
 case = "test port"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "Intentional deviation"
 note = """
+`Port.list()` is empty, so the case has no port to convert:
+`[port | _] = Port.list()` raises `MatchError` on `[]`.
 
+Intentional deviation, and already recorded as such for the `guard_SUITE` and
+`fun_SUITE` entries in this corpus: DREAM has no boot-time port where OTP has
+one. OTP's is the `forker`, the `erl_child_setup` helper it spawns at boot to
+fork external processes; DREAM runs external commands without a helper
+process, so nothing is open at boot and `Port.list()` is legitimately empty on
+a VM that has opened none.
+
+The case is testing `String.Chars` for a port rather than testing ports, and
+it passes as soon as any port exists, so this is about DREAM's boot inventory
+rather than about port support.
 """

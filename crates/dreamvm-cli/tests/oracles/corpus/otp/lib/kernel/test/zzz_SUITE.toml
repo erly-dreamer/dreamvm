@@ -51,7 +51,15 @@ name = "zzz_SUITE.erl"
 case = "lc_graph"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
+`erts_debug:lc_graph/0` raises `badarg`. The case dumps the C emulator's
+lock-checker graph, which only exists in a build compiled with lock checking
+(`--enable-lock-checking`), and writes it for later analysis.
 
+OUT-OF-DOMAIN. C BEAM lock ordering and the lock-checker that validates it are
+emulator internals with no counterpart in DREAM, and ADR 0016 puts that whole
+surface (lock counting, `runnable_ports`, DTrace/SystemTap) outside the
+project's ownership. Both the `kernel` and `stdlib` copies of `zzz_SUITE`
+carry the same case for the same reason.
 """

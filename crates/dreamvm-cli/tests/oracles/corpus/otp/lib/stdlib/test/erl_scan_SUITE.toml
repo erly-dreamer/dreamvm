@@ -77,7 +77,19 @@ name = "erl_scan_SUITE.erl"
 case = "otp_7810"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_scan` token text and location do not survive compaction. The case fails
+with
+`{compaction_error, {white_space, [{text,"\\n"}, {location,{2,1}}], "\\n"}}`
+(`erl_scan_SUITE.erl:1754`): a white-space token carries both a `text`
+annotation and a `location` where the compacted form should carry only one of
+them.
 
+ADDRESS. `erl_scan`'s annotations are a documented value that every tool
+reading Erlang source consumes (the compiler, `erl_pp`, formatters, language
+servers), and `erl_anno` compaction is what keeps a token's annotation small
+when the text can be recovered from the location. A token that does not
+compact is observable through `erl_anno:text/1` and `erl_scan:tokens/3`
+output, not only internally.
 """

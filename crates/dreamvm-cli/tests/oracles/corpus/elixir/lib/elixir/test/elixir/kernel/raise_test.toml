@@ -127,7 +127,16 @@ name = "raise_test.exs"
 case = "test normalize badfun error when the function is gone"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A fun whose module is gone does not raise the exception Elixir normalises. The
+case purges the module behind a fun, calls it, and expects a specific
+`BadFunctionError`; DREAM reaches the catch-all clause and the case flunks
+with "this should not be invoked".
 
+ADDRESS, and the same defect this corpus already records from the Erlang side
+as "a fun that OTP calls raises `{badfun, _}` on DREAM". This entry adds the
+opposite direction: a fun OTP REFUSES with `{badfun, F}` after its module is
+purged raises something else here, so `Exception.normalize/2` does not
+recognise it and user code rescuing `BadFunctionError` does not catch it.
 """

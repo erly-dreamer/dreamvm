@@ -93,7 +93,23 @@ name = "parallel_compiler_test.exs"
 case = "test compile handles pmap compilation"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Parallel compilation of interdependent modules fails where OTP succeeds. The
+case compiles a fixture set through `Kernel.ParallelCompiler` and gets
+`{:error, [...]}` where OTP gets `{:ok, modules, no_warnings}`. The recorded
+detail is an exit inside a compile task:
 
+    ** (MatchError) no match of right hand side value: BarAsync
+        tmp/async_compile/foo.ex:6: anonymous fn/1 in :elixir_compiler_22.__MODULE__/1
+        (elixir) lib/task/supervised.ex:105: Task.Supervised.invoke_mfa/2
+
+so the fixture's own `{:module, BarAsync} = ...` style assertion saw the bare
+module name instead of the tuple the compile call returns.
+
+ADDRESS, not yet isolated to a call. The interesting property is that only the
+ASYNC path fails: the neighbouring cases that compile the same shapes
+sequentially, and the two deadlock-detection cases, all pass. That points at
+what a compile call returns when it runs inside a `Task` under the parallel
+compiler rather than at compilation itself, which is a narrow place to look.
 """

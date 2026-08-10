@@ -403,7 +403,26 @@ name = "expansion_test.exs"
 case = "test handles invalid expressions"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The compile diagnostic for an invalid quoted expression is rendered
+differently. Captured from `capture_io(:stderr, _)` on both engines for the
+same input:
 
+  OTP    error: invalid quoted expression: #Function<43.130099583/0 in
+         :erl_eval.expr/6>  ...  └─ nofile
+  DREAM  error: invalid quoted expression: #Function<181.41144561/0 in
+         Kernel.ExpansionTest."test handles invalid expressions"/1>
+         ...  └─ test/elixir/kernel/expansion_test.exs
+
+Two differences, both in the parts a reader uses. The fun's `inspect` names a
+different origin: OTP attributes it to `:erl_eval.expr/6`, because the fun
+reached the expander through the evaluator, and DREAM attributes it to the
+function that lexically defined it. And the location line is a real path here
+where OTP says `nofile`, so DREAM believes the quoted expression came from a
+file when it came from a term.
+
+ADDRESS. The `nofile` half is the more consequential one, because a diagnostic
+that names a file and a line a user cannot correlate with the actual source is
+worse than one that admits it has no location.
 """

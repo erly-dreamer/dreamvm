@@ -147,7 +147,15 @@ name = "erl_pp_SUITE.erl"
 case = "otp_10820"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_pp` pretty-prints a form that then fails to recompile. The case
+round-trips generated forms through `erl_pp` and back through the compiler,
+and DREAM's run gets `{error, [{File, _}]}` where OTP gets a clean compile.
 
+ADDRESS, not yet isolated: the case generates many forms and reports only the
+first failure, so isolating it means bisecting the generated set. The two
+candidate layers are `erl_pp`'s output and the compiler's acceptance of it,
+and they are separable by printing the offending form and compiling it by
+hand, which the case's own log already carries.
 """

@@ -223,9 +223,19 @@ name = "exception_test.exs"
 case = "test blaming annotates badarg on apply"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`Exception.blame/3` cannot annotate the error because DREAM's `badarg` carries
+no `error_info`. The case asserts the rendered message for `[].foo()` is
+"you attempted to apply a function named :foo on []. ..." and DREAM renders
+"argument error".
 
+ADDRESS, and one of the BIF `error_info` mismatches the parity register
+already carries as a row: the class and reason are right and the explanation
+is missing, so `erl_error` (and Elixir's `Exception.blame/3` on top of it) has
+nothing to render. This entry is the Elixir-side view of that row, which
+matters because Elixir users meet it as a worse error message rather than as a
+missing map.
 """
 
 [[suite.divergence]]

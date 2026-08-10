@@ -105,7 +105,18 @@ name = "tar_SUITE.erl"
 case = "unicode"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+A filename with a non-ASCII character does not round-trip:
+`{badmatch, {error, {"unicöde", enoent}}}` at `tar_SUITE.erl:1017`, so the
+file the case created a moment earlier cannot be found again by the same name.
 
+ADDRESS. The suite runs this case on a peer started with an explicit
+filename-encoding setting precisely because the answer depends on how the
+runtime converts between Erlang character data and the bytes it hands the
+operating system, so a mismatch means DREAM encodes on the way in and decodes
+differently on the way out (or vice versa). The consequence reaches well past
+`erl_tar`: any file whose name is not seven-bit ASCII is affected, and the
+failure mode is `enoent` on a file that exists, which reads as a missing file
+rather than as an encoding problem.
 """

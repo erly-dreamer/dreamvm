@@ -183,25 +183,79 @@ name = "errors_test.exs"
 case = "test failed remote call stacktrace includes file/line info"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The stack trace is missing the top frame that names what raised. All three
+cases pattern-match a stacktrace whose head names the erlang function and its
+arguments, and DREAM's trace starts one frame lower:
 
+- `assert [{:erlang, :+, [1, :foo], _}, {Mod, :sample, 1, _} | _]` gets a
+  trace beginning at `:erlang` but not at `:+` with `[1, :foo]`.
+- `assert [{:erlang, :apply, [1, :foo, []], _}, {Mod, :bad_remote_call, 1, _} | _]`
+  gets a trace whose first frame is already `Kernel.ErrorsTest.bad_remote_call/1`.
+- A macro raising inside `erl_eval` reports
+  `{:erl_eval, :"-inside-an-interpreted-fun-", _, _}` where OTP reports the
+  module and function the macro belongs to.
+
+ADDRESS, and the same shape `erl_eval_SUITE`'s two cases record from the
+Erlang side. A stacktrace is a value, not just a printed message: Elixir's
+`Exception.blame/3`, `FunctionClauseError` rendering and every "did you mean"
+hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
+precise diagnostic into a generic one. It also explains the neighbouring
+`exception_test` entries in this corpus, which is why they are worth fixing
+together.
 """
 
 [[suite.divergence]]
 case = "test macros error stacktrace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The stack trace is missing the top frame that names what raised. All three
+cases pattern-match a stacktrace whose head names the erlang function and its
+arguments, and DREAM's trace starts one frame lower:
 
+- `assert [{:erlang, :+, [1, :foo], _}, {Mod, :sample, 1, _} | _]` gets a
+  trace beginning at `:erlang` but not at `:+` with `[1, :foo]`.
+- `assert [{:erlang, :apply, [1, :foo, []], _}, {Mod, :bad_remote_call, 1, _} | _]`
+  gets a trace whose first frame is already `Kernel.ErrorsTest.bad_remote_call/1`.
+- A macro raising inside `erl_eval` reports
+  `{:erl_eval, :"-inside-an-interpreted-fun-", _, _}` where OTP reports the
+  module and function the macro belongs to.
+
+ADDRESS, and the same shape `erl_eval_SUITE`'s two cases record from the
+Erlang side. A stacktrace is a value, not just a printed message: Elixir's
+`Exception.blame/3`, `FunctionClauseError` rendering and every "did you mean"
+hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
+precise diagnostic into a generic one. It also explains the neighbouring
+`exception_test` entries in this corpus, which is why they are worth fixing
+together.
 """
 
 [[suite.divergence]]
 case = "test macros interpreted function clause stacktrace"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The stack trace is missing the top frame that names what raised. All three
+cases pattern-match a stacktrace whose head names the erlang function and its
+arguments, and DREAM's trace starts one frame lower:
 
+- `assert [{:erlang, :+, [1, :foo], _}, {Mod, :sample, 1, _} | _]` gets a
+  trace beginning at `:erlang` but not at `:+` with `[1, :foo]`.
+- `assert [{:erlang, :apply, [1, :foo, []], _}, {Mod, :bad_remote_call, 1, _} | _]`
+  gets a trace whose first frame is already `Kernel.ErrorsTest.bad_remote_call/1`.
+- A macro raising inside `erl_eval` reports
+  `{:erl_eval, :"-inside-an-interpreted-fun-", _, _}` where OTP reports the
+  module and function the macro belongs to.
+
+ADDRESS, and the same shape `erl_eval_SUITE`'s two cases record from the
+Erlang side. A stacktrace is a value, not just a printed message: Elixir's
+`Exception.blame/3`, `FunctionClauseError` rendering and every "did you mean"
+hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
+precise diagnostic into a generic one. It also explains the neighbouring
+`exception_test` entries in this corpus, which is why they are worth fixing
+together.
 """

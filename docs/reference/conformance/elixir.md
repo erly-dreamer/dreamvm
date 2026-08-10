@@ -232,7 +232,17 @@ still needs proof either way.
 
 `lib/elixir/test/elixir/exception_test.exs`
 
-- **`test blaming annotates badarg on apply`** — UNCLASSIFIED. 
+- **`test blaming annotates badarg on apply`** — ADDRESS. `Exception.blame/3` cannot annotate the error because DREAM's `badarg` carries
+no `error_info`. The case asserts the rendered message for `[].foo()` is
+"you attempted to apply a function named :foo on []. ..." and DREAM renders
+"argument error".
+
+ADDRESS, and one of the BIF `error_info` mismatches the parity register
+already carries as a row: the class and reason are right and the explanation
+is missing, so `erl_error` (and Elixir's `Exception.blame/3` on top of it) has
+nothing to render. This entry is the Elixir-side view of that row, which
+matters because Elixir users meet it as a worse error message rather than as a
+missing map.
 - **`test error_info system_limit on counters`** — ADDRESS. `counters:new(1 bsl 64, [])` raises `system_limit` on OTP with
 `*** argument 1: counters array size reached a system limit`; DREAM raises
 `badarg` with no explanation, so Elixir's `Exception.format/3` renders a
@@ -254,27 +264,125 @@ before `add/3` ever sees it. See the `error_info` row in
 
 `lib/elixir/test/elixir/kernel/errors_test.exs`
 
-- **`test failed remote call stacktrace includes file/line info`** — UNCLASSIFIED. 
-- **`test macros error stacktrace`** — UNCLASSIFIED. 
-- **`test macros interpreted function clause stacktrace`** — UNCLASSIFIED. 
+- **`test failed remote call stacktrace includes file/line info`** — ADDRESS. The stack trace is missing the top frame that names what raised. All three
+cases pattern-match a stacktrace whose head names the erlang function and its
+arguments, and DREAM's trace starts one frame lower:
+
+- `assert [{:erlang, :+, [1, :foo], _}, {Mod, :sample, 1, _} | _]` gets a
+  trace beginning at `:erlang` but not at `:+` with `[1, :foo]`.
+- `assert [{:erlang, :apply, [1, :foo, []], _}, {Mod, :bad_remote_call, 1, _} | _]`
+  gets a trace whose first frame is already `Kernel.ErrorsTest.bad_remote_call/1`.
+- A macro raising inside `erl_eval` reports
+  `{:erl_eval, :"-inside-an-interpreted-fun-", _, _}` where OTP reports the
+  module and function the macro belongs to.
+
+ADDRESS, and the same shape `erl_eval_SUITE`'s two cases record from the
+Erlang side. A stacktrace is a value, not just a printed message: Elixir's
+`Exception.blame/3`, `FunctionClauseError` rendering and every "did you mean"
+hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
+precise diagnostic into a generic one. It also explains the neighbouring
+`exception_test` entries in this corpus, which is why they are worth fixing
+together.
+- **`test macros error stacktrace`** — ADDRESS. The stack trace is missing the top frame that names what raised. All three
+cases pattern-match a stacktrace whose head names the erlang function and its
+arguments, and DREAM's trace starts one frame lower:
+
+- `assert [{:erlang, :+, [1, :foo], _}, {Mod, :sample, 1, _} | _]` gets a
+  trace beginning at `:erlang` but not at `:+` with `[1, :foo]`.
+- `assert [{:erlang, :apply, [1, :foo, []], _}, {Mod, :bad_remote_call, 1, _} | _]`
+  gets a trace whose first frame is already `Kernel.ErrorsTest.bad_remote_call/1`.
+- A macro raising inside `erl_eval` reports
+  `{:erl_eval, :"-inside-an-interpreted-fun-", _, _}` where OTP reports the
+  module and function the macro belongs to.
+
+ADDRESS, and the same shape `erl_eval_SUITE`'s two cases record from the
+Erlang side. A stacktrace is a value, not just a printed message: Elixir's
+`Exception.blame/3`, `FunctionClauseError` rendering and every "did you mean"
+hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
+precise diagnostic into a generic one. It also explains the neighbouring
+`exception_test` entries in this corpus, which is why they are worth fixing
+together.
+- **`test macros interpreted function clause stacktrace`** — ADDRESS. The stack trace is missing the top frame that names what raised. All three
+cases pattern-match a stacktrace whose head names the erlang function and its
+arguments, and DREAM's trace starts one frame lower:
+
+- `assert [{:erlang, :+, [1, :foo], _}, {Mod, :sample, 1, _} | _]` gets a
+  trace beginning at `:erlang` but not at `:+` with `[1, :foo]`.
+- `assert [{:erlang, :apply, [1, :foo, []], _}, {Mod, :bad_remote_call, 1, _} | _]`
+  gets a trace whose first frame is already `Kernel.ErrorsTest.bad_remote_call/1`.
+- A macro raising inside `erl_eval` reports
+  `{:erl_eval, :"-inside-an-interpreted-fun-", _, _}` where OTP reports the
+  module and function the macro belongs to.
+
+ADDRESS, and the same shape `erl_eval_SUITE`'s two cases record from the
+Erlang side. A stacktrace is a value, not just a printed message: Elixir's
+`Exception.blame/3`, `FunctionClauseError` rendering and every "did you mean"
+hint read the head frame's MFA and ARGUMENT LIST, so a missing frame turns a
+precise diagnostic into a generic one. It also explains the neighbouring
+`exception_test` entries in this corpus, which is why they are worth fixing
+together.
 
 ### `expansion_test.exs`
 
 `lib/elixir/test/elixir/kernel/expansion_test.exs`
 
-- **`test handles invalid expressions`** — UNCLASSIFIED. 
+- **`test handles invalid expressions`** — ADDRESS. The compile diagnostic for an invalid quoted expression is rendered
+differently. Captured from `capture_io(:stderr, _)` on both engines for the
+same input:
+
+  OTP    error: invalid quoted expression: #Function<43.130099583/0 in
+         :erl_eval.expr/6>  ...  └─ nofile
+  DREAM  error: invalid quoted expression: #Function<181.41144561/0 in
+         Kernel.ExpansionTest."test handles invalid expressions"/1>
+         ...  └─ test/elixir/kernel/expansion_test.exs
+
+Two differences, both in the parts a reader uses. The fun's `inspect` names a
+different origin: OTP attributes it to `:erl_eval.expr/6`, because the fun
+reached the expander through the evaluator, and DREAM attributes it to the
+function that lexically defined it. And the location line is a real path here
+where OTP says `nofile`, so DREAM believes the quoted expression came from a
+file when it came from a term.
+
+ADDRESS. The `nofile` half is the more consequential one, because a diagnostic
+that names a file and a line a user cannot correlate with the actual source is
+worse than one that admits it has no location.
 
 ### `parallel_compiler_test.exs`
 
 `lib/elixir/test/elixir/kernel/parallel_compiler_test.exs`
 
-- **`test compile handles pmap compilation`** — UNCLASSIFIED. 
+- **`test compile handles pmap compilation`** — ADDRESS. Parallel compilation of interdependent modules fails where OTP succeeds. The
+case compiles a fixture set through `Kernel.ParallelCompiler` and gets
+`{:error, [...]}` where OTP gets `{:ok, modules, no_warnings}`. The recorded
+detail is an exit inside a compile task:
+
+    ** (MatchError) no match of right hand side value: BarAsync
+        tmp/async_compile/foo.ex:6: anonymous fn/1 in :elixir_compiler_22.__MODULE__/1
+        (elixir) lib/task/supervised.ex:105: Task.Supervised.invoke_mfa/2
+
+so the fixture's own `{:module, BarAsync} = ...` style assertion saw the bare
+module name instead of the tuple the compile call returns.
+
+ADDRESS, not yet isolated to a call. The interesting property is that only the
+ASYNC path fails: the neighbouring cases that compile the same shapes
+sequentially, and the two deadlock-detection cases, all pass. That points at
+what a compile call returns when it runs inside a `Task` under the parallel
+compiler rather than at compilation itself, which is a narrow place to look.
 
 ### `raise_test.exs`
 
 `lib/elixir/test/elixir/kernel/raise_test.exs`
 
-- **`test normalize badfun error when the function is gone`** — UNCLASSIFIED. 
+- **`test normalize badfun error when the function is gone`** — ADDRESS. A fun whose module is gone does not raise the exception Elixir normalises. The
+case purges the module behind a fun, calls it, and expects a specific
+`BadFunctionError`; DREAM reaches the catch-all clause and the case flunks
+with "this should not be invoked".
+
+ADDRESS, and the same defect this corpus already records from the Erlang side
+as "a fun that OTP calls raises `{badfun, _}` on DREAM". This entry adds the
+opposite direction: a fun OTP REFUSES with `{badfun, F}` after its module is
+purged raises something else here, so `Exception.normalize/2` does not
+recognise it and user code rescuing `BadFunctionError` does not catch it.
 
 ### `kernel_test.exs`
 
@@ -338,19 +446,69 @@ before `add/3` ever sees it. See the `error_info` row in
 
 `lib/elixir/test/elixir/registry/duplicate_test.exs`
 
-- **`test links and unlinks on register/unregister`** — UNCLASSIFIED. 
+- **`test links and unlinks on register/unregister`** — ADDRESS. `unlink/1` does not remove the peer from the CALLER's own link set. Measured
+on both engines:
+
+    P = spawn(fun() -> receive stop -> ok end end),
+    link(P), unlink(P),
+    {links, L} = process_info(self(), links),
+    lists:member(P, L)          % false on OTP 29.0.5, true here
+
+The peer side is correct: after the same `unlink/1`, the peer's own
+`process_info(_, links)` no longer lists the caller on either engine. So the
+link is torn down asymmetrically, and only the initiator keeps a stale entry.
+
+That is exactly what both Registry cases assert. They register a process,
+unregister it, and `refute pid in links` for the registry partition process;
+DREAM still lists it.
+
+ADDRESS, and wider than `Registry`: `process_info(_, links)` is the documented
+way to inspect a supervision or ownership graph, so a stale entry misleads
+every tool built on it, and code that unlinks to stop caring about a process
+still appears linked to it.
 
 ### `unique_test.exs`
 
 `lib/elixir/test/elixir/registry/unique_test.exs`
 
-- **`test links and unlinks on register/unregister`** — UNCLASSIFIED. 
+- **`test links and unlinks on register/unregister`** — ADDRESS. `unlink/1` does not remove the peer from the CALLER's own link set. Measured
+on both engines:
+
+    P = spawn(fun() -> receive stop -> ok end end),
+    link(P), unlink(P),
+    {links, L} = process_info(self(), links),
+    lists:member(P, L)          % false on OTP 29.0.5, true here
+
+The peer side is correct: after the same `unlink/1`, the peer's own
+`process_info(_, links)` no longer lists the caller on either engine. So the
+link is torn down asymmetrically, and only the initiator keeps a stale entry.
+
+That is exactly what both Registry cases assert. They register a process,
+unregister it, and `refute pid in links` for the registry partition process;
+DREAM still lists it.
+
+ADDRESS, and wider than `Registry`: `process_info(_, links)` is the documented
+way to inspect a supervision or ownership graph, so a stale entry misleads
+every tool built on it, and code that unlinks to stop caring about a process
+still appears linked to it.
 
 ### `chars_test.exs`
 
 `lib/elixir/test/elixir/string/chars_test.exs`
 
-- **`test port`** — UNCLASSIFIED. 
+- **`test port`** — Intentional deviation. `Port.list()` is empty, so the case has no port to convert:
+`[port | _] = Port.list()` raises `MatchError` on `[]`.
+
+Intentional deviation, and already recorded as such for the `guard_SUITE` and
+`fun_SUITE` entries in this corpus: DREAM has no boot-time port where OTP has
+one. OTP's is the `forker`, the `erl_child_setup` helper it spawns at boot to
+fork external processes; DREAM runs external commands without a helper
+process, so nothing is open at boot and `Port.list()` is legitimately empty on
+a VM that has opened none.
+
+The case is testing `String.Chars` for a port rather than testing ports, and
+it passes as soon as any port exists, so this is about DREAM's boot inventory
+rather than about port support.
 
 ### `system_test.exs`
 
@@ -389,19 +547,158 @@ before `add/3` ever sees it. See the `error_info` row in
 
 `lib/ex_unit/test/ex_unit/formatter_test.exs`
 
-- **`test formats assertions with binary matching without diffing`** — UNCLASSIFIED. 
+- **`test formats assertions with binary matching without diffing`** — DEFERRED. Small-map iteration order differs, which changes how a map INSPECTS. The case
+compares formatter output and gets `%{bar: 3, foo: "!"}` where OTP renders
+`%{foo: "!", bar: 3}`.
+
+Measured underneath it on both engines: `maps:to_list(#{foo => 1, bar => 2})`
+is `[{foo,1},{bar,2}]` on OTP 29.0.5 and `[{bar,2},{foo,1}]` here, and
+`maps:to_list(maps:from_list([{z,1},{a,2},{m,3}]))` is `[{m,3},{a,2},{z,1}]`
+there and `[{a,2},{m,3},{z,1}]` here. DREAM yields keys in term order; OTP
+yields its internal flatmap order, which is neither insertion order nor term
+order.
+
+DEFERRED, on the same constraint the parity register already records for
+`erts_internal:map_next/3` path values: DREAM's map is a persistent structure
+with different internal geometry, and reproducing C BEAM's small-map key order
+means reproducing the C flatmap layout and its atom-index comparison rather
+than adding a sort. OTP documents no order for `maps:to_list/1` and `maps` is
+explicitly an unordered type, so nothing is promised here.
+
+Worth revisiting if it turns up again: the order is not private, because
+`inspect/1` output on a map is text users and tests compare, and this case is
+what a suite asserting that text looks like.
 
 ### `ex_unit_test.exs`
 
 `lib/ex_unit/test/ex_unit_test.exs`
 
-- **`test :max_failures :max_failures is not reached`** — UNCLASSIFIED. 
-- **`test :max_failures warns and errors when context is not a map`** — UNCLASSIFIED. 
-- **`test does not raise on reserved tag in setup_all (lower priority)`** — UNCLASSIFIED. 
-- **`test doesn't hang on exits`** — UNCLASSIFIED. 
-- **`test filtering cases with tags`** — UNCLASSIFIED. 
-- **`test filters to the given test IDs when the :only_test_ids option is provided`** — UNCLASSIFIED. 
-- **`test reports capture log crashes`** — UNCLASSIFIED. 
+- **`test :max_failures :max_failures is not reached`** — VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
+
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
+- **`test :max_failures warns and errors when context is not a map`** — VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
+
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
+- **`test does not raise on reserved tag in setup_all (lower priority)`** — VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
+
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
+- **`test doesn't hang on exits`** — VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
+
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
+- **`test filtering cases with tags`** — VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
+
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
+- **`test filters to the given test IDs when the :only_test_ids option is provided`** — VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
+
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
+- **`test reports capture log crashes`** — VERIFY. This suite drives ExUnit from inside ExUnit, and does not survive the corpus
+harness on EITHER engine: the recorded oracle fails 36 of its 50 cases. Five
+of these seven entries are cases OTP fails and DREAM passes, which is not
+evidence about DREAM in either direction.
+
+The DREAM side is also unstable between runs. A run today failed a different
+set from the recorded one, and five of its failures were the same ExUnit
+internal error, `"cannot add module named ... to test suite after the suite
+starts running"`, raised while a case defines a module inside itself. That is
+a symptom of when the suite's own server considers the run started, which the
+harness's `-e 'ExUnit.configure(trace: true)'` driver influences.
+
+VERIFY. What settles it is running this suite the way upstream does, with
+`mix test` from the `ex_unit` app, and comparing that against DREAM; until
+then no individual entry here should be read as a parity finding. If the
+instability survives that change of driver it becomes an ADDRESS about
+scheduling or timing, because a mature upstream suite that is stable on C BEAM
+and unstable on DREAM is a DREAM defect.
 
 ### `dep_test.exs`
 
@@ -453,8 +750,38 @@ on-disk ERTS tree.
 
 `lib/mix/test/mix/shell/io_test.exs`
 
-- **`test raises when device cannot prompt`** — UNCLASSIFIED. 
-- **`test uses default when device cannot read`** — UNCLASSIFIED. 
+- **`test raises when device cannot prompt`** — ADDRESS. A device that cannot be read from does not report the failure. Both cases open
+a device with no readable side and drive `Mix.shell()` through it:
+`Mix.shell().prompt/1` must raise
+`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
+here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
+answers `false` here.
+
+ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
+answered" and "this device cannot answer" by matching `IO.gets/2`'s return
+against `{:error, _}`, so a device that answers something else silently looks
+like a user who declined. The direct comparison to make is `IO.gets/2` against
+a device with no read side on each engine.
+
+This is the read-side sibling of the `io` device rows the parity register
+already carries on the write side, where an unrecognised device is accepted
+instead of refused.
+- **`test uses default when device cannot read`** — ADDRESS. A device that cannot be read from does not report the failure. Both cases open
+a device with no readable side and drive `Mix.shell()` through it:
+`Mix.shell().prompt/1` must raise
+`"Mix.shell().prompt/1 is not supported over this device"` and raises nothing
+here, and `Mix.shell().yes?/1` must fall back to its default (`true`) and
+answers `false` here.
+
+ADDRESS, and one cause under both: `Mix.Shell.IO` decides between "the user
+answered" and "this device cannot answer" by matching `IO.gets/2`'s return
+against `{:error, _}`, so a device that answers something else silently looks
+like a user who declined. The direct comparison to make is `IO.gets/2` against
+a device with no read side on each engine.
+
+This is the read-side sibling of the `io` device rows the parity register
+already carries on the write side, where an unrecognised device is accepted
+instead of refused.
 
 ### `cmd_test.exs`
 
@@ -528,8 +855,38 @@ on-disk ERTS tree.
 
 `lib/mix/test/mix/tasks/escript_test.exs`
 
-- **`test generate escript`** — UNCLASSIFIED. 
-- **`test generate escript with priv`** — UNCLASSIFIED. 
+- **`test generate escript`** — ADDRESS. An escript built by `mix escript.build` cannot see its applications' paths or
+`priv` directories. Both cases build an escript and then RUN it, comparing its
+own output:
+
+  --app-paths  {true, true, true} on OTP, {true, false, false} here
+  --list-priv  {:ok, [~c"hello"]} on OTP, :error here
+
+so inside the escript the first application resolves and the others do not,
+and `:code.priv_dir/1` fails for an application whose `priv` was archived.
+
+ADDRESS, and the archive is the thing to check first: an escript embeds its
+applications as a zip archive that the code server reads through
+`erl_prim_loader`, and both symptoms are what a partially-populated or
+differently-laid-out archive produces. The `--app-paths` result is the sharper
+probe of the two because it says one application is found and two are not,
+which is a layout question rather than an all-or-nothing one.
+- **`test generate escript with priv`** — ADDRESS. An escript built by `mix escript.build` cannot see its applications' paths or
+`priv` directories. Both cases build an escript and then RUN it, comparing its
+own output:
+
+  --app-paths  {true, true, true} on OTP, {true, false, false} here
+  --list-priv  {:ok, [~c"hello"]} on OTP, :error here
+
+so inside the escript the first application resolves and the others do not,
+and `:code.priv_dir/1` fails for an application whose `priv` was archived.
+
+ADDRESS, and the archive is the thing to check first: an escript embeds its
+applications as a zip archive that the code server reads through
+`erl_prim_loader`, and both symptoms are what a partially-populated or
+differently-laid-out archive produces. The `--app-paths` result is the sharper
+probe of the two because it says one application is found and two are not,
+which is a layout question rather than an all-or-nothing one.
 
 ### `profile.fprof_test.exs`
 
@@ -846,15 +1203,67 @@ suite — which is why it is recorded here rather than done alongside the
 `lib/mix/test/mix/umbrella_test.exs`
 
 - **`test halts when sibling fails to compile`** — UNCLASSIFIED. 
-- **`test handles dependencies with cycles and overridden deps`** — UNCLASSIFIED. 
+- **`test handles dependencies with cycles and overridden deps`** — ADDRESS. Dependency-converger ORDER differs: the case asserts
+`Enum.map(Mix.Dep.Converger.converge([]), & &1.app) == [:a, :b, :bar, :foo]`
+and DREAM answers `[:b, :a, :bar, :foo]`, so two siblings that are unordered
+with respect to each other come back the other way round.
+
+ADDRESS, with a likely shared cause worth checking first: this corpus also
+records DREAM's small-map iteration order differing from C BEAM's
+(`maps:to_list(#{foo => 1, bar => 2})` is `[{foo,1},{bar,2}]` on OTP and
+`[{bar,2},{foo,1}]` here), and the converger walks a map of dependencies. If
+that is the cause, this entry and the `ex_unit` formatter entry are the same
+finding seen twice, and this one is the more consequential of the pair because
+build order is not only about how a value prints.
 - **`test recompiles after struct path dependency changes`** — UNCLASSIFIED. 
-- **`test reconsolidates after path dependency changes`** — UNCLASSIFIED. 
+- **`test reconsolidates after path dependency changes`** — ADDRESS. Protocol consolidation output is not produced for an umbrella path
+dependency: the case asserts
+`File.regular?("_build/dev/lib/bar/consolidated/Elixir.Foo.beam")` after a
+path dependency changes, and no such file exists.
+
+ADDRESS, and the same subject as the two `mix_test` install entries in this
+corpus, where `Protocol.consolidated?/1` answers `false` after `Mix.install/2`.
+Together they say consolidation is not completing rather than not being
+detected: this case looks at the FILE on disk rather than at the loaded
+module, and the file is absent.
 - **`test reverifies when path dependency is added`** — UNCLASSIFIED. 
 
 ### `mix_test.exs`
 
 `lib/mix/test/mix_test.exs`
 
-- **`test install custom compilers`** — UNCLASSIFIED. 
-- **`test install default options`** — UNCLASSIFIED. 
+- **`test install custom compilers`** — ADDRESS. `Protocol.consolidated?/1` answers `false` for a protocol Mix has just
+consolidated. Both cases run `Mix.install/2` and then assert
+`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
+and every other assertion in the case passes.
+
+ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
+`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
+actually loaded: either consolidation did not produce a consolidated module,
+or it produced one and the ORIGINAL is still the loaded copy. The two are
+distinguishable by looking at what `code:which/1` reports for the protocol
+after the install, which is worth doing alongside the `multi_load_SUITE` entry
+in this corpus, where `code:which/1` answers `preloaded` after a load from a
+binary.
+
+The consequence is a silent performance cliff rather than a wrong answer:
+unconsolidated protocol dispatch works, it just goes the slow way, so nothing
+fails until someone measures.
+- **`test install default options`** — ADDRESS. `Protocol.consolidated?/1` answers `false` for a protocol Mix has just
+consolidated. Both cases run `Mix.install/2` and then assert
+`Protocol.consolidated?(InstallTest.Protocol)`; the install itself succeeds
+and every other assertion in the case passes.
+
+ADDRESS. `Protocol.consolidated?/1` calls the protocol module's own
+`__protocol__(:consolidated?)`, so the answer comes from which BEAM is
+actually loaded: either consolidation did not produce a consolidated module,
+or it produced one and the ORIGINAL is still the loaded copy. The two are
+distinguishable by looking at what `code:which/1` reports for the protocol
+after the install, which is worth doing alongside the `multi_load_SUITE` entry
+in this corpus, where `code:which/1` answers `preloaded` after a load from a
+binary.
+
+The consequence is a silent performance cliff rather than a wrong answer:
+unconsolidated protocol dispatch works, it just goes the slow way, so nothing
+fails until someone measures.
 

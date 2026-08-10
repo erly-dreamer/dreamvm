@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.0.5"
 corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
-budget_secs = 313
+budget_secs = 345
 
 [[suite]]
 name = "edlin_expand_SUITE.erl"
@@ -63,7 +63,7 @@ name = "edlin_expand_SUITE.erl"
 "filename_completion" = "ok"
 "fun_completion" = "ok"
 "function_parameter_completion" = "ok"
-"get_coverage" = "failed"
+"get_coverage" = "ok"
 "init_per_suite" = "ok"
 "invalid_module" = "ok"
 "map_completion" = "ok"
@@ -73,7 +73,7 @@ name = "edlin_expand_SUITE.erl"
 "quoted_fun" = "ok"
 "quoted_module" = "ok"
 "record_completion" = "ok"
-"type_completion" = "skipped"
+"type_completion" = "ok"
 "unicode" = "ok"
 
 # Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
@@ -83,25 +83,48 @@ name = "edlin_expand_SUITE.erl"
 case = "binding_completion"
 otp = "ok"
 dream = "failed"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Shell completion does not offer a variable binding. The case sets a binding in
+the shell's environment and expects `edlin_expand:expand/2` to complete its
+name; DREAM answers `{no, [], []}` (`edlin_expand_SUITE.erl:235`), the "no
+completion" result.
 
+ADDRESS. Binding completion is the shell feature that makes a long variable
+name usable interactively, and `{no,[],[]}` is a silent miss rather than an
+error, so the shell simply does nothing when the user presses Tab. The rest of
+this suite's completion cases pass, so the gap is the binding source
+specifically rather than the completion machinery.
 """
 
 [[suite.divergence]]
 case = "function_parameter_completion"
 otp = "failed"
 dream = "ok"
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
 
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
 """
 
 [[suite.divergence]]
-case = "type_completion"
-otp = "ok"
-dream = "skipped"
-classification = "UNCLASSIFIED"
+case = "get_coverage"
+otp = "failed"
+dream = "ok"
+classification = "VERIFY"
 note = """
+Fails on the ORACLE, not on DREAM: OTP 29.0.5 records `failed` for this case
+under the corpus harness while DREAM records `ok`. A pass the reference engine
+cannot itself produce is not evidence about DREAM, in either direction.
 
+VERIFY. Recorded rather than dropped so the pair stays visible instead of
+being read as DREAM outperforming the reference. What settles it is running
+the case against OTP outside this harness: if it passes there, the harness is
+what differs and the entry closes; if it fails there too, it belongs upstream.
 """
