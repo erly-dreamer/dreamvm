@@ -8781,6 +8781,119 @@ mod tests {
         assert!(native_resource_binary_owner(&binary).is_none());
     }
 
+    /// Build `appends` sixteen-byte appends onto a fresh accumulator,
+    /// reporting how many distinct allocations the schedule passed through,
+    /// how many accumulated bytes had to be copied, and the final value.
+    fn accumulate(appends: usize) -> (usize, u64, Term) {
+        let mut accumulator = Term::writable_binary(256);
+        let mut allocations = std::collections::BTreeSet::new();
+        let mut copied = 0;
+        for step in 0..appends {
+            allocations.insert(
+                accumulator
+                    .binary_referenced_byte_size()
+                    .expect("the accumulator is a binary"),
+            );
+            let chunk = [step as u8; 16];
+            let appended = accumulator
+                .append_writable_bitstring(&chunk, 128)
+                .expect("the accumulator is a bitstring");
+            copied += appended.copied_bits;
+            accumulator = appended.term;
+        }
+        allocations.insert(
+            accumulator
+                .binary_referenced_byte_size()
+                .expect("the accumulator is a binary"),
+        );
+        (allocations.len(), copied / 8, accumulator)
+    }
+
+    /// Appending in a loop has to change SHAPE, not constant factor.
+    ///
+    /// Both assertions here are ratios, so neither can be satisfied by an
+    /// implementation that is merely faster at copying the whole accumulator
+    /// every time: doubling the work must add ONE allocation rather than
+    /// doubling the allocation count, and the accumulated bytes that move must
+    /// stay proportional to the finished value rather than to the product of
+    /// the value and the number of appends.
+    #[test]
+    fn binary_accumulator_growth_is_geometric_not_per_append() {
+        let (small_allocations, _, _) = accumulate(1024);
+        let (large_allocations, large_copied, large_value) = accumulate(2048);
+
+        assert_eq!(
+            large_allocations,
+            small_allocations + 1,
+            "doubling the appends must cost one more allocation, not twice as many"
+        );
+
+        let finished = large_value.as_binary().expect("a binary").len();
+        assert_eq!(finished, 2048 * 16);
+        assert!(
+            large_copied < 2 * finished as u64,
+            "moved {large_copied} accumulated bytes to finish {finished}; \
+             geometric growth moves less than twice the finished value, \
+             per-append reallocation moves about {}",
+            (finished as u64) * 1024
+        );
+
+        // The schedule must not disturb the value.
+        let expected: Vec<u8> = (0..2048).flat_map(|step| [step as u8; 16]).collect();
+        assert_eq!(large_value.as_binary().expect("a binary"), &expected[..]);
+    }
+
+    /// An accumulator that something else still holds cannot have bits written
+    /// into the room after its end, so the append takes a larger allocation and
+    /// copies -- OTP's `not_writable` branch. Both values stay correct, and the
+    /// held one keeps the bytes it had.
+    #[test]
+    fn shared_binary_accumulator_copies_and_leaves_the_original_intact() {
+        let (_, _, accumulator) = accumulate(4);
+        let alias = accumulator.clone();
+        let appended = accumulator
+            .append_writable_bitstring(&[0xFF; 16], 128)
+            .expect("the accumulator is a bitstring")
+            .term;
+
+        let held = alias.as_binary().expect("a binary");
+        assert_eq!(held.len(), 64);
+        assert_eq!(appended.as_binary().expect("a binary").len(), 80);
+        assert_eq!(&appended.as_binary().expect("a binary")[..64], held);
+        assert!(
+            appended.as_binary().expect("a binary")[64..]
+                .iter()
+                .all(|b| *b == 0xFF)
+        );
+    }
+
+    /// A sub-byte accumulator keeps growing the same allocation, so a
+    /// `<<Acc/bitstring, ...>>` loop is linear too, and the value stays
+    /// bit-exact across the byte boundaries it crosses.
+    #[test]
+    fn sub_byte_binary_accumulator_grows_in_place() {
+        let mut accumulator = Term::writable_binary(64);
+        for _ in 0..100 {
+            // Three bits per step, so most steps land unaligned.
+            accumulator = accumulator
+                .append_writable_bitstring(&[0b1010_0000], 3)
+                .expect("the accumulator is a bitstring")
+                .term;
+        }
+        let bits = accumulator
+            .as_bit_binary()
+            .expect("300 bits is not a whole byte count");
+        assert_eq!(bits.bit_len(), 300);
+        assert_eq!(bits.bit_offset(), 0);
+        // 101 repeated 100 times, MSB-first.
+        for step in 0..300u64 {
+            let byte = bits.data()[(step / 8) as usize];
+            let bit = (byte >> (7 - (step % 8))) & 1;
+            assert_eq!(bit, u8::from(step % 3 != 1), "bit {step}");
+        }
+        assert_eq!(accumulator.bitstring_referenced_byte_size(), Some(64));
+    }
+
     #[test]
     fn initial_native_resource_binary_retains_zero_and_small_allocation() {
         for bytes in [Vec::new(), vec![1, 2, 3]] {

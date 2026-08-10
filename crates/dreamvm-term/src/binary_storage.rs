@@ -41,8 +41,12 @@ const WRITABLE_PIN_SLACK: usize = 8;
 /// how much of it the accumulator currently uses (OTP's `apparent_size`, kept
 /// in bits so a `<<Acc/bitstring, ...>>` loop is representable). Bits at or
 /// past `apparent_bits` are always zero, so appending only ever fills them in.
+///
+/// The allocation is an ordinary `Arc<[u8]>`, so a derived view retains it
+/// through the same root an ordinary binary uses and nothing else in the
+/// storage layout has to know about accumulators.
 pub(crate) struct WritableBinaryAlloc {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     apparent_bits: u64,
 }
 
@@ -51,7 +55,7 @@ impl WritableBinaryAlloc {
     /// `bs_init_writable`, which allocates the compiler's size hint up front.
     fn empty(capacity: usize) -> Self {
         Self {
-            bytes: vec![0; capacity],
+            bytes: std::iter::repeat_n(0, capacity).collect(),
             apparent_bits: 0,
         }
     }
@@ -131,14 +135,13 @@ pub struct BinaryRefcInfo {
 pub(crate) enum RetainedBinaryRoot {
     Ordinary(Arc<[u8]>),
     NativeResource(NativeResourceBinaryLease),
-    Writable(Arc<WritableBinaryAlloc>),
 }
 
 impl RetainedBinaryRoot {
     #[inline]
     fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
-            Self::Ordinary(_) | Self::Writable(_) => None,
+            Self::Ordinary(_) => None,
             Self::NativeResource(lease) => Some(lease),
         }
     }
@@ -148,14 +151,12 @@ impl RetainedBinaryRoot {
         match self {
             Self::Ordinary(root) => root.len(),
             Self::NativeResource(lease) => lease.retained_byte_size(),
-            Self::Writable(alloc) => writable_retained_byte_size(alloc),
         }
     }
 
     #[inline]
     fn refc_info(&self, storage_refcount: usize) -> BinaryRefcInfo {
         match self {
-            Self::Writable(alloc) => writable_refc_info(alloc, storage_refcount),
             Self::Ordinary(root) => BinaryRefcInfo {
                 id: root.as_ptr() as usize,
                 size: root.len(),
@@ -192,9 +193,9 @@ impl RetainedBinaryRoot {
 /// bytes, so both the escaping value and the value it escaped from agree with
 /// C BEAM without a separate writable flag to clear.
 #[inline]
-fn writable_retained_byte_size(alloc: &Arc<WritableBinaryAlloc>) -> usize {
+fn writable_retained_byte_size(alloc: &WritableBinaryAlloc, owners: usize) -> usize {
     let allocated = alloc.bytes.len();
-    if Arc::strong_count(alloc) == 1 {
+    if owners == 1 {
         return allocated;
     }
     let apparent = alloc.apparent_byte_size();
@@ -205,21 +206,12 @@ fn writable_retained_byte_size(alloc: &Arc<WritableBinaryAlloc>) -> usize {
     }
 }
 
-#[inline]
-fn writable_refc_info(alloc: &Arc<WritableBinaryAlloc>, storage_refcount: usize) -> BinaryRefcInfo {
-    BinaryRefcInfo {
-        id: alloc.bytes.as_ptr() as usize,
-        size: writable_retained_byte_size(alloc),
-        // `alloc` owns one count on behalf of the retained storage. Add the
-        // storage's term owners without counting that edge twice.
-        refcount: Arc::strong_count(alloc)
-            .saturating_add(storage_refcount)
-            .saturating_sub(1),
-    }
-}
-
 pub(crate) enum RetainedBinaryStorage {
     NativeResource(NativeResourceBinaryLease),
+    /// A binary accumulator's allocation. This shares the cold storage box
+    /// with the other retained shapes so [`BinaryStorage`] keeps two variants
+    /// and its sixteen-byte layout.
+    Writable(WritableBinaryAlloc),
     Repacked {
         /// Canonical bytes read by value operations.
         bytes: Bytes,
@@ -233,14 +225,16 @@ impl RetainedBinaryStorage {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::NativeResource(lease) => lease.as_slice(),
+            Self::Writable(alloc) => &alloc.bytes,
             Self::Repacked { bytes, .. } => bytes,
         }
     }
 
     #[inline]
-    fn retained_byte_size(&self) -> usize {
+    fn retained_byte_size(&self, storage_refcount: usize) -> usize {
         match self {
             Self::NativeResource(lease) => lease.retained_byte_size(),
+            Self::Writable(alloc) => writable_retained_byte_size(alloc, storage_refcount),
             Self::Repacked { root, .. } => root.retained_byte_size(),
         }
     }
@@ -258,6 +252,13 @@ impl RetainedBinaryStorage {
                     .saturating_add(storage_refcount)
                     .saturating_sub(1),
             },
+            // The allocation has exactly its storage's owners: there is no
+            // separate root reference to discount.
+            Self::Writable(alloc) => BinaryRefcInfo {
+                id: alloc.bytes.as_ptr() as usize,
+                size: writable_retained_byte_size(alloc, storage_refcount),
+                refcount: storage_refcount,
+            },
             Self::Repacked { root, .. } => root.refc_info(storage_refcount),
         }
     }
@@ -266,6 +267,7 @@ impl RetainedBinaryStorage {
     fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
             Self::NativeResource(lease) => Some(lease),
+            Self::Writable(_) => None,
             Self::Repacked { root, .. } => root.native_resource_lease(),
         }
     }
@@ -274,14 +276,13 @@ impl RetainedBinaryStorage {
 /// Immutable value bytes plus the root retained by large derived views.
 ///
 /// `Ordinary` is the common path: cloning it performs exactly one `Arc`
-/// refcount increment and allocates no metadata. `Writable` carries a binary
-/// accumulator's over-allocated buffer. `Retained` is the cold path for a
-/// closed native binary lease or an unaligned repack that must preserve an
-/// earlier root. The variants fit the common 16-byte layout.
+/// refcount increment and allocates no metadata. `Retained` is the cold path
+/// for a closed native binary lease, a binary accumulator's over-allocated
+/// buffer, or an unaligned repack that must preserve an earlier root. Keeping
+/// two outer variants preserves the common 16-byte layout.
 #[derive(Clone)]
 pub(crate) enum BinaryStorage {
     Ordinary(Arc<[u8]>),
-    Writable(Arc<WritableBinaryAlloc>),
     Retained(Arc<RetainedBinaryStorage>),
 }
 
@@ -294,7 +295,9 @@ impl BinaryStorage {
     /// An empty binary accumulator over a fresh `capacity`-byte allocation.
     #[inline]
     pub(crate) fn writable(capacity: usize) -> Self {
-        Self::Writable(Arc::new(WritableBinaryAlloc::empty(capacity)))
+        Self::Retained(Arc::new(RetainedBinaryStorage::Writable(
+            WritableBinaryAlloc::empty(capacity),
+        )))
     }
 
     /// Whether this storage is a binary accumulator's allocation.
@@ -303,7 +306,8 @@ impl BinaryStorage {
     /// takes the small-value on-heap modelling the other storages do.
     #[inline]
     pub(crate) fn is_writable(&self) -> bool {
-        matches!(self, Self::Writable(_))
+        matches!(self, Self::Retained(storage)
+            if matches!(**storage, RetainedBinaryStorage::Writable(_)))
     }
 
     /// Continue this accumulator in place, appending `bit_len` bits of `tail`
@@ -322,19 +326,26 @@ impl BinaryStorage {
         tail: &[u8],
         bit_len: u64,
     ) -> Result<Self, Self> {
-        let Self::Writable(mut alloc) = self else {
+        let Self::Retained(mut storage) = self else {
             return Err(self);
         };
         let needed = (used_bits + bit_len).div_ceil(8) as usize;
-        if alloc.apparent_bits != used_bits || alloc.bytes.len() < needed {
-            return Err(Self::Writable(alloc));
+        match &*storage {
+            RetainedBinaryStorage::Writable(alloc)
+                if alloc.apparent_bits == used_bits && alloc.bytes.len() >= needed => {}
+            _ => return Err(Self::Retained(storage)),
         }
-        let Some(owned) = Arc::get_mut(&mut alloc) else {
-            return Err(Self::Writable(alloc));
+        // Sole ownership is the whole safety argument: no other value can be
+        // reading the room this write lands in.
+        let Some(RetainedBinaryStorage::Writable(alloc)) = Arc::get_mut(&mut storage) else {
+            return Err(Self::Retained(storage));
         };
-        copy_bits(&mut owned.bytes, used_bits, tail, 0, bit_len);
-        owned.apparent_bits = used_bits + bit_len;
-        Ok(Self::Writable(alloc))
+        let Some(bytes) = Arc::get_mut(&mut alloc.bytes) else {
+            return Err(Self::Retained(storage));
+        };
+        copy_bits(bytes, used_bits, tail, 0, bit_len);
+        alloc.apparent_bits = used_bits + bit_len;
+        Ok(Self::Retained(storage))
     }
 
     /// Seed a fresh accumulator from `bit_len` bits of this storage at
@@ -354,10 +365,11 @@ impl BinaryStorage {
         let capacity =
             grown_writable_bytes(total_bits.div_ceil(8) as usize).max(MIN_WRITABLE_BYTES);
         let mut alloc = WritableBinaryAlloc::empty(capacity);
-        copy_bits(&mut alloc.bytes, 0, self.as_slice(), bit_offset, bit_len);
-        copy_bits(&mut alloc.bytes, bit_len, tail, 0, tail_bits);
+        let bytes = Arc::get_mut(&mut alloc.bytes).expect("a just-created allocation is unshared");
+        copy_bits(bytes, 0, self.as_slice(), bit_offset, bit_len);
+        copy_bits(bytes, bit_len, tail, 0, tail_bits);
         alloc.apparent_bits = total_bits;
-        Self::Writable(Arc::new(alloc))
+        Self::Retained(Arc::new(RetainedBinaryStorage::Writable(alloc)))
     }
 
     /// Root bytes selected from one exact native-resource allocation.
@@ -371,10 +383,15 @@ impl BinaryStorage {
     pub(crate) fn repacked(&self, bytes: Vec<u8>) -> Self {
         let root = match self {
             Self::Ordinary(root) => RetainedBinaryRoot::Ordinary(Arc::clone(root)),
-            Self::Writable(alloc) => RetainedBinaryRoot::Writable(Arc::clone(alloc)),
             Self::Retained(storage) => match &**storage {
                 RetainedBinaryStorage::NativeResource(lease) => {
                     RetainedBinaryRoot::NativeResource(lease.clone())
+                }
+                // The accumulator's allocation IS an ordinary root; a repack
+                // of part of it retains exactly that, with no accumulator
+                // shape for the retained side to know about.
+                RetainedBinaryStorage::Writable(alloc) => {
+                    RetainedBinaryRoot::Ordinary(Arc::clone(&alloc.bytes))
                 }
                 RetainedBinaryStorage::Repacked { root, .. } => root.clone(),
             },
@@ -389,7 +406,6 @@ impl BinaryStorage {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Ordinary(bytes) => bytes,
-            Self::Writable(alloc) => &alloc.bytes,
             Self::Retained(storage) => storage.as_slice(),
         }
     }
@@ -403,16 +419,15 @@ impl BinaryStorage {
     pub(crate) fn retained_byte_size(&self) -> usize {
         match self {
             Self::Ordinary(bytes) => bytes.len(),
-            Self::Writable(alloc) => writable_retained_byte_size(alloc),
-            Self::Retained(storage) => storage.retained_byte_size(),
+            Self::Retained(storage) => storage.retained_byte_size(Arc::strong_count(storage)),
         }
     }
 
-    /// Whether this value uses a retained-root or accumulator representation
-    /// even if its visible window is small.
+    /// Whether this value uses the cold retained-root representation even if
+    /// its visible window is small.
     #[inline]
     pub(crate) fn is_retained(&self) -> bool {
-        matches!(self, Self::Retained(_) | Self::Writable(_))
+        matches!(self, Self::Retained(_))
     }
 
     /// Ownership descriptor for this storage's retained allocation.
@@ -424,7 +439,6 @@ impl BinaryStorage {
                 size: root.len(),
                 refcount: Arc::strong_count(root),
             },
-            Self::Writable(alloc) => writable_refc_info(alloc, 1),
             Self::Retained(storage) => storage.refc_info(Arc::strong_count(storage)),
         }
     }
@@ -432,7 +446,7 @@ impl BinaryStorage {
     #[inline]
     pub(crate) fn native_resource_lease(&self) -> Option<&NativeResourceBinaryLease> {
         match self {
-            Self::Ordinary(_) | Self::Writable(_) => None,
+            Self::Ordinary(_) => None,
             Self::Retained(storage) => storage.native_resource_lease(),
         }
     }
@@ -442,7 +456,7 @@ impl BinaryStorage {
     pub(crate) fn ordinary_arc(&self) -> Option<&Arc<[u8]>> {
         match self {
             Self::Ordinary(bytes) => Some(bytes),
-            Self::Writable(_) | Self::Retained(_) => None,
+            Self::Retained(_) => None,
         }
     }
 }

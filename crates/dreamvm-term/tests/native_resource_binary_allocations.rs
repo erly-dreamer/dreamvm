@@ -17,8 +17,14 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 // These are the pinned toolchain's allocator `Layout::size()` requests. They
 // exclude allocator metadata, usable-size rounding, and the preexisting native
 // allocation or ordinary payload.
+//
+// The wrapper carries a discriminant word since the cold retained storage
+// gained a third shape (a binary accumulator's allocation) alongside the
+// native lease and the unaligned repack. Two shapes fitted a niche; three do
+// not. The eight bytes buy `binary:referenced_byte_size/1` parity for an
+// accumulator on both sides of a copy, and land on the cold path only.
 const LEASE_REQUESTED_BYTES: usize = 56;
-const RETAINED_WRAPPER_REQUESTED_BYTES: usize = 64;
+const RETAINED_WRAPPER_REQUESTED_BYTES: usize = 72;
 
 struct Allocation {
     bytes: Vec<u8>,
