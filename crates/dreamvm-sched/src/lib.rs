@@ -115,6 +115,7 @@
 #[cfg(not(any(feature = "native-processes", feature = "beam")))]
 compile_error!("enable either the `native-processes` feature or the additive `beam` feature");
 
+mod host_attachment;
 mod process_kernel;
 mod spawn_child;
 

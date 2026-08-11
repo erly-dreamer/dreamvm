@@ -3125,17 +3125,12 @@ impl Scheduler {
                 crate::spawn_child::SpawnChildRequestKind::Close {
                     pid,
                     generation,
+                    kind,
                     reason,
                     ticket,
                 } => {
                     if ticket.claim() {
-                        if self
-                            .kernel
-                            .table
-                            .pid_directory_handle()
-                            .directory_generation(&pid)
-                            == Some(generation)
-                        {
+                        if crate::spawn_child::child_close_matches(self, &pid, generation, kind) {
                             self.reap_pending_fiber_bootstrap(&pid);
                             self.terminate_process_immediately(
                                 &pid,
@@ -3225,9 +3220,11 @@ impl Scheduler {
                             kind,
                             &drive_gate,
                         );
-                    } else if self.kernel.child_drive_gate_matches(
+                    } else if crate::spawn_child::child_drive_gate_matches(
+                        self,
                         &pid,
                         generation,
+                        kind,
                         &drive_gate,
                     ) {
                         let _ = cleanup.send(crate::SpawnChildRequest::release_drive(

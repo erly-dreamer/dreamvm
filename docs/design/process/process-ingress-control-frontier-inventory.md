@@ -1152,6 +1152,9 @@ non-PID owner remains separate.
   `DirectSpawnError` and `Scheduler::{process_table, process_table_mut}`;
   `crates/dreamvm-sched/src/process_kernel.rs`:
   `ProcessKernel::{process_table, process_table_mut}`;
+  `crates/dreamvm-sched/src/host_attachment.rs`:
+  `HostAttachmentStore`, `HostAttachmentKey`, and
+  `PreparedHostAttachment`;
   `crates/dreamvm-process/src/resident_ops.rs`:
   `ResidentOps::take_native_mailbox_message`;
   `crates/dreamvm-interp/src/lib.rs`: `ProcessBifCtx::resident_ops`;
@@ -1179,7 +1182,13 @@ non-PID owner remains separate.
   and native-kernel accessors still expose the whole process table. Process BIF
   and scheduler-hosted Rust callbacks instead receive call-scoped
   `ResidentOps`; native-host driving atomically takes an owned message and its
-  inline trace token without exposing storage. Ordinary direct admission
+  inline trace token without exposing storage. One concrete scheduler-local
+  `HostAttachmentStore` now owns opaque Rust hosts and their closed startup
+  gates under exact VM-validated PID, directory, and attachment generations.
+  It preserves insertion-order drive and terminal drop, while the remaining
+  gate map and native-fiber registry are fiber-only. This is a surviving
+  attachment owner for the later boxed resident, not the resident itself.
+  Ordinary direct admission
   now composes move-only exact table, pool, joined publication-shard, and
   optional migration-override reservations until a private task is ready. Its
   no-error tail still installs those separate stores sequentially and therefore

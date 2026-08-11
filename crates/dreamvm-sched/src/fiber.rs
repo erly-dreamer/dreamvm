@@ -200,7 +200,7 @@ impl Scheduler {
         process.flags.migration_pinned = true;
         self.track_pending_fiber_bootstrap(pid.clone(), token);
         self.kernel
-            .install_child_drive_gate(pid, generation, drive_gate);
+            .install_fiber_drive_gate(pid, generation, drive_gate);
     }
 
     pub(crate) fn activate_pending_child_fiber(
@@ -259,7 +259,7 @@ impl Scheduler {
     ) -> bool {
         if !self
             .kernel
-            .release_child_drive_gate(pid, generation, drive_gate)
+            .release_fiber_drive_gate(pid, generation, drive_gate)
         {
             return false;
         }

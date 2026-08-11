@@ -117,14 +117,19 @@ fn native_host_driving_uses_only_semantic_resident_operations() {
     assert!(!take.contains("ResidentOps::bind"));
 
     let scheduler = read(workspace_root().join("crates/dreamvm-sched/src/process_kernel.rs"));
-    let drive = function_body(&scheduler, "pub(crate) fn drive_rust_hosts_with(");
+    let scheduler_drive = function_body(&scheduler, "pub(crate) fn drive_rust_hosts_with(");
+    assert!(scheduler_drive.contains("self.host_attachments.drive_with(&mut self.table, observe)"));
+    assert!(!scheduler_drive.contains("ResidentOps::bind"));
+
+    let attachments = read(workspace_root().join("crates/dreamvm-sched/src/host_attachment.rs"));
+    let drive = function_body(&attachments, "pub(crate) fn drive_with(");
     assert_eq!(
         drive.matches("ResidentOps::bind").count(),
         1,
-        "one host drive site must bind resident authority once"
+        "the attachment owner must bind resident authority once per host drive"
     );
     assert!(drive.contains("host.drive(&mut residents)"));
-    assert!(!drive.contains("host.drive(&mut self.table)"));
+    assert!(!drive.contains("host.drive(table)"));
 }
 
 fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {

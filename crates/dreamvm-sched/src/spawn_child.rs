@@ -15,6 +15,7 @@ use dreamvm_term::Pid;
 use erly_symbols::Atom;
 
 use crate::Scheduler;
+use crate::host_attachment::HostAttachmentKey;
 
 /// Exact issuance-time authority for one requested ready link.
 ///
@@ -866,6 +867,7 @@ pub(crate) enum SpawnChildRequestKind {
     Close {
         pid: Pid,
         generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
         reason: ChildCloseReason,
         ticket: Arc<StartupCloseTicket>,
     },
@@ -1030,12 +1032,14 @@ impl SpawnChildRequest {
     fn close(
         pid: Pid,
         generation: DirectoryGeneration,
+        kind: ChildExecutionKind,
         reason: ChildCloseReason,
         ticket: Arc<StartupCloseTicket>,
     ) -> Self {
         Self(SpawnChildRequestKind::Close {
             pid,
             generation,
+            kind,
             reason,
             ticket,
         })
@@ -1306,21 +1310,36 @@ pub(crate) fn activate_child(
     kind: ChildExecutionKind,
     drive_gate: &ChildDriveGate,
 ) -> Result<(), ChildAdmissionError> {
-    if !scheduler_kernel_mut(scheduler).child_drive_gate_matches(pid, generation, drive_gate) {
-        return Err(ChildAdmissionError::ActivationFailed);
-    }
     match kind {
-        ChildExecutionKind::RustHost => scheduler_kernel_mut(scheduler)
-            .table
-            .activate_child_process(pid, generation, dreamvm_process::ProcessStatus::Runnable)
-            .map_err(|_| ChildAdmissionError::ActivationFailed),
+        ChildExecutionKind::RustHost(key) => scheduler_kernel_mut(scheduler)
+            .activate_pending_rust_host(pid, generation, key, drive_gate)
+            .then_some(())
+            .ok_or(ChildAdmissionError::ActivationFailed),
         #[cfg(feature = "beam")]
-        ChildExecutionKind::BeamFiber => scheduler.activate_pending_child_fiber(pid, generation),
+        ChildExecutionKind::BeamFiber => {
+            if !scheduler_kernel_mut(scheduler)
+                .fiber_drive_gate_matches(pid, generation, drive_gate)
+            {
+                return Err(ChildAdmissionError::ActivationFailed);
+            }
+            scheduler.activate_pending_child_fiber(pid, generation)
+        }
         #[cfg(not(feature = "beam"))]
-        ChildExecutionKind::NativeFiber => scheduler_kernel_mut(scheduler)
-            .table
-            .activate_child_process(pid, generation, dreamvm_process::ProcessStatus::TrapWaiting)
-            .map_err(|_| ChildAdmissionError::ActivationFailed),
+        ChildExecutionKind::NativeFiber => {
+            if !scheduler_kernel_mut(scheduler)
+                .fiber_drive_gate_matches(pid, generation, drive_gate)
+            {
+                return Err(ChildAdmissionError::ActivationFailed);
+            }
+            scheduler_kernel_mut(scheduler)
+                .table
+                .activate_child_process(
+                    pid,
+                    generation,
+                    dreamvm_process::ProcessStatus::TrapWaiting,
+                )
+                .map_err(|_| ChildAdmissionError::ActivationFailed)
+        }
     }
 }
 
@@ -1332,8 +1351,8 @@ pub(crate) fn release_child_drive(
     drive_gate: &ChildDriveGate,
 ) -> bool {
     match kind {
-        ChildExecutionKind::RustHost => {
-            scheduler_kernel_mut(scheduler).release_child_drive_gate(pid, generation, drive_gate)
+        ChildExecutionKind::RustHost(key) => {
+            scheduler_kernel_mut(scheduler).release_rust_host_gate(pid, generation, key, drive_gate)
         }
         #[cfg(feature = "beam")]
         ChildExecutionKind::BeamFiber => {
@@ -1341,8 +1360,61 @@ pub(crate) fn release_child_drive(
         }
         #[cfg(not(feature = "beam"))]
         ChildExecutionKind::NativeFiber => {
-            scheduler_kernel_mut(scheduler).release_child_drive_gate(pid, generation, drive_gate)
+            scheduler_kernel_mut(scheduler).release_fiber_drive_gate(pid, generation, drive_gate)
         }
+    }
+}
+
+pub(crate) fn child_drive_gate_matches(
+    scheduler: &Scheduler,
+    pid: &Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+    drive_gate: &ChildDriveGate,
+) -> bool {
+    #[cfg(feature = "beam")]
+    let kernel = &scheduler.kernel;
+    #[cfg(not(feature = "beam"))]
+    let kernel = scheduler;
+    match kind {
+        ChildExecutionKind::RustHost(key) => {
+            kernel.rust_host_gate_matches(pid, generation, key, drive_gate)
+        }
+        #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamFiber => {
+            kernel.fiber_drive_gate_matches(pid, generation, drive_gate)
+        }
+        #[cfg(not(feature = "beam"))]
+        ChildExecutionKind::NativeFiber => {
+            kernel.fiber_drive_gate_matches(pid, generation, drive_gate)
+        }
+    }
+}
+
+pub(crate) fn child_close_matches(
+    scheduler: &Scheduler,
+    pid: &Pid,
+    generation: DirectoryGeneration,
+    kind: ChildExecutionKind,
+) -> bool {
+    #[cfg(feature = "beam")]
+    let kernel = &scheduler.kernel;
+    #[cfg(not(feature = "beam"))]
+    let kernel = scheduler;
+    if kernel
+        .table
+        .pid_directory_handle()
+        .directory_generation(pid)
+        != Some(generation)
+    {
+        return false;
+    }
+    match kind {
+        ChildExecutionKind::RustHost(key) => kernel.rust_host_key_matches(pid, generation, key),
+        #[cfg(feature = "beam")]
+        ChildExecutionKind::BeamFiber => true,
+        #[cfg(not(feature = "beam"))]
+        ChildExecutionKind::NativeFiber => true,
     }
 }
 
@@ -1353,7 +1425,7 @@ pub(crate) fn release_child_startup_wait(
     kind: ChildExecutionKind,
 ) -> bool {
     match kind {
-        ChildExecutionKind::RustHost => false,
+        ChildExecutionKind::RustHost(_) => false,
         #[cfg(feature = "beam")]
         ChildExecutionKind::BeamFiber => {
             scheduler.release_pending_child_startup_wait(pid, generation)
@@ -1367,11 +1439,17 @@ pub(crate) fn release_child_startup_wait(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChildExecutionKind {
-    RustHost,
+    RustHost(HostAttachmentKey),
     #[cfg(feature = "beam")]
     BeamFiber,
     #[cfg(not(feature = "beam"))]
     NativeFiber,
+}
+
+impl ChildExecutionKind {
+    fn is_rust_host(self) -> bool {
+        matches!(self, Self::RustHost(_))
+    }
 }
 
 /// Shared release latch between one activation claim and scheduler drive.
@@ -1384,11 +1462,11 @@ pub(crate) enum ChildExecutionKind {
 pub(crate) struct ChildDriveGate(Arc<std::sync::atomic::AtomicBool>);
 
 impl ChildDriveGate {
-    fn closed() -> Self {
+    pub(crate) fn closed() -> Self {
         Self(Arc::new(std::sync::atomic::AtomicBool::new(false)))
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -1529,7 +1607,9 @@ impl<'a> ChildAdmission<'a> {
         staged: StagedChild,
         cleanup: std::sync::mpsc::Sender<SpawnChildRequest>,
     ) -> ChildReceipt {
-        let resource_owner = (staged.kind == ChildExecutionKind::RustHost)
+        let resource_owner = staged
+            .kind
+            .is_rust_host()
             .then(|| self.scheduler.capture_resource_owner(&staged.pid))
             .flatten();
         let (directory, parent_key) = {
@@ -1619,24 +1699,25 @@ impl<'a> ChildAdmission<'a> {
         process: T,
         config: ChildConfig,
     ) -> Result<ChildSeat, ChildSpawnError> {
-        let reserved_pid = self
+        let reserved = self
             .reserved
             .as_ref()
-            .ok_or(ChildAdmissionError::AlreadySeated)?
-            .pid()
-            .clone();
+            .ok_or(ChildAdmissionError::AlreadySeated)?;
+        let reserved_pid = reserved.pid().clone();
+        let generation = reserved.directory_generation();
         let (host, tracker) =
             dreamvm_rust_process::prepare_reserved_rust_process(reserved_pid, process);
         let gate = ChildDriveGate::closed();
-        let (pid, generation) =
-            self.publish_pending(tracker, &config, ChildExecutionKind::RustHost, gate.clone())?;
+        let prepared =
+            self.kernel_mut()
+                .prepare_pending_rust_host(Box::new(host), generation, gate.clone());
+        let kind = ChildExecutionKind::RustHost(prepared.key());
+        let (pid, published_generation) = self.publish_pending(tracker, &config, kind, gate)?;
         self.kernel_mut()
-            .install_child_drive_gate(pid.clone(), generation, gate);
-        self.kernel_mut()
-            .install_rust_host(Box::new(host), config.native_type);
+            .install_pending_rust_host(prepared, config.native_type);
         Ok(ChildSeat {
             pid,
-            generation,
+            generation: published_generation,
             key: Arc::clone(&self.key),
         })
     }
@@ -1670,7 +1751,7 @@ impl<'a> ChildAdmission<'a> {
         #[cfg(not(feature = "beam"))]
         {
             self.kernel_mut()
-                .install_child_drive_gate(pid.clone(), generation, gate);
+                .install_fiber_drive_gate(pid.clone(), generation, gate);
             self.kernel_mut().install_reserved_fiber(pid.clone(), fiber);
         }
         Ok(ChildSeat {
@@ -2114,6 +2195,7 @@ impl ExactChildCleanup {
             .send(SpawnChildRequest::close(
                 self.pid,
                 self.generation,
+                self.kind,
                 reason,
                 self.ticket,
             ))
@@ -2316,7 +2398,7 @@ impl ResidentRuntimeSlot {
             .as_ref()
             .expect("an armed startup transaction retains cleanup");
         let release = match cleanup.kind {
-            ChildExecutionKind::RustHost => Ok(()),
+            ChildExecutionKind::RustHost(_) => Ok(()),
             #[cfg(feature = "beam")]
             ChildExecutionKind::BeamFiber => cleanup
                 .sender
@@ -3150,11 +3232,29 @@ mod tests {
         Arc<ResidentRuntimeSlot>,
         std::sync::mpsc::Receiver<SpawnChildRequest>,
     ) {
-        armed_slot_for(ChildExecutionKind::RustHost)
+        armed_slot_with(|kernel, pid, generation| {
+            ChildExecutionKind::RustHost(
+                HostAttachmentKey::validated(
+                    kernel.process_table().identity_domain(),
+                    pid,
+                    generation,
+                )
+                .expect("the test PID belongs to its kernel"),
+            )
+        })
     }
 
     fn armed_slot_for(
         kind: ChildExecutionKind,
+    ) -> (
+        Arc<ResidentRuntimeSlot>,
+        std::sync::mpsc::Receiver<SpawnChildRequest>,
+    ) {
+        armed_slot_with(|_, _, _| kind)
+    }
+
+    fn armed_slot_with(
+        make_kind: impl FnOnce(&crate::ProcessKernel, &Pid, DirectoryGeneration) -> ChildExecutionKind,
     ) -> (
         Arc<ResidentRuntimeSlot>,
         std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -3166,6 +3266,7 @@ mod tests {
             .pid_directory_handle()
             .directory_generation(&pid)
             .expect("a resident test PID has one directory generation");
+        let kind = make_kind(&kernel, &pid, generation);
         let (sender, receiver) = std::sync::mpsc::channel();
         let slot = Arc::new(ResidentRuntimeSlot {
             state: std::sync::Mutex::new(ResidentRuntimeSlotState {
@@ -3227,6 +3328,47 @@ mod tests {
 
     fn pending_receipt() -> (crate::Scheduler, ChildReceipt, ResidentRuntimeReceiver) {
         pending_receipt_with_config(ChildConfig::new("test-child"))
+    }
+
+    #[test]
+    fn exact_child_cleanup_rejects_a_different_host_attachment_key() {
+        let (mut scheduler, receipt, runtime_receiver) = pending_receipt();
+        let core = receipt
+            .core
+            .as_ref()
+            .expect("a pending receipt retains its exact child");
+        let pid = core.pid().clone();
+        let generation = core.generation;
+        assert!(child_close_matches(
+            &scheduler,
+            &pid,
+            generation,
+            receipt.execution_kind,
+        ));
+
+        let other = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let other_generation = scheduler
+            .process_table()
+            .pid_directory_handle()
+            .directory_generation(&other)
+            .expect("the other resident has one directory generation");
+        let wrong_key = HostAttachmentKey::validated(
+            scheduler.process_table().identity_domain(),
+            &other,
+            other_generation,
+        )
+        .expect("the other PID belongs to this VM");
+        assert!(!child_close_matches(
+            &scheduler,
+            &pid,
+            generation,
+            ChildExecutionKind::RustHost(wrong_key),
+        ));
+
+        drop(receipt);
+        drop(runtime_receiver);
+        let _ = scheduler.run_one();
+        scheduler.terminate_process(&other, dreamvm_process::ExitReason::Kill);
     }
 
     fn install_pending_runtime(

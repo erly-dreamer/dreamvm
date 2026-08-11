@@ -224,6 +224,18 @@ bind, then passes no raw table authority into the host callback. At the store
 switch, the lease-scoped constructor replaces that bind without changing the
 host contract.
 
+Opaque Rust hosts now have one concrete scheduler-local
+`HostAttachmentStore`. The store retains the VM domain and full PID, derives a
+private packed resident coordinate only after VM validation, and joins that
+coordinate to independent directory and attachment generations. It owns the
+closed child gate through PendingSpawn, activation, release or retry, drive,
+exit, deferred completion, and teardown. Its private `Vec` preserves the
+established insertion-order drive policy. The former bare `rust_hosts` vector
+and Rust-host entries in the generic child-gate map are deleted; the remaining
+map is fiber-only. The attachment store does not grant resident mutation, add
+a selector, or make hosts movable. The resident switch places the same exact
+key in `ResidentBody` and supplies `ResidentOps` from `RunLease`.
+
 Boot-time native registration validation also obtains its one owned protected
 ETS caller through a scheduler semantic operation. Host runtime no longer
 binds resident storage for that cold snapshot. The current implementation

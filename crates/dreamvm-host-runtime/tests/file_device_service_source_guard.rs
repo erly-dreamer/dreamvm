@@ -107,6 +107,7 @@ fn scheduler_context_exposes_only_device_mailbox_semantics() {
     }
 
     let kernel = rust_item(&source, "pub struct ProcessKernel");
-    assert!(kernel.contains("rust_hosts: Vec<Box<dyn"));
+    assert!(kernel.contains("host_attachments: HostAttachmentStore"));
+    assert!(!kernel.contains("rust_hosts: Vec<Box<dyn"));
     assert!(kernel.contains("file_device_service: Option<Box<dyn FileDeviceServiceDriver>>"));
 }

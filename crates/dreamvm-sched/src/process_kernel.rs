@@ -39,6 +39,7 @@ use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
+use crate::host_attachment::{HostAttachmentKey, HostAttachmentStore, PreparedHostAttachment};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 
@@ -298,15 +299,18 @@ impl NativeFiberPark {
 /// disjoint mutable borrow so collection can still rewrite process-owned roots.
 #[cfg(feature = "beam")]
 struct NativeOwnerAbsence<'owner> {
-    rust_hosts: &'owner [Box<dyn dreamvm_rust_process::DriveRustProcess>],
+    host_attachments: &'owner HostAttachmentStore,
     fibers: &'owner NativeFiberRegistry,
 }
 
 #[cfg(feature = "beam")]
 impl NativeOwnerAbsence<'_> {
     fn retain(&self) {
-        let Self { rust_hosts, fibers } = self;
-        let _: &[Box<dyn dreamvm_rust_process::DriveRustProcess>] = rust_hosts;
+        let Self {
+            host_attachments,
+            fibers,
+        } = self;
+        let _: &HostAttachmentStore = host_attachments;
         let _: &NativeFiberRegistry = fibers;
     }
 }
@@ -355,7 +359,7 @@ impl<'owner> TaskNativeOwnerAuthority<'owner> {
     pub(crate) fn for_post_collection_diagnostic(&self) -> Self {
         Self {
             absence: NativeOwnerAbsence {
-                rust_hosts: self.absence.rust_hosts,
+                host_attachments: self.absence.host_attachments,
                 fibers: self.absence.fibers,
             },
         }
@@ -409,17 +413,18 @@ pub struct ProcessKernel {
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
-    rust_hosts: Vec<Box<dyn dreamvm_rust_process::DriveRustProcess>>,
+    host_attachments: HostAttachmentStore,
     /// The one scheduler-owned file-device bridge, never a resident owner.
     #[cfg(feature = "beam")]
     file_device_service: Option<Box<dyn FileDeviceServiceDriver>>,
     fibers: NativeFiberRegistry,
-    /// Cold construction gates for installed but not receiver-accepted bodies.
+    /// Cold construction gates for installed but not receiver-accepted fibers.
     ///
-    /// Entries exist only across the PendingSpawn activation handshake. Exact
+    /// Rust hosts keep this authority in `HostAttachmentStore`. These entries
+    /// exist only across a fiber's PendingSpawn activation handshake. Exact
     /// generation validation prevents a delayed gate from authorizing a
     /// wire-equal PID replacement.
-    child_drive_gates: HashMap<
+    fiber_drive_gates: HashMap<
         (u32, u32),
         (
             dreamvm_process::DirectoryGeneration,
@@ -499,10 +504,10 @@ impl ProcessKernel {
             query_router: _query_router,
             spawn_child_tx: _spawn_child_tx,
             spawn_child_rx: _spawn_child_rx,
-            rust_hosts,
+            host_attachments,
             file_device_service: _file_device_service,
             fibers,
-            child_drive_gates: _child_drive_gates,
+            fiber_drive_gates: _fiber_drive_gates,
             #[cfg(test)]
             native_gc_owner_proof_checks,
             eval_pending: _eval_pending,
@@ -520,10 +525,16 @@ impl ProcessKernel {
         if fibers.contains(pid) {
             return Err(TasklessGcBlock::NativeFiber);
         }
-        if rust_hosts.iter().any(|host| host.pid() == pid) {
+        if host_attachments.contains(pid) {
             return Err(TasklessGcBlock::RustHost);
         }
-        Ok((table, NativeOwnerAbsence { rust_hosts, fibers }))
+        Ok((
+            table,
+            NativeOwnerAbsence {
+                host_attachments,
+                fibers,
+            },
+        ))
     }
 
     /// Split an interpreter task's outer process-kernel GC owner.
@@ -593,7 +604,7 @@ impl ProcessKernel {
         // projection reads only the two driver fields, disjoint from a slot's
         // mutable borrow of `table`.
         unsafe {
-            (*addr_of!((*this).rust_hosts)).is_empty()
+            (*addr_of!((*this).host_attachments)).is_empty()
                 && (*addr_of!((*this).file_device_service)).is_none()
         }
     }
@@ -660,11 +671,11 @@ impl ProcessKernel {
             query_router: None,
             spawn_child_tx,
             spawn_child_rx,
-            rust_hosts: Vec::new(),
+            host_attachments: HostAttachmentStore::new(identity_domain.clone()),
             #[cfg(feature = "beam")]
             file_device_service: None,
             fibers: NativeFiberRegistry::new(identity_domain.clone()),
-            child_drive_gates: HashMap::new(),
+            fiber_drive_gates: HashMap::new(),
             #[cfg(test)]
             native_gc_owner_proof_checks: 0,
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -733,7 +744,7 @@ impl ProcessKernel {
     /// discarded.
     pub(crate) fn terminate_native_home(&mut self, pid: &DreamPid, reason: Term) {
         self.notify_rust_host_exit(pid, reason);
-        self.remove_child_drive_gate(pid);
+        self.remove_fiber_drive_gate(pid);
         if let Some(pid) = self.table.resident_pid(pid) {
             self.fibers.remove(&pid);
         }
@@ -1290,11 +1301,22 @@ impl ProcessKernel {
     }
 
     /// Add a native host to the kernel's drive set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host does not name a resident process in this VM or if
+    /// that resident already owns a Rust host attachment.
     pub fn install_rust_host(
         &mut self,
         host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
         native_type: &'static str,
     ) {
+        let pid = host.pid().clone();
+        let generation = self
+            .table
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .expect("an installed Rust host retains a live directory generation");
         if let Some(process) = self.table.get_mut(host.pid())
             && process.initial_call.is_none()
         {
@@ -1304,7 +1326,35 @@ impl ProcessKernel {
                 0,
             ));
         }
-        self.rust_hosts.push(host);
+        self.host_attachments.install_active(host, generation);
+    }
+
+    pub(crate) fn prepare_pending_rust_host(
+        &mut self,
+        host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
+        generation: dreamvm_process::DirectoryGeneration,
+        gate: crate::spawn_child::ChildDriveGate,
+    ) -> PreparedHostAttachment {
+        self.host_attachments
+            .prepare_pending(host, generation, gate)
+    }
+
+    pub(crate) fn install_pending_rust_host(
+        &mut self,
+        prepared: PreparedHostAttachment,
+        native_type: &'static str,
+    ) {
+        let pid = prepared.pid().clone();
+        if let Some(process) = self.table.get_mut(&pid)
+            && process.initial_call.is_none()
+        {
+            process.initial_call = Some((
+                AtomIndex::pack(erly_symbols::Atom::known("dreamvm_native"), 0, 0),
+                AtomIndex::pack(erly_symbols::Atom::known(native_type), 0, 0),
+                0,
+            ));
+        }
+        self.host_attachments.install_pending(prepared);
     }
 
     /// Install the VM's nonresident file-device mailbox driver.
@@ -1324,7 +1374,7 @@ impl ProcessKernel {
         self.file_device_service = Some(service);
     }
 
-    pub(crate) fn install_child_drive_gate(
+    pub(crate) fn install_fiber_drive_gate(
         &mut self,
         pid: DreamPid,
         generation: dreamvm_process::DirectoryGeneration,
@@ -1332,15 +1382,15 @@ impl ProcessKernel {
     ) {
         let key = pid
             .local_parts(self.table.identity_domain())
-            .expect("a child drive gate belongs to this VM");
-        let replaced = self.child_drive_gates.insert(key, (generation, gate));
+            .expect("a fiber drive gate belongs to this VM");
+        let replaced = self.fiber_drive_gates.insert(key, (generation, gate));
         assert!(
             replaced.is_none(),
-            "a fresh child cannot replace a resident drive gate"
+            "a fresh fiber cannot replace a resident drive gate"
         );
     }
 
-    pub(crate) fn child_drive_gate_matches(
+    pub(crate) fn fiber_drive_gate_matches(
         &self,
         pid: &DreamPid,
         generation: dreamvm_process::DirectoryGeneration,
@@ -1349,12 +1399,12 @@ impl ProcessKernel {
         let Some(key) = pid.local_parts(self.table.identity_domain()) else {
             return false;
         };
-        self.child_drive_gates
+        self.fiber_drive_gates
             .get(&key)
             .is_some_and(|(current, installed)| *current == generation && installed.same_gate(gate))
     }
 
-    pub(crate) fn release_child_drive_gate(
+    pub(crate) fn release_fiber_drive_gate(
         &mut self,
         pid: &DreamPid,
         generation: dreamvm_process::DirectoryGeneration,
@@ -1369,12 +1419,12 @@ impl ProcessKernel {
             return false;
         };
         let matches = self
-            .child_drive_gates
+            .fiber_drive_gates
             .get(&key)
             .is_some_and(|(current, installed)| {
                 *current == generation && installed.same_gate(gate)
             });
-        matches && self.child_drive_gates.remove(&key).is_some()
+        matches && self.fiber_drive_gates.remove(&key).is_some()
     }
 
     #[cfg(not(feature = "beam"))]
@@ -1402,34 +1452,91 @@ impl ProcessKernel {
         }
     }
 
-    pub(crate) fn child_drive_allowed(&self, pid: &DreamPid) -> bool {
-        if self.child_drive_gates.is_empty() {
+    pub(crate) fn fiber_drive_allowed(&self, pid: &DreamPid) -> bool {
+        if self.fiber_drive_gates.is_empty() {
             return true;
         }
         let Some(key) = pid.local_parts(self.table.identity_domain()) else {
             return false;
         };
-        let Some((generation, gate)) = self.child_drive_gates.get(&key) else {
+        let Some((generation, gate)) = self.fiber_drive_gates.get(&key) else {
             return true;
         };
         self.table.pid_directory_handle().directory_generation(pid) == Some(*generation)
             && gate.is_released()
     }
 
-    fn remove_child_drive_gate(&mut self, pid: &DreamPid) {
+    fn remove_fiber_drive_gate(&mut self, pid: &DreamPid) {
         if let Some(key) = pid.local_parts(self.table.identity_domain()) {
-            self.child_drive_gates.remove(&key);
+            self.fiber_drive_gates.remove(&key);
         }
+    }
+
+    pub(crate) fn rust_host_gate_matches(
+        &self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        self.host_attachments
+            .pending_matches(pid, generation, key, gate)
+    }
+
+    pub(crate) fn activate_pending_rust_host(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation)
+            || !self.rust_host_gate_matches(pid, generation, key, gate)
+        {
+            return false;
+        }
+        if self
+            .table
+            .activate_child_process(pid, generation, dreamvm_process::ProcessStatus::Runnable)
+            .is_err()
+        {
+            return false;
+        }
+        self.host_attachments.mark_active_gated(pid, key, gate);
+        true
+    }
+
+    pub(crate) fn release_rust_host_gate(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        if self.table.pid_directory_handle().directory_generation(pid) != Some(generation) {
+            return false;
+        }
+        self.host_attachments.release(pid, generation, key, gate)
+    }
+
+    pub(crate) fn rust_host_key_matches(
+        &self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+    ) -> bool {
+        self.host_attachments
+            .exact_key_matches(pid, generation, key)
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn rust_hosts_is_empty(&self) -> bool {
-        self.rust_hosts.is_empty()
+        self.host_attachments.is_empty()
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn native_drivers_are_empty(&self) -> bool {
-        self.rust_hosts.is_empty() && self.file_device_service.is_none()
+        self.host_attachments.is_empty() && self.file_device_service.is_none()
     }
 
     #[cfg(all(feature = "beam", feature = "test-observability"))]
@@ -1438,13 +1545,9 @@ impl ProcessKernel {
     }
 
     pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
-        self.rust_hosts
-            .iter()
-            .filter_map(|host| {
-                self.table
-                    .get(host.pid())
-                    .map(|process| process.pid.clone())
-            })
+        self.host_attachments
+            .pids()
+            .filter_map(|pid| self.table.get(pid).map(|process| process.pid.clone()))
             .collect()
     }
 
@@ -1453,9 +1556,8 @@ impl ProcessKernel {
         self.table
             .pending_work_limited_pids()
             .filter_map(|pid| {
-                self.rust_hosts
-                    .iter()
-                    .any(|host| host.pid() == &pid)
+                self.host_attachments
+                    .contains(&pid)
                     .then(|| self.table.get(&pid).map(|process| process.pid.clone()))
                     .flatten()
             })
@@ -1471,7 +1573,7 @@ impl ProcessKernel {
     /// `false` and continue through immediate teardown.
     pub(crate) fn begin_hosted_exit(&mut self, pid: &DreamPid, reason: &ExitReason) -> bool {
         let pid_key = pid.clone();
-        if !self.rust_hosts.iter().any(|host| host.pid() == pid) {
+        if !self.host_attachments.contains(pid) {
             return false;
         }
         if let Some(process) = self.table.get_mut(&pid_key) {
@@ -1482,15 +1584,9 @@ impl ProcessKernel {
             return false;
         }
         let reason_term = reason.term_clone(self.table.atom_table());
-        let mut deferred = false;
-        for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == pid) {
-            deferred |= matches!(
-                host.exit(reason_term.clone()),
-                dreamvm_rust_process::ExitDisposition::Deferred
-            );
-        }
-        self.rust_hosts.retain(|host| !host.is_closed());
-        deferred
+        self.host_attachments
+            .begin_exit(pid, reason_term)
+            .expect("a checked Rust host remains installed")
     }
 
     /// Mark a callback-requested hosted exit before applying its cleanup
@@ -1506,10 +1602,7 @@ impl ProcessKernel {
 
     /// Notify a native host of process exit and release closed host drivers.
     pub(crate) fn notify_rust_host_exit(&mut self, pid: &DreamPid, reason: Term) {
-        for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == pid) {
-            let _ = host.exit(reason.clone());
-        }
-        self.rust_hosts.retain(|host| !host.is_closed());
+        self.host_attachments.notify_exit(pid, reason);
     }
 
     #[cfg_attr(feature = "beam", allow(dead_code))]
@@ -2691,13 +2784,12 @@ impl ProcessKernel {
                 crate::spawn_child::SpawnChildRequestKind::Close {
                     pid,
                     generation,
+                    kind,
                     reason,
                     ticket,
                 } => {
                     if ticket.claim() {
-                        if self.table.pid_directory_handle().directory_generation(&pid)
-                            == Some(generation)
-                        {
+                        if crate::spawn_child::child_close_matches(self, &pid, generation, kind) {
                             self.terminate_process(&pid, reason.into_exit_reason());
                         }
                         ticket.complete();
@@ -2774,7 +2866,13 @@ impl ProcessKernel {
                             kind,
                             &drive_gate,
                         );
-                    } else if self.child_drive_gate_matches(&pid, generation, &drive_gate) {
+                    } else if crate::spawn_child::child_drive_gate_matches(
+                        self,
+                        &pid,
+                        generation,
+                        kind,
+                        &drive_gate,
+                    ) {
                         let _ = cleanup.send(SpawnChildRequest::release_drive(
                             pid, generation, kind, drive_gate,
                         ));
@@ -3293,51 +3391,9 @@ impl ProcessKernel {
     /// Drive installed Rust hosts and report each host's work to `observe`.
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
-        mut observe: impl FnMut(&'static str, u32, Duration),
+        observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(DreamPid, ExitReason)>) {
-        let mut progressed = false;
-        let mut fatal_exits = Vec::new();
-        let has_child_drive_gates = !self.child_drive_gates.is_empty();
-        for index in 0..self.rust_hosts.len() {
-            let gated_pid = self.rust_hosts[index].pid().clone();
-            if has_child_drive_gates && !self.child_drive_allowed(&gated_pid) {
-                continue;
-            }
-            let host = &mut self.rust_hosts[index];
-            if self
-                .table
-                .get(host.pid())
-                .is_some_and(dreamvm_process::Process::has_deferred_message_builders)
-            {
-                // The placeholder is a mailbox ordering barrier. Later native
-                // messages must not reach the host until its bounded builder
-                // has converted that slot.
-                continue;
-            }
-            // Native hosts run between interpreter slots, so they need their
-            // own attribution boundary. This makes VM-scoped facilities such
-            // as the Rust `log` bridge observe the host's pid instead of an
-            // empty slot (or, worse, a pid left by unrelated work).
-            let host_pid = self
-                .table
-                .get(host.pid())
-                .map(|process| process.pid.clone())
-                .expect("installed Rust host must have a resident process");
-            dreamvm_resources::async_bif::set_current_pid(host_pid.clone());
-            let started = Instant::now();
-            let outcome = {
-                let mut residents = ResidentOps::bind(&mut self.table, None);
-                host.drive(&mut residents)
-            };
-            dreamvm_resources::async_bif::clear_current_pid();
-            progressed |= outcome.messages > 0;
-            observe(host.type_name(), outcome.messages, started.elapsed());
-            if let Some(reason) = outcome.fatal_exit {
-                fatal_exits.push((host_pid, reason));
-            }
-        }
-        self.rust_hosts.retain(|host| !host.is_closed());
-        (progressed, fatal_exits)
+        self.host_attachments.drive_with(&mut self.table, observe)
     }
 
     /// Drive the nonresident file-device service under its narrow operation
@@ -3377,13 +3433,13 @@ impl ProcessKernel {
     fn drive_fibers(&mut self) -> bool {
         let pids: Vec<_> = self.fibers.keys().cloned().collect();
         let mut progressed = false;
-        let has_child_drive_gates = !self.child_drive_gates.is_empty();
+        let has_fiber_drive_gates = !self.fiber_drive_gates.is_empty();
         for pid in pids {
             let Some(pid_key) = self.local_pid_key(&pid) else {
                 self.fibers.remove(&pid);
                 continue;
             };
-            if has_child_drive_gates && !self.child_drive_allowed(&pid) {
+            if has_fiber_drive_gates && !self.fiber_drive_allowed(&pid) {
                 continue;
             }
             if self

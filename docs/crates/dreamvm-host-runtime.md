@@ -768,9 +768,9 @@ and `SchedulerGone` behavior.
 
 Each per-open file device carries its move-only fresh-PID reservation directly
 to the scheduler-owned `FileDeviceServiceDriver`. This driver is a nonresident
-service, separate from the `rust_hosts` execution-owner registry. It has no PID
-or process-exit callback and receives only a concrete context for reserved
-mailbox publication, liveness classification, and native message consumption.
+service, separate from the scheduler's `HostAttachmentStore`. It has no PID or
+process-exit callback and receives only a concrete context for reserved mailbox
+publication, liveness classification, and native message consumption.
 The host's synchronous `spawn_local` does not return until a bounded
 acknowledgement confirms that the exact directory generation, mailbox
 resident, and driver tracking are published. Since the erly file host
