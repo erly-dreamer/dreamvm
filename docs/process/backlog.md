@@ -440,6 +440,28 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Audit the other slot drains for the trap-poll ordering defect, which a
+  poke audit cannot see.** A scheduler slot polls trap completions
+  (`resume_completed_traps`) and only then runs its inbound drains. Any drain
+  that resolves a trapped process's reply therefore resolves it too late to be
+  polled that slot, and on a scheduler with nothing else runnable there is no
+  next slot to be had, because the poke that carried the reply was spent waking
+  it for that drain. It parks on top of a finished answer until some unrelated
+  event arrives. `drain_scheduler_inbox` is fixed; the slot re-polls when that
+  drain applied something.
+
+  The remaining drains in the same position have not been checked:
+  `drain_dist_inbox`, `drain_host_ops`, `drive_rust_hosts`,
+  `drain_substrate_queries`, `drain_spawn_child_requests`, and
+  `drain_autoload_preparations`. Whether any of them can fill a trap slot is
+  the open question, not whether the ordering is the same, which it is.
+
+  Worth stating plainly because the trap-completion wake audit recorded in
+  `docs/reference/otp-parity-gaps.md` looked for a different thing. It asked
+  "does the producer poke?" of every trap completion, and for this defect the
+  answer was yes: the poke fired, the scheduler woke, the reply was applied.
+  The cost was entirely in what the slot did after applying it. An audit that
+  only follows pokes cannot find that, so this class needs its own pass.
 - **The rest of the runtime's enumeration surfaces still answer for one
   scheduler.** `erlang:processes/0`, the `processes_iterator/0` batch, and
   `erlang:system_info(process_count)` now read the shared `LiveSet`, so they
