@@ -64,12 +64,15 @@ to `dreamvm-code-server`.
 
 The doc-hidden `SchedulerSeed` is internal plumbing between this crate and
 `dreamvm-host-runtime`. It is the runtime-free image behind persistent scheduler
-assembly: atom admission, loaded modules, code sources, and logging state, but
-no Tokio runtime. The low-level `Vm` composes that seed with the private runtime
-needed by its synchronous call paths. The host runtime builds directly from a
-seed, so embedded startup does not create and discard a synchronous VM or its
+assembly: atom admission, loaded modules, code sources, logging state, and
+checked process, pending-work, and distributed-cleanup policies, but no Tokio
+runtime. The low-level `Vm` composes that seed with the private runtime needed
+by its synchronous call paths. The host runtime builds directly from a seed,
+so embedded startup does not create and discard a synchronous VM or its
 runtime. Schedulers built from one seed share its atom table, its modules, and
-its logging state, and clone its code path and optional environment.
+its logging state, and clone its code path and optional environment. Each
+scheduler consumes the seed's checked policies into its process-layer owners
+before it publishes the runtime helper.
 
 The nondefault `test-observability` feature is a dev-composition forward to
 the scheduler observer. It lets interpreter tests that use this crate as their

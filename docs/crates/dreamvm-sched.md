@@ -636,6 +636,14 @@ setter call. Default construction uses OTP's process ceiling and unbounded
 pending work through the same path. The boundary adds no field or scheduler
 loop work and survives when `ResidentStore` replaces the table backend.
 
+The BEAM scheduler receives the same process and pending-work policies plus the
+checked distributed-spawn cleanup budget as one construction value. It creates
+the initial PID directory, shared pending defaults, and empty cleanup registry
+before publishing its runtime helper. The host runtime cannot reach the table
+to configure these owners after construction. Default low-level constructors
+use the existing process, unbounded-work, and cleanup defaults through the same
+path, with no retained configuration copy or scheduler-loop branch.
+
 The process kernel, its off-VM eval handles, and every sibling scheduler share
 one `VmIdentityDomain`. It starts non-distributed. The distribution owner
 atomically publishes the complete node-and-creation snapshot, so existing and

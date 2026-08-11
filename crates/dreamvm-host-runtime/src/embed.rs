@@ -884,6 +884,11 @@ impl Vm {
             // current-thread runtime, but embedded startup lends or creates its
             // long-lived runtime below and must not construct a disposable one.
             let mut seed = dreamvm::SchedulerSeed::with_atom_limit(atom_limit);
+            seed.configure_runtime_limits(dreamvm_sched::SchedulerRuntimeLimits::new(
+                config.process_limit,
+                config.pending_work_limits,
+                config.distributed_spawn_cleanup_limit,
+            ));
             let mut code_path = dreamvm_code_server::CodePath::new();
             if !library_dirs.is_empty() {
                 // The code server owns the library-dir rule: each root's
@@ -905,16 +910,6 @@ impl Vm {
         scheduler
             .native_import_state()
             .set_strict_imports(config.strict_imports);
-        scheduler
-            .process_table()
-            .pending_work_defaults()
-            .set(config.pending_work_limits);
-        scheduler
-            .process_table()
-            .set_max_processes(config.process_limit.get());
-        scheduler
-            .process_table_mut()
-            .set_dist_spawn_cleanup_limit(config.distributed_spawn_cleanup_limit);
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {

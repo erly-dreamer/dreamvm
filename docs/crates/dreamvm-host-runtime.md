@@ -328,10 +328,12 @@ native process homes and hosted-service channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
 Native-only startup passes `VmConfig`'s checked process ceiling and compact
-pending-work defaults into one `ProcessKernel` constructor. Both policies are
-installed before the kernel enters its runtime thread and before `Node`
-publication. Host runtime does not acquire `ProcessTable` to configure either
-owner. BEAM startup retains its separate scheduler-seed assembly path.
+pending-work defaults into one `ProcessKernel` constructor. BEAM startup passes
+those policies plus the distributed-spawn cleanup budget through
+`SchedulerSeed` into scheduler construction. Both paths install their checked
+values before the runtime thread starts and before `Node` publication. Host
+runtime does not acquire `ProcessTable` or call a post-construction policy
+setter on either path.
 
 BEAM boot-time native registration validation asks the scheduler for one owned
 resident identity before it borrows atom or protected ETS state. Host runtime
@@ -340,10 +342,11 @@ for this snapshot. The scheduler remains responsible for preserving the
 current resident iteration order until the store cut replaces that backing.
 
 BEAM-enabled startup assembles its scheduler from `dreamvm::SchedulerSeed`, a
-runtime-free code and registry image. The scheduler then runs with either the
-host's lent Tokio handle or the runtime this crate creates for the VM. Startup
-does not construct a temporary low-level `dreamvm::Vm`, create a disposable
-current-thread runtime, or require a helper thread merely to drop one.
+runtime-free code, registry, and checked-policy image. The scheduler then runs
+with either the host's lent Tokio handle or the runtime this crate creates for
+the VM. Startup does not construct a temporary low-level `dreamvm::Vm`, create
+a disposable current-thread runtime, or require a helper thread merely to drop
+one.
 
 `VmConfig::process_limit` sets one checked live-process ceiling for the VM.
 BEAM processes, async/thread/fiber process homes, and scheduler-owned helpers

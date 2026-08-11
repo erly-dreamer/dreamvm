@@ -1121,6 +1121,35 @@ pub struct ResumeFrameSnapshot {
     pub y0_ref: Option<dreamvm_term::Ref>,
 }
 
+/// Checked VM policies installed before a BEAM scheduler can publish work.
+///
+/// This value exists only while the scheduler is assembled. The selected
+/// policies are owned by their process-layer stores after construction, so the
+/// scheduler retains no duplicate configuration or runtime selector.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SchedulerRuntimeLimits {
+    process_limit: dreamvm_process::ProcessLimit,
+    pending_work_limits: dreamvm_process::PendingWorkLimits,
+    distributed_spawn_cleanup_limit: dreamvm_process::DistributedSpawnCleanupLimit,
+}
+
+impl SchedulerRuntimeLimits {
+    /// Join the checked construction-time policies for one VM.
+    #[must_use]
+    pub const fn new(
+        process_limit: dreamvm_process::ProcessLimit,
+        pending_work_limits: dreamvm_process::PendingWorkLimits,
+        distributed_spawn_cleanup_limit: dreamvm_process::DistributedSpawnCleanupLimit,
+    ) -> Self {
+        Self {
+            process_limit,
+            pending_work_limits,
+            distributed_spawn_cleanup_limit,
+        }
+    }
+}
+
 impl Scheduler {
     /// Record the blocking-pool ceiling selected by this VM's runtime
     /// composition root.
@@ -1147,7 +1176,14 @@ impl Scheduler {
     /// installs the node's wire alias separately; it does not replace the
     /// scheduler's resident identity authority.
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
-        Self::build(Arc::new(atom_table), bif_table, None, None, None)
+        Self::build(
+            Arc::new(atom_table),
+            bif_table,
+            None,
+            None,
+            None,
+            SchedulerRuntimeLimits::default(),
+        )
     }
 
     /// Construct a scheduler using a backend already owned by its VM facade.
@@ -1163,6 +1199,7 @@ impl Scheduler {
             Some(logging_backend),
             None,
             None,
+            SchedulerRuntimeLimits::default(),
         )
     }
 
@@ -1180,6 +1217,7 @@ impl Scheduler {
             Some(logging_backend),
             Some(environment),
             None,
+            SchedulerRuntimeLimits::default(),
         )
     }
 
@@ -1199,6 +1237,7 @@ impl Scheduler {
             None,
             Some(environment),
             None,
+            SchedulerRuntimeLimits::default(),
         )
     }
 
@@ -1217,6 +1256,7 @@ impl Scheduler {
             None,
             Some(environment),
             Some(native_code_service),
+            SchedulerRuntimeLimits::default(),
         )
     }
 
@@ -1228,7 +1268,14 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
-        Self::build(atom_table, bif_table, Some(logging_backend), None, None)
+        Self::build(
+            atom_table,
+            bif_table,
+            Some(logging_backend),
+            None,
+            None,
+            SchedulerRuntimeLimits::default(),
+        )
     }
 
     /// Construct a scheduler with shared atom and logging state plus an
@@ -1239,6 +1286,7 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        runtime_limits: SchedulerRuntimeLimits,
     ) -> Self {
         Self::build(
             atom_table,
@@ -1246,6 +1294,7 @@ impl Scheduler {
             Some(logging_backend),
             None,
             native_code_service,
+            runtime_limits,
         )
     }
 
@@ -1263,6 +1312,7 @@ impl Scheduler {
             Some(logging_backend),
             Some(environment),
             None,
+            SchedulerRuntimeLimits::default(),
         )
     }
 
@@ -1275,6 +1325,7 @@ impl Scheduler {
         logging_backend: Arc<dreamvm_logging::Backend>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        runtime_limits: SchedulerRuntimeLimits,
     ) -> Self {
         Self::build(
             atom_table,
@@ -1282,6 +1333,7 @@ impl Scheduler {
             Some(logging_backend),
             Some(environment),
             native_code_service,
+            runtime_limits,
         )
     }
 
@@ -1291,22 +1343,34 @@ impl Scheduler {
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
         native_code_service: Option<dreamvm_native_code::NativeCodeServiceOwner>,
+        runtime_limits: SchedulerRuntimeLimits,
     ) -> Self {
         // Host filesystem probes belong to VM setup, before any BEAM process
         // can occupy this scheduler. `system_info/1` reads the cached snapshot.
         dreamvm_interp::warm_host_system_info();
 
+        let SchedulerRuntimeLimits {
+            process_limit,
+            pending_work_limits,
+            distributed_spawn_cleanup_limit,
+        } = runtime_limits;
         let spawn_defaults = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
+        let pending_work_defaults = Arc::new(
+            dreamvm_process::PendingWorkDefaultsStore::with_limits(pending_work_limits),
+        );
         // Register the bootstrap BIF before the table is frozen into the
         // dispatch structures below. The synthetic `dreamvm_fiber:boot/1`
         // module is installed after construction, once the atom table and
         // module registry exist.
         crate::fiber::register_fiber_bif(&mut bif_table);
         let export_registry = Arc::new(ExportRegistry::new());
-        let mut table = ProcessTable::new_with_spawn_defaults(
+        let mut table = ProcessTable::new_with_runtime_limits(
             Arc::clone(&atom_table),
             Arc::clone(&spawn_defaults),
+            pending_work_defaults,
+            process_limit,
         );
+        table.set_dist_spawn_cleanup_limit(distributed_spawn_cleanup_limit);
         // Hook the registry up so `erlang:function_exported/3` answers
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).

@@ -444,9 +444,10 @@ pub enum VmError {
 /// Runtime-free state used to assemble a persistent scheduler.
 ///
 /// This is the image side of the low-level VM: atom admission, loaded modules,
-/// code sources, and logging state. It deliberately owns no Tokio runtime, so
-/// application embedding can build a scheduler without first constructing and
-/// discarding the synchronous [`Vm`] facade's private runtime.
+/// code sources, logging state, and checked runtime policies. It deliberately
+/// owns no Tokio runtime, so application embedding can build a scheduler
+/// without first constructing and discarding the synchronous [`Vm`] facade's
+/// private runtime.
 #[doc(hidden)]
 pub struct SchedulerSeed {
     atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
@@ -473,6 +474,9 @@ pub struct SchedulerSeed {
         dreamvm_native_code::VmNativeTextPlanInput,
         dreamvm_native_code::NativeCodeServiceFactory,
     )>,
+    /// Exact process and retained-work policies installed before the first
+    /// scheduler process is published.
+    runtime_limits: dreamvm_sched::SchedulerRuntimeLimits,
 }
 
 impl SchedulerSeed {
@@ -487,7 +491,21 @@ impl SchedulerSeed {
             test_capabilities: Vec::new(),
             dream_extensions: false,
             native_code_service: None,
+            runtime_limits: dreamvm_sched::SchedulerRuntimeLimits::default(),
         }
+    }
+
+    /// Install the checked VM policies used by every scheduler built from this
+    /// seed.
+    ///
+    /// Construction consumes the value into the process-layer owners before
+    /// any runtime helper or application process can be published.
+    #[doc(hidden)]
+    pub fn configure_runtime_limits(
+        &mut self,
+        runtime_limits: dreamvm_sched::SchedulerRuntimeLimits,
+    ) {
+        self.runtime_limits = runtime_limits;
     }
 
     /// Replace the code sources copied into schedulers built from this seed.
@@ -596,6 +614,7 @@ impl SchedulerSeed {
                     std::sync::Arc::clone(&self.logging_backend),
                     environment,
                     native_code_service,
+                    self.runtime_limits,
                 )
             }
             None => {
@@ -604,6 +623,7 @@ impl SchedulerSeed {
                     bif_table,
                     std::sync::Arc::clone(&self.logging_backend),
                     native_code_service,
+                    self.runtime_limits,
                 )
             }
         };
@@ -1267,6 +1287,35 @@ mod tests {
             &first.arc_atom_table(),
             &second.arc_atom_table()
         ));
+    }
+
+    #[test]
+    fn scheduler_seed_installs_runtime_limits_before_publication() {
+        let process_limit = dreamvm_process::ProcessLimit::new(64).unwrap();
+        let pending_work_limits = dreamvm_process::PendingWorkLimits::new()
+            .try_with_pending_messages(17)
+            .unwrap()
+            .try_with_pending_signals(23)
+            .unwrap();
+        let cleanup_limit = dreamvm_process::DistributedSpawnCleanupLimit::new(31).unwrap();
+        let mut seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+        seed.configure_runtime_limits(dreamvm_sched::SchedulerRuntimeLimits::new(
+            process_limit,
+            pending_work_limits,
+            cleanup_limit,
+        ));
+
+        let scheduler = seed.build_persistent_scheduler();
+
+        assert_eq!(scheduler.process_table().max_processes(), 64);
+        assert_eq!(
+            scheduler.process_table().pending_work_defaults().get(),
+            pending_work_limits
+        );
+        assert_eq!(
+            scheduler.process_table().dist_spawn_cleanup_limit(),
+            cleanup_limit
+        );
     }
 
     #[test]
