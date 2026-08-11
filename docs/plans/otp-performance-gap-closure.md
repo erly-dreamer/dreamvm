@@ -210,8 +210,23 @@ regression anchors and route new work through the scaled compiler and
 native-boundary counters below. See the
 [frontier audit](../perf/runs/bif-ir-resolution-frontier-2026-08-11.md).
 
-- [ ] Run scaled EEx and Plug with JIT on and off and record admission,
-  re-entry, helpers, terms, maps, roots, allocation, and GC.
+- [x] Run scaled EEx and Plug with JIT on and off and record integrated
+  instructions and time, scheduler and message counters, root and GC movement,
+  aggregate term and dispatch profiles, and successful native finalizations.
+  The [scaled compiler
+  attribution](../perf/runs/scaled-elixir-compiler-attribution-2026-08-11.md)
+  finds that the current JIT removes 7.50% of control-subtracted EEx
+  instructions and 3.87% of Plug instructions by removing interpreter
+  dispatch. Clone, compare, and drop retain 33% to 37% self share while GC,
+  messages, and scheduling do not explain the mode delta. The current hook and
+  funnel remain expiring authorities, so this result sets a C5 retention bar
+  rather than selecting another legacy JIT optimization. C1 consumes the term
+  and root observations without reopening legacy `Term` ownership.
+- [ ] Give the future C5 product aggregate workload counters for native
+  admission attempts, re-entry, typed rejections, completions,
+  deoptimizations, yields, and resumes. The current exact-site observer and
+  successful dump inventory do not provide that denominator, and extending
+  the expiring hook is not a prerequisite.
 - [ ] Count read-only native shim hits and term clone/drop work before adding a
   borrowed operand path. Prove source/destination alias safety per site.
 - [ ] Count interpreter and native map-update sites, sizes, scratch allocation,
