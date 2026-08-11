@@ -20,17 +20,43 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-230 suites, 5268 cases. **4855 actually compared**, of which 3529 agree with C BEAM. 68 suites are fully compared and fully agreeing.
+268 suites, 5776 cases. **5208 actually compared**, of which 3828 agree with C BEAM. 74 suites are fully compared and fully agreeing.
 
-**413 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
+**568 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own — but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
-**Coverage: 230 of 268 suites in the fetched corpus have a baseline; 38 do not.** A suite without one has not been run against DREAM at all, so nothing above speaks for it either way.
-
-**13 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**27 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
+| `a_SUITE.erl` | `erts/emulator/test/a_SUITE.erl` | 6 | 6 | 0 | 6 | 0 |
+| `after_SUITE.erl` | `erts/emulator/test/after_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
+| `alloc_SUITE.erl` | `erts/emulator/test/alloc_SUITE.erl` | 15 | 15 | 14 | 1 | 0 |
+| `async_ports_SUITE.erl` | `erts/emulator/test/async_ports_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `atomics_SUITE.erl` | `erts/emulator/test/atomics_SUITE.erl` | 8 | 8 | 4 | 4 | 0 |
+| `beam_SUITE.erl` (did not finish) | `erts/emulator/test/beam_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `beam_literals_SUITE.erl` | `erts/emulator/test/beam_literals_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
+| `bif_SUITE.erl` (did not finish) | `erts/emulator/test/bif_SUITE.erl` | 9 | 0 | 0 | 0 | 9 |
+| `big_SUITE.erl` | `erts/emulator/test/big_SUITE.erl` | 25 | 25 | 23 | 2 | 0 |
+| `binary_SUITE.erl` (did not finish) | `erts/emulator/test/binary_SUITE.erl` | 25 | 0 | 0 | 0 | 25 |
+| `bs_bincomp_SUITE.erl` | `erts/emulator/test/bs_bincomp_SUITE.erl` | 8 | 8 | 8 | 0 | 0 |
+| `bs_bit_binaries_SUITE.erl` | `erts/emulator/test/bs_bit_binaries_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
 | `bs_construct_SUITE.erl` | `erts/emulator/test/bs_construct_SUITE.erl` | 33 | 32 | 31 | 1 | 1 |
+| `bs_match_bin_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_bin_SUITE.erl` | 3 | 0 | 0 | 0 | 3 |
+| `bs_match_int_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_int_SUITE.erl` | 7 | 0 | 0 | 0 | 7 |
+| `bs_match_misc_SUITE.erl` (did not finish) | `erts/emulator/test/bs_match_misc_SUITE.erl` | 13 | 0 | 0 | 0 | 13 |
+| `bs_match_tail_SUITE.erl` | `erts/emulator/test/bs_match_tail_SUITE.erl` | 1 | 1 | 0 | 1 | 0 |
+| `bs_utf_SUITE.erl` | `erts/emulator/test/bs_utf_SUITE.erl` | 10 | 10 | 9 | 1 | 0 |
+| `busy_port_SUITE.erl` | `erts/emulator/test/busy_port_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
+| `call_trace_SUITE.erl` | `erts/emulator/test/call_trace_SUITE.erl` | 18 | 18 | 1 | 17 | 0 |
+| `code_SUITE.erl` (did not finish) | `erts/emulator/test/code_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
+| `code_parallel_load_SUITE.erl` | `erts/emulator/test/code_parallel_load_SUITE.erl` | 4 | 4 | 2 | 2 | 0 |
+| `counters_SUITE.erl` | `erts/emulator/test/counters_SUITE.erl` | 8 | 8 | 5 | 3 | 0 |
+| `crypto_SUITE.erl` | `erts/emulator/test/crypto_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
+| `ddll_SUITE.erl` | `erts/emulator/test/ddll_SUITE.erl` | 28 | 28 | 27 | 1 | 0 |
+| `decode_packet_SUITE.erl` | `erts/emulator/test/decode_packet_SUITE.erl` | 12 | 12 | 7 | 5 | 0 |
+| `dirty_bif_SUITE.erl` (did not finish) | `erts/emulator/test/dirty_bif_SUITE.erl` | 12 | 0 | 0 | 0 | 12 |
+| `dirty_nif_SUITE.erl` | `erts/emulator/test/dirty_nif_SUITE.erl` | 27 | 1 | 1 | 0 | 26 |
+| `distribution_SUITE.erl` (did not finish) | `erts/emulator/test/distribution_SUITE.erl` | 1 | 0 | 0 | 0 | 1 |
 | `driver_SUITE.erl` | `erts/emulator/test/driver_SUITE.erl` | 54 | 54 | 4 | 50 | 0 |
 | `dump_SUITE.erl` (did not finish) | `erts/emulator/test/dump_SUITE.erl` | 2 | 0 | 0 | 0 | 2 |
 | `efile_SUITE.erl` | `erts/emulator/test/efile_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
@@ -38,12 +64,14 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `erl_drv_thread_SUITE.erl` | `erts/emulator/test/erl_drv_thread_SUITE.erl` | 5 | 5 | 5 | 0 | 0 |
 | `erl_link_SUITE.erl` | `erts/emulator/test/erl_link_SUITE.erl` | 18 | 18 | 9 | 9 | 0 |
 | `erts_debug_SUITE.erl` | `erts/emulator/test/erts_debug_SUITE.erl` | 10 | 10 | 5 | 5 | 0 |
+| `estone_SUITE.erl` | `erts/emulator/test/estone_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `evil_SUITE.erl` | `erts/emulator/test/evil_SUITE.erl` | 11 | 11 | 11 | 0 | 0 |
 | `exception_SUITE.erl` | `erts/emulator/test/exception_SUITE.erl` | 18 | 18 | 15 | 3 | 0 |
 | `float_SUITE.erl` | `erts/emulator/test/float_SUITE.erl` | 19 | 19 | 18 | 1 | 0 |
 | `fun_SUITE.erl` | `erts/emulator/test/fun_SUITE.erl` | 20 | 20 | 16 | 4 | 0 |
 | `gc_SUITE.erl` | `erts/emulator/test/gc_SUITE.erl` | 12 | 12 | 8 | 4 | 0 |
 | `guard_SUITE.erl` | `erts/emulator/test/guard_SUITE.erl` | 8 | 8 | 7 | 1 | 0 |
+| `hash_SUITE.erl` | `erts/emulator/test/hash_SUITE.erl` | 32 | 32 | 27 | 5 | 0 |
 | `hash_property_test_SUITE.erl` | `erts/emulator/test/hash_property_test_SUITE.erl` | 7 | 6 | 6 | 0 | 1 |
 | `hello_SUITE.erl` | `erts/emulator/test/hello_SUITE.erl` | 3 | 3 | 2 | 1 | 0 |
 | `hibernate_SUITE.erl` | `erts/emulator/test/hibernate_SUITE.erl` | 12 | 12 | 6 | 6 | 0 |
@@ -51,6 +79,10 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `jit_SUITE.erl` | `erts/emulator/test/jit_SUITE.erl` | 8 | 8 | 0 | 8 | 0 |
 | `lcnt_SUITE.erl` | `erts/emulator/test/lcnt_SUITE.erl` | 7 | 0 | 0 | 0 | 7 |
 | `list_bif_SUITE.erl` | `erts/emulator/test/list_bif_SUITE.erl` | 11 | 11 | 10 | 1 | 0 |
+| `lttng_SUITE.erl` | `erts/emulator/test/lttng_SUITE.erl` | 11 | 0 | 0 | 0 | 11 |
+| `map_SUITE.erl` | `erts/emulator/test/map_SUITE.erl` | 68 | 68 | 60 | 8 | 0 |
+| `match_spec_SUITE.erl` | `erts/emulator/test/match_spec_SUITE.erl` | 33 | 33 | 10 | 23 | 0 |
+| `message_queue_data_SUITE.erl` | `erts/emulator/test/message_queue_data_SUITE.erl` | 7 | 7 | 5 | 2 | 0 |
 | `module_info_SUITE.erl` | `erts/emulator/test/module_info_SUITE.erl` | 8 | 8 | 6 | 2 | 0 |
 | `monitor_SUITE.erl` (did not finish) | `erts/emulator/test/monitor_SUITE.erl` | 22 | 0 | 0 | 0 | 22 |
 | `mtx_SUITE.erl` | `erts/emulator/test/mtx_SUITE.erl` | 24 | 1 | 1 | 0 | 23 |
@@ -58,18 +90,20 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `native_record_SUITE.erl` | `erts/emulator/test/native_record_SUITE.erl` | 11 | 11 | 7 | 4 | 0 |
 | `nested_SUITE.erl` | `erts/emulator/test/nested_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
 | `nif_SUITE.erl` | `erts/emulator/test/nif_SUITE.erl` | 84 | 84 | 84 | 0 | 0 |
-| `node_container_SUITE.erl` | `erts/emulator/test/node_container_SUITE.erl` | 1 | 1 | 0 | 1 | 0 |
+| `node_container_SUITE.erl` (did not finish) | `erts/emulator/test/node_container_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
 | `nofrag_SUITE.erl` | `erts/emulator/test/nofrag_SUITE.erl` | 7 | 7 | 3 | 4 | 0 |
 | `num_bif_SUITE.erl` | `erts/emulator/test/num_bif_SUITE.erl` | 14 | 14 | 14 | 0 | 0 |
 | `op_SUITE.erl` | `erts/emulator/test/op_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
 | `os_signal_SUITE.erl` | `erts/emulator/test/os_signal_SUITE.erl` | 12 | 1 | 1 | 0 | 11 |
 | `persistent_term_SUITE.erl` | `erts/emulator/test/persistent_term_SUITE.erl` | 24 | 24 | 7 | 17 | 0 |
+| `port_SUITE.erl` (did not finish) | `erts/emulator/test/port_SUITE.erl` | 4 | 0 | 0 | 0 | 4 |
 | `port_bif_SUITE.erl` | `erts/emulator/test/port_bif_SUITE.erl` | 13 | 13 | 12 | 1 | 0 |
 | `port_trace_SUITE.erl` | `erts/emulator/test/port_trace_SUITE.erl` | 25 | 4 | 1 | 3 | 21 |
 | `prim_eval_SUITE.erl` | `erts/emulator/test/prim_eval_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `process_SUITE.erl` (did not finish) | `erts/emulator/test/process_SUITE.erl` | 16 | 0 | 0 | 0 | 16 |
 | `process_max_heap_size_SUITE.erl` | `erts/emulator/test/process_max_heap_size_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `pseudoknot_SUITE.erl` | `erts/emulator/test/pseudoknot_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
+| `receive_SUITE.erl` (did not finish) | `erts/emulator/test/receive_SUITE.erl` | 17 | 0 | 0 | 0 | 17 |
 | `ref_SUITE.erl` | `erts/emulator/test/ref_SUITE.erl` | 7 | 7 | 6 | 1 | 0 |
 | `register_SUITE.erl` | `erts/emulator/test/register_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `save_calls_SUITE.erl` | `erts/emulator/test/save_calls_SUITE.erl` | 4 | 4 | 3 | 1 | 0 |
@@ -111,6 +145,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `z_SUITE.erl` | `erts/test/z_SUITE.erl` | 3 | 3 | 3 | 0 | 0 |
 | `application_SUITE.erl` | `lib/kernel/test/application_SUITE.erl` | 1 | 1 | 0 | 1 | 0 |
 | `bif_SUITE.erl` | `lib/kernel/test/bif_SUITE.erl` | 18 | 18 | 10 | 8 | 0 |
+| `code_SUITE.erl` (did not finish) | `lib/kernel/test/code_SUITE.erl` | 15 | 0 | 0 | 0 | 15 |
 | `code_coverage_SUITE.erl` | `lib/kernel/test/code_coverage_SUITE.erl` | 5 | 5 | 0 | 5 | 0 |
 | `disk_log_SUITE.erl` | `lib/kernel/test/disk_log_SUITE.erl` | 70 | 70 | 70 | 0 | 0 |
 | `erl_boot_server_SUITE.erl` | `lib/kernel/test/erl_boot_server_SUITE.erl` | 8 | 4 | 3 | 1 | 4 |
@@ -126,6 +161,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `gen_sctp_SUITE.erl` | `lib/kernel/test/gen_sctp_SUITE.erl` | 39 | 38 | 13 | 25 | 1 |
 | `gen_tcp_api_SUITE.erl` | `lib/kernel/test/gen_tcp_api_SUITE.erl` | 34 | 31 | 15 | 16 | 3 |
 | `gen_tcp_echo_SUITE.erl` | `lib/kernel/test/gen_tcp_echo_SUITE.erl` | 13 | 13 | 6 | 7 | 0 |
+| `gen_tcp_misc_SUITE.erl` (did not finish) | `lib/kernel/test/gen_tcp_misc_SUITE.erl` | 5 | 0 | 0 | 0 | 5 |
 | `gen_tcp_socket_SUITE.erl` | `lib/kernel/test/gen_tcp_socket_SUITE.erl` | 15 | 15 | 4 | 11 | 0 |
 | `gen_udp_SUITE.erl` | `lib/kernel/test/gen_udp_SUITE.erl` | 51 | 49 | 23 | 26 | 2 |
 | `global_SUITE.erl` | `lib/kernel/test/global_SUITE.erl` | 1 | 0 | 0 | 0 | 3 |
@@ -226,7 +262,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `pool_SUITE.erl` | `lib/stdlib/test/pool_SUITE.erl` | 4 | 4 | 4 | 0 | 0 |
 | `proc_lib_SUITE.erl` (did not finish) | `lib/stdlib/test/proc_lib_SUITE.erl` | 13 | 0 | 0 | 0 | 13 |
 | `proplists_SUITE.erl` | `lib/stdlib/test/proplists_SUITE.erl` | 6 | 6 | 6 | 0 | 0 |
-| `qlc_SUITE.erl` | `lib/stdlib/test/qlc_SUITE.erl` | 69 | 69 | 39 | 30 | 0 |
+| `qlc_SUITE.erl` | `lib/stdlib/test/qlc_SUITE.erl` | 69 | 69 | 69 | 0 | 0 |
 | `queue_SUITE.erl` | `lib/stdlib/test/queue_SUITE.erl` | 9 | 9 | 9 | 0 | 0 |
 | `queue_property_test_SUITE.erl` | `lib/stdlib/test/queue_property_test_SUITE.erl` | 74 | 74 | 74 | 0 | 0 |
 | `rand_SUITE.erl` | `lib/stdlib/test/rand_SUITE.erl` | 33 | 33 | 17 | 16 | 0 |
@@ -269,18 +305,109 @@ they are real measurements, but the run measured nothing end to end: none of it
 is counted as agreement anywhere on this page. The abort itself carries a
 register classification, exactly as a divergence does.
 
+### `beam_SUITE.erl`
+
+`erts/emulator/test/beam_SUITE.erl`
+
+- `dream` stopped: **out-of-memory**, after 1 case(s).
+
+**UNCLASSIFIED.** 
+### `bif_SUITE.erl`
+
+`erts/emulator/test/bif_SUITE.erl`
+
+- `dream` stopped: **exit**, after 9 case(s).
+
+**UNCLASSIFIED.** 
+### `binary_SUITE.erl`
+
+`erts/emulator/test/binary_SUITE.erl`
+
+- `dream` stopped: **timeout**, after 25 case(s).
+
+**UNCLASSIFIED.** 
+### `bs_match_bin_SUITE.erl`
+
+`erts/emulator/test/bs_match_bin_SUITE.erl`
+
+- `dream` stopped: **exit**, after 3 case(s).
+
+**UNCLASSIFIED.** 
+### `bs_match_int_SUITE.erl`
+
+`erts/emulator/test/bs_match_int_SUITE.erl`
+
+- `dream` stopped: **exit**, after 7 case(s).
+
+**UNCLASSIFIED.** 
+### `bs_match_misc_SUITE.erl`
+
+`erts/emulator/test/bs_match_misc_SUITE.erl`
+
+- `dream` stopped: **exit**, after 13 case(s).
+
+**UNCLASSIFIED.** 
+### `code_SUITE.erl`
+
+`erts/emulator/test/code_SUITE.erl`
+
+- `dream` stopped: **exit**, after 1 case(s).
+
+**UNCLASSIFIED.** 
+### `dirty_bif_SUITE.erl`
+
+`erts/emulator/test/dirty_bif_SUITE.erl`
+
+- `dream` stopped: **exit**, after 12 case(s).
+
+**UNCLASSIFIED.** 
+### `distribution_SUITE.erl`
+
+`erts/emulator/test/distribution_SUITE.erl`
+
+- `dream` stopped: **exit**, after 1 case(s).
+
+**UNCLASSIFIED.** 
 ### `dump_SUITE.erl`
 
 `erts/emulator/test/dump_SUITE.erl`
 
 - `dream` stopped: **exit**, after 2 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** Common Test is waiting for a case that never answers, and the case is not in
+the process table. The recovered dump shows `test_server:run_test_case_msgloop/1`
+parked in its receive with an empty mailbox, its `test_server_sup:timetrap/4`
+alive alongside it, and every other process in the node correctly waiting; no
+process is running a test case body.
+
+That combination is what makes this a run-level abort rather than one failed
+case: with the case gone and no result sent, `run_test_case_msgloop/1` waits
+forever and the suite cannot advance.
+
+ADDRESS, and deliberately NOT diagnosed further here. An absence in a dump is
+evidence only against a known-healthy shape, and this one has a timetrap still
+alive, which a case killed with its process would normally have taken with it.
+What removed the case process, and why no exit reached `run_test_case_msgloop`,
+needs a re-run under observation rather than a reading of this snapshot.
 ### `monitor_SUITE.erl`
 
 `erts/emulator/test/monitor_SUITE.erl`
 
 - `dream` stopped: **exit**, after 22 case(s).
+
+**UNCLASSIFIED.** 
+### `node_container_SUITE.erl`
+
+`erts/emulator/test/node_container_SUITE.erl`
+
+- `dream` stopped: **exit**, after 5 case(s).
+
+**UNCLASSIFIED.** 
+### `port_SUITE.erl`
+
+`erts/emulator/test/port_SUITE.erl`
+
+- `dream` stopped: **exit**, after 4 case(s).
 
 **UNCLASSIFIED.** 
 ### `process_SUITE.erl`
@@ -289,6 +416,21 @@ register classification, exactly as a divergence does.
 
 - `dream` stopped: **out-of-memory**, after 16 case(s).
 
+**ADDRESS.** The run is killed for memory before the suite ends, and the recovered output
+names the case boundary rather than a single allocation. Before the kill, the log repeats `{badarg,[{erlang,node,[1],...},{erlang,node,1,[]}]}` from a series of processes, which is `erlang:node/1` called on the INTEGER 1 and correctly refusing it, and `process_SUITE:bump_reductions` fails separately on `{test_case_failed,{small_diff,4}}`. Neither is the abort; both are cases doing their job while the run runs out of memory around them.
+
+ADDRESS. The 15 to 16 cases recovered above are real measurements and are kept;
+the abort is not attributed to any one of them, because the harness records
+out-of-memory against the RUN. What is not yet established is whether one case
+allocates without bound or the node's footprint grows across cases, and those
+need different fixes, so the next step is a re-run watching RSS per case rather
+than a reading of this record.
+### `receive_SUITE.erl`
+
+`erts/emulator/test/receive_SUITE.erl`
+
+- `dream` stopped: **exit**, after 17 case(s).
+
 **UNCLASSIFIED.** 
 ### `scheduler_SUITE.erl`
 
@@ -296,21 +438,82 @@ register classification, exactly as a divergence does.
 
 - `dream` stopped: **exit**, after 1 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** The VM PANICS, and the panic is DREAM's own rather than anything the suite
+asserts. One case runs, then a scheduler thread dies with:
+
+    Rust panic: A Tokio 1.x context was found, but it is being shutdown.
+    tokio-1.52.3/src/runtime/time/entry.rs:602
+      tokio::runtime::time::entry::TimerEntry::poll_elapsed
+      <tokio::time::sleep::Sleep as Future>::poll
+      dreamvm_sched::run_loop::Scheduler::do_park_for_io
+      tokio::runtime::scheduler::multi_thread::worker::block_in_place
+
+so a scheduler parking for I/O arms a `tokio::time::sleep` against a runtime
+that is already shutting down, and tokio panics rather than returning. DREAM
+then writes a CBOR crashdump recording `0 processes, 25 ETS tables`, which is
+itself the shutdown ordering in a nutshell: the process table is already gone
+while a scheduler thread is still parking.
+
+ADDRESS, and by the resilience stewardship it outranks the parity rows around
+it: a crashing VM is worse than a typed error, and this is an unhandled Rust
+panic on a shutdown path rather than a BEAM-visible divergence. The race is in
+the ORDER of teardown, not in the suite: `do_park_for_io` needs to treat a
+shutting-down runtime as a normal wakeup instead of parking on it.
+
+The suite's own subject, scheduler counts and bindings, is not measured at all
+here; only one case ran.
 ### `tuple_SUITE.erl`
 
 `erts/emulator/test/tuple_SUITE.erl`
 
 - `dream` stopped: **exit**, after 19 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** Three processes are `Runnable` with NO TASK while the boot driver reports the
+run queue DRAINED, and those two statements cannot both be true. The recovered
+dump ends:
+
+    pid=106 name=disksup kind=task status=Runnable module=<no-task> ip=0 mbox=0
+    pid=107 name=memsup  kind=task status=Runnable module=<no-task> ip=0 mbox=0
+    pid=108 name=cpu_sup kind=task status=Runnable module=<no-task> ip=0 mbox=0
+
+above `error: erl shim flag: boot script: driver wedged after the run queue
+drained`. `<no-task>` is not the same as the scheduler's own placeholder, which
+the dump labels `[internal-placeholder]` on pid 1 and which is shown correctly
+here: these are three real, named `os_mon` workers whose task is gone while the
+table still calls them runnable. Everything else in the node, including
+`os_mon_sup` above them, is parked and correct.
+
+ADDRESS. The finding is scheduler and process-table bookkeeping rather than
+anything this suite tests, and it is worth ranking by where it can be seen: the
+same three names in the same state end `zip_SUITE`'s partial record too, so it
+is reproducible and tied to `os_mon` starting rather than to the suite.
+
+What this record does NOT establish is whether the lost task is the CAUSE of
+the wedge or a symptom of the same teardown. Both suites die after their real
+work, so the cases recovered above are real measurements and the abort is not
+attributed to them.
 ### `parallel_messages_SUITE.erl`
 
 `erts/test/parallel_messages_SUITE.erl`
 
 - `dream` stopped: **exit**, after 1 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** The benchmark's own processes are all parked waiting for each other. The
+recovered dump shows three of them stopped inside `throughput_benchmark/1`'s
+closures, `-lc$^21/1-10-/4`, `-DataHolderFun/1-7-/1` and `-fun-18-/2` under
+`lists:foldl_1/3`, each `Waiting` with an empty mailbox, plus a live timetrap
+and a `test_server:run_test_case_msgloop/1` that never gets its result. The
+boot driver then reports the run queue drained.
+
+Everything parked with empty mailboxes and a drained run queue is consistent
+with a message that was sent and never delivered, which would be the interesting
+finding. It is NOT proof of one: this suite exists to hammer parallel message
+throughput, and a benchmark that is merely slow reaches its budget in the same
+posture once the timetrap has already fired.
+
+ADDRESS, and the next step is the cheap one that separates the two: re-run it
+and read thread state from `/proc/<pid>/task/*/stat`. Threads in `R` at 100% CPU
+mean throughput, and cannot mean a missing wakeup.
 ### `run_erl_SUITE.erl`
 
 `erts/test/run_erl_SUITE.erl`
@@ -318,11 +521,25 @@ register classification, exactly as a divergence does.
 - `dream` stopped: **timeout**, after 5 case(s).
 
 **UNCLASSIFIED.** 
+### `code_SUITE.erl`
+
+`lib/kernel/test/code_SUITE.erl`
+
+- `dream` stopped: **exit**, after 15 case(s).
+
+**UNCLASSIFIED.** 
 ### `file_SUITE.erl`
 
 `lib/kernel/test/file_SUITE.erl`
 
 - `dream` stopped: **exit**, after 8 case(s).
+
+**UNCLASSIFIED.** 
+### `gen_tcp_misc_SUITE.erl`
+
+`lib/kernel/test/gen_tcp_misc_SUITE.erl`
+
+- `cbeam` stopped: **timeout**, after 93 case(s).
 
 **UNCLASSIFIED.** 
 ### `init_SUITE.erl`
@@ -338,7 +555,15 @@ register classification, exactly as a divergence does.
 
 - `dream` stopped: **out-of-memory**, after 15 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** The run is killed for memory before the suite ends, and the recovered output
+names the case boundary rather than a single allocation. Three cases fail on the way: `os:cmd/1` raises `badarg`, `background_command` exceeds a 5 s timetrap, and `close_stdin` matches against a `/bin/sh: line 1:` diagnostic it did not expect. The `os:cmd/1` badarg is worth re-checking first rather than assuming: the deep-list refusal that used to fail this family has since been fixed, so a badarg surviving that fix is either a different argument shape or a stale recording.
+
+ADDRESS. The 15 to 16 cases recovered above are real measurements and are kept;
+the abort is not attributed to any one of them, because the harness records
+out-of-memory against the RUN. What is not yet established is whether one case
+allocates without bound or the node's footprint grows across cases, and those
+need different fixes, so the next step is a re-run watching RSS per case rather
+than a reading of this record.
 ### `dets_SUITE.erl`
 
 `lib/stdlib/test/dets_SUITE.erl`
@@ -369,7 +594,30 @@ the run measured nothing end to end.
 
 - `dream` stopped: **exit**, after 17 case(s).
 
-**UNCLASSIFIED.** 
+**ADDRESS.** Three processes are `Runnable` with NO TASK while the boot driver reports the
+run queue DRAINED, and those two statements cannot both be true. The recovered
+dump ends:
+
+    pid=106 name=disksup kind=task status=Runnable module=<no-task> ip=0 mbox=0
+    pid=107 name=memsup  kind=task status=Runnable module=<no-task> ip=0 mbox=0
+    pid=108 name=cpu_sup kind=task status=Runnable module=<no-task> ip=0 mbox=0
+
+above `error: erl shim flag: boot script: driver wedged after the run queue
+drained`. `<no-task>` is not the same as the scheduler's own placeholder, which
+the dump labels `[internal-placeholder]` on pid 1 and which is shown correctly
+here: these are three real, named `os_mon` workers whose task is gone while the
+table still calls them runnable. Everything else in the node, including
+`os_mon_sup` above them, is parked and correct.
+
+ADDRESS. The finding is scheduler and process-table bookkeeping rather than
+anything this suite tests, and it is worth ranking by where it can be seen: the
+same three names in the same state end `zip_SUITE`'s partial record too, so it
+is reproducible and tied to `os_mon` starting rather than to the suite.
+
+What this record does NOT establish is whether the lost task is the CAUSE of
+the wedge or a symptom of the same teardown. Both suites die after their real
+work, so the cases recovered above are real measurements and the abort is not
+attributed to them.
 
 ## Divergences
 
@@ -377,6 +625,51 @@ Classified with the [parity register](otp-parity-gaps.md)'s taxonomy. **ADDRESS*
 gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN** is a
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.
+
+### `a_SUITE.erl`
+
+`erts/emulator/test/a_SUITE.erl`
+
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`leaked_processes`** — UNCLASSIFIED. 
+- **`long_timers`** — UNCLASSIFIED. 
+- **`pollset_size`** — UNCLASSIFIED. 
+- **`used_thread_specific_events`** — UNCLASSIFIED. 
+
+### `after_SUITE.erl`
+
+`erts/emulator/test/after_SUITE.erl`
+
+- **`receive_after_errors`** — UNCLASSIFIED. 
+
+### `alloc_SUITE.erl`
+
+`erts/emulator/test/alloc_SUITE.erl`
+
+- **`cpool_opt`** — UNCLASSIFIED. 
+
+### `atomics_SUITE.erl`
+
+`erts/emulator/test/atomics_SUITE.erl`
+
+- **`bad`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+- **`signed`** — UNCLASSIFIED. 
+- **`unsigned`** — UNCLASSIFIED. 
+
+### `big_SUITE.erl`
+
+`erts/emulator/test/big_SUITE.erl`
+
+- **`system_limit`** — UNCLASSIFIED. 
+- **`toobig`** — UNCLASSIFIED. 
+
+### `bs_bit_binaries_SUITE.erl`
+
+`erts/emulator/test/bs_bit_binaries_SUITE.erl`
+
+- **`append`** — UNCLASSIFIED. 
 
 ### `bs_construct_SUITE.erl`
 
@@ -431,6 +724,84 @@ roots; it is not the enumeration.
 The same `[]` answer is noted at its source in
 `dreamvm-bif-erlang/src/process.rs`, whose comment carries the older and now
 too-general claim.
+
+### `bs_match_tail_SUITE.erl`
+
+`erts/emulator/test/bs_match_tail_SUITE.erl`
+
+- **`aligned`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`error_in_suite`** — UNCLASSIFIED. 
+- **`huge_tail`** — UNCLASSIFIED. 
+- **`init_per_suite`** — UNCLASSIFIED. 
+- **`unaligned`** — UNCLASSIFIED. 
+- **`zero_tail`** — UNCLASSIFIED. 
+
+### `bs_utf_SUITE.erl`
+
+`erts/emulator/test/bs_utf_SUITE.erl`
+
+- **`utf8_roundtrip`** — UNCLASSIFIED. 
+
+### `call_trace_SUITE.erl`
+
+`erts/emulator/test/call_trace_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`bit_syntax`** — UNCLASSIFIED. 
+- **`change_pam`** — UNCLASSIFIED. 
+- **`deep_exception`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`errors`** — UNCLASSIFIED. 
+- **`exception_nocatch`** — UNCLASSIFIED. 
+- **`exception_trace`** — UNCLASSIFIED. 
+- **`flags`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`on_load`** — UNCLASSIFIED. 
+- **`pam`** — UNCLASSIFIED. 
+- **`pam_prefix`** — UNCLASSIFIED. 
+- **`process_specs`** — UNCLASSIFIED. 
+- **`return_trace`** — UNCLASSIFIED. 
+- **`upgrade`** — UNCLASSIFIED. 
+
+### `code_parallel_load_SUITE.erl`
+
+`erts/emulator/test/code_parallel_load_SUITE.erl`
+
+- **`many_load_distributed_only_once`** — UNCLASSIFIED. 
+- **`multiple_load_check_purge_repeat`** — UNCLASSIFIED. 
+
+### `counters_SUITE.erl`
+
+`erts/emulator/test/counters_SUITE.erl`
+
+- **`bad`** — UNCLASSIFIED. 
+- **`basic`** — UNCLASSIFIED. 
+- **`error_info`** — UNCLASSIFIED. 
+
+### `crypto_SUITE.erl`
+
+`erts/emulator/test/crypto_SUITE.erl`
+
+- **`misc_errors`** — UNCLASSIFIED. 
+- **`random_lists`** — UNCLASSIFIED. 
+
+### `ddll_SUITE.erl`
+
+`erts/emulator/test/ddll_SUITE.erl`
+
+- **`more_error_codes`** — UNCLASSIFIED. 
+
+### `decode_packet_SUITE.erl`
+
+`erts/emulator/test/decode_packet_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`http`** — UNCLASSIFIED. 
+- **`ipv6`** — UNCLASSIFIED. 
+- **`packet_size`** — UNCLASSIFIED. 
+- **`ssl`** — UNCLASSIFIED. 
 
 ### `driver_SUITE.erl`
 
@@ -497,49 +868,552 @@ too-general claim.
 
 `erts/emulator/test/erl_debugger_SUITE.erl`
 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`test_all_functions_fail_with_undef`** — UNCLASSIFIED. 
-- **`test_bps_work_with_a_huge_stack_depth_which_should_require_gc`** — UNCLASSIFIED. 
-- **`test_bps_work_with_large_number_of_live_xregs`** — UNCLASSIFIED. 
-- **`test_breakpoints_1_works`** — UNCLASSIFIED. 
-- **`test_breakpoints_3_agrees_with_breakpoints_1`** — UNCLASSIFIED. 
-- **`test_can_toggle_instrumentations`** — UNCLASSIFIED. 
-- **`test_debugger_unregistered_when_dead`** — UNCLASSIFIED. 
-- **`test_hitting_bp_avoids_blocking_debugger`** — UNCLASSIFIED. 
-- **`test_hitting_bp_stops_and_notifies_debugger_process`** — UNCLASSIFIED. 
-- **`test_peek_stack_frame_slot_works`** — UNCLASSIFIED. 
-- **`test_peek_xreg_works`** — UNCLASSIFIED. 
-- **`test_register_and_unregister_debugger`** — UNCLASSIFIED. 
-- **`test_setting_bp_fails_on_module_loaded_without_line_bp_instrumentation`** — UNCLASSIFIED. 
-- **`test_setting_bp_fails_on_module_not_found`** — UNCLASSIFIED. 
-- **`test_setting_bp_fails_on_non_existent_line`** — UNCLASSIFIED. 
-- **`test_setting_bp_fails_on_nonexecutable_line`** — UNCLASSIFIED. 
-- **`test_setting_bp_fails_on_recently_deleted_module`** — UNCLASSIFIED. 
-- **`test_setting_bp_fails_on_unsupported_lines`** — UNCLASSIFIED. 
-- **`test_stack_frames_returns_breakpoint_frame`** — UNCLASSIFIED. 
-- **`test_stack_frames_returns_catch`** — UNCLASSIFIED. 
-- **`test_stack_frames_returns_frames`** — UNCLASSIFIED. 
-- **`test_stack_frames_returns_running_if_not_suspended`** — UNCLASSIFIED. 
-- **`test_stack_frames_returns_y_regs_controlled_by_size`** — UNCLASSIFIED. 
-- **`test_stack_frames_works_with_hibernate`** — UNCLASSIFIED. 
-- **`test_supported_returns_false`** — UNCLASSIFIED. 
-- **`test_supported_returns_true`** — UNCLASSIFIED. 
-- **`test_toggle_instrumentations_validates_input`** — UNCLASSIFIED. 
+- **`end_per_group`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`init_per_group`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_all_functions_fail_with_undef`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_bps_work_with_a_huge_stack_depth_which_should_require_gc`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_bps_work_with_large_number_of_live_xregs`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_breakpoints_1_works`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_breakpoints_3_agrees_with_breakpoints_1`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_can_toggle_instrumentations`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_debugger_unregistered_when_dead`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_hitting_bp_avoids_blocking_debugger`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_hitting_bp_stops_and_notifies_debugger_process`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_peek_stack_frame_slot_works`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_peek_xreg_works`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_register_and_unregister_debugger`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_setting_bp_fails_on_module_loaded_without_line_bp_instrumentation`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_setting_bp_fails_on_module_not_found`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_setting_bp_fails_on_non_existent_line`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_setting_bp_fails_on_nonexecutable_line`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_setting_bp_fails_on_recently_deleted_module`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_setting_bp_fails_on_unsupported_lines`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_stack_frames_returns_breakpoint_frame`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_stack_frames_returns_catch`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_stack_frames_returns_frames`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_stack_frames_returns_running_if_not_suspended`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_stack_frames_returns_y_regs_controlled_by_size`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_stack_frames_works_with_hibernate`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_supported_returns_false`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_supported_returns_true`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
+- **`test_toggle_instrumentations_validates_input`** — ADDRESS. The whole suite is gated: five of its six recorded `init_per_group` entries
+raise `badarg` in `erl_debugger_SUITE` itself before any case runs, so most of
+this file records cases Common Test never started.
+
+Two cases do run and disagree in the informative direction.
+`test_supported_returns_false` matches `true` against DREAM's answer, and
+`test_all_functions_fail_with_undef` fails its `assertException`. Read together
+those two say DREAM reports the debugger surface as PRESENT while the suite is
+written for an emulator that reports it absent and raises `undef`.
+
+ADDRESS. `erl_debugger` is OTP 28's new debugging interface, so the useful
+question this suite raises is not whether individual entry points behave, but
+whether DREAM should be claiming support at all until they do: answering
+`supported` and then failing the group hook is the worst of both.
 
 ### `erl_link_SUITE.erl`
 
 `erts/emulator/test/erl_link_SUITE.erl`
 
-- **`busy_dist_port_link`** — UNCLASSIFIED. 
-- **`busy_dist_port_monitor`** — UNCLASSIFIED. 
-- **`dist_links`** — UNCLASSIFIED. 
-- **`dist_process_monitors`** — UNCLASSIFIED. 
-- **`links`** — UNCLASSIFIED. 
-- **`monitor_nodes`** — UNCLASSIFIED. 
-- **`otp_17127_local_link_with_simultaneous_link_unlink`** — UNCLASSIFIED. 
-- **`otp_17127_local_random`** — UNCLASSIFIED. 
-- **`process_monitors`** — UNCLASSIFIED. 
+- **`busy_dist_port_link`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`busy_dist_port_monitor`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`dist_links`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`dist_process_monitors`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`links`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`monitor_nodes`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`otp_17127_local_link_with_simultaneous_link_unlink`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`otp_17127_local_random`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
+- **`process_monitors`** — ADDRESS. Link and monitor inventories come back EMPTY. Five cases (`links`,
+`dist_links`, `dist_process_monitors`, `monitor_nodes`) match a populated list
+against `[]`, so the links or monitors the case just established are not
+reported. Two `busy_dist_port_*` cases raise `badarg`, and two `otp_17127_*`
+local cases raise `badarg` in `erlang`.
+
+ADDRESS, and the empty-list rows rank highest: an inventory that answers `[]`
+while the links exist is silently wrong, and `process_info(P, links)` and
+`monitors` are the ordinary way a supervisor or a debugger inspects a process.
+This is the same family as the `unlink/1` row the parity register already
+carries, which also reported a link state that did not match reality.
+
+`otp_17127_dist_random` exceeded its timetrap on a re-run today where the
+baseline records `ok`, under a loaded host; that one row is load-sensitive
+rather than a new divergence.
 
 ### `erts_debug_SUITE.erl`
 
@@ -589,6 +1463,16 @@ too-general claim.
 
 - **`type_tests`** — Intentional deviation. DREAM has no boot-time port where OTP has one. The case reaches erlang:ports() expecting at least one entry — OTP's is the `forker`, the erl_child_setup helper it spawns at boot to fork external processes. DREAM spawns them directly from Rust and so has no forker, which is an architectural choice with an observable trace rather than a missing feature. Synthesising a phantom port to satisfy hd/1 would be a false-parity mock.
 
+### `hash_SUITE.erl`
+
+`erts/emulator/test/hash_SUITE.erl`
+
+- **`test_native_record`** — UNCLASSIFIED. 
+- **`test_phash2`** — UNCLASSIFIED. 
+- **`test_phash2_10MB_plus_bin`** — UNCLASSIFIED. 
+- **`test_phash2_4GB_plus_bin`** — UNCLASSIFIED. 
+- **`test_phash2_binary_aligned_and_unaligned_equal`** — UNCLASSIFIED. 
+
 ### `hello_SUITE.erl`
 
 `erts/emulator/test/hello_SUITE.erl`
@@ -610,22 +1494,240 @@ too-general claim.
 
 `erts/emulator/test/jit_SUITE.erl`
 
-- **`annotate`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`init_per_suite`** — UNCLASSIFIED. 
-- **`jmsingle`** — UNCLASSIFIED. 
-- **`named_labels`** — UNCLASSIFIED. 
-- **`perfdirectory_not_set`** — UNCLASSIFIED. 
-- **`perfdirectory_set`** — UNCLASSIFIED. 
-- **`symbols`** — UNCLASSIFIED. 
+- **`annotate`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`end_per_group`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`end_per_suite`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`init_per_group`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`init_per_suite`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`jmsingle`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`named_labels`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`perfdirectory_not_set`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`perfdirectory_set`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
+- **`symbols`** — ADDRESS. The suite gates itself off and DREAM's own answer is what closes the gate:
+`init_per_suite` skips with "No point in running JIT tests on non-JIT
+emulator", because `erlang:system_info(emu_flavor)` is `emu` here and `jit` on
+OTP 29.0.5. Measured directly on both engines.
+
+That answer is questionable on its face: the stock `dreamvm` CLI defaults to
+`unsafe-jit`, so a JIT is running while the VM reports itself as the plain
+emulator. Whatever the right answer is, a program that branches on
+`emu_flavor` (as this suite does, and as `erlang:system_info/1` callers
+legitimately may) is being told something that does not match the build.
+
+ADDRESS on the reporting, which is the row that can actually be closed. What
+follows it is a separate and smaller question: these cases test BeamAsm's `perf`
+integration specifically, its perf map directory, symbol names and label
+annotation, and DREAM's JIT is Cranelift-based, so most of them would land as a
+durable boundary rather than a gap once the gate opens. Recorded per case
+rather than suite-level for exactly that reason: the gate and the cases behind
+it are two different decisions, and only the first is settled.
 
 ### `list_bif_SUITE.erl`
 
 `erts/emulator/test/list_bif_SUITE.erl`
 
 - **`t_list_to_port`** — ADDRESS. Timed out inside io_lib:chars_length while rendering a port. DREAM has no boot-time port (see the guard_SUITE and fun_SUITE entries), so the case is working with a port list OTP does not produce — check whether the timeout is a consequence of that before treating it as an io_lib throughput problem.
+
+### `map_SUITE.erl`
+
+`erts/emulator/test/map_SUITE.erl`
+
+- **`t_bif_map_merge`** — UNCLASSIFIED. 
+- **`t_bif_map_next`** — UNCLASSIFIED. 
+- **`t_gc_rare_map_overflow`** — UNCLASSIFIED. 
+- **`t_hashmap_balance`** — UNCLASSIFIED. 
+- **`t_map_compare`** — UNCLASSIFIED. 
+- **`t_update_assoc_sharing`** — UNCLASSIFIED. 
+- **`t_update_exact`** — UNCLASSIFIED. 
+- **`t_update_exact_large`** — UNCLASSIFIED. 
+
+### `match_spec_SUITE.erl`
+
+`erts/emulator/test/match_spec_SUITE.erl`
+
+- **`caller_and_return_to`** — UNCLASSIFIED. 
+- **`destructive_in_test_bif`** — UNCLASSIFIED. 
+- **`end_per_group`** — UNCLASSIFIED. 
+- **`end_per_suite`** — UNCLASSIFIED. 
+- **`faulty_seq_trace`** — UNCLASSIFIED. 
+- **`guard_bifs`** — UNCLASSIFIED. 
+- **`init_per_group`** — UNCLASSIFIED. 
+- **`ms_trace2`** — UNCLASSIFIED. 
+- **`ms_trace3`** — UNCLASSIFIED. 
+- **`ms_trace_dead`** — UNCLASSIFIED. 
+- **`otp_9422`** — UNCLASSIFIED. 
+- **`silent`** — UNCLASSIFIED. 
+- **`silent_no_ms`** — UNCLASSIFIED. 
+- **`silent_test`** — UNCLASSIFIED. 
+- **`test_1`** — UNCLASSIFIED. 
+- **`test_2`** — UNCLASSIFIED. 
+- **`test_3`** — UNCLASSIFIED. 
+- **`test_4a`** — UNCLASSIFIED. 
+- **`test_4b`** — UNCLASSIFIED. 
+- **`test_5a`** — UNCLASSIFIED. 
+- **`test_5b`** — UNCLASSIFIED. 
+- **`test_6`** — UNCLASSIFIED. 
+- **`trace_control_word`** — UNCLASSIFIED. 
+
+### `message_queue_data_SUITE.erl`
+
+`erts/emulator/test/message_queue_data_SUITE.erl`
+
+- **`basic`** — UNCLASSIFIED. 
+- **`change_to_off_heap`** — UNCLASSIFIED. 
 
 ### `module_info_SUITE.erl`
 
@@ -649,32 +1751,6 @@ too-general claim.
 - **`dist`** — UNCLASSIFIED. 
 - **`external_term_format`** — UNCLASSIFIED. 
 - **`records_module`** — UNCLASSIFIED. 
-
-### `node_container_SUITE.erl`
-
-`erts/emulator/test/node_container_SUITE.erl`
-
-- **`bad_nc`** — UNCLASSIFIED. 
-- **`cmp`** — UNCLASSIFIED. 
-- **`dist_entry_gc`** — UNCLASSIFIED. 
-- **`dist_link_refc`** — UNCLASSIFIED. 
-- **`dist_monitor_refc`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`ets_refc`** — UNCLASSIFIED. 
-- **`huge_ref`** — UNCLASSIFIED. 
-- **`iter_max_procs`** — UNCLASSIFIED. 
-- **`magic_ref`** — UNCLASSIFIED. 
-- **`match_spec_refc`** — UNCLASSIFIED. 
-- **`node_controller_refc`** — UNCLASSIFIED. 
-- **`node_table_gc`** — UNCLASSIFIED. 
-- **`persistent_term`** — UNCLASSIFIED. 
-- **`pid_wrap`** — UNCLASSIFIED. 
-- **`port_wrap`** — UNCLASSIFIED. 
-- **`ref_eq`** — UNCLASSIFIED. 
-- **`round_trip_eq`** — UNCLASSIFIED. 
-- **`term_to_binary_to_term_eq`** — UNCLASSIFIED. 
-- **`timer_refc`** — UNCLASSIFIED. 
-- **`unique_pid`** — UNCLASSIFIED. 
 
 ### `nofrag_SUITE.erl`
 
@@ -723,9 +1799,74 @@ too-general claim.
 
 `erts/emulator/test/port_trace_SUITE.erl`
 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
 
 ### `ref_SUITE.erl`
 
@@ -750,46 +1891,673 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `erts/emulator/test/sensitive_SUITE.erl`
 
-- **`meta_trace`** — UNCLASSIFIED. 
-- **`proc_trace`** — UNCLASSIFIED. 
-- **`running_trace`** — UNCLASSIFIED. 
-- **`save_calls`** — UNCLASSIFIED. 
-- **`send_trace`** — UNCLASSIFIED. 
-- **`seq_trace`** — UNCLASSIFIED. 
-- **`t_process_display`** — UNCLASSIFIED. 
-- **`t_process_info`** — UNCLASSIFIED. 
+- **`meta_trace`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
+- **`proc_trace`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
+- **`running_trace`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
+- **`save_calls`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
+- **`send_trace`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
+- **`seq_trace`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
+- **`t_process_display`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
+- **`t_process_info`** — ADDRESS. `process_flag(sensitive, true)` does not hide everything it is supposed to
+hide. All eight cases in this suite set the flag on a process and then assert
+that an observer learns nothing; DREAM hands back what the flag exists to
+withhold, and the case matches `[]` or an empty binary against real content.
+
+Confirmed directly on both engines: after `process_flag(sensitive, true)`,
+`process_info(P, backtrace)` is 0 bytes on OTP 29.0.5 and 14 bytes here, which
+is exactly what `t_process_info` and `t_process_display` report when they match
+against `<<"=proc_stack:<66>\nProgram counter: er"...>>`.
+
+One plausible half was NOT reproduced and is recorded as such: a probe that
+sets the flag FIRST and then starts `send`, `receive`, `procs` and `call`
+tracing gets zero trace messages on both engines, so the flag does suppress
+tracing that is installed afterwards. The six trace-shaped cases here
+(`proc_trace`, `send_trace`, `running_trace`, `seq_trace`, `meta_trace`,
+`save_calls`) must therefore depend on the other ORDER, tracing installed first
+and the flag set after, which OTP honours retroactively. That ordering is the
+next thing to isolate.
+
+ADDRESS, and worth reading with the trust model open: `sensitive` is the flag
+an application sets on a process handling credentials, so a leak here is a
+disclosure rather than a cosmetic difference.
 
 ### `signal_SUITE.erl`
 
 `erts/emulator/test/signal_SUITE.erl`
 
-- **`copy_literal_area_signal_basic`** — UNCLASSIFIED. 
-- **`copy_literal_area_signal_exit`** — UNCLASSIFIED. 
-- **`copy_literal_area_signal_recv`** — UNCLASSIFIED. 
-- **`copy_literal_area_signal_recv_exit`** — UNCLASSIFIED. 
-- **`copy_literal_area_signal_registers`** — UNCLASSIFIED. 
-- **`dirty_schedule`** — UNCLASSIFIED. 
-- **`dirty_signal_handling`** — UNCLASSIFIED. 
-- **`monitor_named_order_local`** — UNCLASSIFIED. 
-- **`monitor_named_order_remote`** — UNCLASSIFIED. 
-- **`monitor_nodes_order`** — UNCLASSIFIED. 
-- **`move_msgs_off_heap_signal_basic`** — UNCLASSIFIED. 
-- **`move_msgs_off_heap_signal_exit`** — UNCLASSIFIED. 
-- **`move_msgs_off_heap_signal_recv`** — UNCLASSIFIED. 
-- **`move_msgs_off_heap_signal_recv_exit`** — UNCLASSIFIED. 
-- **`parallel_signal_enqueue_race_1`** — UNCLASSIFIED. 
-- **`parallel_signal_enqueue_race_2`** — UNCLASSIFIED. 
-- **`priority_messages_alias_enable_disable`** — UNCLASSIFIED. 
-- **`priority_messages_hopefull_encoding`** — UNCLASSIFIED. 
-- **`priority_messages_link_enable_disable`** — UNCLASSIFIED. 
-- **`priority_messages_monitor_enable_disable`** — UNCLASSIFIED. 
-- **`priority_messages_old_nodes`** — UNCLASSIFIED. 
-- **`priority_messages_order`** — UNCLASSIFIED. 
-- **`simultaneous_signals_basic`** — UNCLASSIFIED. 
-- **`simultaneous_signals_exit`** — UNCLASSIFIED. 
-- **`simultaneous_signals_recv`** — UNCLASSIFIED. 
-- **`simultaneous_signals_recv_exit`** — UNCLASSIFIED. 
-- **`xm_sig_order`** — UNCLASSIFIED. 
+- **`copy_literal_area_signal_basic`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`copy_literal_area_signal_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`copy_literal_area_signal_recv`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`copy_literal_area_signal_recv_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`copy_literal_area_signal_registers`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`dirty_schedule`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`dirty_signal_handling`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`monitor_named_order_local`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`monitor_named_order_remote`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`monitor_nodes_order`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`move_msgs_off_heap_signal_basic`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`move_msgs_off_heap_signal_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`move_msgs_off_heap_signal_recv`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`move_msgs_off_heap_signal_recv_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`parallel_signal_enqueue_race_1`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`parallel_signal_enqueue_race_2`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`priority_messages_alias_enable_disable`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`priority_messages_hopefull_encoding`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`priority_messages_link_enable_disable`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`priority_messages_monitor_enable_disable`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`priority_messages_old_nodes`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`priority_messages_order`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`simultaneous_signals_basic`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`simultaneous_signals_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`simultaneous_signals_recv`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`simultaneous_signals_recv_exit`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
+- **`xm_sig_order`** — ADDRESS. `signal_SUITE` disagrees in six distinct places, grouped here by the assertion
+each family trips rather than lumped, because they are separate fixes.
+
+Eight cases match `{badmatch, 3}` in the `copy_literal_area_signal_*` and
+`simultaneous_signals_*` families, so a signal count comes back 3 where the
+case expects another number. Four `move_msgs_off_heap_signal_*` cases match
+`{badmatch, true}`. Four `priority_messages_*` cases get
+`{badmatch, {priority_messages, false}}`, which is the feature reporting itself
+as OFF rather than a wrong result: priority messages are not enabled here.
+Three `busy_dist_*_signal` cases raise `badarg` outright. Three
+`contended_signal_handling` and `dirty_signal_handling_race*` cases match
+`{badmatch, false}`. Three `monitor_*_order` and `monitor_nodes_order` cases
+raise `badarg` inside the suite's own helper.
+
+ADDRESS. The `priority_messages` family is the one to read first, because it is
+not a divergence in signal ORDER at all: the suite asks whether the feature is
+on and is told no, so those four cases have never tested ordering in either
+direction.
 
 ### `small_SUITE.erl`
 
@@ -840,270 +2608,2913 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `erts/emulator/test/timer_bif_SUITE.erl`
 
-- **`auto_cancel_yielding`** — UNCLASSIFIED. 
-- **`cancel_timer_sync`** — UNCLASSIFIED. 
-- **`cleanup`** — UNCLASSIFIED. 
-- **`huge_timeout`** — UNCLASSIFIED. 
-- **`multizero_timeout_in_timeout`** — UNCLASSIFIED. 
-- **`read_timer`** — UNCLASSIFIED. 
-- **`read_timer_async`** — UNCLASSIFIED. 
-- **`registered_process`** — UNCLASSIFIED. 
-- **`same_time_yielding`** — UNCLASSIFIED. 
-- **`same_time_yielding_with_cancel`** — UNCLASSIFIED. 
-- **`same_time_yielding_with_cancel_other`** — UNCLASSIFIED. 
-- **`suspended_scheduler_timeout`** — UNCLASSIFIED. 
+- **`auto_cancel_yielding`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`cancel_timer_sync`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`cleanup`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`huge_timeout`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`multizero_timeout_in_timeout`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`read_timer`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`read_timer_async`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`registered_process`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`same_time_yielding`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`same_time_yielding_with_cancel`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`same_time_yielding_with_cancel_other`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
+- **`suspended_scheduler_timeout`** — ADDRESS. Timer BIFs raise `badarg` where OTP answers. Six cases die inside the suite's
+own helpers (`auto_cancel_yielding`, `cleanup`, `registered_process`,
+`same_time_yielding`, `same_time_yielding_with_cancel`) and five die directly in
+`erlang` (`cancel_timer_sync`, `read_timer`, `read_timer_async`,
+`multizero_timeout_in_timeout`, `suspended_scheduler_timeout`). `huge_timeout`
+matches `true` against something else.
+
+ADDRESS. The split matters: the five `erlang`-frame rows are the BIF surface
+itself refusing an argument OTP accepts, and they are the ones to isolate
+first, because the six helper-frame rows are likely downstream of the same
+refusal.
 
 ### `trace_SUITE.erl`
 
 `erts/emulator/test/trace_SUITE.erl`
 
-- **`bad_flag`** — UNCLASSIFIED. 
-- **`cpu_timestamp`** — UNCLASSIFIED. 
-- **`dist_procs_trace`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`erl_704`** — UNCLASSIFIED. 
-- **`existing_clear`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`link_receive_call_correlation`** — UNCLASSIFIED. 
-- **`more_system_monitor_args`** — UNCLASSIFIED. 
-- **`ms_excessive_nesting`** — UNCLASSIFIED. 
-- **`new_clear`** — UNCLASSIFIED. 
-- **`procs_trace`** — UNCLASSIFIED. 
-- **`receive_trace`** — UNCLASSIFIED. 
-- **`receive_trace_non_fetching_receiver`** — UNCLASSIFIED. 
-- **`receive_trace_priority_messages`** — UNCLASSIFIED. 
-- **`self_send`** — UNCLASSIFIED. 
-- **`send_trace`** — UNCLASSIFIED. 
-- **`set_on_first_link`** — UNCLASSIFIED. 
-- **`set_on_first_spawn`** — UNCLASSIFIED. 
-- **`set_on_link`** — UNCLASSIFIED. 
-- **`set_on_spawn`** — UNCLASSIFIED. 
-- **`suspend`** — UNCLASSIFIED. 
-- **`suspend_exit`** — UNCLASSIFIED. 
-- **`suspend_opts`** — UNCLASSIFIED. 
-- **`suspend_waiting`** — UNCLASSIFIED. 
-- **`suspender_exit`** — UNCLASSIFIED. 
-- **`system_monitor_args`** — UNCLASSIFIED. 
-- **`system_monitor_badargs`** — UNCLASSIFIED. 
-- **`system_monitor_large_heap_1`** — UNCLASSIFIED. 
-- **`system_monitor_large_heap_2`** — UNCLASSIFIED. 
-- **`system_monitor_long_gc_1`** — UNCLASSIFIED. 
-- **`system_monitor_long_gc_2`** — UNCLASSIFIED. 
-- **`system_monitor_long_message_queue`** — UNCLASSIFIED. 
-- **`system_monitor_long_message_queue_ignore`** — UNCLASSIFIED. 
-- **`system_monitor_long_schedule`** — UNCLASSIFIED. 
-- **`timeout_trace`** — UNCLASSIFIED. 
-- **`trace_delivered`** — UNCLASSIFIED. 
-- **`trace_info_badarg`** — UNCLASSIFIED. 
-- **`tracer_die`** — UNCLASSIFIED. 
-- **`trap_exit_self_receive`** — UNCLASSIFIED. 
+- **`bad_flag`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`cpu_timestamp`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`dist_procs_trace`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`erl_704`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`existing_clear`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`link_receive_call_correlation`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`more_system_monitor_args`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`ms_excessive_nesting`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`new_clear`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`procs_trace`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`receive_trace`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`receive_trace_non_fetching_receiver`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`receive_trace_priority_messages`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`self_send`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`send_trace`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`set_on_first_link`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`set_on_first_spawn`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`set_on_link`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`set_on_spawn`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`suspend`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`suspend_exit`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`suspend_opts`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`suspend_waiting`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`suspender_exit`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_args`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_badargs`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_large_heap_1`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_large_heap_2`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_long_gc_1`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_long_gc_2`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_long_message_queue`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_long_message_queue_ignore`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`system_monitor_long_schedule`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`timeout_trace`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_delivered`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_info_badarg`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`tracer_die`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trap_exit_self_receive`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 
 ### `trace_bif_SUITE.erl`
 
 `erts/emulator/test/trace_bif_SUITE.erl`
 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`trace_bif`** — UNCLASSIFIED. 
-- **`trace_bif_local`** — UNCLASSIFIED. 
-- **`trace_bif_return`** — UNCLASSIFIED. 
-- **`trace_bif_timestamp`** — UNCLASSIFIED. 
-- **`trace_bif_timestamp_local`** — UNCLASSIFIED. 
-- **`trace_info_old_code`** — UNCLASSIFIED. 
-- **`trace_on_and_off`** — UNCLASSIFIED. 
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`trace_bif`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_bif_local`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_bif_return`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_bif_timestamp`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_bif_timestamp_local`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_info_old_code`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_on_and_off`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 
 ### `trace_call_count_SUITE.erl`
 
 `erts/emulator/test/trace_call_count_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
-- **`combo`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`info`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`on_and_off`** — UNCLASSIFIED. 
-- **`pause_and_restart`** — UNCLASSIFIED. 
+- **`basic`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`combo`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`info`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`on_and_off`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`pause_and_restart`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 
 ### `trace_call_memory_SUITE.erl`
 
 `erts/emulator/test/trace_call_memory_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
-- **`big_words`** — UNCLASSIFIED. 
-- **`conflict_traces`** — UNCLASSIFIED. 
-- **`delayed_gc`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`late_trace`** — UNCLASSIFIED. 
-- **`message`** — UNCLASSIFIED. 
-- **`on_load`** — UNCLASSIFIED. 
-- **`parallel_map`** — UNCLASSIFIED. 
-- **`skip`** — UNCLASSIFIED. 
-- **`spawn_memory`** — UNCLASSIFIED. 
-- **`spawn_memory_lambda`** — UNCLASSIFIED. 
-- **`trace_all`** — UNCLASSIFIED. 
+- **`basic`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`big_words`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`conflict_traces`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`delayed_gc`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`late_trace`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`message`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`on_load`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`parallel_map`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`skip`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`spawn_memory`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`spawn_memory_lambda`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_all`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 
 ### `trace_call_time_SUITE.erl`
 
 `erts/emulator/test/trace_call_time_SUITE.erl`
 
-- **`apply_bif_bug`** — UNCLASSIFIED. 
-- **`basic`** — UNCLASSIFIED. 
-- **`bif`** — UNCLASSIFIED. 
-- **`called_function`** — UNCLASSIFIED. 
-- **`catch_crash`** — UNCLASSIFIED. 
-- **`combo`** — UNCLASSIFIED. 
-- **`dead_tracer`** — UNCLASSIFIED. 
-- **`disable_ongoing`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`info`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`nif`** — UNCLASSIFIED. 
-- **`on_and_off`** — UNCLASSIFIED. 
-- **`pause_and_restart`** — UNCLASSIFIED. 
-- **`reset`** — UNCLASSIFIED. 
-- **`return_stop`** — UNCLASSIFIED. 
-- **`scheduling`** — UNCLASSIFIED. 
-- **`trace_info_killed`** — UNCLASSIFIED. 
-- **`trace_info_noblock`** — UNCLASSIFIED. 
+- **`apply_bif_bug`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`basic`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`bif`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`called_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`catch_crash`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`combo`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`dead_tracer`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`disable_ongoing`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`info`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`nif`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`on_and_off`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`pause_and_restart`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`reset`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`return_stop`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`scheduling`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_info_killed`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`trace_info_noblock`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 
 ### `trace_local_SUITE.erl`
 
 `erts/emulator/test/trace_local_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
-- **`bit_syntax`** — UNCLASSIFIED. 
-- **`concurrency`** — UNCLASSIFIED. 
-- **`delete`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`exception`** — UNCLASSIFIED. 
-- **`exception_apply`** — UNCLASSIFIED. 
-- **`exception_apply_function`** — UNCLASSIFIED. 
-- **`exception_function`** — UNCLASSIFIED. 
-- **`exception_meta`** — UNCLASSIFIED. 
-- **`exception_meta_apply`** — UNCLASSIFIED. 
-- **`exception_meta_apply_function`** — UNCLASSIFIED. 
-- **`exception_meta_function`** — UNCLASSIFIED. 
-- **`exception_meta_nocatch`** — UNCLASSIFIED. 
-- **`exception_meta_nocatch_apply`** — UNCLASSIFIED. 
-- **`exception_meta_nocatch_apply_function`** — UNCLASSIFIED. 
-- **`exception_meta_nocatch_function`** — UNCLASSIFIED. 
-- **`exception_nocatch`** — UNCLASSIFIED. 
-- **`exception_nocatch_apply`** — UNCLASSIFIED. 
-- **`exception_nocatch_apply_function`** — UNCLASSIFIED. 
-- **`exception_nocatch_function`** — UNCLASSIFIED. 
-- **`info`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`on_and_off`** — UNCLASSIFIED. 
-- **`return`** — UNCLASSIFIED. 
-- **`stack_grow`** — UNCLASSIFIED. 
-- **`systematic_on_off`** — UNCLASSIFIED. 
+- **`basic`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`bit_syntax`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`concurrency`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`delete`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`exception`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_apply`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_apply_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta_apply`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta_apply_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch_apply`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch_apply_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_meta_nocatch_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_nocatch`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_nocatch_apply`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_nocatch_apply_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`exception_nocatch_function`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`info`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`on_and_off`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`return`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`stack_grow`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`systematic_on_off`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 
 ### `trace_meta_SUITE.erl`
 
 `erts/emulator/test/trace_meta_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
-- **`combo`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`info`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`nosilent`** — UNCLASSIFIED. 
-- **`on_and_off`** — UNCLASSIFIED. 
-- **`return`** — UNCLASSIFIED. 
-- **`stack_grow`** — UNCLASSIFIED. 
-- **`tracer`** — UNCLASSIFIED. 
+- **`basic`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`combo`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`info`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`nosilent`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`on_and_off`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`return`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`stack_grow`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`tracer`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 
 ### `trace_nif_SUITE.erl`
 
 `erts/emulator/test/trace_nif_SUITE.erl`
 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`trace_nif`** — UNCLASSIFIED. 
-- **`trace_nif_local`** — UNCLASSIFIED. 
-- **`trace_nif_meta`** — UNCLASSIFIED. 
-- **`trace_nif_return`** — UNCLASSIFIED. 
-- **`trace_nif_timestamp`** — UNCLASSIFIED. 
-- **`trace_nif_timestamp_local`** — UNCLASSIFIED. 
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`trace_nif`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`trace_nif_local`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`trace_nif_meta`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`trace_nif_return`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`trace_nif_timestamp`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`trace_nif_timestamp_local`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 
 ### `trace_port_SUITE.erl`
 
 `erts/emulator/test/trace_port_SUITE.erl`
 
-- **`call_trace`** — UNCLASSIFIED. 
-- **`default_tracer`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`gc`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`process_events`** — UNCLASSIFIED. 
-- **`receive_trace`** — UNCLASSIFIED. 
-- **`receive_trace_non_scheduler`** — UNCLASSIFIED. 
-- **`return_trace`** — UNCLASSIFIED. 
-- **`schedule`** — UNCLASSIFIED. 
-- **`send`** — UNCLASSIFIED. 
-- **`tracer_port_crash`** — UNCLASSIFIED. 
+- **`call_trace`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`default_tracer`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`gc`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`process_events`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`receive_trace`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`receive_trace_non_scheduler`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`return_trace`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`schedule`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`send`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`tracer_port_crash`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 
 ### `trace_session_SUITE.erl`
 
 `erts/emulator/test/trace_session_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
-- **`call`** — UNCLASSIFIED. 
-- **`destroy`** — UNCLASSIFIED. 
-- **`error_info`** — UNCLASSIFIED. 
-- **`meta`** — UNCLASSIFIED. 
-- **`ms_enable_flags`** — UNCLASSIFIED. 
-- **`negative`** — UNCLASSIFIED. 
-- **`on_load`** — UNCLASSIFIED. 
-- **`procs`** — UNCLASSIFIED. 
-- **`return_to`** — UNCLASSIFIED. 
-- **`system_monitor_info`** — UNCLASSIFIED. 
-- **`system_monitor_long_msgq`** — UNCLASSIFIED. 
-- **`test_set_on_first_link`** — UNCLASSIFIED. 
-- **`test_set_on_first_spawn`** — UNCLASSIFIED. 
-- **`test_set_on_link`** — UNCLASSIFIED. 
-- **`test_set_on_spawn`** — UNCLASSIFIED. 
-- **`timem_basic`** — UNCLASSIFIED. 
-- **`trace_info_on_load`** — UNCLASSIFIED. 
+- **`basic`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`call`** — ADDRESS. Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
+
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
+- **`destroy`** — ADDRESS. Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
+
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
+- **`error_info`** — ADDRESS. Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
+
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
+- **`meta`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`ms_enable_flags`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`negative`** — ADDRESS. Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
+
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
+- **`on_load`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`procs`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`return_to`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`system_monitor_info`** — ADDRESS. `erts_internal:system_monitor/3` raises `badarg`, so the per-session system
+monitor cannot be installed. Both cases fail there before asserting anything
+about monitoring.
+
+ADDRESS. `trace:system_monitor/2,3` is the session-scoped form of
+`erlang:system_monitor/2`, and this is its private entry point; the suite
+reaches it through the documented wrapper.
+- **`system_monitor_long_msgq`** — ADDRESS. `erts_internal:system_monitor/3` raises `badarg`, so the per-session system
+monitor cannot be installed. Both cases fail there before asserting anything
+about monitoring.
+
+ADDRESS. `trace:system_monitor/2,3` is the session-scoped form of
+`erlang:system_monitor/2`, and this is its private entry point; the suite
+reaches it through the documented wrapper.
+- **`test_set_on_first_link`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`test_set_on_first_spawn`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`test_set_on_link`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`test_set_on_spawn`** — ADDRESS. Trace messages scoped to a session do not reach that session's tracer. Ten of
+this suite's eighteen divergences end waiting: eight report
+`{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
+directly, across `basic`, `procs`, `meta`, `return_to`, the four
+`set_on_spawn`/`set_on_link` variants, `ms_enable_flags` and `on_load`.
+
+The suite creates a session, points it at a tracer, enables a flag through the
+`trace:` session API, and waits for what that flag should produce. A timeout
+rather than a wrong message means nothing arrived at all.
+
+ADDRESS, and deliberately separate from the eleven suites in this batch that
+never start: those are gated by `trace:send/3` answering 0 in a helper, while
+this suite runs its cases and finds the messages missing. Whether the two share
+a cause is unproven; a session whose `send` switch reports 0 not delivering
+`send` traces would be the obvious guess, and `procs` and `call` timing out too
+argues it is broader than one flag.
+- **`timem_basic`** — ADDRESS. Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
+
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
+- **`trace_info_on_load`** — ADDRESS. Six separate session-API disagreements that share no cause beyond the module,
+listed rather than lumped because they are six fixes.
+
+`call` gets a `{trace, Pid, call, ...}` message whose shape the case does not
+match. `destroy` matches `[]` against a non-empty list, so something survives a
+`trace:session_destroy/1` that should not. `negative` gets `1` where it wants a
+different count. `timem_basic` reads back `{call_time, [{Pid,1,0,10}]}` and does
+not accept it. `trace_info_on_load` gets `{all, undefined}`. `error_info` dies
+in `hd/1` on an empty list while building its own error table, which is the
+suite tripping over a missing entry rather than an assertion.
+
+ADDRESS. None of these is the session-message timeout the other ten rows in
+this suite record; they run, get an answer, and disagree with it.
 
 ### `tracer_SUITE.erl`
 
 `erts/emulator/test/tracer_SUITE.erl`
 
-- **`call`** — UNCLASSIFIED. 
-- **`call_return`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`exit`** — UNCLASSIFIED. 
-- **`gc_end`** — UNCLASSIFIED. 
-- **`gc_start`** — UNCLASSIFIED. 
-- **`getting_linked`** — UNCLASSIFIED. 
-- **`getting_unlinked`** — UNCLASSIFIED. 
-- **`in`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`invalid_tracers`** — UNCLASSIFIED. 
-- **`link`** — UNCLASSIFIED. 
-- **`load`** — UNCLASSIFIED. 
-- **`out`** — UNCLASSIFIED. 
-- **`recv`** — UNCLASSIFIED. 
-- **`register`** — UNCLASSIFIED. 
-- **`reload`** — UNCLASSIFIED. 
-- **`send`** — UNCLASSIFIED. 
-- **`seq_trace`** — UNCLASSIFIED. 
-- **`spawn`** — UNCLASSIFIED. 
-- **`unlink`** — UNCLASSIFIED. 
-- **`unload`** — UNCLASSIFIED. 
-- **`unregister`** — UNCLASSIFIED. 
+- **`call`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`call_return`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`end_per_group`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`end_per_suite`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`exit`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`gc_end`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`gc_start`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`getting_linked`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`getting_unlinked`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`in`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`init_per_group`** — ADDRESS. `trace:send/3` answers 0 where OTP answers 1, and that single assertion closes
+eleven trace suites. Every one of them delegates its groups to the shared
+`trace_sessions` helper, whose `init_group/2` opens a `pre_session` and then
+asserts:
+
+    1 = trace:send(S, false, [])
+
+Measured on both engines against a freshly created session:
+
+    trace:send(S, false, [])                    OTP 1     DREAM 0
+    trace:recv(S, false, [])                    OTP 1     DREAM 0
+    trace:process(S, all, true, [send])         OTP 44    DREAM 33
+    trace:function(S, {'_','_','_'}, true, [local])  OTP 9265  DREAM 8525
+
+`process` and `function` differ only by how many processes and functions exist
+in each VM, which is not a divergence. `send` and `recv` are the two that
+disagree on a value neither engine derives from inventory: OTP reports 1 for
+the session-wide switch it just set, DREAM reports 0.
+
+`end_per_suite` is the second row this produces in each suite. Because
+`init_group/2` raised, `end_group/2` never ran, so the sessions leak and the
+teardown assertion `[] = SessionsAfter — SessionsBefore` fails with
+`[{pre_session,0},{pre_session,1}]`. It is wreckage from the same defect, not a
+session-destroy gap: `trace:session_destroy/1` answers `true` on both engines
+in a direct probe.
+
+ADDRESS, and it is the highest-leverage row in this batch: 182 recorded
+divergences across eleven suites sit behind one return value.
+- **`invalid_tracers`** — ADDRESS. Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
+- **`link`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`load`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`out`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`recv`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`register`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`reload`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`send`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`seq_trace`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`spawn`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`unlink`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`unload`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
+- **`unregister`** — VERIFY. Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 
 ### `unique_SUITE.erl`
 
@@ -1129,37 +5540,306 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `erts/test/erlc_SUITE.erl`
 
-- **`arg_overflow`** — UNCLASSIFIED. 
-- **`compile_erl`** — UNCLASSIFIED. 
-- **`compile_mib`** — UNCLASSIFIED. 
-- **`compile_script`** — UNCLASSIFIED. 
-- **`compile_yecc`** — UNCLASSIFIED. 
-- **`features`** — UNCLASSIFIED. 
-- **`features_all`** — UNCLASSIFIED. 
-- **`features_atom_warnings`** — UNCLASSIFIED. 
-- **`features_directives`** — UNCLASSIFIED. 
-- **`features_disable`** — UNCLASSIFIED. 
-- **`features_erlc_describe`** — UNCLASSIFIED. 
-- **`features_erlc_unknown`** — UNCLASSIFIED. 
-- **`features_include`** — UNCLASSIFIED. 
-- **`features_load`** — UNCLASSIFIED. 
-- **`features_macros`** — UNCLASSIFIED. 
-- **`features_runtime`** — UNCLASSIFIED. 
-- **`make_dep_options`** — UNCLASSIFIED. 
+- **`arg_overflow`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`compile_erl`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`compile_mib`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`compile_script`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`compile_yecc`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_all`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_atom_warnings`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_directives`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_disable`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_erlc_describe`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_erlc_unknown`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_include`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_load`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_macros`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`features_runtime`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
+- **`make_dep_options`** — ADDRESS. Two shapes cover all seventeen rows. Twenty-four case entries fail with
+`{test_case_failed, message_mismatch}`, which is `erlc_SUITE` comparing the
+compiler diagnostics DREAM's `erlc` prints against the reference text; ten more
+fail with `{erpc, noconnection}` in the `features_*` family, where the case
+needs a second node and does not get one.
+
+ADDRESS. The `message_mismatch` rows are diagnostic TEXT rather than compile
+results, which puts them with the `error_info` rows the parity register already
+carries: the class and the reason are right and the rendered message differs.
+The `features_*` rows belong with the node-start rows elsewhere in this batch
+and say nothing about feature flags.
 
 ### `erlexec_SUITE.erl`
 
 `erts/test/erlexec_SUITE.erl`
 
-- **`args_file`** — UNCLASSIFIED. 
-- **`args_file_env`** — UNCLASSIFIED. 
-- **`argument_too_large`** — UNCLASSIFIED. 
-- **`argument_with_option`** — UNCLASSIFIED. 
-- **`env`** — UNCLASSIFIED. 
-- **`evil_args_file`** — UNCLASSIFIED. 
-- **`long_path_env`** — UNCLASSIFIED. 
-- **`missing_args_file`** — UNCLASSIFIED. 
-- **`unicode_args_file`** — UNCLASSIFIED. 
+- **`args_file`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`args_file_env`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`argument_too_large`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`argument_with_option`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`env`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`evil_args_file`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`long_path_env`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`missing_args_file`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
+- **`unicode_args_file`** — ADDRESS. The `erl` launcher's argument surface again, this time head-on: five cases fail
+with `bad_cmd_line` (`args_file`, `args_file_env`, `env`, `evil_args_file`),
+`argument_separation` and `zdbbl_dist_buf_busy_limit` get `pang` from a node
+that should have come up, `argument_too_large` fails its `assertMatch`,
+`argument_with_option` reports "Failed to fail on -emu_flavor", and
+`long_path_env` matches `error`.
+
+ADDRESS, and this suite is the register's natural home for a shape that keeps
+surfacing elsewhere in the corpus: `+SDio` refused, `-App Key Value` parsed as
+an Erlang term, `+pc` accepted when it should be refused, and `-detached`
+mis-parsed by the multi-command CLI when no subcommand is given. `erlexec_SUITE`
+tests exactly that surface, so closing it closes the others as a side effect.
 
 ### `otp_SUITE.erl`
 
@@ -1184,55 +5864,1819 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/kernel/test/application_SUITE.erl`
 
-- **`config_change`** — UNCLASSIFIED. 
-- **`config_relative_paths`** — UNCLASSIFIED. 
-- **`configfd_bash`** — UNCLASSIFIED. 
-- **`configfd_port_program`** — UNCLASSIFIED. 
-- **`distr_changed_tc1`** — UNCLASSIFIED. 
-- **`distr_changed_tc2`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`ensure_all_started`** — UNCLASSIFIED. 
-- **`ensure_started`** — UNCLASSIFIED. 
-- **`failover`** — UNCLASSIFIED. 
-- **`failover_comp`** — UNCLASSIFIED. 
-- **`format_log_1`** — UNCLASSIFIED. 
-- **`format_log_2`** — UNCLASSIFIED. 
-- **`get_env`** — UNCLASSIFIED. 
-- **`get_key`** — UNCLASSIFIED. 
-- **`get_supervisor`** — UNCLASSIFIED. 
-- **`handle_many_config_files`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`invalid_app_file`** — UNCLASSIFIED. 
-- **`load`** — UNCLASSIFIED. 
-- **`load_use_cache`** — UNCLASSIFIED. 
-- **`nodedown_start`** — UNCLASSIFIED. 
-- **`optional_applications`** — UNCLASSIFIED. 
-- **`otp_1586`** — UNCLASSIFIED. 
-- **`otp_16504`** — UNCLASSIFIED. 
-- **`otp_2012`** — UNCLASSIFIED. 
-- **`otp_2078`** — UNCLASSIFIED. 
-- **`otp_2718`** — UNCLASSIFIED. 
-- **`otp_2973`** — UNCLASSIFIED. 
-- **`otp_3002`** — UNCLASSIFIED. 
-- **`otp_3184`** — UNCLASSIFIED. 
-- **`otp_4066`** — UNCLASSIFIED. 
-- **`otp_4227`** — UNCLASSIFIED. 
-- **`otp_5363`** — UNCLASSIFIED. 
-- **`otp_5606`** — UNCLASSIFIED. 
-- **`permissions`** — UNCLASSIFIED. 
-- **`permit_false_start_dist`** — UNCLASSIFIED. 
-- **`permit_false_start_local`** — UNCLASSIFIED. 
-- **`persistent_env`** — UNCLASSIFIED. 
-- **`script_start`** — UNCLASSIFIED. 
-- **`set_env`** — UNCLASSIFIED. 
-- **`set_env_errors`** — UNCLASSIFIED. 
-- **`set_env_persistent`** — UNCLASSIFIED. 
-- **`shutdown_application_call`** — UNCLASSIFIED. 
-- **`shutdown_deadlock`** — UNCLASSIFIED. 
-- **`shutdown_func`** — UNCLASSIFIED. 
-- **`shutdown_timeout`** — UNCLASSIFIED. 
-- **`start_phases`** — UNCLASSIFIED. 
+- **`config_change`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`config_relative_paths`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`configfd_bash`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`configfd_port_program`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`distr_changed_tc1`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`distr_changed_tc2`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`end_per_group`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`end_per_suite`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`ensure_all_started`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`ensure_started`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`failover`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`failover_comp`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`format_log_1`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`format_log_2`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`get_env`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`get_key`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`get_supervisor`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`handle_many_config_files`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`init_per_group`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`invalid_app_file`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`load`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`load_use_cache`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`nodedown_start`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`optional_applications`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_1586`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_16504`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_2012`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_2078`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_2718`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_2973`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_3002`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_3184`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_4066`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_4227`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_5363`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_5606`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`permissions`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`permit_false_start_dist`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`permit_false_start_local`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`persistent_env`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`script_start`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`set_env`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`set_env_errors`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`set_env_persistent`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`shutdown_application_call`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`shutdown_deadlock`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`shutdown_func`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`shutdown_timeout`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`start_phases`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 
 ### `bif_SUITE.erl`
 
@@ -1267,46 +7711,1486 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/kernel/test/erl_distribution_SUITE.erl`
 
-- **`allowed`** — UNCLASSIFIED. 
-- **`blocking_dist_select`** — UNCLASSIFIED. 
-- **`cmdline_setcookie_2`** — UNCLASSIFIED. 
-- **`connect_node`** — UNCLASSIFIED. 
-- **`connection_cookie`** — UNCLASSIFIED. 
-- **`differing_cookies`** — UNCLASSIFIED. 
-- **`dist_ctrl_proc_reject`** — UNCLASSIFIED. 
-- **`dist_ctrl_proc_smoke`** — UNCLASSIFIED. 
-- **`dyn_differing_cookies`** — UNCLASSIFIED. 
-- **`dyn_node_name`** — UNCLASSIFIED. 
-- **`end_per_group`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`epmd_reconnect`** — UNCLASSIFIED. 
-- **`erl_1424`** — UNCLASSIFIED. 
-- **`erl_uds_dist_smoke_test`** — UNCLASSIFIED. 
-- **`hidden_node`** — UNCLASSIFIED. 
-- **`hostnames`** — UNCLASSIFIED. 
-- **`illegal_nodenames`** — UNCLASSIFIED. 
-- **`inet_dist_options_options`** — UNCLASSIFIED. 
-- **`init_per_group`** — UNCLASSIFIED. 
-- **`monitor_nodes_cleanup`** — UNCLASSIFIED. 
-- **`monitor_nodes_combinations`** — UNCLASSIFIED. 
-- **`monitor_nodes_complex_nodedown_reason`** — UNCLASSIFIED. 
-- **`monitor_nodes_down_up`** — UNCLASSIFIED. 
-- **`monitor_nodes_errors`** — UNCLASSIFIED. 
-- **`monitor_nodes_many`** — UNCLASSIFIED. 
-- **`monitor_nodes_misc`** — UNCLASSIFIED. 
-- **`monitor_nodes_node_type`** — UNCLASSIFIED. 
-- **`monitor_nodes_nodedown_reason`** — UNCLASSIFIED. 
-- **`monitor_nodes_otp_6481`** — UNCLASSIFIED. 
-- **`net_kernel_start`** — UNCLASSIFIED. 
-- **`net_setuptime`** — UNCLASSIFIED. 
-- **`net_ticker_spawn_options`** — UNCLASSIFIED. 
-- **`nodenames`** — UNCLASSIFIED. 
-- **`setopts`** — UNCLASSIFIED. 
-- **`table_waste`** — UNCLASSIFIED. 
-- **`tick`** — UNCLASSIFIED. 
-- **`tick_change`** — UNCLASSIFIED. 
-- **`tick_intensity`** — UNCLASSIFIED. 
-- **`xdg_cookie`** — UNCLASSIFIED. 
+- **`allowed`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`blocking_dist_select`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`cmdline_setcookie_2`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`connect_node`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`connection_cookie`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`differing_cookies`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`dist_ctrl_proc_reject`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`dist_ctrl_proc_smoke`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`dyn_differing_cookies`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`dyn_node_name`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`end_per_group`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`end_per_suite`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`epmd_reconnect`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`erl_1424`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`erl_uds_dist_smoke_test`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`hidden_node`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`hostnames`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`illegal_nodenames`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`inet_dist_options_options`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`init_per_group`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_cleanup`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_combinations`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_complex_nodedown_reason`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_down_up`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_errors`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_many`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_misc`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_node_type`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_nodedown_reason`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`monitor_nodes_otp_6481`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`net_kernel_start`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`net_setuptime`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`net_ticker_spawn_options`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`nodenames`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`setopts`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`table_waste`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`tick`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`tick_change`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`tick_intensity`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`xdg_cookie`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 
 ### `erl_distribution_wb_SUITE.erl`
 
@@ -1320,16 +9204,116 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/kernel/test/erl_prim_loader_SUITE.erl`
 
-- **`file_requests`** — UNCLASSIFIED. 
-- **`get_file`** — UNCLASSIFIED. 
-- **`get_modules`** — UNCLASSIFIED. 
-- **`inet_coming_up`** — UNCLASSIFIED. 
-- **`inet_disconnects`** — UNCLASSIFIED. 
-- **`local_archive`** — UNCLASSIFIED. 
-- **`primary_archive`** — UNCLASSIFIED. 
-- **`remote_archive`** — UNCLASSIFIED. 
-- **`set_path`** — UNCLASSIFIED. 
-- **`virtual_dir_in_archive`** — UNCLASSIFIED. 
+- **`file_requests`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`get_file`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`get_modules`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`inet_coming_up`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`inet_disconnects`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`local_archive`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`primary_archive`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`remote_archive`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`set_path`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
+- **`virtual_dir_in_archive`** — ADDRESS. `erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
+
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 
 ### `erpc_SUITE.erl`
 
@@ -1359,16 +9343,376 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/kernel/test/error_logger_warn_SUITE.erl`
 
-- **`basic`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`file_utc`** — UNCLASSIFIED. 
-- **`rb_basic`** — UNCLASSIFIED. 
-- **`rb_trunc`** — UNCLASSIFIED. 
-- **`rb_utc`** — UNCLASSIFIED. 
-- **`rb_warnings_errors`** — UNCLASSIFIED. 
-- **`rb_warnings_info`** — UNCLASSIFIED. 
-- **`warnings_errors`** — UNCLASSIFIED. 
-- **`warnings_info`** — UNCLASSIFIED. 
+- **`basic`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`end_per_suite`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`file_utc`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`rb_basic`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`rb_trunc`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`rb_utc`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`rb_warnings_errors`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`rb_warnings_info`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`warnings_errors`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`warnings_info`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 
 ### `file_name_SUITE.erl`
 
@@ -1382,80 +9726,712 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/kernel/test/gen_sctp_SUITE.erl`
 
-- **`active_n`** — UNCLASSIFIED. 
-- **`api_connect_init`** — UNCLASSIFIED. 
-- **`api_connectx_init`** — UNCLASSIFIED. 
-- **`api_listen`** — UNCLASSIFIED. 
-- **`def_sndrcvinfo`** — UNCLASSIFIED. 
-- **`implicit_inet6`** — UNCLASSIFIED. 
-- **`names_multihoming_ipv4`** — UNCLASSIFIED. 
-- **`names_multihoming_ipv6`** — UNCLASSIFIED. 
-- **`names_unihoming_ipv4`** — UNCLASSIFIED. 
-- **`names_unihoming_ipv6`** — UNCLASSIFIED. 
-- **`non_block_send`** — UNCLASSIFIED. 
-- **`open_multihoming_ipv4_and_ipv6_socket`** — UNCLASSIFIED. 
-- **`open_multihoming_ipv4_socket`** — UNCLASSIFIED. 
-- **`open_multihoming_ipv6_socket`** — UNCLASSIFIED. 
-- **`peeloff_active_n`** — UNCLASSIFIED. 
-- **`peeloff_active_once_ipv4`** — UNCLASSIFIED. 
-- **`peeloff_active_once_ipv6`** — UNCLASSIFIED. 
-- **`peeloff_active_true`** — UNCLASSIFIED. 
-- **`recv_close`** — UNCLASSIFIED. 
-- **`t_simple_link_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
-- **`t_simple_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
-- **`t_simple_local_sockaddr_in_connectx_init`** — UNCLASSIFIED. 
-- **`t_simple_local_sockaddr_in_send_recv`** — UNCLASSIFIED. 
-- **`xfer_min`** — UNCLASSIFIED. 
-- **`xfer_stream_min`** — UNCLASSIFIED. 
+- **`active_n`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`api_connect_init`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`api_connectx_init`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`api_listen`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`def_sndrcvinfo`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`implicit_inet6`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`names_multihoming_ipv4`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`names_multihoming_ipv6`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`names_unihoming_ipv4`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`names_unihoming_ipv6`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`non_block_send`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`open_multihoming_ipv4_and_ipv6_socket`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`open_multihoming_ipv4_socket`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`open_multihoming_ipv6_socket`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`peeloff_active_n`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`peeloff_active_once_ipv4`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`peeloff_active_once_ipv6`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`peeloff_active_true`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`recv_close`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`t_simple_link_local_sockaddr_in6_send_recv`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`t_simple_local_sockaddr_in6_send_recv`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`t_simple_local_sockaddr_in_connectx_init`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`t_simple_local_sockaddr_in_send_recv`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`xfer_min`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
+- **`xfer_stream_min`** — ADDRESS. SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 
 ### `gen_tcp_api_SUITE.erl`
 
 `lib/kernel/test/gen_tcp_api_SUITE.erl`
 
-- **`t_connect_src_port`** — UNCLASSIFIED. 
-- **`t_fdopen`** — UNCLASSIFIED. 
-- **`t_implicit_inet6`** — UNCLASSIFIED. 
-- **`t_local_abstract`** — UNCLASSIFIED. 
-- **`t_local_basic`** — UNCLASSIFIED. 
-- **`t_local_fdopen`** — UNCLASSIFIED. 
-- **`t_local_fdopen_connect`** — UNCLASSIFIED. 
-- **`t_local_fdopen_connect_unbound`** — UNCLASSIFIED. 
-- **`t_local_fdopen_listen`** — UNCLASSIFIED. 
-- **`t_local_fdopen_listen_unbound`** — UNCLASSIFIED. 
-- **`t_module_connect`** — UNCLASSIFIED. 
-- **`t_module_listen`** — UNCLASSIFIED. 
-- **`t_shutdown_async`** — UNCLASSIFIED. 
-- **`t_simple_link_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
-- **`t_simple_local_sockaddr_in6_send_recv`** — UNCLASSIFIED. 
-- **`t_simple_local_sockaddr_in_send_recv`** — UNCLASSIFIED. 
+- **`t_connect_src_port`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_fdopen`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_implicit_inet6`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_local_abstract`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_local_basic`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_local_fdopen`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_local_fdopen_connect`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_local_fdopen_connect_unbound`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_local_fdopen_listen`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_local_fdopen_listen_unbound`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_module_connect`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_module_listen`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_shutdown_async`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_simple_link_local_sockaddr_in6_send_recv`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_simple_local_sockaddr_in6_send_recv`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
+- **`t_simple_local_sockaddr_in_send_recv`** — ADDRESS. Local (Unix-domain) and fd-adopted TCP sockets are the gap; ordinary TCP is
+not. Three cases fail with `{not_ok, {error, einval}}` (`t_local_abstract`,
+`t_local_fdopen`, `t_local_fdopen_listen`), three with
+`{not_ok, {error, eafnosupport}}` on the `fdopen_connect` family, and two with
+`{unexpected_listen_failure, ...}` on `sockaddr_in`/`in6` local sends.
+`t_connect_src_port` is different: it gets `{ok, {{127,0,0,1}, 43624}}` where
+the case wants the source port it asked for, so a bound source port is being
+ignored rather than refused.
+
+ADDRESS. `eafnosupport` for `AF_UNIX` and `einval` for an abstract socket name
+are both the address family, and they line up with the `prim_inet:open/3,4`
+DEFERRED row the register already carries; `t_connect_src_port` does not, and
+is the one silent wrong answer here.
 
 ### `gen_tcp_echo_SUITE.erl`
 
 `lib/kernel/test/gen_tcp_echo_SUITE.erl`
 
-- **`active_echo`** — UNCLASSIFIED. 
-- **`active_once_echo`** — UNCLASSIFIED. 
-- **`large_limit_active_echo`** — UNCLASSIFIED. 
-- **`limit_active_echo`** — UNCLASSIFIED. 
-- **`passive_echo`** — UNCLASSIFIED. 
-- **`slow_active_echo`** — UNCLASSIFIED. 
-- **`slow_passive_echo`** — UNCLASSIFIED. 
+- **`active_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
+
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
+- **`active_once_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
+
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
+- **`large_limit_active_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
+
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
+- **`limit_active_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
+
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
+- **`passive_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
+
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
+- **`slow_active_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
+
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
+- **`slow_passive_echo`** — ADDRESS. An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
+
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 
 ### `gen_tcp_socket_SUITE.erl`
 
 `lib/kernel/test/gen_tcp_socket_SUITE.erl`
 
-- **`active_1`** — UNCLASSIFIED. 
-- **`active_20`** — UNCLASSIFIED. 
-- **`active_5`** — UNCLASSIFIED. 
-- **`active_false`** — UNCLASSIFIED. 
-- **`active_once`** — UNCLASSIFIED. 
-- **`active_raw`** — UNCLASSIFIED. 
-- **`active_true`** — UNCLASSIFIED. 
-- **`socket_packet`** — UNCLASSIFIED. 
-- **`socket_packet_buf`** — UNCLASSIFIED. 
-- **`socket_packet_cheat`** — UNCLASSIFIED. 
-- **`socket_raw`** — UNCLASSIFIED. 
+- **`active_1`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`active_20`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`active_5`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`active_false`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`active_once`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`active_raw`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`active_true`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`socket_packet`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`socket_packet_buf`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`socket_packet_cheat`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
+- **`socket_raw`** — ADDRESS. One shape, thirty-six entries: `{sender_died, badarg}` across every `active_*`
+variant. The suite's sender process raises `badarg` and dies, so no case in the
+family gets as far as comparing data.
+
+ADDRESS, and the single `badarg` is worth isolating before any of these rows is
+read as an `active` mode divergence: nothing here has tested `{active, N}`
+semantics in either direction. `gen_tcp_socket` is the `socket`-backed
+`gen_tcp` implementation, so this is the same module family as the
+`socket_api_SUITE` rows already recorded.
 
 ### `gen_udp_SUITE.erl`
 
@@ -1492,49 +10468,1597 @@ what differs and the entry closes; if it fails there too, it belongs upstream.
 
 `lib/kernel/test/global_SUITE.erl`
 
-- **`advanced_partition`** — UNCLASSIFIED. 
-- **`bad_input`** — UNCLASSIFIED. 
-- **`basic_name_partition`** — UNCLASSIFIED. 
-- **`basic_partition`** — UNCLASSIFIED. 
-- **`both_known_1`** — UNCLASSIFIED. 
-- **`connect_all_false`** — UNCLASSIFIED. 
-- **`end_per_suite`** — UNCLASSIFIED. 
-- **`external_nodes`** — UNCLASSIFIED. 
-- **`flaw1`** — UNCLASSIFIED. 
-- **`garbage_messages`** — UNCLASSIFIED. 
-- **`global_disconnect`** — UNCLASSIFIED. 
-- **`global_groups_change`** — UNCLASSIFIED. 
-- **`global_lost_nodes`** — UNCLASSIFIED. 
-- **`leftover_name`** — UNCLASSIFIED. 
-- **`line`** — UNCLASSIFIED. 
-- **`lock_die`** — UNCLASSIFIED. 
-- **`locks`** — UNCLASSIFIED. 
-- **`locks_hidden`** — UNCLASSIFIED. 
-- **`lost_connection`** — UNCLASSIFIED. 
-- **`lost_connection2`** — UNCLASSIFIED. 
-- **`lost_unregister`** — UNCLASSIFIED. 
-- **`many_nodes`** — UNCLASSIFIED. 
-- **`mass_death`** — UNCLASSIFIED. 
-- **`name_die`** — UNCLASSIFIED. 
-- **`name_exit`** — UNCLASSIFIED. 
-- **`names`** — UNCLASSIFIED. 
-- **`names_and_locks`** — UNCLASSIFIED. 
-- **`names_hidden`** — UNCLASSIFIED. 
-- **`otp_1849`** — UNCLASSIFIED. 
-- **`otp_3162`** — UNCLASSIFIED. 
-- **`otp_5640`** — UNCLASSIFIED. 
-- **`otp_5737`** — UNCLASSIFIED. 
-- **`re_register_name`** — UNCLASSIFIED. 
-- **`register_1`** — UNCLASSIFIED. 
-- **`ring`** — UNCLASSIFIED. 
-- **`simple_disconnect`** — UNCLASSIFIED. 
-- **`simple_line`** — UNCLASSIFIED. 
-- **`simple_resolve`** — UNCLASSIFIED. 
-- **`simple_resolve2`** — UNCLASSIFIED. 
-- **`simple_resolve3`** — UNCLASSIFIED. 
-- **`simple_ring`** — UNCLASSIFIED. 
-- **`stress_partition`** — UNCLASSIFIED. 
-- **`sync_0`** — UNCLASSIFIED. 
+- **`advanced_partition`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`bad_input`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`basic_name_partition`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`basic_partition`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`both_known_1`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`connect_all_false`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`end_per_suite`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`external_nodes`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`flaw1`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`garbage_messages`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`global_disconnect`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`global_groups_change`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`global_lost_nodes`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`leftover_name`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`line`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`lock_die`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`locks`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`locks_hidden`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`lost_connection`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`lost_connection2`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`lost_unregister`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`many_nodes`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`mass_death`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`name_die`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`name_exit`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`names`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`names_and_locks`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`names_hidden`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_1849`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_3162`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_5640`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`otp_5737`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`re_register_name`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`register_1`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`ring`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`simple_disconnect`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`simple_line`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`simple_resolve`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`simple_resolve2`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`simple_resolve3`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`simple_ring`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`stress_partition`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
+- **`sync_0`** — ADDRESS. DREAM runs NOTHING in this suite: `dream = "absent"` means the case never
+started, and the recorded DREAM column for the whole file is a single
+`init_per_suite = "ok"`. Five suites in this batch stop at exactly the same
+place, 163 recorded divergences between them: `application_SUITE`,
+`global_SUITE`, `erl_distribution_SUITE`, `node_container_SUITE` and
+`error_logger_warn_SUITE`.
+
+The stopping point is the same in each: the FIRST case starts a second node
+through the legacy path, `test_server:start_node(Name, slave, [{args, ...}])`,
+and never comes back. `application_SUITE`'s log ends mid-case on
+
+    Attempt to start slave node "cp1_failover__43" with options
+    [{args," -pa ... -config .../sys"}]
+
+with no further line, and the run ends without a verdict for that case or any
+after it. A re-run on today's main reproduces it exactly and matches the
+recorded baseline, so these verdicts are current rather than stale.
+
+ADDRESS, and it is the second-largest single unlock in this batch. Note what
+this is NOT: `slave` is not `peer`, so this is a different path from the
+`?CT_PEER` rows recorded elsewhere in the corpus, and OTP's own `slave:start/3`
+still ships in `stdlib` 8.0.3 and works on the reference engine in 150 ms.
+
+One hypothesis was tested and is a TRAP rather than the cause, recorded here so
+it is not re-run: a standalone `slave:start/3` under DREAM fails with
+`error: unexpected argument '-d' found` and then `{error, timeout}` after 42 s.
+That is an artifact of the probe's own environment. `slave` builds its child
+command from `init:get_argument(progname)`, which is `"dreamvm"` when
+`PROGNAME` is unset, so the child invokes the multi-command CLI with no
+subcommand and its parser rejects `-detached` as a short-flag cluster. The
+corpus harness sets `PROGNAME=erl` deliberately, and with it set both engines
+report `progname = "erl"`, so the suite does not take that path.
+
+What the suite's child command actually resolves to, and whether it reports
+back, is the open question and the next step: under the harness `erl` on PATH
+is the reference emulator, so a C BEAM child would be handshaking with a DREAM
+master, which is worth confirming before anything else is assumed.
 
 ### `global_group_SUITE.erl`
 
@@ -12459,953 +22983,6 @@ instead. Measured on both engines: `+S1` alone is accepted by both,
 ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
 ignoring it) is a launcher matter rather than a scheduler one, and it is
 currently the whole reason this suite has no measurement of `peer` at all.
-
-### `qlc_SUITE.erl`
-
-`lib/stdlib/test/qlc_SUITE.erl`
-
-- **`append`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`cache`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`cache_list`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`cursor`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`dets`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`eep37`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`ets`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`eval`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`eval_cache`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`eval_unique`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`filesort`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`filter`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`fold`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`info`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`join_filter`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`join_lookup`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`join_merge`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`join_sort`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`keysort`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`lookup1`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`lookup2`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`manpage`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`nested_info`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`otp_5195`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`otp_6674`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`otp_7232`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`process_dies`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`skip_filters`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
-- **`sort`** — VERIFY. Stale as recorded: this case PASSES on today's main. A re-run of the whole
-suite on the current build reports it as `recorded failed, observed ok`, so the
-recorded verdict predates fixes that have since landed and the row is waiting
-for a re-record rather than for a fix.
-
-VERIFY rather than a silent deletion, because one green run is not a clean
-two-engine re-record. What settles it is `cargo xtask corpus regen` on this
-suite, which drops the entry if the pass holds.
-- **`table`** — ADDRESS. `erlang:processes/0` returns only the processes of the CALLING scheduler, not
-the node's. `qlc_SUITE` takes a `pps()` snapshot before and after every
-generated test and fails the case when the two differ, and DREAM's "before"
-snapshot is missing processes that existed the whole time: the failure report
-lists `test_server_ctrl` and `cth_log_redirect` as NEW, and the before list has
-5 entries against the after list's 9.
-
-Isolated on both engines. Thirty known pids are spawned, then eight processes
-each report what they can see:
-
-    OTP 29.0.5   every reporter, on any scheduler: 30 of 30 known, ~78 total
-    DREAM        reporter on scheduler 1:  27 of 30 known, ~59 total
-                 reporter on scheduler 8:   3 of 30 known,  ~7 total
-                 reporter on scheduler 12:  0 of 30 known,   2 total
-
-Reproducible across runs, and it disappears when every reporter happens to land
-on scheduler 1, which is what makes it easy to miss.
-
-`is_process_alive/1` answers `true` for all 30 from every reporter, so the
-processes are there and reachable; only the enumeration is partitioned. A
-single-scheduler caller sees a stable, self-consistent list, which is why a
-simple probe and most suites do not notice.
-
-ADDRESS, and worth ranking high: `processes/0` is documented to return every
-process on the local node, nothing raises, and a caller that migrates between
-two calls silently gets two different worlds. Anything that audits, monitors or
-leak-checks by enumeration is affected, not just `qlc`.
-
-FIXED for the enumeration itself: `processes/0`, the `processes_iterator/0`
-batch and `system_info(process_count)` now read the node-wide live set, and a
-reporter on any of eight schedulers sees all thirty known pids.
-
-The verdict above has NOT been re-recorded, because the suite no longer
-finishes under DREAM inside its 907 s budget, for a second reason the fix
-exposed rather than caused. `pps/0` calls `process_info/2` on every pid
-`processes/0` returns; that list now contains sibling-owned pids, which it
-never did before. Measured on this build at `+S 12`, one `process_info/2`
-call costs 0.5 us against a pid the caller shares a scheduler with and
-1161 us against a sibling-owned one, where OTP charges 0.06 us and 0.03 us
-respectively. Sweeping 243 pids therefore went from 87 us to 43 499 us, and
-`pps/0` from 583 us to 23 598 us against OTP's 719 us.
-
-The targets in that measurement are parked in `receive`, which puts the
-remote cost in the same family as the cross-scheduler signal wake already
-fixed for `exit/2`: a parked target appears to serve the introspect request
-at poll latency rather than when its home scheduler is poked. Closing that
-is what should re-record this suite.
 
 ### `rand_SUITE.erl`
 
