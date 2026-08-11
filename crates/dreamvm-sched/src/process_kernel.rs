@@ -2399,7 +2399,7 @@ impl ProcessKernel {
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
                     let alive = pid
                         .local_parts(self.services.identity_domain())
-                        .is_some_and(|_| self.table.is_alive(&pid));
+                        .is_some_and(|_| ResidentOps::bind(&mut self.table, None).is_alive(&pid));
                     let _ = reply.send(alive);
                 }
                 SubstrateQuery::CanonicalLocalPid { pid, reply } => {
@@ -5444,6 +5444,73 @@ mod tests {
     }
 
     #[test]
+    fn native_liveness_query_preserves_local_and_nonlocal_terminals() {
+        let mut kernel = ProcessKernel::new();
+        let live = kernel.table.spawn(SpawnOpts::default());
+        let stale = kernel
+            .table
+            .identity_domain()
+            .mint_pid(live.id(), live.serial().wrapping_add(1))
+            .expect("a stale serial remains a valid local pid identity");
+        let remote = DreamPid::external(ErlPid::new(
+            erly_symbols::Atom::known("peer@host"),
+            42,
+            0,
+            1,
+        ));
+        let query_tx = kernel.substrate_query_sender();
+
+        let (live_tx, live_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::IsProcessAlive {
+                pid: live.clone(),
+                reply: live_tx,
+            })
+            .expect("query lane remains open");
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::IsProcessAlive {
+                pid: stale,
+                reply: stale_tx,
+            })
+            .expect("query lane remains open");
+        let (remote_tx, remote_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::IsProcessAlive {
+                pid: remote,
+                reply: remote_tx,
+            })
+            .expect("query lane remains open");
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        drop(dropped_rx);
+        query_tx
+            .send(SubstrateQuery::IsProcessAlive {
+                pid: live.clone(),
+                reply: dropped_tx,
+            })
+            .expect("query lane remains open");
+
+        assert!(kernel.drain_queries());
+        assert!(live_rx.recv().expect("the live query replies"));
+        assert!(!stale_rx.recv().expect("the stale query replies"));
+        assert!(
+            !remote_rx.recv().expect("the remote query replies"),
+            "the native-only kernel cannot claim remote liveness"
+        );
+
+        kernel.exit_process(&live, ExitReason::Kill);
+        let (dead_tx, dead_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::IsProcessAlive {
+                pid: live,
+                reply: dead_tx,
+            })
+            .expect("query lane remains open");
+        assert!(kernel.drain_queries());
+        assert!(!dead_rx.recv().expect("the dead query replies"));
+    }
+
+    #[test]
     fn query_authority_rejects_foreign_domain_pid_with_matching_wire_fields() {
         let mut kernel = ProcessKernel::new();
         let local_key = kernel.table.spawn(SpawnOpts::default());
@@ -5472,6 +5539,13 @@ mod tests {
                 reply: canonical_tx,
             })
             .expect("query lane remains open");
+        let (alive_tx, alive_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::IsProcessAlive {
+                pid: foreign_pid.clone(),
+                reply: alive_tx,
+            })
+            .expect("query lane remains open");
         let (kill_tx, kill_rx) = std::sync::mpsc::channel();
         query_tx
             .send(SubstrateQuery::KillProcess {
@@ -5485,6 +5559,10 @@ mod tests {
             canonical_rx.recv().expect("canonical query replies"),
             None,
             "a foreign-domain wrapper cannot be canonicalized as local"
+        );
+        assert!(
+            !alive_rx.recv().expect("liveness query replies"),
+            "a foreign-domain wrapper cannot observe the matching local process"
         );
         assert!(
             !kill_rx.recv().expect("kill query replies"),

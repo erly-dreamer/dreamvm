@@ -243,6 +243,56 @@ fn substrate_process_summary_uses_one_owned_semantic_snapshot() {
 }
 
 #[test]
+fn substrate_liveness_uses_one_lazy_semantic_observation() {
+    for (relative, branch) in [
+        (
+            "crates/dreamvm-sched/src/run_loop/drain.rs",
+            ".is_none_or(|_| ResidentOps::bind",
+        ),
+        (
+            "crates/dreamvm-sched/src/process_kernel.rs",
+            ".is_some_and(|_| ResidentOps::bind",
+        ),
+    ] {
+        let source = read(workspace_root().join(relative));
+        let start = source
+            .find("SubstrateQuery::IsProcessAlive { pid, reply } =>")
+            .unwrap_or_else(|| panic!("{relative} must handle IsProcessAlive"));
+        let end = source[start..]
+            .find("SubstrateQuery::CanonicalLocalPid")
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("{relative} must keep the following identity arm"));
+        let arm = &source[start..end];
+        assert_eq!(
+            arm.matches("ResidentOps::bind").count(),
+            1,
+            "{relative} must bind lifecycle observation once for a local pid"
+        );
+        assert!(arm.contains(branch));
+        assert!(arm.contains(".is_alive(&pid)"));
+        assert!(
+            arm.find("ResidentOps::bind")
+                .expect("semantic bind remains")
+                > arm.find(branch).expect("local-only lazy branch remains"),
+            "{relative} must not construct ResidentOps for its nonlocal branch"
+        );
+        let raw_access = arm
+            .replace(
+                "ResidentOps::bind(&mut self.kernel.table, None)",
+                "ResidentOps::bind(<resident-store>, None)",
+            )
+            .replace(
+                "ResidentOps::bind(&mut self.table, None)",
+                "ResidentOps::bind(<resident-store>, None)",
+            );
+        assert!(
+            !raw_access.contains(".table.") && !raw_access.contains("process_table"),
+            "{relative} must not reacquire raw table liveness authority"
+        );
+    }
+}
+
+#[test]
 fn raw_process_table_summary_is_not_cross_crate_authority() {
     let source = read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/table.rs"));
     assert!(source.contains("pub(crate) fn process_summary("));

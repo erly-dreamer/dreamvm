@@ -596,9 +596,12 @@ non-PID owner remains separate.
   `IsProcessAlive`, `KillProcess`, `ProcessSummary`, and
   `LargestProcessMemoryPart` by their PID, and leaves every other variant
   untargeted. That classification chooses a numeric scheduler home. BEAM and
-  native owners duplicate table-based apply logic, while migration buffers
-  queries against a destination home and one-shot reply senders carry no common
-  close terminal.
+  native owners still duplicate table-based apply logic. Their
+  `IsProcessAlive` terminals now enter the same table-backed semantic operation
+  only after local identity classification and owner routing; the local path
+  retains one resident-map probe, and each runtime retains its prior nonlocal
+  answer without entering resident storage. Migration buffers queries against
+  a destination home and one-shot reply senders carry no common close terminal.
 - **C3 authority:** `RustlerNifSend` is an ordered effect from the exact caller
   lane to the target `ArrivalCell`; `KillProcess` is an exact terminal target
   effect. `IsProcessAlive` reads exact directory lifecycle and
@@ -621,7 +624,9 @@ non-PID owner remains separate.
   `SubstrateQueryRouter` home selection, `pending_migration_queries`, and the
   duplicate BEAM and native table-apply authorities. The enum may remain as
   transport only after typed effect, lifecycle, service, inspection, and fanout
-  operations own routing and terminal reply semantics.
+  operations own routing and terminal reply semantics. Replace the current
+  owner-local `ResidentOps::is_alive` implementation with the exact directory
+  lifecycle observation; it does not justify an inspection `RunLease`.
 - **VM and density risk:** query generations, reply terminals, and fanout state
   are request scoped. No query cell, snapshot buffer, or inspection word enters
   every process.

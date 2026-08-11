@@ -384,7 +384,31 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
             reply: summary_tx.into(),
         })
         .expect("victim query lane remains open");
+    let (alive_tx, alive_rx) = std::sync::mpsc::channel();
+    scheds[VICTIM]
+        .substrate_query_sender()
+        .send(SubstrateQuery::IsProcessAlive {
+            pid: p.clone(),
+            reply: alive_tx,
+        })
+        .expect("victim query lane remains open");
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    drop(dropped_rx);
+    scheds[VICTIM]
+        .substrate_query_sender()
+        .send(SubstrateQuery::IsProcessAlive {
+            pid: p.clone(),
+            reply: dropped_tx,
+        })
+        .expect("victim query lane remains open");
     let _ = scheds[VICTIM].run_one();
+    assert!(
+        matches!(
+            alive_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "liveness must wait while its exact resident is in migration flight"
+    );
 
     // ---- Phase 3: T drains -> installs the Process + Task, enqueues P, and then
     // drains the forwarded Send into P's mailbox.
@@ -394,6 +418,12 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
         .expect("thief replies after installing the process")
         .expect("a query that races the handoff waits for the process records");
     assert_summary_after_admission(&migrated_summary, &baseline_summary, 1);
+    assert!(
+        alive_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("thief replies to held liveness after installation"),
+        "the exact resident remains live after the migration handoff"
+    );
     // Drive T a couple more slots so the forwarded message + any wakeups settle.
     for _ in 0..4 {
         let _ = scheds[THIEF].run_one();

@@ -1036,6 +1036,14 @@ Rust module path as cold executable-census evidence.
 Its owned `ProcessSummary` operation is the only cross-crate live per-process
 summary surface. Both off-VM query consumers bind that operation after routing
 to the resident owner; the underlying table projection remains crate-private.
+Both off-VM `IsProcessAlive` consumers likewise enter the existing semantic
+operation only for a PID classified as local. The BEAM owner retains its
+conservative `true` answer for a nonlocal PID, while the native-only owner
+retains `false`; neither constructs `ResidentOps` for that branch. A local
+answer still performs one resident-map probe through the current table-backed
+implementation. The exact directory lifecycle observation, query generation,
+and reply terminal remain part of the later `ArrivalCell` cutover; this packet
+does not mint an inspection or run lease.
 Boot-time native registration validation also consumes the existing owned
 resident-PID snapshot to select a protected ETS caller, then ends resident
 authority before reading atom or ETS state. That one pre-readiness operation

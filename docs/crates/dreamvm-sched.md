@@ -148,6 +148,16 @@ summary operation. The later exact-generation inspection request can replace
 this call-scoped implementation without changing the public query or adding
 resident state.
 
+The paired off-VM `IsProcessAlive` terminals now use the existing semantic
+liveness operation after the same owner routing and migration holding. A local
+query constructs one call-scoped `ResidentOps` and performs the same single
+resident-map probe as the former raw call. The BEAM path still treats a
+nonlocal PID as conservatively alive, while the native-only path still rejects
+it; neither branch enters resident storage. This is a table-backed owner-local
+precursor, not the selected exact directory lifecycle request. Query
+generation, reply ownership, and the final `ArrivalCell` observation remain
+open, and no `RunLease` is minted by this read.
+
 The broader service boundary still has to absorb narrow timer, resource,
 distribution, host, code, and topology operations before the resident storage
 flip. Whole-table access remains current only for operations that still require

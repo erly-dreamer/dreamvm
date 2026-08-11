@@ -186,7 +186,12 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
         setup_rx.recv().expect("scheduler setup");
 
     // The query-wired Tx (what the global host's drive task builds).
-    let tx = DreamSubstrateTx::with_query(host_op_tx, query_tx, pid_gen, Arc::clone(&atom_table));
+    let tx = DreamSubstrateTx::with_query(
+        host_op_tx,
+        query_tx.clone(),
+        pid_gen,
+        Arc::clone(&atom_table),
+    );
 
     // --- whereis: the name was registered directly in the table, never via the
     // Tx, so the push-only snapshot would return None. The authoritative query
@@ -204,6 +209,19 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     assert!(
         tx.is_process_alive(&live_pid.to_erly()),
         "authoritative is_process_alive must read the live table (true)"
+    );
+
+    let remote = DreamPid::external(erly_symbols::Pid::new(Atom::known("peer@host"), 42, 0, 1));
+    let (remote_tx, remote_rx) = channel();
+    query_tx
+        .send(SubstrateQuery::IsProcessAlive {
+            pid: remote,
+            reply: remote_tx,
+        })
+        .expect("query lane remains open");
+    assert!(
+        remote_rx.recv().expect("the remote query replies"),
+        "the BEAM host query keeps nonlocal liveness conservative"
     );
 
     // Reap the pid on the scheduler thread, then re-query: the authoritative
@@ -363,7 +381,7 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
     let (stale_tx, stale_rx) = channel();
     query_tx
         .send(SubstrateQuery::ProcessSummary {
-            pid: stale_target,
+            pid: stale_target.clone(),
             reply: stale_tx.into(),
         })
         .expect("primary scheduler query lane remains open");
@@ -386,6 +404,19 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
             .recv_timeout(Duration::from_secs(1))
             .expect("resident scheduler replies"),
         "liveness must be read from the resident scheduler"
+    );
+    let (stale_alive_tx, stale_alive_rx) = channel();
+    query_tx
+        .send(SubstrateQuery::IsProcessAlive {
+            pid: stale_target,
+            reply: stale_alive_tx,
+        })
+        .expect("primary scheduler query lane remains open");
+    assert!(
+        !stale_alive_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the resident scheduler replies to stale liveness"),
+        "a wire-shaped pid with the wrong serial is not alive"
     );
     assert!(query_kill_process(&query_tx, target.clone()));
 

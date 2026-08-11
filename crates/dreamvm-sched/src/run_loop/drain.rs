@@ -3383,7 +3383,7 @@ impl Scheduler {
             SubstrateQuery::IsProcessAlive { pid, reply } => {
                 let alive = pid
                     .local_parts(self.kernel.services.identity_domain())
-                    .is_none_or(|_| self.kernel.table.is_alive(&pid));
+                    .is_none_or(|_| ResidentOps::bind(&mut self.kernel.table, None).is_alive(&pid));
                 // A dropped receiver means the host stopped waiting; ignore.
                 let _ = reply.send(alive);
             }

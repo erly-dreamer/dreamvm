@@ -380,14 +380,26 @@ fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
     scheds[ONLINE]
         .substrate_query_sender()
         .send(SubstrateQuery::ProcessSummary {
-            pid: receiver_pid,
+            pid: receiver_pid.clone(),
             reply: summary_tx.into(),
+        })
+        .expect("online query lane remains alive");
+    let (alive_tx, alive_rx) = mpsc::channel();
+    scheds[ONLINE]
+        .substrate_query_sender()
+        .send(SubstrateQuery::IsProcessAlive {
+            pid: receiver_pid,
+            reply: alive_tx,
         })
         .expect("online query lane remains alive");
     let _ = scheds[ONLINE].run_one();
     assert!(
         matches!(summary_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
         "the query is waiting at the receiver's old owner"
+    );
+    assert!(
+        matches!(alive_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "liveness waits with the resident at its offline prior owner"
     );
 
     let gated = scheds[OFFLINE].run_one_gated();
@@ -402,6 +414,12 @@ fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
         .try_recv()
         .expect("the query follows the receiver's migration")
         .expect("the receiver is live when the new owner answers");
+    assert!(
+        alive_rx
+            .try_recv()
+            .expect("liveness follows the receiver's migration"),
+        "the resident remains live after offline evacuation"
+    );
     assert_summary_after_admission(&summary, &baseline_summary, 1);
     assert_eq!(
         summary.reductions, reductions_before,
