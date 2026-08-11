@@ -540,10 +540,12 @@ impl Scheduler {
     /// OTP's dispatcher (`erl_trace.c` `SYS_MSG_TYPE_ERRLGR`: "Bad logger
     /// process, send to kernel 'logger' process"). Without that reset a crashed
     /// proxy would silence every later emulator report.
-    fn resolve_system_logger(&self) -> Option<DreamPid> {
-        let registered_logger = |me: &Self| -> Option<DreamPid> {
-            let idx = me.env.atom_table.intern("logger").ok()?;
-            match me.kernel.table.whereis_name(&idx)? {
+    fn resolve_system_logger(&mut self) -> Option<DreamPid> {
+        let atom_table = &self.env.atom_table;
+        let residents = ResidentOps::bind(&mut self.kernel.table, None);
+        let registered_logger = |residents: &ResidentOps<'_>| -> Option<DreamPid> {
+            let logger = atom_table.intern("logger").ok()?;
+            match residents.whereis_name(&logger)? {
                 dreamvm_process::RegName::Pid(pid) => Some(pid),
                 // The emulator enqueues into a mailbox; a port registered under
                 // this name is not a system-logger destination.
@@ -552,7 +554,7 @@ impl Scheduler {
         };
         let flag = self.env.vm_registries.system_flags.system_logger();
         match flag.view() {
-            ReprView::Pid(pid) if self.kernel.table.is_alive_observed(pid) => Some(pid.clone()),
+            ReprView::Pid(pid) if residents.is_alive_observed(pid) => Some(pid.clone()),
             ReprView::Pid(_) => {
                 self.env
                     .vm_registries
@@ -560,9 +562,9 @@ impl Scheduler {
                     .swap_system_logger(&Term::atom(
                         erly_symbols::Atom::from_utf8(b"logger").expect("static atom"),
                     ));
-                registered_logger(self)
+                registered_logger(&residents)
             }
-            ReprView::Atom(a) if a.atom().as_str() == "logger" => registered_logger(self),
+            ReprView::Atom(a) if a.atom().as_str() == "logger" => registered_logger(&residents),
             // `undefined`, or anything `system_flag` could not have stored.
             _ => None,
         }
@@ -612,15 +614,15 @@ impl Scheduler {
         // The dying process's identity: the `~p` argument, the metadata `pid`,
         // and its group leader. A process that never had one explicitly set is
         // its own group leader, matching `erlang:group_leader/0`'s fallback.
-        let Some((pid_term, gl_term)) = self.kernel.table.get(erl_pid).map(|p| {
-            let pid = Term::from(p.pid.clone());
-            let gl = p
-                .group_leader
-                .clone()
-                .map_or_else(|| pid.clone(), Term::from);
-            (pid, gl)
-        }) else {
-            return;
+        let (pid_term, gl_term) = {
+            let residents = ResidentOps::bind(&mut self.kernel.table, None);
+            let Some(pid) = residents.resident_pid(erl_pid) else {
+                return;
+            };
+            let gl = residents
+                .group_leader(erl_pid)
+                .unwrap_or_else(|| pid.clone());
+            (Term::from(pid), Term::from(gl))
         };
 
         // The node-qualified format is not cosmetic: OTP switches on
@@ -681,7 +683,7 @@ impl Scheduler {
             args_list,
             meta,
         ]);
-        self.kernel.table.deliver_routed(&target, message);
+        ResidentOps::bind(&mut self.kernel.table, None).deliver_routed(&target, message);
     }
 
     /// Spawn a new process that will execute `entry` against `module`.
@@ -5501,6 +5503,64 @@ impl Scheduler {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod emulator_logger_tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+
+    #[test]
+    fn live_pid_logger_does_not_intern_fallback_name_at_atom_cap() {
+        let mut scheduler = Scheduler::new(AtomTable::new(1_024), BifTable::new());
+        assert!(
+            scheduler.atom_table().existing("logger").is_none(),
+            "the bare scheduler fixture set must not pre-admit the fallback name"
+        );
+        let logger = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let dying = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        scheduler
+            .env
+            .vm_registries
+            .system_flags
+            .swap_system_logger(&Term::from(logger.clone()));
+
+        while scheduler.atom_table().len() < scheduler.atom_table().capacity() {
+            let suffix = scheduler.atom_table().len();
+            scheduler
+                .atom_table()
+                .intern(&format!("logger_cap_sentinel_{suffix}"))
+                .expect("each remaining atom-table slot must be fillable");
+        }
+        assert_eq!(
+            scheduler.atom_table().len(),
+            scheduler.atom_table().capacity()
+        );
+        assert!(scheduler.atom_table().existing("logger").is_none());
+
+        assert_eq!(scheduler.resolve_system_logger(), Some(logger.clone()));
+        scheduler.emit_uncaught_error_report(
+            &dying,
+            &Term::atom(erly_symbols::Atom::from_utf8(b"boom").expect("static atom")),
+        );
+
+        assert_eq!(
+            scheduler
+                .process_table()
+                .get(&logger)
+                .expect("live logger remains resident")
+                .inbox
+                .peek_all()
+                .len(),
+            1,
+            "a full atom table must not drop an event routed to a live logger pid"
+        );
+        assert!(
+            scheduler.atom_table().existing("logger").is_none(),
+            "the live-pid branch must never intern the registered-name fallback"
+        );
     }
 }
 

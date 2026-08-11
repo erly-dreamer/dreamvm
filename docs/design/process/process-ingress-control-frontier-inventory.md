@@ -715,7 +715,8 @@ non-PID owner remains separate.
   take_pending_dist_links, take_pending_dist_exits,
   take_pending_dist_link_exits, take_pending_dist_relationship_noprocs,
   take_pending_dist_unlinks, take_pending_dist_spawn_requests,
-  take_pending_dist_spawn_links, take_pending_dist_spawn_req_replies,
+  take_pending_dist_spawn_links, take_pending_dist_spawn_monitors,
+  take_pending_dist_spawn_req_replies,
   record_dist_spawn_reply_state, take_dist_spawn_reply_state,
   has_dist_spawn_reply_state, install_dist_spawn_cleanup_registry,
   dist_spawn_cleanup_registry, set_dist_spawn_cleanup_scheduler_shards,
@@ -736,8 +737,11 @@ non-PID owner remains separate.
   PID-targeted event after migration. Node, connection, and busy-port control
   share the same event enum but do not name one resident. Per-table outbound
   queues, scheduler reply queues, shared name and channel monitor maps,
-  per-resident spawn-reply state, and a VM-shared late-reply cleanup registry
-  each retain a different part of distribution progress and cleanup authority.
+  queued node-down spawn-monitor consequences, per-resident spawn-reply state,
+  and a VM-shared late-reply cleanup registry each retain a different part of
+  distribution progress and cleanup authority. Node-down currently drains
+  `pending_dist_spawn_monitors` and applies each observer consequence through
+  raw table mutation plus `pending_wakeups`.
 - **C3 authority:** PID, alias, registered-name, and spawn-target consequences
   resolve once to exact VM-domain PID generation and enter `ArrivalCell`.
   Node and connection lifecycle remain distribution authority; their fanout
@@ -754,8 +758,11 @@ non-PID owner remains separate.
   apply boundary. Replace process-table queues and relationship maps with typed
   connection-owned output and exact-generation arrival capabilities; retain
   cold spawn cleanup only until every request, reply, and late cleanup has one
-  terminal owner. Registered-name and alias resolution must not retain a stale
-  numeric PID across close or reuse.
+  terminal owner. In particular, move `pending_dist_spawn_monitors` to the
+  distribution owner and admit each node-down monitor result through the
+  observer's exact `ArrivalCell`; apply it only under that resident's
+  `RunLease`, including its one wake decision. Registered-name and alias
+  resolution must not retain a stale numeric PID across close or reuse.
 - **VM and density risk:** distribution state stays per VM or connection and
   absent when distribution is disabled. Fanout cost is proportional to actual
   relationships, never all resident processes.
@@ -864,7 +871,7 @@ non-PID owner remains separate.
   `trap_future_with_process_local_build`,
   `trap_blocking_with`, and `store_and_wake`;
   `crates/dreamvm-process/src/process.rs`:
-  `Process::has_pending_trap_interrupt_exit`;
+  `Process::{has_pending_trap_interrupt_exit, settle_io_reply_on_down}`;
   `crates/dreamvm-process/src/table.rs`:
   `ProcessTable::{install_pending_trap, publish_pending_trap,
   pids_with_pending_traps}`; `crates/dreamvm-sched/src/run_loop/drain.rs`:
@@ -876,7 +883,9 @@ non-PID owner remains separate.
   result into resident state at a scheduler boundary. Blocking submission owns
   a cancellation token, while ordinary completion polling and exit-signal
   interruption independently decide when the future, result, and worker guard
-  are dropped.
+  are dropped. A synchronous I/O server DOWN currently settles its observer's
+  trap reply slot at the table's signal-production sites, before the ordinary
+  observer signal drain and without first withdrawing queue membership.
 - **C3 authority:** the resident owns one pending completion recipe. External
   completion publishes only owned data, reserves the exact `ArrivalCell`, and
   advances wake. Poll, cancellation, result installation, GC, and close occur
@@ -888,8 +897,12 @@ non-PID owner remains separate.
   interruption match OTP trap-exit rules and cannot discard a completed result
   after its effects became accepted.
 - **Bridge or deletion:** delete independent completion wake meanings and
-  table candidate publication after one arrival frontier owns them. Term
-  completion conversion is owned by V1a, not this row.
+  table candidate publication after one arrival frontier owns them. Preserve
+  the synchronous I/O rendezvous result, but admit its DOWN through the exact
+  observer arrival and perform `settle_io_reply_on_down` only under that
+  resident's `RunLease`; signal production cannot remain an alternate queued-
+  resident mutation authority. Term completion conversion is owned by V1a,
+  not this row.
 - **VM and density risk:** pending trap state remains lazy and indexed. No
   polling scan over all processes and no fixed native spill is added to every
   resident.

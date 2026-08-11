@@ -71,3 +71,50 @@ fn resident_ops_has_no_raw_storage_escape_surface() {
         );
     }
 }
+
+fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("expected function signature: {signature}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("function body must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1).expect("function braces must balance");
+                if depth == 0 {
+                    return &source[body_start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("function body must close: {signature}");
+}
+
+#[test]
+fn scheduler_emulator_logger_uses_semantic_resident_operations() {
+    let source = read(workspace_root().join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    for signature in [
+        "fn resolve_system_logger(&mut self)",
+        "fn emit_uncaught_error_report(",
+    ] {
+        let body = function_body(&source, signature);
+        assert!(
+            body.contains("ResidentOps::bind"),
+            "{signature} must enter resident storage through ResidentOps"
+        );
+        let raw_table_access = body.replace(
+            "ResidentOps::bind(&mut self.kernel.table, None)",
+            "ResidentOps::bind(<resident-store>, None)",
+        );
+        assert!(
+            !raw_table_access.contains("self.kernel.table"),
+            "{signature} must not regain raw resident authority"
+        );
+    }
+}
