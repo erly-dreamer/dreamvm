@@ -410,7 +410,17 @@ evidence feature are deleted. Repository history retains that comparison; the
 maintained proof surface is now the selected B5 module below.
 
 The private selected `execution_word/region_set/storage.rs` module now contains
-the first production-shaped B5 precursor. It closes checked fresh-owner layout
+the production-shaped B5 precursor and the sole type named `RegionSetOwner`.
+The move-only owner is exactly eight bytes with eight-byte alignment. Its empty
+allocation is the exact 32-byte B5 header, whose real publication marker now
+drives the scheduler's higher-ranked root admission. Direct admission validates
+an exact indexed B5 object start, and cold admission validates the complete
+qualified descriptor locus and payload. Term-domain, allocation, and fixed
+empty-layout failures remain distinct and occur before the callback. The older
+128-byte Slice-4 attachment carrier is private historical 5c evidence and
+cannot enter B5 admission or collection.
+
+The selected owner closes checked fresh-owner layout
 and one-allocation construction, exact initialized-prefix rollback,
 provenance-derived direct and qualified cold-record projection, retained
 deallocation layout, checked spare capacity, and exactly-once close,
@@ -651,18 +661,20 @@ only. It selects no current schema, size bound, locator, generation, or
 indirection budget. Slice 5c must rerun the packet against current main before
 making any such decision.
 
-This crate owns the backend-neutral `RegionSetOwner` storage and projection
+This crate owns the canonical coallocated B5 `RegionSetOwner` and projection
 core. In 5b each occupied cold descriptor slot contains one complete qualified
 payload under `DescriptorSlotGeneration`. The core validates owner generation,
 scope epoch, slot generation, payload kind, range, alignment, exact object
 start, and boxed or cons kind in owner-local O(1) work. A reference carries no
-receipt or ownership. The core does not select heap growth, collection,
-scheduling, or mailbox policy. Object-start metadata, block directories,
-bitmap layout, and other physical indexing remain private and reversible
-behind density evidence. `dreamvm-gc` composes this core inside `ProcessHeap`
-and owns its exclusive mutation and collection policy. `RegionAttachment`,
-attachment occupancy, publication guards, attachment-specific ownership, and
-attached receipts remain unselected 5c concerns.
+receipt or ownership. Its private stopped transaction supplies collection
+mechanics only for the already admitted universe; it does not select heap
+growth, promotion, resizing, scheduling, or mailbox policy. Object-start
+metadata, block directories, bitmap layout, and other physical indexing remain
+private and reversible behind density evidence. `dreamvm-gc` composes this core
+inside `ProcessHeap` and owns its exclusive mutation and collection policy.
+`RegionAttachment`, attachment occupancy, publication guards,
+attachment-specific ownership, and attached receipts remain unselected 5c
+concerns.
 
 The owner replaces the safe young and old vectors and old `HeapRegions` in C1
 slice 5b. It is never an additive sidecar, `ProcessRareState` field, scheduler
@@ -1033,7 +1045,7 @@ Partitioning one segment drops only that segment's carrier. The shared
 allocation remains alive through the other carrier. Exact-generation literals
 need adapters from `dreamvm-ir` and `dreamvm-code-server` into the layer-4
 literal-generation carrier. This crate owns storage and manifest pairing in
-the backend-neutral `RegionSetOwner` core. `dreamvm-gc` owns collection policy
+the canonical B5 `RegionSetOwner` core. `dreamvm-gc` owns collection policy
 and `dreamvm-process` owns mailbox and Fragment share-state policy; neither
 owns a second attachment representation.
 
@@ -1111,8 +1123,9 @@ contains its audited tagged-pointer kernel.
   subterm retention. All packets remain shadow-only and make no production
   representation selection.
 - `term-heap-kernel-migration` selects the maintainer-only C1 migration
-  vertical for implemented slices 1 through 4. It changes no production term
-  constructor and is
+  vertical. Its selected eight-byte B5 owner supplies the private stopped
+  kernel and the scheduler's non-escaping empty-owner root-admission proof. It
+  changes no production term constructor and is
   rejected if Cargo also selects either `unsafe-arena` or the internal
   `legacy-owning-term-abi` requirement.
   Every generated native entry forwards the latter requirement. Safe lowering
@@ -1433,6 +1446,7 @@ cargo test -p dreamvm-term --no-default-features \
 for test_name in \
   execution_word::region_set::storage::tests::b5_miri_fault_matrix_drops_only_the_initialized_cold_prefix \
   execution_word::region_set::storage::tests::b5_miri_live_base_projection_and_drop_use_strict_provenance \
+  execution_word::region_set::storage::tests::b5_miri_root_admission_binds_the_actual_marker_and_exact_loci \
   execution_word::region_set::storage::tests::b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance \
   execution_word::region_set::storage::tests::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots \
   execution_word::region_set::storage::tests::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases \

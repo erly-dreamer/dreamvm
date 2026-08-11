@@ -1,21 +1,23 @@
-//! Canonical coallocated B5 storage precursor.
+//! Canonical coallocated B5 RegionSet storage.
 //!
 //! This private module owns the raw allocation and destruction mechanics that
-//! ADR 0049 selects for the eventual production `RegionSetOwner`. It remains
-//! unreachable from `ProcessHeap`: only module-local tests can construct it.
+//! ADR 0049 selects for `RegionSetOwner`. It remains unreachable from
+//! `ProcessHeap`: the only cross-crate constructor lends one empty owner inside
+//! a higher-ranked migration callback.
 //! The packet closes fresh allocation, checked spare capacity, qualified
 //! cold-record projection, stopped growth and relocation for tuple, cons, and
 //! the exact typed big-int, float, ref, port, pid, flat-map, and native-record
 //! resident descriptor subset, plus the detached `PersistentMapStore` HAMT
-//! record, ordinary binary leases, windows, and match contexts, pre-swap
-//! rollback, and terminal teardown. Broad HAMT semantic admission remains
-//! deferred until its full family adapters close. This module deliberately does
-//! not claim collection, attachment, unrestricted graph admission, or complete
+//! record, ordinary binary leases, windows, and match contexts. It also closes
+//! pre-swap rollback, stopped full-reachability collection, and terminal
+//! teardown for that admitted graph. Broad HAMT semantic admission remains
+//! deferred until its full family adapters close. This module deliberately
+//! does not claim attachment, unrestricted fresh graph admission, or complete
 //! term-family coverage.
 
 #![allow(
     dead_code,
-    reason = "the B5 precursor remains private until the atomic holder cutover"
+    reason = "the B5 owner remains private until the atomic holder cutover"
 )]
 
 use core::marker::PhantomData;
@@ -29,6 +31,11 @@ use std::sync::Arc;
 use crate::{
     AtomIndex, MigrationTermFamily, NativeResourceBinaryLease, OwnerDescriptorFamilyCode, Pid,
     Port, Ref,
+};
+
+use super::{
+    RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
+    RegionSetOwnerBuildRejection,
 };
 
 use super::super::persistent_map_store::{
@@ -781,30 +788,36 @@ const _: () = {
 #[repr(transparent)]
 struct B5Handle(NonNull<B5Header>);
 
-struct B5Owner {
+/// Canonical move-only owner of one selected B5 allocation.
+///
+/// Construction and collection remain private. The type is re-exported only
+/// so the scheduler's higher-ranked root admission can borrow the exact owner
+/// that the eventual atomic `ProcessHeap` holder will consume.
+#[doc(hidden)]
+pub struct RegionSetOwner {
     handle: Option<B5Handle>,
 }
 
 struct B5RelocationSuccess {
-    owner: B5Owner,
+    owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     report: B5RelocationReport,
 }
 
 struct B5RelocationFailure {
-    owner: B5Owner,
+    owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     rejection: B5RelocationRejection,
 }
 
 struct B5CollectionSuccess {
-    owner: B5Owner,
+    owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     report: B5CollectionReport,
 }
 
 struct B5CollectionFailure {
-    owner: B5Owner,
+    owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     rejection: B5RelocationRejection,
 }
@@ -885,7 +898,7 @@ struct PreparedB5Relocation {
 }
 
 struct PreparedB5Collection {
-    candidate: B5Owner,
+    candidate: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     report: B5CollectionReport,
 }
@@ -915,7 +928,7 @@ const _: () = {
     assert!(size_of::<B5Handle>() == 8);
     assert!(align_of::<B5Handle>() == 8);
     assert!(size_of::<Option<B5Handle>>() == 8);
-    assert!(size_of::<B5Owner>() == 8);
+    assert!(size_of::<RegionSetOwner>() == 8);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1310,11 +1323,11 @@ struct LiveB5Source<'owner> {
     descriptor: CanonicalDescriptor,
     direct: DirectLayout,
     records: Box<[DescriptorRecordPlan]>,
-    _owner: PhantomData<&'owner B5Owner>,
+    _owner: PhantomData<&'owner RegionSetOwner>,
 }
 
 impl<'owner> LiveB5Source<'owner> {
-    fn open(owner: &'owner B5Owner) -> Result<Self, B5RelocationRejection> {
+    fn open(owner: &'owner RegionSetOwner) -> Result<Self, B5RelocationRejection> {
         let (base, allocation) = owner.live_base_and_layout()?;
         if allocation.size() == size_of::<B5Header>() {
             return Ok(Self {
@@ -2511,6 +2524,64 @@ impl From<DescriptorPayloadRejection> for B5RelocationRejection {
     }
 }
 
+fn map_root_storage_rejection(rejection: B5RelocationRejection) -> RegionRootValidationRejection {
+    match rejection {
+        B5RelocationRejection::InvalidExecutionWord { error, .. } => {
+            RegionRootValidationRejection::Word(error)
+        }
+        B5RelocationRejection::DirectOutsideOwner { .. } => {
+            RegionRootValidationRejection::DirectOutsideOwner
+        }
+        B5RelocationRejection::DirectNotExactStart { .. } => {
+            RegionRootValidationRejection::DirectNotObjectStart
+        }
+        B5RelocationRejection::DirectShapeMismatch { .. } => {
+            RegionRootValidationRejection::DirectShapeMismatch
+        }
+        B5RelocationRejection::ExternalSlotOutOfBounds { .. }
+        | B5RelocationRejection::Source(B5ProjectionRejection::SlotOutOfBounds) => {
+            RegionRootValidationRejection::ExternalSlotMissing
+        }
+        B5RelocationRejection::ExternalOffsetNotRoot { .. } => {
+            RegionRootValidationRejection::ExternalCoordinateOutsideBacking
+        }
+        B5RelocationRejection::ExternalShapeMismatch { .. } => {
+            RegionRootValidationRejection::ExternalShapeMismatch
+        }
+        B5RelocationRejection::Source(
+            B5ProjectionRejection::DescriptorControl(_)
+            | B5ProjectionRejection::DescriptorPayload(_),
+        )
+        | B5RelocationRejection::BinaryLeaseEscaped { .. } => {
+            RegionRootValidationRejection::ExternalMalformedObject
+        }
+        B5RelocationRejection::Source(_)
+        | B5RelocationRejection::Build(_)
+        | B5RelocationRejection::CapacityShrink { .. }
+        | B5RelocationRejection::NoCapacityGrowth
+        | B5RelocationRejection::TraversalAllocationFailure
+        | B5RelocationRejection::TraversalBoundExceeded
+        | B5RelocationRejection::BinaryVHeapAccountingOverflow { .. }
+        | B5RelocationRejection::PersistentMapExternalLeaseClosureRequired
+        | B5RelocationRejection::DescriptorSlotGenerationExhausted { .. }
+        | B5RelocationRejection::ReachableDirectObjectMissingFromCollection { .. }
+        | B5RelocationRejection::ReachableDescriptorMissingFromCollection { .. }
+        | B5RelocationRejection::CandidateReachabilityMismatch
+        | B5RelocationRejection::DirectFamilyRequiresDescriptor { .. }
+        | B5RelocationRejection::DeferredFamily { .. }
+        | B5RelocationRejection::InvalidDirectStart { .. }
+        | B5RelocationRejection::DirectObjectOutsideLiveExtent { .. }
+        | B5RelocationRejection::InvalidObjectStorage { .. }
+        | B5RelocationRejection::NoncanonicalDirectTail { .. }
+        | B5RelocationRejection::RootAllocationFailure
+        | B5RelocationRejection::DescriptorAllocationFailure { .. } => {
+            RegionRootValidationRejection::OwnerStorageMalformed
+        }
+        #[cfg(test)]
+        B5RelocationRejection::Injected(_) => RegionRootValidationRejection::OwnerStorageMalformed,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelocationFaultPoint {
     BeforePlanning,
@@ -2811,13 +2882,13 @@ impl B5Draft {
         Ok(())
     }
 
-    fn publish(mut self) -> B5Owner {
+    fn publish(mut self) -> RegionSetOwner {
         let base = self
             .base
             .take()
             .expect("a validated draft has one live allocation");
         let handle = B5Handle(base.cast::<B5Header>());
-        B5Owner {
+        RegionSetOwner {
             handle: Some(handle),
         }
     }
@@ -2862,7 +2933,112 @@ impl Drop for B5Draft {
     }
 }
 
-impl B5Owner {
+impl RegionSetOwner {
+    pub(super) fn build_empty(
+        lease: &SchedulerTermLease,
+    ) -> Result<Self, RegionSetOwnerBuildRejection> {
+        Self::build(lease, FreshB5Input::empty()).map_err(map_empty_build_rejection)
+    }
+
+    /// Capture the exact non-authoritative identity for one lexical root scan.
+    ///
+    /// This reads the marker in the live B5 header and does not advance the
+    /// term-scope epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TermDomainClockRejection::DomainMismatch`] when `lease`
+    /// belongs to another term domain.
+    #[doc(hidden)]
+    pub fn root_scan_identity(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<RegionRootScanIdentity, TermDomainClockRejection> {
+        let handle = self
+            .handle
+            .expect("a borrowed RegionSet owner retains one live B5 allocation");
+        // SAFETY: a live private handle always names the initialized leading
+        // B5 header. Consuming close, collection, and drop cannot coexist with
+        // this shared borrow.
+        let marker = unsafe { &(*handle.0.as_ptr()).marker };
+        marker
+            .root_scan_stamp(lease)
+            .map(|stamp| RegionRootScanIdentity { stamp })
+    }
+
+    /// Shallow-validate one execution root against this exact B5 owner.
+    ///
+    /// Validation binds the scan identity to the live marker, then checks the
+    /// exact direct object start or qualified cold descriptor root. It traces
+    /// no child and grants no collection-completion or reuse authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first identity, structural-word, direct-locus, cold-locus,
+    /// or private-storage rejection.
+    #[doc(hidden)]
+    pub fn shallow_validate_root_word(
+        &self,
+        identity: &RegionRootScanIdentity,
+        word: ExecutionWord,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        let handle = self
+            .handle
+            .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?;
+        // SAFETY: a live handle names the initialized immutable B5 header.
+        let marker = unsafe { &(*handle.0.as_ptr()).marker };
+        if !marker.same_domain(&identity.stamp) {
+            return Err(RegionRootValidationRejection::DomainMismatch);
+        }
+        if marker.generation() != identity.stamp.generation() {
+            return Err(RegionRootValidationRejection::OwnerGenerationMismatch {
+                owner: marker.generation(),
+                admitted: identity.stamp.generation(),
+            });
+        }
+        if marker.epoch() != identity.stamp.epoch() {
+            return Err(RegionRootValidationRejection::ScopeEpochMismatch {
+                owner: marker.epoch(),
+                admitted: identity.stamp.epoch(),
+            });
+        }
+
+        let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
+        match decoded {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
+            DecodedExecutionWord::Direct(reference) => {
+                let source = LiveB5Source::open(self).map_err(map_root_storage_rejection)?;
+                source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_root_storage_rejection)?;
+                Ok(RegionRootLocus::Direct)
+            }
+            DecodedExecutionWord::External(reference) => {
+                let source = LiveB5Source::open(self).map_err(map_root_storage_rejection)?;
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_root_storage_rejection)?;
+                Ok(RegionRootLocus::External)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn advance_scope_epoch_for_test(
+        &mut self,
+        lease: &SchedulerTermLease,
+    ) -> Result<TermScopeEpoch, TermDomainClockRejection> {
+        let handle = self
+            .handle
+            .expect("a borrowed RegionSet owner retains one live B5 allocation");
+        // SAFETY: the exclusive owner borrow grants exclusive access to the
+        // initialized marker in the live leading B5 header.
+        unsafe { &mut (*handle.0.as_ptr()).marker }.advance_scope_epoch(lease)
+    }
+
     fn build(lease: &SchedulerTermLease, input: FreshB5Input) -> Result<Self, B5BuildRejection> {
         Self::build_inner(lease, input, FaultSelector::default())
     }
@@ -3977,7 +4153,33 @@ impl B5Owner {
     }
 }
 
-impl Drop for B5Owner {
+fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuildRejection {
+    match rejection {
+        B5BuildRejection::TermDomain(rejection) => {
+            RegionSetOwnerBuildRejection::TermDomain(rejection)
+        }
+        B5BuildRejection::AllocationFailure => RegionSetOwnerBuildRejection::AllocationFailure,
+        B5BuildRejection::DirectStartCount { .. }
+        | B5BuildRejection::DirectWordLimitExceeded { .. }
+        | B5BuildRejection::DirectLengthExceedsCapacity { .. }
+        | B5BuildRejection::InvalidDirectStart { .. }
+        | B5BuildRejection::ColdLengthExceedsCapacity { .. }
+        | B5BuildRejection::ColdSlotLimitExceeded(_)
+        | B5BuildRejection::ForeignPersistentMapStore { .. }
+        | B5BuildRejection::HamtDescriptorSlotOutOfBounds { .. }
+        | B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing { .. }
+        | B5BuildRejection::MissingHamtDescriptor { .. }
+        | B5BuildRejection::MissingDescriptorInput
+        | B5BuildRejection::UnsupportedRecordAlignment { .. }
+        | B5BuildRejection::InvalidAllocationLayout
+        | B5BuildRejection::DescriptorControl(_)
+        | B5BuildRejection::LayoutControl(_) => RegionSetOwnerBuildRejection::EmptyLayoutInvariant,
+        #[cfg(test)]
+        B5BuildRejection::Injected(_) => RegionSetOwnerBuildRejection::EmptyLayoutInvariant,
+    }
+}
+
+impl Drop for RegionSetOwner {
     fn drop(&mut self) {
         self.retire(TerminalReason::Drop);
     }
@@ -5500,9 +5702,7 @@ impl B5CollectionPlan {
             .try_reserve_exact(survivor_count)
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
 
-        for (source_index, destination_entry) in
-            destination_by_source_slot.iter_mut().enumerate()
-        {
+        for (source_index, destination_entry) in destination_by_source_slot.iter_mut().enumerate() {
             if reachability.descriptors[source_index] == 0 {
                 continue;
             }
@@ -6286,6 +6486,7 @@ unsafe fn retire_handle(handle: B5Handle) {
 
 #[cfg(test)]
 mod tests {
+    use core::mem::{align_of, align_of_val, size_of, size_of_val};
     use core::num::NonZeroU64;
     use std::sync::Weak;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6752,7 +6953,7 @@ mod tests {
         ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0).unwrap()
     }
 
-    fn relocation_fixture(domain: &Domain) -> (B5Owner, Box<[ExecutionWord]>) {
+    fn relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>) {
         let input = FreshB5Input {
             young: direct_input_with_capacity(4, 6, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
@@ -6761,7 +6962,7 @@ mod tests {
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         };
-        let mut owner = B5Owner::build(&domain.lease, input).unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         let young = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
@@ -6819,7 +7020,7 @@ mod tests {
     }
 
     struct CollectionFixture {
-        owner: B5Owner,
+        owner: RegionSetOwner,
         roots: Box<[ExecutionWord]>,
         unreachable_store: Arc<PersistentMapStore>,
     }
@@ -6839,7 +7040,7 @@ mod tests {
                 .into_boxed_slice(),
             descriptor_capacity: 6,
         };
-        let mut owner = B5Owner::build(&domain.lease, input).unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         let first = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
             .unwrap();
@@ -6907,8 +7108,8 @@ mod tests {
         }
     }
 
-    fn all_admitted_relocation_fixture(domain: &Domain) -> (B5Owner, Box<[ExecutionWord]>) {
-        let mut owner = B5Owner::build(&domain.lease, all_admitted_input(domain)).unwrap();
+    fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>) {
+        let mut owner = RegionSetOwner::build(&domain.lease, all_admitted_input(domain)).unwrap();
         let young = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
@@ -6984,7 +7185,7 @@ mod tests {
     }
 
     struct BinaryGraphFixture {
-        owner: B5Owner,
+        owner: RegionSetOwner,
         roots: Box<[ExecutionWord]>,
         payload: Arc<[u8]>,
         young_binary_index: usize,
@@ -7056,7 +7257,7 @@ mod tests {
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 6,
         };
-        let mut owner = B5Owner::build(&domain.lease, input).unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         let tuple = owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
@@ -7127,7 +7328,7 @@ mod tests {
     }
 
     struct NativeBinaryGraphFixture {
-        owner: B5Owner,
+        owner: RegionSetOwner,
         roots: Box<[ExecutionWord]>,
         lease: NativeResourceBinaryLease,
         allocation_drops: Arc<AtomicUsize>,
@@ -7158,7 +7359,7 @@ mod tests {
             ),
         );
         young.capacity += 3;
-        let mut owner = B5Owner::build(
+        let mut owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young,
@@ -7263,7 +7464,7 @@ mod tests {
         descriptors: Box<[DescriptorProjectionState]>,
     }
 
-    fn owner_projection_state(owner: &B5Owner) -> OwnerProjectionState {
+    fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
         let source = LiveB5Source::open(owner).unwrap();
         let mut direct_words = Vec::new();
         for (space, capacity) in [
@@ -7359,7 +7560,7 @@ mod tests {
         }
     }
 
-    fn execution_at(owner: &B5Owner, space: DirectSpace, index: usize) -> ExecutionWord {
+    fn execution_at(owner: &RegionSetOwner, space: DirectSpace, index: usize) -> ExecutionWord {
         LiveB5Source::open(owner)
             .unwrap()
             .word(space, index)
@@ -7370,7 +7571,7 @@ mod tests {
 
     fn assert_relocated_root_rejection(
         domain: &Domain,
-        root: impl FnOnce(&B5Owner) -> ExecutionWord,
+        root: impl FnOnce(&RegionSetOwner) -> ExecutionWord,
         expected: impl FnOnce(&B5RelocationRejection) -> bool,
     ) {
         let (owner, _) = relocation_fixture(domain);
@@ -7411,7 +7612,7 @@ mod tests {
             size_of::<ColdDescriptorSlot>() + size_of::<ResidentNativeRecordDescriptor>(),
             size_of::<FixedMaximumWidthSlotCost>()
         );
-        assert_eq!(size_of::<B5Owner>(), 8);
+        assert_eq!(size_of::<RegionSetOwner>(), 8);
         assert_eq!(size_of::<Option<B5Handle>>(), 8);
 
         let empty = B5LayoutPlan::prepare(&FreshB5Input::empty()).unwrap();
@@ -7495,7 +7696,9 @@ mod tests {
         out_of_bounds.hamt_descriptors[0].slot_index = 1;
         reset_test_lifecycle();
         assert!(matches!(
-            B5Owner::build(&domain.lease, out_of_bounds).err().unwrap(),
+            RegionSetOwner::build(&domain.lease, out_of_bounds)
+                .err()
+                .unwrap(),
             B5BuildRejection::HamtDescriptorSlotOutOfBounds {
                 slot_index: 1,
                 descriptor_len: 1,
@@ -7509,7 +7712,9 @@ mod tests {
         duplicate.hamt_descriptors[1].slot_index = 0;
         reset_test_lifecycle();
         assert!(matches!(
-            B5Owner::build(&domain.lease, duplicate).err().unwrap(),
+            RegionSetOwner::build(&domain.lease, duplicate)
+                .err()
+                .unwrap(),
             B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing {
                 previous_slot_index: 0,
                 slot_index: 0,
@@ -7523,7 +7728,7 @@ mod tests {
         missing.hamt_descriptors[0].descriptor = None;
         reset_test_lifecycle();
         assert!(matches!(
-            B5Owner::build(&domain.lease, missing).err().unwrap(),
+            RegionSetOwner::build(&domain.lease, missing).err().unwrap(),
             B5BuildRejection::MissingHamtDescriptor { slot_index: 0 }
         ));
         assert_eq!(Arc::strong_count(&store), 1);
@@ -7534,7 +7739,7 @@ mod tests {
         let foreign_store = persistent_store(&foreign_domain);
         reset_test_lifecycle();
         assert!(matches!(
-            B5Owner::build(&domain.lease, hamt_only_input(&foreign_store, 1, 1))
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&foreign_store, 1, 1))
                 .err()
                 .unwrap(),
             B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 }
@@ -7565,7 +7770,7 @@ mod tests {
         );
         assert_eq!(plan.records[1].offset - plan.records[0].offset, 8);
 
-        let owner = B5Owner::build(&domain.lease, input).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         assert_eq!(owner.requested_bytes().unwrap(), plan.allocation.size());
         assert_eq!(Arc::strong_count(&store), 3);
         let first = owner
@@ -7626,7 +7831,8 @@ mod tests {
             Err(B5ProjectionRejection::RecordKindMismatch { .. })
         ));
 
-        let foreign_owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        let foreign_owner =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
         assert!(matches!(
             foreign_owner.project_hamt_descriptor(first),
             Err(B5ProjectionRejection::OwnerGenerationMismatch { .. })
@@ -7659,7 +7865,8 @@ mod tests {
             TerminalReason::Exhaustion,
         ] {
             reset_test_lifecycle();
-            let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+            let owner =
+                RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
             match terminal {
                 TerminalReason::Close => owner.close(),
                 TerminalReason::Drop => drop(owner),
@@ -7700,10 +7907,13 @@ mod tests {
             let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
             let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
             reset_test_lifecycle();
-            let rejection =
-                B5Owner::build_with_fault(&domain.lease, hamt_only_input(&store, 2, 2), fault)
-                    .err()
-                    .expect("every selected detached build boundary is prepublication");
+            let rejection = RegionSetOwner::build_with_fault(
+                &domain.lease,
+                hamt_only_input(&store, 2, 2),
+                fault,
+            )
+            .err()
+            .expect("every selected detached build boundary is prepublication");
             assert!(matches!(
                 rejection,
                 B5BuildRejection::Injected(observed) if observed == fault
@@ -7739,7 +7949,8 @@ mod tests {
         ] {
             let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
             let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
-            let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
+            let owner =
+                RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
             let roots =
                 vec![external_word(1), external_word(2), external_word(1)].into_boxed_slice();
             let original_roots = roots.clone();
@@ -7801,7 +8012,7 @@ mod tests {
 
         let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
         let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
-        let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 2, 2)).unwrap();
         let first = owner
             .descriptor_reference(NonZeroU32::new(1).unwrap())
             .unwrap();
@@ -7867,8 +8078,10 @@ mod tests {
     fn b5_empty_owner_is_header_only_and_terminalizes_once() {
         let domain = Domain::new();
 
+        assert_eq!(size_of::<RegionSetOwner>(), 8);
+        assert_eq!(align_of::<RegionSetOwner>(), 8);
         reset_test_lifecycle();
-        let owner = B5Owner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
         assert!(owner.is_empty().unwrap());
         assert_eq!(owner.requested_bytes().unwrap(), 32);
         owner.close();
@@ -7884,7 +8097,7 @@ mod tests {
         );
 
         reset_test_lifecycle();
-        drop(B5Owner::build(&domain.lease, FreshB5Input::empty()).unwrap());
+        drop(RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap());
         assert_eq!(test_lifecycle().drop_terminalizations, 1);
         assert_eq!(test_lifecycle().deallocations, 1);
 
@@ -7894,7 +8107,7 @@ mod tests {
             exhausted.successor(),
             Err(DescriptorSlotGenerationExhausted)
         );
-        B5Owner::build(&domain.lease, FreshB5Input::empty())
+        RegionSetOwner::build(&domain.lease, FreshB5Input::empty())
             .unwrap()
             .terminalize_exhausted();
         assert_eq!(test_lifecycle().exhaustion_terminalizations, 1);
@@ -7902,10 +8115,150 @@ mod tests {
     }
 
     #[test]
+    fn b5_miri_root_admission_binds_the_actual_marker_and_exact_loci() {
+        let domain = Domain::new();
+        let proof = execution_word_proof();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let (generation, epoch) = owner.owner_identity().unwrap();
+        assert_eq!(identity.owner_generation(), generation);
+        assert_eq!(identity.scope_epoch(), epoch);
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, proof.nil()),
+            Ok(RegionRootLocus::Immediate)
+        );
+
+        let direct = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, direct),
+            Ok(RegionRootLocus::Direct)
+        );
+        let interior = owner
+            .direct_address_word_for_test(DirectSpace::Young, 1, DirectKind::Boxed)
+            .unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, interior),
+            Err(RegionRootValidationRejection::DirectNotObjectStart)
+        );
+        let wrong_direct_shape = owner
+            .direct_address_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, wrong_direct_shape),
+            Err(RegionRootValidationRejection::DirectShapeMismatch)
+        );
+
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, external_word(1)),
+            Ok(RegionRootLocus::External)
+        );
+        let external_interior = ExecutionWord::external(ExternalKind::Boxed, 1, 1).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, external_interior),
+            Err(RegionRootValidationRejection::ExternalCoordinateOutsideBacking)
+        );
+        let wrong_external_shape = ExecutionWord::external(ExternalKind::Cons, 1, 0).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, wrong_external_shape),
+            Err(RegionRootValidationRejection::ExternalShapeMismatch)
+        );
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, external_word(3)),
+            Err(RegionRootValidationRejection::ExternalSlotMissing)
+        );
+
+        let same_domain_owner =
+            RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        assert_eq!(
+            same_domain_owner.shallow_validate_root_word(&identity, proof.nil()),
+            Err(RegionRootValidationRejection::OwnerGenerationMismatch {
+                owner: same_domain_owner.owner_identity().unwrap().0,
+                admitted: identity.owner_generation(),
+            })
+        );
+        let foreign_domain = Domain::new();
+        let foreign_owner =
+            RegionSetOwner::build(&foreign_domain.lease, FreshB5Input::empty()).unwrap();
+        assert_eq!(
+            foreign_owner.shallow_validate_root_word(&identity, proof.nil()),
+            Err(RegionRootValidationRejection::DomainMismatch)
+        );
+
+        owner
+            .corrupt_flat_map_payload_for_test(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, external_word(1)),
+            Err(RegionRootValidationRejection::ExternalMalformedObject)
+        );
+        owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
+        assert_eq!(
+            owner.shallow_validate_root_word(&identity, proof.nil()),
+            Err(RegionRootValidationRejection::ScopeEpochMismatch {
+                owner: owner.owner_identity().unwrap().1,
+                admitted: identity.scope_epoch(),
+            })
+        );
+    }
+
+    #[test]
+    fn b5_empty_owner_build_preserves_failure_classes_before_the_callback() {
+        let live_domain = Domain::new();
+        reset_test_lifecycle();
+        execution_word_proof()
+            .with_empty_region_set_owner(&live_domain.lease, |owner| {
+                assert_eq!(size_of_val(owner), 8);
+                assert_eq!(align_of_val(owner), 8);
+                assert_eq!(owner.requested_bytes().unwrap(), 32);
+            })
+            .unwrap();
+        assert_eq!(
+            test_lifecycle(),
+            TestLifecycleSnapshot {
+                allocation_attempts: 1,
+                allocations: 1,
+                deallocations: 1,
+                drop_terminalizations: 1,
+                ..TestLifecycleSnapshot::default()
+            }
+        );
+
+        assert_eq!(
+            map_empty_build_rejection(B5BuildRejection::AllocationFailure),
+            RegionSetOwnerBuildRejection::AllocationFailure
+        );
+        assert_eq!(
+            map_empty_build_rejection(B5BuildRejection::TermDomain(
+                TermDomainClockRejection::RegionOwnerGenerationExhausted,
+            )),
+            RegionSetOwnerBuildRejection::TermDomain(
+                TermDomainClockRejection::RegionOwnerGenerationExhausted,
+            )
+        );
+
+        let domain = Domain::new();
+        domain.owner.begin_close();
+        reset_test_lifecycle();
+        let mut callback_entered = false;
+        let rejection = execution_word_proof()
+            .with_empty_region_set_owner(&domain.lease, |_| callback_entered = true)
+            .unwrap_err();
+        assert_eq!(
+            rejection,
+            RegionSetOwnerBuildRejection::TermDomain(TermDomainClockRejection::Closing)
+        );
+        assert!(!callback_entered);
+        assert_eq!(test_lifecycle().allocation_attempts, 0);
+        assert_eq!(test_lifecycle().allocations, 0);
+    }
+
+    #[test]
     fn b5_direct_projection_never_reads_the_cold_directory() {
         let domain = Domain::new();
         reset_test_lifecycle();
-        let owner = B5Owner::build(&domain.lease, inhabited_input()).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         assert!(!owner.is_empty().unwrap());
 
         let young = owner
@@ -8260,7 +8613,7 @@ mod tests {
     #[test]
     fn b5_collection_rejects_empty_owner_without_replacement() {
         let domain = Domain::new();
-        let owner = B5Owner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
         let roots = vec![nil_word(), ExecutionWord::small(41).unwrap()].into_boxed_slice();
         let original_roots = roots.clone();
         reset_test_lifecycle();
@@ -8305,7 +8658,7 @@ mod tests {
         let domain = Domain::new();
         let store = persistent_store(&domain);
 
-        let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 4)).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 2, 4)).unwrap();
         let roots = vec![external_word(2), external_word(2)].into_boxed_slice();
         let original_roots = roots.clone();
         assert_eq!(Arc::strong_count(&store), 3);
@@ -8321,7 +8674,7 @@ mod tests {
         failure.owner.close();
         assert_eq!(Arc::strong_count(&store), 1);
 
-        let owner = B5Owner::build(&domain.lease, hamt_only_input(&store, 2, 4)).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 2, 4)).unwrap();
         let roots = vec![external_word(2), external_word(2)].into_boxed_slice();
         let stale = owner
             .descriptor_reference(NonZeroU32::new(2).unwrap())
@@ -8779,7 +9132,7 @@ mod tests {
             ),
         );
         let source_capacity = young.capacity;
-        let owner = B5Owner::build(
+        let owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young,
@@ -8919,7 +9272,7 @@ mod tests {
                 &mut young,
                 leased_binary_words(ObjectKind::Binary, bit_start, bit_len, 1, generation),
             );
-            let owner = B5Owner::build(
+            let owner = RegionSetOwner::build(
                 &domain.lease,
                 FreshB5Input {
                     young,
@@ -8976,7 +9329,7 @@ mod tests {
                 DescriptorSlotGeneration::INITIAL,
             ),
         );
-        let mut owner = B5Owner::build(
+        let mut owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young,
@@ -9231,7 +9584,7 @@ mod tests {
             ResidentDescriptorView::FlatMap(_)
         ));
 
-        let foreign_owner = B5Owner::build(&domain.lease, inhabited_input()).unwrap();
+        let foreign_owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         let foreign_reference = foreign_owner
             .descriptor_reference(NonZeroU32::new(1).unwrap())
             .unwrap();
@@ -9268,7 +9621,7 @@ mod tests {
     #[test]
     fn b5_empty_first_growth_preserves_zero_live_lengths_and_canonical_spare_capacity() {
         let domain = Domain::new();
-        let owner = B5Owner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
         let identity = owner.owner_identity().unwrap();
         let roots = vec![nil_word(), ExecutionWord::small(8).unwrap()].into_boxed_slice();
         let first_growth = B5Growth {
@@ -9596,7 +9949,7 @@ mod tests {
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 0,
         };
-        let unsupported_owner = B5Owner::build(&domain.lease, unsupported_input).unwrap();
+        let unsupported_owner = RegionSetOwner::build(&domain.lease, unsupported_input).unwrap();
         let unsupported_before = owner_projection_state(&unsupported_owner);
         let unsupported_failure = unsupported_owner
             .grow_stopped(
@@ -9692,7 +10045,7 @@ mod tests {
                 DescriptorRecordKind::ResidentNativeRecord,
             ),
         ] {
-            let owner = B5Owner::build(&domain.lease, input_for(kind)).unwrap();
+            let owner = RegionSetOwner::build(&domain.lease, input_for(kind)).unwrap();
             let before = owner_projection_state(&owner);
             let failure = owner
                 .grow_stopped(Box::new([]), growth)
@@ -9738,7 +10091,7 @@ mod tests {
                 DeferredFamilyDependency::CompletePersistentMapFamilyClosure,
             ),
         ] {
-            let owner = B5Owner::build(&domain.lease, input_for(kind)).unwrap();
+            let owner = RegionSetOwner::build(&domain.lease, input_for(kind)).unwrap();
             let before = owner_projection_state(&owner);
             let failure = owner
                 .grow_stopped(Box::new([]), growth)
@@ -9944,7 +10297,7 @@ mod tests {
         for (fault, expected_drops) in faults {
             reset_test_lifecycle();
             let rejection =
-                B5Owner::build_with_fault(&domain.lease, all_admitted_input(&domain), fault)
+                RegionSetOwner::build_with_fault(&domain.lease, all_admitted_input(&domain), fault)
                     .err()
                     .expect("every selected build boundary precedes publication");
             assert!(matches!(rejection, B5BuildRejection::Injected(actual) if actual == fault));
@@ -9962,7 +10315,7 @@ mod tests {
     #[test]
     fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
         let domain = Domain::new();
-        let owner = B5Owner::build(&domain.lease, inhabited_input()).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
 
         let first = owner
             .descriptor_reference(NonZeroU32::new(1).unwrap())
@@ -10000,7 +10353,7 @@ mod tests {
             Err(B5ProjectionRejection::RecordKindMismatch { .. })
         ));
 
-        let foreign_owner = B5Owner::build(&domain.lease, inhabited_input()).unwrap();
+        let foreign_owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         assert!(matches!(
             foreign_owner.project_descriptor(first),
             Err(B5ProjectionRejection::OwnerGenerationMismatch { .. })
@@ -10045,7 +10398,7 @@ mod tests {
     fn b5_payload_corruption_is_not_control_corruption_and_still_retires() {
         let domain = Domain::new();
         reset_test_lifecycle();
-        let mut owner = B5Owner::build(&domain.lease, inhabited_input()).unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         let reference = owner
             .descriptor_reference(NonZeroU32::new(1).unwrap())
             .unwrap();
@@ -10087,9 +10440,10 @@ mod tests {
 
         for fault in faults {
             reset_test_lifecycle();
-            let rejection = B5Owner::build_with_fault(&domain.lease, inhabited_input(), fault)
-                .err()
-                .expect("every selected boundary must fail before publication");
+            let rejection =
+                RegionSetOwner::build_with_fault(&domain.lease, inhabited_input(), fault)
+                    .err()
+                    .expect("every selected boundary must fail before publication");
             assert!(matches!(rejection, B5BuildRejection::Injected(actual) if actual == fault));
             let snapshot = test_lifecycle();
             assert_eq!(snapshot.allocation_attempts, 1);
@@ -10120,7 +10474,7 @@ mod tests {
         let domain = Domain::new();
 
         reset_test_lifecycle();
-        let layout_rejection = B5Owner::build_with_fault(
+        let layout_rejection = RegionSetOwner::build_with_fault(
             &domain.lease,
             inhabited_input(),
             BuildFaultPoint::CorruptLayoutControlBeforeValidation,
@@ -10135,7 +10489,7 @@ mod tests {
         assert_eq!(test_lifecycle().deallocations, 1);
 
         reset_test_lifecycle();
-        let slot_rejection = B5Owner::build_with_fault(
+        let slot_rejection = RegionSetOwner::build_with_fault(
             &domain.lease,
             inhabited_input(),
             BuildFaultPoint::CorruptSlotControlBeforeValidation,
@@ -10156,7 +10510,7 @@ mod tests {
     fn b5_miri_live_base_projection_and_drop_use_strict_provenance() {
         let domain = Domain::new();
         reset_test_lifecycle();
-        let owner = B5Owner::build(&domain.lease, inhabited_input()).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
         let requested = owner.requested_bytes().unwrap();
         assert!(requested > size_of::<B5Header>());
         owner
@@ -10195,7 +10549,7 @@ mod tests {
             let domain = Domain::new();
             let live_words = object_count * 2;
             let capacity = live_words + spare_words;
-            let mut owner = B5Owner::build(
+            let mut owner = RegionSetOwner::build(
                 &domain.lease,
                 FreshB5Input {
                     young: direct_input_with_capacity(
@@ -10362,7 +10716,7 @@ mod tests {
                     .into_boxed_slice(),
                 descriptor_capacity: alias_pattern.len(),
             };
-            let owner = B5Owner::build(&domain.lease, input).unwrap();
+            let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
             let references = (1..=alias_pattern.len())
                 .map(|one_based_slot| {
                     owner
@@ -10424,7 +10778,7 @@ mod tests {
                 descriptor_capacity: flat_pairs.len(),
             };
             let expected_size = B5LayoutPlan::prepare(&input).unwrap().allocation.size();
-            let owner = B5Owner::build(&domain.lease, input).unwrap();
+            let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
             prop_assert_eq!(owner.requested_bytes().unwrap(), expected_size);
             prop_assert_eq!(owner.is_empty().unwrap(), young_len == 0 && old_len == 0 && flat_pairs.is_empty());
             if young_len > 0 {
@@ -10496,7 +10850,7 @@ mod tests {
                 hamt_descriptors: Box::new([]),
                 descriptor_capacity: cold_capacity,
             };
-            let owner = B5Owner::build(&domain.lease, input).unwrap();
+            let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
             let identity = owner.owner_identity().unwrap();
             let roots = vec![
                 nil_word(),
@@ -10590,7 +10944,7 @@ mod tests {
             let mut input = all_admitted_input(&domain);
             input.resident_descriptors[0] = Some(big_int(sign, &limbs));
             input.resident_descriptors[1] = Some(float(f64::from_bits(float_bits)));
-            let mut owner = B5Owner::build(&domain.lease, input).unwrap();
+            let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
             let young = owner
                 .direct_execution_word_for_test(
                     DirectSpace::Young,
@@ -10707,7 +11061,7 @@ mod tests {
                 ),
             );
             let source_young_capacity = young.capacity;
-            let owner = B5Owner::build(
+            let owner = RegionSetOwner::build(
                 &domain.lease,
                 FreshB5Input {
                     young,
@@ -10818,7 +11172,7 @@ mod tests {
                 ),
             );
             let source_young_capacity = young.capacity;
-            let owner = B5Owner::build(
+            let owner = RegionSetOwner::build(
                 &domain.lease,
                 FreshB5Input {
                     young,

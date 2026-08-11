@@ -67,15 +67,16 @@
 //!   ABI. On 64-bit targets it exposes the private `ExecutionWord`,
 //!   `FragmentStorageWord`, storage-coordinate, and `object-header-v1` proof
 //!   facade, the canonical local Fragment lifecycle, and the private VM
-//!   term-publication lifetime and the private term-only RegionSet attachment
-//!   and projection core.
+//!   term-publication lifetime, the private historical Slice-4 attachment
+//!   proof, and the selected B5 RegionSet owner.
 //!   The doc-hidden proof facade exposes structural word mints plus one
 //!   higher-ranked empty-owner callback used by the scheduler's Slice 5a
 //!   checks. That callback cannot return the owner. Its weak-only scan identity
 //!   retains no VM, term-domain, RegionSet, or backing ownership and grants
 //!   only shallow exact-locus validation, never field projection or mutation.
-//!   The feature also compiles the selected private B5 storage precursor and
-//!   its lifecycle proofs without granting a production constructor.
+//!   The higher-ranked callback now lends that exact eight-byte B5 owner to
+//!   the scheduler's root-admission proof. Construction and collection remain
+//!   private and the feature grants no production constructor.
 //!   The core is not embedded in `ProcessHeap`; that atomic replacement remains
 //!   slice 5b. The seam changes no production term path and grants no
 //!   attachment or production RegionSet authority.
@@ -232,15 +233,16 @@ pub use execution_word::{
     MAX_OBJECT_HEADER_PAYLOAD_WORDS, ObjectHeader, ObjectKind, ObjectStorageControl,
     ObjectStorageWord, PersistentRoot, PersistentRootPublicationRejection, PortableImmediate,
     PortableImmediateRejection, RegionOwnerGeneration, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetOwner, RegionSetPlacementCandidate,
-    RegionSetPlacementCandidateReport, RegionSetPlacementSemanticStatus, RootGroup, RootId,
-    SchedulerTermLease, SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId,
-    SharedFragmentRoot, SharedFragmentRootGroup, SharedImmutableFragment,
-    SharedRootPublicationRejection, StorageCoordinateError, StructuralFragmentSealError,
-    StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSealSuccess,
-    StructuralFragmentSegment, TermDomainClockRejection, TermDomainLifecycleSnapshot,
-    TermDomainOwner, TermGuardAccountingPrecision, TermPublicationGuard,
-    TermPublicationGuardRejection, TermPublicationPhase, TermScopeEpoch, UniqueAttachmentCandidate,
+    RegionRootValidationRejection, RegionSetOwner, RegionSetOwnerBuildRejection,
+    RegionSetPlacementCandidate, RegionSetPlacementCandidateReport,
+    RegionSetPlacementSemanticStatus, RootGroup, RootId, SchedulerTermLease,
+    SchedulerTermLeaseRejection, SealedUniqueFragment, SegmentId, SharedFragmentRoot,
+    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
+    StorageCoordinateError, StructuralFragmentSealError, StructuralFragmentSealRejection,
+    StructuralFragmentSealReport, StructuralFragmentSealSuccess, StructuralFragmentSegment,
+    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner,
+    TermGuardAccountingPrecision, TermPublicationGuard, TermPublicationGuardRejection,
+    TermPublicationPhase, TermScopeEpoch, UniqueAttachmentCandidate,
     UniqueFragmentAdmissionRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
     UniqueFragmentTransferTicket, ValidatedFragmentStorageProof, WordCount, WordOffset,
     execution_word_proof,

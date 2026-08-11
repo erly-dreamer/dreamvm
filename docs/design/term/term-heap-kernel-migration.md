@@ -33,12 +33,15 @@ inert `Send + Sync` bits while projection and mutation authorities remain
 thread-bound. The proof-only consuming structural seal now implements nonempty
 typed roots, exact coverage, complete reachability, acyclicity, bounded
 iterative work, and exact temporary-memory evidence. The private term-only
-`RegionSetOwner` core now owns its publication marker, two prototype direct
+`RegionSetOwner` core now owns its publication marker, two B5 direct
 spaces, qualified typed cold descriptors, stopped relocation, and a private
 full-reachability collection transaction over its admitted universe, but has
-no installer or process-heap embedding. Fresh unrestricted graph admission,
-the production RegionSet join, remaining concrete owner descriptors, and the
-safe-backend joins named in this document remain unimplemented gates.
+no installer or process-heap embedding. The concrete eight-byte B5 allocation
+owner is now the sole `RegionSetOwner` used by that transaction and by the
+scheduler's higher-ranked shallow root admission. The older Slice-4 attachment
+carrier is private historical 5c evidence only. Fresh unrestricted graph
+admission, the production RegionSet join, remaining concrete owner descriptors,
+and the safe-backend joins named in this document remain unimplemented gates.
 
 This closes the physical-direction adjudication needed to begin the RA-1 and
 RA-2 production vertical. It does not mark either plan lane complete.
@@ -484,9 +487,9 @@ without manufacturing a process word or a collector root.
 
 - `VmTermContext` interprets atoms, local identities, literal generations, and
   other VM-semantic values.
-- `RegionSetOwner` validates and retains the mutable process heap, attached
-  fragments, literal owners, and external payload leases that the word may
-  reference.
+- `RegionSetOwner` validates and retains the mutable process heap, qualified
+  resident descriptors, and external payload leases that its words may
+  reference. Fragment and literal lifetimes use their separate exact owners.
 - A non-cloneable exclusive execution/collection authority grants mutation of
   one exact process, owner generation, scope epoch, and root scope. C1/V1a can
   mint that abstract
@@ -495,7 +498,7 @@ without manufacturing a process word or a collector root.
 - A public root scope grants only call-bounded semantic projection and
   construction, never direct access to a raw word or owner table.
 
-The backend-neutral `RegionSetOwner` storage and projection core belongs in
+The canonical B5 `RegionSetOwner` storage and projection core belongs in
 layer-4 `dreamvm-term`. Layer-6 `dreamvm-gc` embeds exactly one owner in
 `ProcessHeap` and selects allocation and collection policy. V1a replaces the
 safe young and old vectors and old `HeapRegions` authority atomically in slice
@@ -1649,7 +1652,11 @@ move-only, `!Send`, and `!Sync`. Its paired
 of the term domain, owner generation, unchanged lexical scope epoch, word
 class, and exact direct or external object start. Identity capture does not
 advance `TermScopeEpoch`, and admission neither mutates the word nor projects
-an interior.
+an interior. That owner is the actual eight-byte B5 allocation handle used by
+stopped collection, not the historical attachment carrier. Its empty proof
+allocation is the 32-byte B5 header. Construction rejects term-domain clock or
+lifecycle refusal, allocation failure, and fixed-layout inconsistency before
+the callback, without relabeling allocation failure.
 
 The one-shot `VerifiedRootInventoryV1` owns the verified generic seal, both
 authorities, the heap split, and every typed zero proof through the final root
@@ -2143,9 +2150,12 @@ work.
   mixed cycles and DAG aliases with checked bounded nonrecursive work, derives
   replacement pointers from live candidate provenance, preserves the three
   clocks, and leaves source owner projections and original roots unchanged on
-  every pre-swap failure. Unrestricted valid-graph and deferred family coverage,
-  collection, all five binary-vheap policy laws, final density, and allocator
-  evidence remain before the durable-owner proof can close. The maintained
+  every pre-swap failure. The same owner now implements consuming stopped
+  full-reachability collection over the admitted universe and alone backs the
+  scheduler's shallow root-admission proof. Unrestricted valid-graph and
+  deferred family coverage, all five binary-vheap policy laws, final density,
+  and allocator evidence remain before the durable-owner proof can close. The
+  maintained
   64-byte heap-policy model is a layout obligation only. The atomic heap-only
   5b holder conversion remains next; optional attachment remains separate later
   5c work.

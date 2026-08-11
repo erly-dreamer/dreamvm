@@ -1,20 +1,19 @@
-error[E0277]: `Cell<()>` cannot be shared between threads safely
+error[E0277]: `NonNull<dreamvm_term::execution_word::region_set::storage::B5Header>` cannot be shared between threads safely
  --> tests/ui/region_set/owner_not_sync.rs:6:19
   |
 6 |     assert_sync::<RegionSetOwner>();
-  |                   ^^^^^^^^^^^^^^ `Cell<()>` cannot be shared between threads safely
+  |                   ^^^^^^^^^^^^^^ `NonNull<dreamvm_term::execution_word::region_set::storage::B5Header>` cannot be shared between threads safely
   |
-  = help: within `dreamvm_term::RegionSetOwner`, the trait `Sync` is not implemented for `Cell<()>`
-  = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
-note: required because it appears within the type `PhantomData<Cell<()>>`
- --> $RUST/core/src/marker.rs
-note: required because it appears within the type `dreamvm_term::execution_word::term_domain::PublicationTargetMarker`
- --> src/execution_word/term_domain.rs
+  = help: within `dreamvm_term::RegionSetOwner`, the trait `Sync` is not implemented for `NonNull<dreamvm_term::execution_word::region_set::storage::B5Header>`
+note: required because it appears within the type `dreamvm_term::execution_word::region_set::storage::B5Handle`
+ --> src/execution_word/region_set/storage.rs
   |
-  | pub(super) struct PublicationTargetMarker {
-  |                   ^^^^^^^^^^^^^^^^^^^^^^^
+  | struct B5Handle(NonNull<B5Header>);
+  |        ^^^^^^^^
+note: required because it appears within the type `Option<dreamvm_term::execution_word::region_set::storage::B5Handle>`
+ --> $RUST/core/src/option.rs
 note: required because it appears within the type `dreamvm_term::RegionSetOwner`
- --> src/execution_word/region_set.rs
+ --> src/execution_word/region_set/storage.rs
   |
   | pub struct RegionSetOwner {
   |            ^^^^^^^^^^^^^^

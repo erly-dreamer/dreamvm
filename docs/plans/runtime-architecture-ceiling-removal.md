@@ -355,6 +355,15 @@ RegionSet convergence uses these review boundaries:
   islands, while strict-provenance Miri and fault matrices cover the lifecycle.
   This is private stopped evidence only. It adds no production holder,
   promotion, resizing, persistent mark, Fragment carrier, or family admission.
+- [x] Make the concrete eight-byte B5 allocation owner the sole private
+  `RegionSetOwner` for stopped collection and Slice 5a root admission. The
+  empty higher-ranked scheduler callback now lends that actual owner, whose
+  32-byte B5 header carries the exact publication marker. Shallow admission
+  validates exact direct starts and qualified cold records against that
+  allocation. Term-domain, allocation, and fixed-layout construction failures
+  remain typed and occur before the callback. The older Slice-4 attachment
+  carrier remains private historical 5c evidence and cannot enter B5
+  admission, collection, `ProcessHeap`, or public construction.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, the callable-generation and code lease for funs,
   concrete magic and resource manifest carriers, and the full map semantic

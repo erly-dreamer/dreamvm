@@ -47,8 +47,9 @@ pub use persistent_map::{
 };
 pub use region_set::{
     AttachedProjection, AttachedUnique, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetOwner, RegionSetPlacementCandidate,
-    RegionSetPlacementCandidateReport, RegionSetPlacementSemanticStatus,
+    RegionRootValidationRejection, RegionSetOwner, RegionSetOwnerBuildRejection,
+    RegionSetPlacementCandidate, RegionSetPlacementCandidateReport,
+    RegionSetPlacementSemanticStatus,
 };
 pub use structural_fragment::{
     FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
