@@ -94,18 +94,22 @@ restores `Created` and removes the task exactly. A sibling thief therefore
 cannot observe runnable work while its joined cell is `PendingSpawn`.
 Ordinary parentless direct admission instead retains resident-map and
 conditional pending-limit capacity plus a private `Created` process while the
-scheduler prepares execution ownership. `reserve_existing` remains a bounded
-bridge for already-minted local runtime-helper identities, and the substrate's
-`local_pid` plus unbound test adapters remain identity-only seams. The current
-process-layer cells own nonwrapping route epochs, one coherent exact route
-resolution including the stable producer, and exact destination activation or
-source restoration from `Moving`. A route resolution retains the cell as its
-single lookup pin and exposes the producer by reference, so it adds no second
-hot-path reference count. Production cross-owner delivery consumes that
-resolution: a resident miss resolves once, stages through the selected
-producer, and posts an exact-route wake carrying the same observation.
-Receiver schedulers re-resolve before acting. The scheduler handoff has not
-adopted `Moving` and still uses the compatibility adapter described below.
+scheduler prepares execution ownership. The embedded boot driver uses the
+same move-only reservation and installs its fixed initial-call observation,
+migration pin, and optional group leader while the process is still private.
+Those fields introduce no public spawn option or postpublication table
+mutation. `reserve_existing` remains a bounded bridge for already-minted local
+runtime-helper identities, and the substrate's `local_pid` plus unbound test
+adapters remain identity-only seams. The current process-layer cells own
+nonwrapping route epochs, one coherent exact route resolution including the
+stable producer, and exact destination activation or source restoration from
+`Moving`. A route resolution retains the cell as its single lookup pin and
+exposes the producer by reference, so it adds no second hot-path reference
+count. Production cross-owner delivery consumes that resolution: a resident
+miss resolves once, stages through the selected producer, and posts one exact
+route wake carrying the same observation. Receiver schedulers re-resolve
+before acting. The scheduler handoff has not adopted `Moving` and still uses
+the compatibility adapter described below.
 
 Exit enters `Closing` before resident removal, closes producer admission,
 clears routing and visibility, and grants one exact cleanup owner. The removed

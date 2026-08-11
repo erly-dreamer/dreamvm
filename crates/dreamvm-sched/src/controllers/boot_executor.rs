@@ -30,7 +30,7 @@ use std::sync::Arc;
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
 use dreamvm_etf::etf_to_dream;
 use dreamvm_nif::OwnedTerm;
-use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -478,13 +478,12 @@ fn start_boot_driver(
         .atom_table()
         .intern(BOOT_DRIVER_FUNCTION)
         .expect("atom table cap exceeded interning boot driver function");
-    let driver_pid = scheduler.spawn(
+    let driver_pid = scheduler.spawn_boot_driver(
         (*driver_module).clone(),
         EntryPoint {
             function: function_idx,
             args: vec![script_term],
         },
-        SpawnOpts::default(),
     );
     driver_pid
         .local_parts(scheduler.vm_identity_domain())
@@ -496,43 +495,7 @@ fn start_boot_driver(
         scheduler.record_boot_parent(driver_pid.clone());
     }
 
-    // OTP boot MFAs are entered through erlang:apply/2.
-    if let (Ok(erlang_idx), Ok(apply_idx)) = (
-        scheduler.atom_table().intern("erlang"),
-        scheduler.atom_table().intern("apply"),
-    ) && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
-    {
-        driver_proc.initial_call = Some((erlang_idx, apply_idx, 2));
-    }
-
-    // The driving loop must observe this exact process's terminal RunResult.
-    if let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid) {
-        driver_proc.flags.migration_pinned = true;
-    }
-
-    // Once kernel I/O exists, boot MFAs inherit the user server as group leader.
-    if let Some(user_pid) = resolve_user_io_server(scheduler)
-        && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
-    {
-        driver_proc.group_leader = Some(user_pid);
-    }
-
     Ok(driver_pid)
-}
-
-/// Resolve `whereis(user)` to a local pid, if a `user` io server is registered.
-///
-/// Returns `None` when `user` is not interned, not registered, or registered to
-/// a port rather than a process. Used to set the boot-MFA driver's group leader
-/// to the `user` io server (OTP `-run`/`-s` boot-process GL parity); the `None`
-/// case keeps the GL self-fallback for the kernel-io bring-up boot that runs
-/// before `user` exists.
-fn resolve_user_io_server(scheduler: &Scheduler) -> Option<dreamvm_term::Pid> {
-    let user_idx = scheduler.atom_table().intern("user").ok()?;
-    match scheduler.process_services().whereis_name(&user_idx) {
-        Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
-        _ => None,
-    }
 }
 
 /// Seed `erl_prim_loader`'s loader config persistent_term the way the C
@@ -1523,7 +1486,41 @@ mod tests {
             .register_port(user_idx, port)
             .expect("register user port");
 
-        assert_eq!(resolve_user_io_server(&sched), None);
+        let script = apply_script("dreamvm_user_io", "ensure_kernel_io");
+        let driver =
+            start_boot_driver(&mut sched, &script, None, &std::collections::HashMap::new())
+                .expect("prepare boot driver");
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&driver)
+                .expect("resident boot driver")
+                .group_leader,
+            None
+        );
+    }
+
+    #[test]
+    fn boot_driver_is_observable_and_pinned_before_its_first_slot() {
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let script = apply_script("dreamvm_user_io", "ensure_kernel_io");
+        let driver =
+            start_boot_driver(&mut sched, &script, None, &std::collections::HashMap::new())
+                .expect("prepare boot driver");
+        let process = sched
+            .process_table()
+            .get(&driver)
+            .expect("resident boot driver");
+        let (module, function, arity) = process
+            .initial_call
+            .as_ref()
+            .expect("fixed boot initial-call atoms are interned");
+
+        assert_eq!(module.atom().as_str(), "erlang");
+        assert_eq!(function.atom().as_str(), "apply");
+        assert_eq!(*arity, 2);
+        assert!(process.flags.migration_pinned);
+        assert!(!process.is_migratable());
     }
 
     /// Locate `erlc` in the OTP installation selected by `dreamvm-test`.

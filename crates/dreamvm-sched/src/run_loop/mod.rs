@@ -27,11 +27,12 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{
-    ExitReason, PendingApplyFun, Process, ProcessStatus, ReservedProcess, ResidentOps, SpawnOpts,
+    ExitReason, PendingApplyFun, Process, ProcessServices, ProcessStatus, RegName, ReservedProcess,
+    ResidentOps, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::MigrationOverrideReservationError;
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
 use crate::pool::PreparedDirectTaskAdmission;
@@ -99,7 +100,7 @@ mod direct_admission_reservation_tests {
     }
 }
 
-/// A fully prepared ordinary direct BEAM child.
+/// A fully prepared direct BEAM process.
 ///
 /// Every member is move-only and retains one exact authority: a scheduler
 /// pool, process table plus joined live/route shard, and (when placement differs
@@ -113,7 +114,43 @@ struct ReservedBeamProcess<'pool, 'table, 'migration> {
     task: Task<LatencyPolicy>,
 }
 
+/// Closed boot-only state captured immediately before direct admission.
+struct BootDriverPreparation {
+    initial_call: Option<(AtomIndex, AtomIndex)>,
+    group_leader: Option<DreamPid>,
+}
+
+impl BootDriverPreparation {
+    fn snapshot(atom_table: &dreamvm_atom_table::AtomTable, services: &ProcessServices) -> Self {
+        // OTP boot MFAs are entered through erlang:apply/2. Preserve the
+        // graceful atom-cap fallback by leaving the observation absent if
+        // either fixed atom cannot be interned.
+        let initial_call = match (atom_table.intern("erlang"), atom_table.intern("apply")) {
+            (Ok(module), Ok(function)) => Some((module, function)),
+            _ => None,
+        };
+        // Kernel I/O bring-up runs before `user` exists. A missing name or a
+        // port registration retains the process's self group-leader fallback.
+        let group_leader = atom_table
+            .intern("user")
+            .ok()
+            .and_then(|name| match services.whereis_name(&name) {
+                Some(RegName::Pid(pid)) => Some(pid),
+                _ => None,
+            });
+        Self {
+            initial_call,
+            group_leader,
+        }
+    }
+}
+
 impl ReservedBeamProcess<'_, '_, '_> {
+    fn prepare_boot_driver(&mut self, preparation: BootDriverPreparation) {
+        self.process
+            .prepare_boot_driver(preparation.initial_call, preparation.group_leader);
+    }
+
     /// Enter the no-error publication tail.
     ///
     /// Task storage is seated privately first. The optional routing override
@@ -707,6 +744,28 @@ impl Scheduler {
             .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"))
     }
 
+    /// Prepare and publish the embedded boot driver through direct admission.
+    ///
+    /// Boot-only process observations and the migration pin are installed on
+    /// the private process candidate before joined liveness or run-queue
+    /// membership becomes visible.
+    pub(crate) fn spawn_boot_driver(&mut self, module: DreamModule, entry: EntryPoint) -> DreamPid {
+        let preparation =
+            BootDriverPreparation::snapshot(&self.env.atom_table, &self.kernel.services);
+        let mut reserved = self
+            .reserve_direct_beam_process(Arc::new(module), entry, SpawnOpts::default())
+            .unwrap_or_else(|error| panic!("direct BEAM spawn failed: {error}"));
+        reserved.prepare_boot_driver(preparation);
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::BeforePublication,
+            Some(reserved.process.pid()),
+        ) {
+            panic!("direct BEAM spawn failed: system limit");
+        }
+        reserved.publish()
+    }
+
     /// Prepare and publish one ordinary direct BEAM child.
     ///
     /// The entry arity and module function are resolved before pool capacity,
@@ -766,6 +825,23 @@ impl Scheduler {
         entry: EntryPoint,
         opts: SpawnOpts,
     ) -> Result<DreamPid, DirectSpawnError> {
+        let reserved = self.reserve_direct_beam_process(module, entry, opts)?;
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::BeforePublication,
+            Some(reserved.process.pid()),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+        Ok(reserved.publish())
+    }
+
+    fn reserve_direct_beam_process(
+        &mut self,
+        module: Arc<DreamModule>,
+        entry: EntryPoint,
+        opts: SpawnOpts,
+    ) -> Result<ReservedBeamProcess<'_, '_, '_>, DirectSpawnError> {
         let EntryPoint { function, args } = entry;
         let arity = u32::try_from(args.len())
             .map_err(|_| DirectSpawnError::ArityOverflow { arity: args.len() })?;
@@ -787,7 +863,7 @@ impl Scheduler {
         let identity_domain = self.kernel.table.identity_domain().clone();
         let my_home = self.kernel.table.cross_sched_home();
         let scheduler_count = self.scheduler_count() as usize;
-        let migration_override = Arc::clone(&self.env.migration_override);
+        let migration_override = &self.env.migration_override;
 
         // Retain scheduler-local map capacity before +P or pid allocation. The
         // token's exclusive pool borrow prevents another insert from consuming
@@ -842,21 +918,13 @@ impl Scheduler {
         interp.set_args(&args);
         interp.ip = entry_ip;
         let task = Task::new(pid.clone(), interp, module, priority);
-        #[cfg(all(test, feature = "fault-inject"))]
-        if direct_admission_failpoint(
-            DirectAdmissionFailpoint::BeforePublication,
-            Some(&pid),
-        ) {
-            return Err(DirectSpawnError::SystemLimit);
-        }
         Ok(ReservedBeamProcess {
             task_admission,
             process,
             table: &mut self.kernel.table,
             migration,
             task,
-        }
-        .publish())
+        })
     }
 
     /// Drive one process for one slot.

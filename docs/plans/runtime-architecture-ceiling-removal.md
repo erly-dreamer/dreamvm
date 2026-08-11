@@ -698,8 +698,14 @@ join to the selected resident store without a parallel ingress owner.
   resident, ingress, close, or transfer authority. Named-node boot and the
   CLI's native-host collision checks now borrow that rooted service instead of
   raw resident storage. Boot-driver setup uses the same boundary for VM-domain
-  validation and `whereis(user)` while retaining resident mutation on the
-  current owner.
+  validation and `whereis(user)` while resident preparation remains on the
+  exact current owner.
+- [x] Move boot-driver process preparation into the private direct-admission
+  candidate. Snapshot the fixed initial-call atoms and optional registered
+  `user` immediately before admission, install them with the mandatory
+  migration pin before publication, and then reuse the one existing no-error
+  liveness and run-queue tail. The boot controller retains no raw table or
+  `ResidentOps` mutation, and ordinary direct spawn gains no selector.
 - [x] Replace raw process-table authority in process-aware BIF and interpreter
   dispatch with exclusive call-scoped `ResidentOps`. Keep the current table as
   its sole implementation, return owned observations, validate exact

@@ -5894,6 +5894,75 @@ mod tests {
         }
     }
 
+    /// Boot-specific process fields are installed before the final fault
+    /// boundary, so abandoning that private candidate must return every
+    /// admission authority without publishing its prepared state.
+    #[cfg(feature = "fault-inject")]
+    #[test]
+    fn boot_driver_preparation_rolls_back_before_publication() {
+        use crate::run_loop::{
+            DirectAdmissionFailpoint, arm_direct_admission_failpoint, take_abandoned_direct_pid,
+        };
+
+        let atom_table = AtomTable::default();
+        let (module, function) = trivial_module(&atom_table, "reserved_boot_driver", 42);
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let baseline_live = scheduler.process_table().live_pids();
+        let baseline_admission = scheduler
+            .process_table()
+            .fault_inject_admitted_process_count();
+        let baseline_tasks = scheduler.process_count();
+        scheduler
+            .process_table()
+            .set_max_processes(baseline_admission + 1);
+
+        arm_direct_admission_failpoint(DirectAdmissionFailpoint::BeforePublication);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scheduler.spawn_boot_driver(
+                module.clone(),
+                EntryPoint {
+                    function: function.clone(),
+                    args: vec![],
+                },
+            );
+        }));
+        assert!(panicked.is_err(), "the infallible bridge must surface failure");
+        let abandoned = take_abandoned_direct_pid().expect("reserved pid was captured");
+
+        assert_eq!(scheduler.process_table().live_pids(), baseline_live);
+        assert_eq!(
+            scheduler
+                .process_table()
+                .fault_inject_admitted_process_count(),
+            baseline_admission
+        );
+        assert_eq!(scheduler.process_count(), baseline_tasks);
+        assert!(!scheduler.has_runnable_work());
+        assert!(!scheduler.process_table().contains(&abandoned));
+        assert!(!scheduler.process_table().is_alive(&abandoned));
+        assert_eq!(scheduler.process_table().inbox_owner(&abandoned), None);
+        assert!(!scheduler.has_task(&abandoned));
+        assert_eq!(scheduler.migration_override().get(&abandoned), None);
+
+        let admitted = scheduler
+            .try_spawn(
+                module,
+                EntryPoint {
+                    function,
+                    args: vec![],
+                },
+                SpawnOpts::default(),
+            )
+            .expect("prepared boot rollback returns its exact +P slot");
+        assert!(scheduler.process_table().contains(&admitted));
+        assert_eq!(
+            scheduler
+                .process_table()
+                .fault_inject_admitted_process_count(),
+            baseline_admission + 1
+        );
+    }
+
     /// Exercises the exact unsafe `Send` lifecycle: the interpreter record and
     /// its process-owned arena move to another OS thread together, are used
     /// there, and the drained scheduler moves back only after that thread ends.

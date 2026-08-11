@@ -774,6 +774,15 @@ is dropped with its exact `+P` and publication reservations if task or placement
 preparation stops. Direct undefined entry is a typed pre-admission error;
 BEAM-visible asynchronous `undef` remains on the SpawnIntent path.
 
+The embedded boot driver follows that same direct-admission transaction. The
+scheduler snapshots its fixed `erlang:apply/2` initial-call observation and
+optional registered `user` group leader immediately before admission, then
+installs both plus the mandatory migration pin on the private process token.
+Only afterward does the existing no-error tail publish joined liveness and the
+stealable run-queue token. `BootExecutor` cannot borrow the process table or
+construct `ResidentOps` for this setup, and ordinary direct spawn carries no
+boot selector.
+
 Ordinary arrival wakeups must use `Process::wake_eligible()`. It returns true
 only for:
 

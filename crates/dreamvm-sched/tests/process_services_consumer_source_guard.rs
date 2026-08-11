@@ -94,11 +94,13 @@ fn scheduler_roots_identity_and_name_services_without_the_table() {
 fn boot_driver_uses_services_for_identity_and_user_lookup() {
     let root = workspace_root();
     let boot = read(root.join("crates/dreamvm-sched/src/controllers/boot_executor.rs"));
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
 
-    let resolve_user = rust_item(&boot, "fn resolve_user_io_server(");
-    assert_service_lookup("boot user I/O lookup", resolve_user);
+    let snapshot = rust_item(&run_loop, "fn snapshot(");
+    assert!(snapshot.contains("services.whereis_name"));
+    assert!(!snapshot.contains("ProcessTable"));
 
     let start = rust_item(&boot, "fn start_boot_driver(");
     assert!(start.contains("local_parts(scheduler.vm_identity_domain())"));
-    assert!(!start.contains("process_table().identity_domain()"));
+    assert!(!start.contains("process_table()"));
 }

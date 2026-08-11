@@ -3006,6 +3006,24 @@ impl ReservedProcess {
         ));
     }
 
+    /// Configure the embedded BEAM boot driver before its first publication.
+    ///
+    /// The optional values preserve boot's two graceful fallbacks: a fixed
+    /// initial-call atom that could not be interned stays absent, and boot
+    /// before the `user` server exists keeps the process's self group-leader
+    /// fallback. The driver is always migration-pinned because its controller
+    /// observes the terminal result on this exact scheduler.
+    #[doc(hidden)]
+    pub fn prepare_boot_driver(
+        &mut self,
+        initial_call: Option<(AtomIndex, AtomIndex)>,
+        group_leader: Option<Pid>,
+    ) {
+        self.process.initial_call = initial_call.map(|(module, function)| (module, function, 2));
+        self.process.flags.migration_pinned = true;
+        self.process.group_leader = group_leader;
+    }
+
     /// Exact private directory generation retained by this admission.
     #[doc(hidden)]
     #[must_use]
@@ -12594,6 +12612,49 @@ mod tests {
             .expect("the failed seat conserves owner admission capacity");
         drop(replacement);
         assert_eq!(directory.admitted_count(), 0);
+    }
+
+    #[test]
+    fn private_boot_driver_preparation_publishes_exact_process_fields() {
+        let mut table = table();
+        let group_leader = table.spawn(SpawnOpts::default());
+        let erlang = table.atom_table.intern("erlang").expect("intern erlang");
+        let apply = table.atom_table.intern("apply").expect("intern apply");
+        let mut reserved = table
+            .reserve_direct_process(SpawnOpts::default())
+            .expect("reserve boot driver");
+        let pid = reserved.pid().clone();
+
+        reserved.prepare_boot_driver(
+            Some((erlang.clone(), apply.clone())),
+            Some(group_leader.clone()),
+        );
+        assert!(
+            table.get(&pid).is_none(),
+            "prepared boot state remains private until publication"
+        );
+
+        let published = reserved.publish(&mut table);
+        assert_eq!(published, pid);
+        let process = table.get(&pid).expect("published boot driver");
+        assert_eq!(process.initial_call, Some((erlang, apply, 2)));
+        assert!(process.flags.migration_pinned);
+        assert_eq!(process.group_leader, Some(group_leader));
+        assert!(!process.is_migratable());
+
+        let mut fallback = table
+            .reserve_direct_process(SpawnOpts::default())
+            .expect("reserve fallback boot driver");
+        let fallback_pid = fallback.pid().clone();
+        fallback.prepare_boot_driver(None, None);
+        fallback.publish(&mut table);
+        let fallback = table
+            .get(&fallback_pid)
+            .expect("published fallback boot driver");
+        assert_eq!(fallback.initial_call, None);
+        assert!(fallback.flags.migration_pinned);
+        assert_eq!(fallback.group_leader, None);
+        assert!(!fallback.is_migratable());
     }
 
     // -- decoupled-delivery directory population (ADR 0022) ------------------
