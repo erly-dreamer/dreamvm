@@ -91,6 +91,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -178,6 +180,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -202,6 +206,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -247,6 +253,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -271,6 +279,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -295,6 +305,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -349,6 +361,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -373,6 +387,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -397,6 +413,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
@@ -421,6 +439,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
+
 Trace messages scoped to a session do not reach that session's tracer. Ten of
 this suite's eighteen divergences end waiting: eight report
 `{test_case_failed, "Unexpected messages: timeout"}` and two match `timeout`
