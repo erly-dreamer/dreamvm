@@ -9,7 +9,7 @@
 //! cross-thread `IsProcessAlive` / `Whereis` reads use) and blocks on a
 //! one-shot reply. `drain_substrate_queries` calls
 //! [`Scheduler::render_break_info`] here, on the scheduler thread, where the
-//! live tables are reachable under `&self`.
+//! live tables are reachable under exclusive `&mut Scheduler` ownership.
 //!
 //! # Layout and DREAM-native numbers
 //!
@@ -32,6 +32,7 @@ use std::sync::Arc;
 use dreamvm_node_substrate::{
     BreakInfoEntry, BreakInfoKind, ProcessKillEntry, SystemInfoProcessStats, SystemInfoShared,
 };
+use dreamvm_process::ResidentOps;
 
 use crate::Scheduler;
 
@@ -43,7 +44,7 @@ impl Scheduler {
     /// returned `String` is shipped back over the query's one-shot reply and
     /// written to the tty by the break handler. See the module docs for the
     /// DREAM-native-numbers posture.
-    pub fn render_break_info(&self, kind: BreakInfoKind) -> String {
+    pub fn render_break_info(&mut self, kind: BreakInfoKind) -> String {
         match kind {
             BreakInfoKind::Loaded => self.render_break_loaded(),
             BreakInfoKind::SystemInfo => self.render_break_system_info(),
@@ -195,7 +196,7 @@ impl Scheduler {
 
     /// `p` -- proc info. OTP `break.c::process_info` walks every live process
     /// and prints its `print_process_info` block.
-    fn render_break_proc_info(&self) -> String {
+    fn render_break_proc_info(&mut self) -> String {
         let mut out = String::new();
         let mut entries = self.render_break_process_entries();
         entries.sort_by_key(|entry| entry.pid.id());
@@ -306,22 +307,21 @@ impl Scheduler {
     /// query aggregate orders the records before the break handler drives the
     /// navigation over the tty and routes a `k` back through
     /// [`dreamvm_node_substrate::SubstrateQuery::KillProcess`].
-    pub(crate) fn render_break_process_entries(&self) -> Vec<ProcessKillEntry> {
-        let pids: HashMap<String, dreamvm_term::Pid> = self
-            .kernel
-            .table
-            .iter_pids()
-            .filter_map(|pid| {
-                self.kernel
-                    .table
-                    .get(&pid)
-                    .map(|process| process.pid.clone())
-                    .map(|resident| (format!("{pid}"), resident))
-            })
-            .collect();
-        self.kernel
-            .table
-            .process_snapshot()
+    pub(crate) fn render_break_process_entries(&mut self) -> Vec<ProcessKillEntry> {
+        let (pids, process_snapshots) = {
+            let residents = ResidentOps::bind(&mut self.kernel.table, None);
+            let pids: HashMap<String, dreamvm_term::Pid> = residents
+                .resident_pids()
+                .into_iter()
+                .filter_map(|pid| {
+                    residents
+                        .resident_pid(&pid)
+                        .map(|resident| (format!("{pid}"), resident))
+                })
+                .collect();
+            (pids, residents.process_snapshots())
+        };
+        process_snapshots
             .into_iter()
             .filter_map(|snapshot| {
                 let pid = pids.get(&snapshot.pid)?.clone();
@@ -524,7 +524,7 @@ mod tests {
     /// uses, so this proves the layer-clean read hatch is wired end to end.
     #[test]
     fn distribution_renders_connected_peer_entries() {
-        let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let token = sched
             .vm_identity_domain()
             .begin_distribution_incarnation()
@@ -601,7 +601,18 @@ mod tests {
     /// final ordering.
     #[test]
     fn process_entries_carry_their_rendered_pid_blocks() {
-        let sched = scheduler();
+        use dreamvm_process::SpawnOpts;
+
+        let mut sched = scheduler();
+        let named = sched.process_table_mut().spawn(SpawnOpts::default());
+        let name = sched
+            .atom_table()
+            .intern("break_named_taskless")
+            .expect("test atom fits");
+        sched
+            .process_table_mut()
+            .register_name(name, named.clone())
+            .expect("taskless process accepts a registered name");
         let entries = sched.render_break_process_entries();
         assert!(
             !entries.is_empty(),
@@ -620,6 +631,15 @@ mod tests {
                 e.info
             );
         }
+        let named = entries
+            .iter()
+            .find(|entry| entry.pid == named)
+            .expect("the named taskless resident is captured");
+        assert!(named.info.contains("Name: break_named_taskless\n"));
+        assert!(
+            !named.info.contains("Current call:"),
+            "a taskless resident retains the absent current-function fallback"
+        );
     }
 
     /// `k` sub-loop kill action. Killing a live local process reports `true` and

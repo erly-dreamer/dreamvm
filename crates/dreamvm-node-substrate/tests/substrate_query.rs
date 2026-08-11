@@ -723,6 +723,38 @@ fn process_break_queries_do_not_return_partial_lists_after_sibling_shutdown() {
 }
 
 #[test]
+fn process_break_queries_tolerate_dropped_replies() {
+    let primary = scheduler();
+    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+
+    let (proc_reply, proc_rx) = channel();
+    drop(proc_rx);
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::BreakInfo {
+            kind: BreakInfoKind::ProcInfo,
+            reply: proc_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+
+    let (killer_reply, killer_rx) = channel();
+    drop(killer_rx);
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::ProcessKillerList {
+            reply: killer_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+}
+
+#[test]
 fn system_info_sums_process_totals_without_multiplying_shared_state() {
     let primary = scheduler();
     let set = SchedulerSet::build_with_home_of_no_steal(

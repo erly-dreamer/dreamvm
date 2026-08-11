@@ -140,6 +140,14 @@ field, or steady-state probe. The later inspection lease replaces the
 call-scoped implementation without changing the output format or recovering
 raw storage.
 
+The live break-menu process-list contribution also requires exclusive
+`&mut Scheduler` ownership. It binds `ResidentOps` once, preserves the existing
+two-pass PID and `ProcessSnapshot` capture, ends resident authority, and then
+uses only owned facts plus the task pool to render current functions. Proc-info,
+process-killer, and multipart fanout keep their field formatting and ordering.
+This cold diagnostic capture adds no state or scheduler-loop work and is not a
+stopped snapshot or a completed inspection `RunLease`.
+
 The off-VM `ProcessSummary` query follows the same cold boundary in both the
 BEAM scheduler and the native-only process kernel. Routing and migration
 holding select the owner first. That owner binds `ResidentOps` once and returns

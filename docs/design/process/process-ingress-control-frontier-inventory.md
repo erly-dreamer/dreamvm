@@ -602,6 +602,11 @@ non-PID owner remains separate.
   retains one resident-map probe, and each runtime retains its prior nonlocal
   answer without entering resident storage. Migration buffers queries against
   a destination home and one-shot reply senders carry no common close terminal.
+  Live proc-info, process-killer, and multipart process-list contributions now
+  bind `ResidentOps` once under exclusive scheduler ownership, capture the
+  existing owned PID and process-snapshot collections, and end resident
+  authority before task-pool rendering. Their node-wide fanout and reply
+  terminals remain unchanged.
 - **C3 authority:** `RustlerNifSend` is an ordered effect from the exact caller
   lane to the target `ArrivalCell`; `KillProcess` is an exact terminal target
   effect. `IsProcessAlive` reads exact directory lifecycle and
@@ -626,7 +631,10 @@ non-PID owner remains separate.
   transport only after typed effect, lifecycle, service, inspection, and fanout
   operations own routing and terminal reply semantics. Replace the current
   owner-local `ResidentOps::is_alive` implementation with the exact directory
-  lifecycle observation; it does not justify an inspection `RunLease`.
+  lifecycle observation; it does not justify an inspection `RunLease`. Preserve
+  the live process-list semantic capture when its call-scoped implementation
+  becomes a real inspection operation, without letting current-function
+  rendering recover resident storage.
 - **VM and density risk:** query generations, reply terminals, and fanout state
   are request scoped. No query cell, snapshot buffer, or inspection word enters
   every process.
@@ -1357,6 +1365,11 @@ non-PID owner remains separate.
   state. It preserves the former table iteration order and `ac_tab` access
   behavior. The snapshot transiently clones one PID per boot-time resident,
   retains none, and runs once before readiness rather than in a scheduler loop.
+  Live break-menu process-list contributions now require exclusive
+  `&mut Scheduler`, bind `ResidentOps` once, and preserve the existing two-pass
+  owned PID and process-snapshot capture before resolving current functions
+  from the task pool. This covers proc-info, process-killer, and multipart
+  process-list consumers without changing their fanout authority.
 - **C3 authority:** `RunLease` is the only authority for running and stopped
   inspection, root enumeration, GC, and taskless resident mutation. Reply
   publication returns through the requester's exact `ArrivalCell`.
@@ -1381,6 +1394,9 @@ non-PID owner remains separate.
   Preserve the native-validation owned PID capture when that call-scoped
   implementation becomes a real inspection operation; do not let protected
   ETS reads recover resident storage.
+  Preserve the live break-menu process-list owned capture when its call-scoped
+  implementation becomes a real inspection operation; do not let task-pool
+  rendering recover resident storage.
   Replace the table-backed `ResidentOps::process_summary` implementation with
   an exact-generation inspection operation. Replace `memory_stats` with
   owner-safe snapshots or maintained counters whose aggregation protocol

@@ -1049,6 +1049,16 @@ resident-PID snapshot to select a protected ETS caller, then ends resident
 authority before reading atom or ETS state. That one pre-readiness operation
 transiently clones one PID per local resident and retains none. `ResidentOps`
 adds no storage, cache, or shared lookup state.
+Live break-menu process listings use the same cold semantic capture. Each
+scheduler contribution binds `ResidentOps` once under exclusive scheduler
+ownership, captures the existing owned PID and `ProcessSnapshot` collections,
+ends resident authority, and only then resolves current functions from the
+task pool. Proc-info, process-killer, and multipart fanout retain their prior
+two-pass observation and output behavior. `resident_pids` adds one transient
+`Vec<Pid>` bounded by the local resident count before the existing `HashMap`;
+the cold request retains neither collection and adds no scheduler-loop work or
+resident state. This is not a stopped snapshot or completion of the later
+inspection lease.
 
 Keep new extension points typed and non-blocking. A callback that performs I/O,
 blocks a scheduler thread, or retains a mutable process reference after the

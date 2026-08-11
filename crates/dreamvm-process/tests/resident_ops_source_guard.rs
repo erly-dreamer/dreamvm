@@ -151,6 +151,84 @@ fn scheduler_live_crashdump_uses_owned_semantic_snapshots() {
 }
 
 #[test]
+fn scheduler_live_break_process_lists_use_one_owned_semantic_capture() {
+    let source = read(workspace_root().join("crates/dreamvm-sched/src/break_info.rs"));
+    assert!(source.contains("pub fn render_break_info(&mut self, kind: BreakInfoKind)"));
+    assert!(source.contains("fn render_break_proc_info(&mut self)"));
+
+    let renderer = function_body(
+        &source,
+        "pub(crate) fn render_break_process_entries(&mut self)",
+    );
+    assert_eq!(
+        renderer.matches("ResidentOps::bind").count(),
+        1,
+        "one live process-list contribution must bind resident authority once"
+    );
+    for expected in [
+        ".resident_pids()",
+        ".resident_pid(&pid)",
+        "residents.process_snapshots()",
+    ] {
+        assert!(
+            renderer.contains(expected),
+            "the live process-list capture must retain {expected}"
+        );
+    }
+    let raw_renderer = renderer.replace(
+        "ResidentOps::bind(&mut self.kernel.table, None)",
+        "ResidentOps::bind(<resident-store>, None)",
+    );
+    assert!(
+        !raw_renderer.contains("self.kernel.table") && !raw_renderer.contains("process_table"),
+        "live process-list rendering must not regain raw resident authority"
+    );
+    let owned_capture_end = renderer
+        .find("process_snapshots\n            .into_iter()")
+        .expect("owned resident capture must finish before process rendering");
+    let render_start = renderer
+        .find("self.render_one_process")
+        .expect("process rendering must retain task-pool current functions");
+    assert!(owned_capture_end < render_start);
+
+    let one_process = function_body(&source, "fn render_one_process(");
+    assert!(one_process.contains("self.pool.get_task(pid)"));
+    assert!(!one_process.contains("self.kernel.table"));
+    assert!(!one_process.contains("ResidentOps::bind"));
+
+    let drain = read(workspace_root().join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    for (start, end, semantic_call) in [
+        (
+            "SubstrateQuery::BreakInfo {\n                kind: BreakInfoKind::ProcInfo,",
+            "SubstrateQuery::BreakInfo {\n                kind: BreakInfoKind::SystemInfo,",
+            "self.render_break_info(kind)",
+        ),
+        (
+            "SubstrateQuery::ProcessKillerList { reply } =>",
+            "SubstrateQuery::ProcessListPart { aggregation } =>",
+            "self.render_break_process_entries()",
+        ),
+        (
+            "SubstrateQuery::ProcessListPart { aggregation } =>",
+            "SubstrateQuery::SystemInfoPart { aggregation } =>",
+            "self.render_break_process_entries()",
+        ),
+    ] {
+        let start = drain
+            .find(start)
+            .unwrap_or_else(|| panic!("live break consumer must remain: {start}"));
+        let end = drain[start..]
+            .find(end)
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("following break arm must remain: {end}"));
+        let arm = &drain[start..end];
+        assert!(arm.contains(semantic_call));
+        assert!(!arm.contains("self.kernel.table"));
+        assert!(!arm.contains("process_table"));
+    }
+}
+
+#[test]
 fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
     let scheduler = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
     let snapshot = function_body(&scheduler, "pub fn render_process_snapshot(&mut self)");
