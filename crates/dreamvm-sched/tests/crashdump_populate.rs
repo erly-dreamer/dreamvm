@@ -1,10 +1,11 @@
-//! Smoke test: `Scheduler::fill_crashdump` populates per-process fields and
-//! module info from real VM state.
+//! Smoke test: `Scheduler::fill_quiescent_crashdump` populates per-process
+//! fields and module info from real VM state.
 //!
 //! ## What this test covers
 //!
-//! After running `factorial:fact(10)` to completion, `fill_crashdump` is called
-//! on the live scheduler.  The assertions verify:
+//! After running `factorial:fact(10)` to completion,
+//! `fill_quiescent_crashdump` is called on the stopped scheduler. The
+//! assertions verify:
 //!
 //! - **spawned_as**: the entry MFA is recorded from `Process::initial_call`.
 //!   The scheduler writes `initial_call` via `SpawnIntent::Mfa` at the slot
@@ -121,22 +122,22 @@ fn scheduler_with_parked_task() -> (Scheduler, dreamvm_term::Pid) {
     panic!("process did not park")
 }
 
-/// `fill_crashdump` populates `spawned_as`, `reductions`, `stack_heap_words`,
-/// and the `modules` section from real scheduler state.
+/// `fill_quiescent_crashdump` populates `spawned_as`, `reductions`,
+/// `stack_heap_words`, and the `modules` section from stopped scheduler state.
 ///
 /// The process has exited by the time we snapshot (factorial:fact(10) runs
-/// to completion before we call fill_crashdump), so the process table may be
-/// empty (process was cleaned up on exit).  The interesting invariant is
-/// therefore the `modules` section and the CBOR round-trip.  We also verify
+/// to completion before we take the quiescent snapshot), so the process table
+/// may be empty (process was cleaned up on exit). The interesting invariant is
+/// therefore the `modules` section and the CBOR round-trip. We also verify
 /// that if any process remains (the scheduler's internal AC placeholder), its
 /// optional fields are populated with real values.
 #[test]
-fn fill_crashdump_populates_modules_and_process_fields() {
+fn fill_quiescent_crashdump_populates_modules_and_process_fields() {
     let sched = run_factorial_and_keep_scheduler();
 
     let mut dump = CrashDump::new("test crash", "2026-06-06T00:00:00Z", "DREAM test");
     dump.capture_recent_log();
-    sched.fill_crashdump(&mut dump);
+    sched.fill_quiescent_crashdump(&mut dump);
 
     // --- Module section: "factorial" must appear in the loaded module list. ---
     // OTP: `=mod:factorial` section in `erl_crash.dump`.
@@ -181,7 +182,7 @@ fn fill_crashdump_populates_modules_and_process_fields() {
         );
     }
 
-    // --- Atom count: must be Some after fill_crashdump. ---
+    // --- Atom count: must be Some after the quiescent snapshot. ---
     assert!(
         dump.atom_count.is_some_and(|n| n > 0),
         "atom_count must be Some(>0)"
@@ -247,7 +248,7 @@ fn fill_crashdump_populates_modules_and_process_fields() {
     );
 }
 
-/// `fill_crashdump` on a *fresh* scheduler (no user modules loaded) produces a
+/// `fill_quiescent_crashdump` on a fresh stopped scheduler produces a
 /// valid dump: atom_count is Some(>0) (atom table is never empty -- built-ins
 /// are interned at init).
 ///
@@ -256,10 +257,10 @@ fn fill_crashdump_populates_modules_and_process_fields() {
 /// BEAM code runs.  The test therefore checks structural validity rather than
 /// an exact zero count.
 #[test]
-fn fill_crashdump_on_fresh_scheduler_is_valid() {
+fn fill_quiescent_crashdump_on_fresh_scheduler_is_valid() {
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let mut dump = CrashDump::new("test", "2026-06-06T00:00:00Z", "DREAM test");
-    sched.fill_crashdump(&mut dump);
+    sched.fill_quiescent_crashdump(&mut dump);
 
     assert!(
         dump.atom_count.is_some_and(|n| n > 0),
@@ -288,11 +289,12 @@ fn fill_crashdump_on_fresh_scheduler_is_valid() {
     assert_eq!(back.magic, dreamvm_logging::crashdump::CRASHDUMP_MAGIC);
 }
 
-/// `emit_text` on a live-VM-populated dump produces a valid OTP text crash
-/// dump: `=erl_crash_dump:0.5` header, `=end` terminator, at least one
-/// `=proc:` section, and at least one `=mod:` section.
+/// `emit_text` on a quiescent-scheduler-populated dump produces a valid OTP
+/// text crash dump: `=erl_crash_dump:0.5` header, `=end` terminator, at least
+/// one `=proc:` section, and at least one `=mod:` section.
 ///
-/// This test uses the same real-VM setup as `fill_crashdump_populates_*` (the
+/// This test uses the same real-VM setup as
+/// `fill_quiescent_crashdump_populates_*` (the
 /// factorial fixture) to verify the text emit path against data populated from
 /// actual scheduler introspection, not a hand-crafted dump.
 ///
@@ -312,7 +314,7 @@ fn fill_crashdump_on_fresh_scheduler_is_valid() {
 /// ADR 0008 (the oracle discipline applies to BEAM behaviour on `.beam`
 /// inputs, not to crash-dump format).
 #[test]
-fn emit_text_from_live_scheduler_produces_valid_otp_format() {
+fn emit_text_from_quiescent_scheduler_produces_valid_otp_format() {
     let sched = run_factorial_and_keep_scheduler();
 
     let mut dump = CrashDump::new(
@@ -321,7 +323,7 @@ fn emit_text_from_live_scheduler_produces_valid_otp_format() {
         "DREAM test [64-bit]",
     );
     dump.capture_recent_log();
-    sched.fill_crashdump(&mut dump);
+    sched.fill_quiescent_crashdump(&mut dump);
 
     // Emit the OTP text format into a Vec<u8>.
     let text = dreamvm_logging::crashdump_to_text(&dump);
@@ -401,7 +403,7 @@ fn sibling_capture_reports_the_triggering_scheduler() {
     let sibling = primary.new_sibling(SchedulerId(7));
     let mut dump = CrashDump::new("sibling crash", "now", "DREAM test");
 
-    sibling.fill_crashdump(&mut dump);
+    sibling.fill_quiescent_crashdump(&mut dump);
 
     assert_eq!(dump.triggering_thread.as_deref(), Some("scheduler:7"));
     assert_eq!(dump.schedulers.len(), 1);
@@ -432,7 +434,7 @@ fn crashdump_atom_output_uses_its_vms_admission_order() {
         .expect("target VM admits sibling-known atom second");
     let mut dump = CrashDump::new("atom order", "now", "DREAM test");
 
-    scheduler.fill_crashdump(&mut dump);
+    scheduler.fill_quiescent_crashdump(&mut dump);
 
     let tail = &dump.atoms[dump.atoms.len() - 2..];
     assert_eq!(tail, [first, second]);

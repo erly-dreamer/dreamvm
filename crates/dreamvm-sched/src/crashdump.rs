@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use dreamvm_logging::crashdump::{
     EtsTableInfo, MemoryStats, ModuleInfo, PortInfo, ProcessInfo, SchedulerInfo,
 };
+use dreamvm_process::ResidentOps;
+use dreamvm_term::Pid;
 
 use crate::{Environment, Scheduler, SchedulerId};
 
@@ -264,6 +266,38 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(dump.schedulers.is_empty());
     }
+
+    #[test]
+    fn cooperative_reply_matches_the_quiescent_local_projection() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let (reply, replies) = mpsc::channel();
+        scheduler
+            .crashdump
+            .target
+            .request
+            .send(CrashDumpRequest { reply })
+            .expect("the live scheduler owns its crashdump request receiver");
+
+        scheduler.drain_crashdump_requests();
+        let mut live = replies
+            .recv_timeout(Duration::from_secs(1))
+            .expect("one cooperative request receives one local contribution");
+
+        let mut stopped =
+            dreamvm_logging::CrashDump::new("quiescent projection", "now", "DREAM test");
+        scheduler.fill_quiescent_crashdump(&mut stopped);
+        live.processes
+            .sort_by(|left, right| left.pid.cmp(&right.pid));
+        live.ports.sort_by(|left, right| left.id.cmp(&right.id));
+
+        assert_eq!(live.scheduler, stopped.schedulers[0]);
+        assert_eq!(live.processes, stopped.processes);
+        assert_eq!(live.ports, stopped.ports);
+        assert!(
+            replies.try_recv().is_err(),
+            "one request replies exactly once"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -343,18 +377,30 @@ impl Scheduler {
         self.crashdump.handle.replace_targets(targets);
     }
 
-    pub(super) fn drain_crashdump_requests(&self) {
+    /// Serve cooperative live snapshots at an owner-exclusive slot boundary.
+    ///
+    /// This is intentionally distinct from
+    /// [`Scheduler::fill_quiescent_crashdump`], whose shared receiver is
+    /// reserved for an explicitly quiescent scheduler. A live contribution
+    /// enters resident storage once through
+    /// [`ResidentOps`] and carries only owned observations into rendering.
+    pub(super) fn drain_crashdump_requests(&mut self) {
         for request in self.crashdump.drain() {
             let _ = request.reply.send(self.local_crashdump_snapshot());
         }
     }
 
-    fn local_crashdump_snapshot(&self) -> LocalSnapshot {
-        let current_functions = self.crashdump_current_functions();
-        let processes = self
-            .kernel
-            .table
-            .process_snapshot()
+    /// Build one cooperative live contribution from owned resident facts.
+    ///
+    /// The call-scoped capability is dropped before the task pool is read, so
+    /// current-function rendering cannot regain resident-table authority.
+    fn local_crashdump_snapshot(&mut self) -> LocalSnapshot {
+        let (resident_pids, process_snapshots) = {
+            let residents = ResidentOps::bind(&mut self.kernel.table, None);
+            (residents.resident_pids(), residents.process_snapshots())
+        };
+        let current_functions = self.crashdump_current_functions(&resident_pids);
+        let processes = process_snapshots
             .into_iter()
             .map(|snapshot| {
                 let current_function = current_functions.get(&snapshot.pid).cloned();
@@ -403,17 +449,14 @@ impl Scheduler {
     /// while the task pool is keyed by VM-domain pid identity. Building this
     /// map formats each pid once and keeps the full snapshot linear in the
     /// process count.
-    pub(super) fn crashdump_current_functions(&self) -> HashMap<String, String> {
-        self.kernel
-            .table
-            .iter_pids()
+    pub(super) fn crashdump_current_functions(
+        &self,
+        resident_pids: &[Pid],
+    ) -> HashMap<String, String> {
+        resident_pids
+            .iter()
             .filter_map(|pid| {
-                let resident_pid = self
-                    .kernel
-                    .table
-                    .get(&pid)
-                    .map(|process| process.pid.clone())?;
-                let task = self.pool.get_task(&resident_pid)?;
+                let task = self.pool.get_task(pid)?;
                 let module = task
                     .interp
                     .dispatch_module

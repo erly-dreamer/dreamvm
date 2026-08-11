@@ -118,3 +118,47 @@ fn scheduler_emulator_logger_uses_semantic_resident_operations() {
         );
     }
 }
+
+#[test]
+fn scheduler_live_crashdump_uses_owned_semantic_snapshots() {
+    let crashdump = read(workspace_root().join("crates/dreamvm-sched/src/crashdump.rs"));
+    let drain = function_body(&crashdump, "fn drain_crashdump_requests(&mut self)");
+    assert!(drain.contains("self.local_crashdump_snapshot()"));
+    assert!(!drain.contains("self.kernel.table"));
+
+    let snapshot = function_body(&crashdump, "fn local_crashdump_snapshot(&mut self)");
+    assert_eq!(
+        snapshot.matches("ResidentOps::bind").count(),
+        1,
+        "one cooperative contribution must bind resident authority once"
+    );
+    assert!(snapshot.contains("residents.resident_pids()"));
+    assert!(snapshot.contains("residents.process_snapshots()"));
+    let raw_snapshot_access = snapshot.replace(
+        "ResidentOps::bind(&mut self.kernel.table, None)",
+        "ResidentOps::bind(<resident-store>, None)",
+    );
+    assert!(
+        !raw_snapshot_access.contains("self.kernel.table"),
+        "the live snapshot must not regain raw resident-table authority"
+    );
+
+    let current_functions = function_body(&crashdump, "fn crashdump_current_functions(");
+    assert!(crashdump.contains("resident_pids: &[Pid]"));
+    assert!(current_functions.contains("resident_pids"));
+    assert!(!current_functions.contains("self.kernel.table"));
+    assert!(!current_functions.contains("ResidentOps::bind"));
+}
+
+#[test]
+fn scheduler_quiescent_crashdump_keeps_the_stopped_snapshot_explicit() {
+    let source = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
+    assert!(source.contains("quiescent on the calling thread"));
+    assert!(!source.contains("pub fn fill_crashdump(&self"));
+
+    let body = function_body(&source, "pub fn fill_quiescent_crashdump(&self");
+    assert!(body.contains("self.kernel.table.iter_pids()"));
+    assert!(body.contains(".process_snapshot()"));
+    assert!(body.contains("self.crashdump_current_functions(&resident_pids)"));
+    assert!(!body.contains("ResidentOps::bind"));
+}

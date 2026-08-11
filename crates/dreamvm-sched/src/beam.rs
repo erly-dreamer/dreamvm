@@ -4073,7 +4073,8 @@ impl Scheduler {
     /// ownership boundary.
     ///
     /// The node/distribution section remains the composition root's concern.
-    pub fn fill_crashdump(&self, dump: &mut dreamvm_logging::CrashDump) {
+    #[doc(hidden)]
+    pub fn fill_quiescent_crashdump(&self, dump: &mut dreamvm_logging::CrashDump) {
         use dreamvm_logging::crashdump::{EtsTableInfo, ModuleInfo, ProcessInfo};
 
         // Atom table: the count for OTP's `Atoms:` header line and the names
@@ -4116,7 +4117,12 @@ impl Scheduler {
         // OTP: "Current call" in `erl_crash.dump` is written by
         // `erl_crash_dump.c::print_process_info` via `erts_lookup_function_info`
         // which walks the code index to map a pc to `{Module, Function, Arity}`.
-        let current_functions = self.crashdump_current_functions();
+        // This convenience API is restricted to a scheduler that is quiescent
+        // on the calling thread. Keep its stopped snapshot visibly distinct
+        // from the cooperative live path in `crashdump.rs`, which must enter
+        // resident storage through `ResidentOps` at a scheduler slot boundary.
+        let resident_pids: Vec<_> = self.kernel.table.iter_pids().collect();
+        let current_functions = self.crashdump_current_functions(&resident_pids);
         dump.processes = self
             .kernel
             .table

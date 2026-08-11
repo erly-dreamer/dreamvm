@@ -1313,8 +1313,12 @@ non-PID owner remains separate.
   authority_observation, take_authority_observation,
   cross_scheduler_activity_observation,
   take_cross_scheduler_activity_observation}`;
+  `crates/dreamvm-sched/src/crashdump.rs`:
+  `Scheduler::{drain_crashdump_requests, local_crashdump_snapshot,
+  crashdump_current_functions}`;
   `crates/dreamvm-sched/src/beam.rs`:
-  `Scheduler::{render_process_snapshot, process_table, process_table_mut}`.
+  `Scheduler::{render_process_snapshot, fill_quiescent_crashdump,
+  process_table, process_table_mut}`.
 - **Current authority:** the scheduler coordinates separate table and pool
   borrows for running inspection and GC. Taskless inspection and collection
   use process-kernel owner-absence proofs. Routed replies wake trapped callers
@@ -1324,6 +1328,12 @@ non-PID owner remains separate.
   `process_summary` reads one live resident directly, while `memory_stats`
   scans the entire local resident map and its callers aggregate scheduler
   results into a node-wide view. Neither read carries an inspection lease.
+  Cooperative live crashdump contribution is narrower: its scheduler-owner
+  boundary binds `ResidentOps` once, obtains owned PID and process snapshots,
+  drops resident authority, and derives current functions only from those PIDs
+  plus the scheduler-local task pool. The separately named quiescent
+  convenience snapshot retains shared table reads for a stopped scheduler and
+  is not the live request path.
 - **C3 authority:** `RunLease` is the only authority for running and stopped
   inspection, root enumeration, GC, and taskless resident mutation. Reply
   publication returns through the requester's exact `ArrivalCell`.
@@ -1341,6 +1351,9 @@ non-PID owner remains separate.
   ownership once every caller uses the selected authority. Replace the pending
   publish and route conventions with exact request capabilities; separate
   stopped snapshots and observation reads from live `ProcessTable` access.
+  Preserve the cooperative crashdump's owned semantic snapshot boundary when
+  its current `ResidentOps` implementation becomes a real inspection
+  `RunLease`; do not let current-function rendering reacquire resident storage.
   Replace `process_summary` with an exact-generation inspection operation and
   `memory_stats` with owner-safe snapshots or maintained counters whose
   aggregation protocol accounts for movement.
@@ -1351,7 +1364,9 @@ non-PID owner remains separate.
   `crates/dreamvm-sched/tests/process_info_cross_oracle.rs`,
   `process_info_blocked_states_oracle.rs`, `oracle_gc.rs`, and
   `gc_root_observation.rs`; the process-summary unit test in `table.rs` and
-  host-op memory aggregation coverage in `host_op_cross_scheduler.rs`.
+  host-op memory aggregation coverage in `host_op_cross_scheduler.rs`;
+  cooperative crashdump reply and quiescent-projection coverage in
+  `crashdump.rs` and `crashdump_populate.rs`; the resident-ops source guard.
 
 ### P19. Process close and resource cleanup (`CONTRACT-CLOSED`)
 

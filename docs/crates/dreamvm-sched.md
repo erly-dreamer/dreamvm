@@ -121,6 +121,15 @@ resident borrow escape. The table is still the sole storage implementation in
 this packet, so the later boxed-resident switch changes the owner behind the
 same operation surface rather than selecting between backends.
 
+The cooperative live crashdump path uses the same transition shape at a cold
+scheduler-owner boundary. It binds `ResidentOps` once, takes only owned PID and
+process snapshots, drops resident authority, and then resolves current
+interpreter functions from the scheduler-local task pool. The explicitly named
+`fill_quiescent_crashdump` convenience remains a stopped-scheduler snapshot,
+not a live request path. Neither path adds resident state or steady-state work;
+the later inspection cut replaces the live call-scoped implementation with
+`RunLease` without letting diagnostic rendering recover raw resident storage.
+
 The broader service boundary still has to absorb narrow timer, resource,
 distribution, host, code, and topology operations before the resident storage
 flip. Whole-table access remains current only for operations that still require
