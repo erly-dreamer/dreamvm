@@ -222,6 +222,17 @@ native-boundary counters below. See the
   funnel remain expiring authorities, so this result sets a C5 retention bar
   rather than selecting another legacy JIT optimization. C1 consumes the term
   and root observations without reopening legacy `Term` ownership.
+- [x] Test whether the current JIT's generated-text inventory creates an
+  instruction-front-end cost large enough to constrain C5 work now. The
+  [scaled native front-end
+  attribution](../perf/runs/scaled-native-front-end-attribution-2026-08-11.md)
+  records instruction-cache and iTLB events in separate nonmultiplexed blocks.
+  Extra front-end stalled cycles are a conservative 0.101% of EEx-200 and
+  0.631% of Plug interpreter cycles after same-mode control subtraction. Total
+  L1 instruction-cache misses fall, refill traffic rises, and iTLB directions
+  are mixed. This rejects a dedicated current text-layout or cache optimization
+  at the 2% integrated floor. Preserve the evidence as a future C5 locality
+  constraint without extending the expiring hook or legacy text owner.
 - [ ] Give the future C5 product aggregate workload counters for native
   admission attempts, re-entry, typed rejections, completions,
   deoptimizations, yields, and resumes. The current exact-site observer and
