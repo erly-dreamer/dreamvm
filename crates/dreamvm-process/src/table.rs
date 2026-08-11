@@ -3271,10 +3271,27 @@ impl ProcessTable {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
     ) -> Self {
+        Self::new_with_runtime_limits(
+            atom_table,
+            spawn_defaults,
+            pending_work_defaults,
+            crate::ProcessLimit::default(),
+        )
+    }
+
+    /// Create an empty table with exact initial VM-wide runtime limits.
+    #[doc(hidden)]
+    pub fn new_with_runtime_limits(
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+        process_limit: crate::ProcessLimit,
+    ) -> Self {
         let pid_gen = Arc::new(PidGenerator::new());
         let domain = VmIdentityDomain::new();
-        Self::with_arc_pid_gen_and_defaults_in_domain(
-            pid_gen,
+        let pid_directory = PidDirectory::new(domain.clone(), pid_gen, process_limit.get());
+        Self::with_pid_directory_and_defaults_in_domain(
+            pid_directory,
             atom_table,
             spawn_defaults,
             pending_work_defaults,
@@ -17966,6 +17983,32 @@ mod tests {
 
         t.set_max_processes(1024);
         assert_eq!(t.max_processes(), 1024);
+    }
+
+    #[test]
+    fn runtime_limit_constructor_installs_both_policies_before_spawn() {
+        let pending_limits = PendingWorkLimits::new()
+            .with_pending_messages(PendingWorkLimit::new(5).unwrap())
+            .with_pending_signals(PendingWorkLimit::new(7).unwrap());
+        let pending_defaults = Arc::new(PendingWorkDefaultsStore::with_limits(pending_limits));
+        let mut table = ProcessTable::new_with_runtime_limits(
+            Arc::new(AtomTable::default()),
+            Arc::new(SpawnDefaultsStore::new()),
+            pending_defaults,
+            crate::ProcessLimit::new(1).unwrap(),
+        );
+
+        assert!(table.is_empty());
+        assert_eq!(table.max_processes(), 1);
+        assert_eq!(table.pending_work_defaults().get(), pending_limits);
+        table
+            .try_spawn(SpawnOpts::default())
+            .expect("the configured first slot is available");
+        assert_eq!(
+            table.try_spawn(SpawnOpts::default()),
+            Err(SpawnLimitError),
+            "the exact initial process limit governs the second reservation"
+        );
     }
 
     #[test]

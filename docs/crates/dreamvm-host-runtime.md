@@ -327,6 +327,12 @@ behavior. When enabled, their process-owned counts follow deliveries through
 native process homes and hosted-service channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
+Native-only startup passes `VmConfig`'s checked process ceiling and compact
+pending-work defaults into one `ProcessKernel` constructor. Both policies are
+installed before the kernel enters its runtime thread and before `Node`
+publication. Host runtime does not acquire `ProcessTable` to configure either
+owner. BEAM startup retains its separate scheduler-seed assembly path.
+
 BEAM-enabled startup assembles its scheduler from `dreamvm::SchedulerSeed`, a
 runtime-free code and registry image. The scheduler then runs with either the
 host's lent Tokio handle or the runtime this crate creates for the VM. Startup

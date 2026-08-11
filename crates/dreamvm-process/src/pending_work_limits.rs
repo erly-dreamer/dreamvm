@@ -287,8 +287,15 @@ impl PendingWorkDefaultsStore {
     /// Construct an unbounded store.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_limits(PendingWorkLimits::new())
+    }
+
+    /// Construct a store with one exact initial VM-wide snapshot.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn with_limits(limits: PendingWorkLimits) -> Self {
         Self {
-            current: ArcSwap::from_pointee(PendingWorkLimits::new()),
+            current: ArcSwap::from_pointee(limits),
             generation: AtomicU64::new(0),
             writer: Mutex::new(()),
         }

@@ -622,6 +622,14 @@ fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend
 to provide BEAM code, distribution, ports, or OTP services.
 
+Its construction boundary accepts the checked process ceiling and compact
+pending-work defaults together with the atom table. The current table backend
+is born with both policies before the kernel can enter `SchedulerRuntime` or
+publish a `Node`; host runtime neither borrows raw storage nor performs a later
+setter call. Default construction uses OTP's process ceiling and unbounded
+pending work through the same path. The boundary adds no field or scheduler
+loop work and survives when `ResidentStore` replaces the table backend.
+
 The process kernel, its off-VM eval handles, and every sibling scheduler share
 one `VmIdentityDomain`. It starts non-distributed. The distribution owner
 atomically publishes the complete node-and-creation snapshot, so existing and

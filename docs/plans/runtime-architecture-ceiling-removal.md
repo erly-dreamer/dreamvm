@@ -630,6 +630,15 @@ membership and attachment-quiet facts into its lease-owned context, deletes
 the raw queue and native-host projections, and retains at most a probe over
 disjoint I/O and immutable environment facts.
 
+Native-only startup has also direct-cut its admission configuration to one
+typed `ProcessKernel` constructor. `ProcessLimit` initializes the fresh PID
+directory, and `PendingWorkLimits` initializes the shared defaults snapshot,
+before runtime or `Node` publication. Host runtime no longer borrows the table
+to call either raw post-construction setter. The constructor remains the L7
+configuration boundary when `ResidentStore` replaces the current table; it
+adds no selector, stored copy, or scheduler-loop work. BEAM boot retains its
+separate scheduler-seed construction and is outside this packet.
+
 The topology prototype does not prove production VM, PID, directory, route,
 lifecycle, resident or attachment generations, active attachment extraction,
 thread-home finalization, or ArrivalIngress. The resident switch owns the first

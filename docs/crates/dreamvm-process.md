@@ -275,6 +275,13 @@ daemon configuration update the same directory-owned ceiling through
 `ProcessTable`. Independently constructed standalone tables receive separate
 directory roots.
 
+Native-only construction supplies the checked `ProcessLimit` and exact initial
+`PendingWorkLimits` snapshot before the table is returned to its scheduler.
+The fresh PID directory starts with the selected admission word, and the
+defaults store starts at generation zero with the selected snapshot. No
+post-construction setter or host-owned table borrow is needed. Live daemon and
+VM-default updates remain the existing semantic operations after publication.
+
 For an ordinary direct scheduler child, `reserve_direct_process` retains table
 capacity before asking the directory for its joined reservation, then builds the
 process privately. The move-only result keeps its exact table, private

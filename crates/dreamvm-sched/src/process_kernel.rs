@@ -29,8 +29,8 @@ use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef,
-    ProcessServices, ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore,
-    SpawnOpts,
+    PendingWorkDefaultsStore, PendingWorkLimits, ProcessLimit, ProcessServices, ProcessStatus,
+    ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -607,10 +607,27 @@ impl ProcessKernel {
     /// Construct a process kernel around an explicit atom table.
     #[must_use]
     pub fn with_atom_table(atom_table: AtomTable) -> Self {
+        Self::with_atom_table_and_runtime_limits(
+            atom_table,
+            ProcessLimit::default(),
+            PendingWorkLimits::new(),
+        )
+    }
+
+    /// Construct a process kernel with exact initial VM-wide runtime limits.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn with_atom_table_and_runtime_limits(
+        atom_table: AtomTable,
+        process_limit: ProcessLimit,
+        pending_work_limits: PendingWorkLimits,
+    ) -> Self {
         let atom_table = Arc::new(atom_table);
-        let table = ProcessTable::new_with_spawn_defaults(
+        let table = ProcessTable::new_with_runtime_limits(
             Arc::clone(&atom_table),
             Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::with_limits(pending_work_limits)),
+            process_limit,
         );
         Self::from_table(atom_table, table)
     }
@@ -4099,6 +4116,27 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+    }
+
+    #[test]
+    fn configured_runtime_limits_exist_before_kernel_publication() {
+        let pending_limits = PendingWorkLimits::new()
+            .with_pending_messages(dreamvm_process::PendingWorkLimit::new(11).unwrap())
+            .with_pending_signals(dreamvm_process::PendingWorkLimit::new(13).unwrap());
+        let mut kernel = ProcessKernel::with_atom_table_and_runtime_limits(
+            AtomTable::default(),
+            ProcessLimit::new(1).unwrap(),
+            pending_limits,
+        );
+
+        assert!(kernel.table.is_empty());
+        assert_eq!(kernel.table.max_processes(), 1);
+        assert_eq!(kernel.table.pending_work_defaults().get(), pending_limits);
+        kernel
+            .table
+            .try_spawn(SpawnOpts::default())
+            .expect("the configured first slot is available");
+        assert!(kernel.table.try_spawn(SpawnOpts::default()).is_err());
     }
 
     #[cfg(all(feature = "beam", feature = "unsafe-arena"))]

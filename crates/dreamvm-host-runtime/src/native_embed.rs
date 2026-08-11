@@ -176,16 +176,11 @@ impl Vm {
                 return Err(BootError::PanicAbort);
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let scheduler = dreamvm_sched::ProcessKernel::with_atom_table(
+                let scheduler = dreamvm_sched::ProcessKernel::with_atom_table_and_runtime_limits(
                     dreamvm_atom_table::AtomTable::with_limit(config.atom_limit),
+                    config.process_limit,
+                    config.pending_work_limits,
                 );
-                scheduler
-                    .process_table()
-                    .pending_work_defaults()
-                    .set(config.pending_work_limits);
-                scheduler
-                    .process_table()
-                    .set_max_processes(config.process_limit.get());
                 match config.tokio_handle {
                     Some(handle) => SchedulerRuntime::spawn_with_handle_and_thread_ceiling(
                         scheduler,
@@ -264,22 +259,69 @@ fn classify_start_task_error(source: tokio::task::JoinError) -> BootError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BootError, VmConfig, classify_start_task_error};
+    use super::{BootError, Vm, VmConfig, classify_start_task_error};
+    use crate::{ProcessSpec, ShutdownOutcome, SpawnError};
 
     #[test]
     fn resource_admission_is_explicit_and_per_config() {
+        let pending_limits = dreamvm_process::PendingWorkLimits::new().with_pending_messages(
+            dreamvm_process::PendingWorkLimit::new(2_048).expect("nonzero pending-work limit"),
+        );
         let default = VmConfig::new();
         let bounded = VmConfig::new()
             .atom_limit(dreamvm_atom_table::AtomLimit::new(32_768).expect("supported atom limit"))
-            .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"));
+            .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"))
+            .pending_work_limits(pending_limits);
 
         assert_eq!(default.atom_limit, dreamvm_atom_table::AtomLimit::DEFAULT);
+        assert!(default.pending_work_limits.is_empty());
         assert_eq!(bounded.atom_limit.get(), 32_768);
         assert_eq!(
             default.process_limit,
             dreamvm_process::ProcessLimit::DEFAULT
         );
         assert_eq!(bounded.process_limit.get(), 4_096);
+        assert_eq!(bounded.pending_work_limits, pending_limits);
+    }
+
+    #[test]
+    fn native_start_publishes_the_exact_initial_runtime_limits() {
+        let pending_limits = dreamvm_process::PendingWorkLimits::new()
+            .with_pending_messages(dreamvm_process::PendingWorkLimit::new(3).unwrap())
+            .with_pending_signals(dreamvm_process::PendingWorkLimit::new(5).unwrap());
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .process_limit(dreamvm_process::ProcessLimit::new(1).unwrap())
+                .pending_work_limits(pending_limits),
+        )
+        .expect("native VM starts");
+        let node = vm.node().clone();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let process = node
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+                context.ready();
+                let _ = release_rx.await;
+                Ok(())
+            }))
+            .expect("the configured process slot is available");
+
+        let summary = process
+            .summary_blocking()
+            .expect("the scheduler answers")
+            .expect("the first process remains resident");
+        assert_eq!(summary.pending_message_limit, Some(3));
+        assert_eq!(summary.pending_signal_limit, Some(5));
+        let second =
+            node.spawn_process_blocking(ProcessSpec::async_task(|mut context| async move {
+                context.ready();
+                Ok(())
+            }));
+        assert!(matches!(second, Err(SpawnError::ProcessLimitReached)));
+
+        release_tx.send(()).expect("release the first process");
+        drop(process);
+        drop(node);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
     #[tokio::test]
