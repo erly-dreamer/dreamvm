@@ -152,8 +152,9 @@ production authority before the authorities it consumes are real.
 - [x] Close the process authority contract through
   [ADR 0043](../decisions/0043-join-pid-admission-resident-and-transfer-authority.md),
   which amends ADRs 0014 and 0022 without claiming production adoption. It
-  selects pending-spawn admission, stable arrival, exhaustive resident kinds,
-  typed host child admission, exhaustive substrate-query authority,
+  selects pending-spawn admission, stable arrival, the exhaustive taskless,
+  lazy BEAM-task, Rust-host, and fiber resident matrix, typed host child
+  admission, exhaustive substrate-query authority,
   `ProcessServices`, queue-consuming `RunLease`, per-sender-target ordering,
   wake, park, close, consuming quiescence, owner-granted transfer, and pinned
   final-thread terminalization. The safe physical follow-up selects one
@@ -658,11 +659,17 @@ fault, route, density, and wake-cost packet passes.
   valid.
 - [ ] Replace split process, task, route, home, membership, and migration
   ownership with the selected scheduler-local stable slot-id arena, one boxed
-  resident body, and one exhaustive membership union. Cover pending-spawn,
-  BEAM-task, taskless, native, Rust-host, and fiber kinds under ADR 0045's
-  logical matrix and lazy out-of-line BEAM state. Local send and execution do
-  not touch a shared ingress line. Select and measure the arena growth policy
-  at the integrated 10K and 100K density gate.
+  resident body, and one exhaustive membership union. Cover post-seat pending
+  plans, taskless residents, lazy out-of-line BEAM tasks, active Rust hosts,
+  active fibers, and the exact optional parked parent attachment under ADR
+  0045's logical matrix. Pending BEAM owns the moved `SpawnIntent`; pending
+  Rust hosts and fibers own the exact attachment plus their closed activation,
+  generation, and cleanup baton. Generated and JIT continuations stay in the
+  BEAM task. Do not add a generic native or standalone-continuation arm without
+  a real owner and a fresh concrete representation, root, lifecycle,
+  generation, and density packet. Local send and execution do not touch a
+  shared ingress line. Select and measure the arena growth policy at the
+  integrated 10K and 100K density gate.
 - [x] Extract the first narrow `ProcessServices` boundary for VM identity and
   registered-name operations before flipping resident storage. It cannot mint
   resident, ingress, close, or transfer authority.

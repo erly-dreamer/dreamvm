@@ -189,13 +189,15 @@ exact slot and boxed-body cohort contains one `Process`, one queue-membership
 authority, and exactly one execution-kind state. Neither half is independently
 owned, movable, reusable, or leasable:
 
-- `PendingSpawn`, carrying construction and publication state before an
-  execution kind is installed;
-- `BeamTask`, carrying interpreter or admitted generated execution state;
+- `PendingSpawn`, carrying one moved `SpawnIntent` or an exact host or fiber
+  attachment plus its closed activation, generation, and cleanup baton before
+  the declared execution owner becomes active;
 - `Taskless`, for a lifecycle-only process with no execution payload;
-- `Native`, for scheduler-driven native execution state;
-- `RustHost`, referencing an opaque host attachment; or
-- `Fiber`, referencing a stackful fiber attachment.
+- `Beam`, carrying a lazy out-of-line real scheduler task with interpreter,
+  async, yielding, native-recursion, or later admitted generated execution
+  state, plus at most its exact parked Rust-host or fiber parent attachment;
+- `RustHost`, referencing one opaque host attachment; or
+- `Fiber`, referencing one stackful fiber attachment.
 
 These names freeze exhaustive semantic cases. ADR 0045 selects their logical
 active-mode matrix and requires the BEAM execution payload to remain out of
@@ -203,6 +205,13 @@ line. Further hot and cold field splits, size classes, and placement of movable
 native payloads remain measured implementation choices. No variant may own a
 second PID lifecycle, mailbox, ingress cell, status, close path, or queue
 membership.
+
+There is no generic `Native` resident kind and no standalone native
+continuation arm. Current generated and JIT continuations remain part of the
+real BEAM task. A future standalone owner requires a current concrete consumer
+and a fresh amendment selecting its owned representation, roots, yield, drop,
+terminal, generation, and density laws. It cannot enter the exhaustive matrix
+as a dead enum arm, generic payload, or dynamic surrogate.
 
 ### The physical store is one stable indexed arena
 
@@ -572,9 +581,9 @@ proceed as a side arc without preserving an authority bridge that limits it.
 
 The core includes the complete host child request, initialization, reply, and
 cleanup transaction; exhaustive substrate-query handling; pending spawn,
-interpreter tasks, taskless processes, scheduler-driven native processes, Rust
-hosts, fibers, pinned attachments, every existing ingress and control producer,
-all eligible transfer directions, close, recovery, and VM teardown.
+taskless processes, real BEAM tasks and their continuation state, Rust hosts,
+fibers, pinned attachments, every existing ingress and control producer, all
+eligible transfer directions, close, recovery, and VM teardown.
 Correctness, one-owner conservation, fault injection, Loom, process-density
 evidence, local-path counters, and fresh ADR 0009 review for any remaining
 unsafe transfer are core gates.

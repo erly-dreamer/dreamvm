@@ -594,12 +594,22 @@ destination takeover before a production change.
 
 ## Run lease, register publication, and migration
 
-One scheduler-local owning allocation holds the complete process lifecycle,
-single queue-membership state, and one exhaustive execution kind:
+One scheduler-local `ResidentStore` owns the complete process lifecycle as one
+exact stable slot and boxed-body cohort. That cohort holds one
+queue-membership state and one exhaustive execution kind:
 
 ```text
-PendingSpawn | BeamTask | Taskless | Native | RustHost | Fiber
+PendingSpawn | Taskless | Beam | RustHost | Fiber
 ```
+
+`PendingSpawn` owns post-seat construction authority: the moved `SpawnIntent`
+for BEAM, or the exact host or fiber attachment plus its closed activation,
+generation, and cleanup baton. `Beam` owns a lazy out-of-line real task and may
+retain at most the exact parked Rust-host or fiber parent attachment. Its task
+also owns async, bounded yielding, native-recursion, generated, and JIT resume
+state. There is no generic native or standalone-continuation arm. A later
+standalone owner needs a real consumer and a fresh concrete root, yield,
+terminal, generation, and density packet.
 
 The cases are semantic, not a frozen Rust enum layout. Opaque or thread-affine
 Rust-host and fiber payloads may stay in specialized attachment stores keyed by

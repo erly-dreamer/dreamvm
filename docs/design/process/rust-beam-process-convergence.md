@@ -108,32 +108,46 @@ convergence adds two orthogonal facts inside that one resident:
 ```text
 ResidentBody {
     one process lifecycle and mailbox
-    one active execution mode
+    one pending plan or active execution mode
     zero or one parked native-parent attachment
 }
 ```
 
+The resident `PendingPlan` is post-seat construction authority. A BEAM plan
+owns its moved `SpawnIntent`. A Rust-host or fiber plan owns the exact
+attachment key plus its still-closed activation, generation, and cleanup
+baton. The pre-publication `ChildPlan` is consumed before seating and never
+becomes resident state.
+
 The active mode is the semantic continuation currently allowed to make
-progress. It may be Rust, interpreted BEAM, or generated BEAM. The parked
-attachment retains only what is needed to resume the same Rust continuation.
-It may be an async future owner, admitted OS thread, stackful fiber, service
-callback state, or process-owned parent continuation.
+progress. It is one Rust-host attachment, one fiber attachment, or one real
+BEAM task carrying interpreted or generated execution. A taskless resident has
+no active continuation. The parked attachment retains only what is needed to
+resume the same Rust-host or fiber continuation. It may represent an async
+future owner, admitted OS thread, stackful fiber, service callback state, or
+process-owned parent continuation.
 
 The attachment is not a second process, resident, mailbox, lifecycle, runnable
 token, or `RunLease`. `RustHost` and `Fiber` in ADR 0043 classify durable
 resident payload and pinning requirements. They do not prohibit BEAM from
 becoming the active mode while that native payload is parked.
 
-The physical representation remains open. A transition from a Rust-host
-variant to a BEAM-active variant with a nested attachment, or an exhaustive
-resident with separate mode and attachment unions, can satisfy the contract.
-It must make these invalid states unrepresentable or fail closed:
+ADR 0043 selects a stable indexed resident slot plus one lazy out-of-line body.
+The production execution and attachment unions must make these invalid states
+unrepresentable or fail closed:
 
 - Rust and BEAM user continuations active concurrently;
 - two parent attachments for one child;
 - an active child with no unique completion terminal;
 - a parked attachment outside the resident lifecycle ledger; or
 - a queue-membership token coexisting with an active `RunLease`.
+
+There is no current standalone native-continuation owner. Interpreter,
+generated, JIT, async, native-recursion, and bounded yielding-BIF continuations
+remain in the BEAM task; supervised callbacks are Rust-host attachments;
+stackful execution is the fiber attachment. Adding another active mode
+requires a fresh concrete owner, not a generic or dead enum arm, and its own
+roots, yield, unwind, terminal, generation, and density evidence.
 
 Resident control work may continue while a Rust continuation is active. Signal
 folding, close, inspection, and scheduler-owned effects still require exact
@@ -428,13 +442,14 @@ same-process continuation.
 Calls made by the service to another service remain mailbox protocols. Replies,
 monitor failures, timeout, and cancellation use the service pid as caller.
 
-### Scheduler-driven native specialist and BIF callback
+### BEAM-task native specialist and BIF callback
 
 A normal BIF already runs in its BEAM caller and has no second pid. A
 non-suspending leaf apply may use a separately proven optimization, but general
 re-entry publishes the parent and unwinds before child dispatch. The
-in-scheduler specialist follows the same rule when arbitrary BEAM code can
-yield, collect, or raise.
+in-scheduler specialist remains continuation state inside the real BEAM task
+and follows the same rule when arbitrary BEAM code can yield, collect, or
+raise.
 
 ### Rust-only process
 

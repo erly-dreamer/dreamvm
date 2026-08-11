@@ -130,9 +130,6 @@ ActiveExecution = Taskless
                       execution: Box<BeamExecution>,
                       parked_parent: Option<ParkedAttachment>,
                   }
-                | Native(NativeExecution)
-
-NativeExecution = Standalone(NativeContinuation)
                 | RustHost(HostAttachmentKey)
                 | Fiber(FiberAttachmentKey)
 
@@ -140,19 +137,41 @@ ParkedAttachment = RustHost(HostAttachmentKey)
                  | Fiber(FiberAttachmentKey)
 ```
 
+`PendingPlan` is post-seat, typed construction authority for one of those same
+concrete owners. The BEAM case owns the moved `SpawnIntent`. The Rust-host and
+fiber cases own the exact attachment key plus the still-closed activation,
+generation, and cleanup baton. The pre-publication `ChildPlan` is consumed
+before this state exists. A pending plan is neither an active continuation nor
+a generic execution payload.
+
 The keys retain the exact VM, PID, directory, and attachment generation needed
-to resolve an opaque scheduler-local payload. `BeamExecution` owns the task,
-interpreter or generated continuation, register and spill state, and code
-binding. It is allocated out of line only when BEAM execution is attached.
-Taskless, native, Rust-host, and fiber residents therefore pay no fixed maximum
-BEAM-task payload. Cold physical storage may be shed only through a transition
-which preserves the complete semantic execution state.
+to resolve an opaque scheduler-local payload. `BeamExecution` owns the real
+task, interpreter state, async and bounded yielding continuations,
+native-recursion state, and later admitted generated or JIT statepoints,
+registers, spills, and code binding. It is allocated out of line only when
+BEAM execution is attached. Taskless, Rust-host, and fiber residents therefore
+pay no fixed maximum BEAM-task payload. Cold physical storage may be shed only
+through a transition which preserves the complete semantic execution state.
 
 The union keeps the cases exhaustive and makes concurrent active Rust and BEAM
 ownership unrepresentable. `PendingPlan` names one intended legal execution
 case without seating partial active authority. An ordinary BEAM resident has
 no parked parent. A Rust host or fiber running BEAM carries exactly its own
 parked attachment. No other active-mode and attachment combination is legal.
+
+No current runtime owner implements a separate standalone
+`NativeContinuation`. Interpreter continuations, bounded yielding BIFs, and
+generated or JIT resume state are owned by the real BEAM task. Synchronous and
+supervised Rust callbacks are Rust-host attachments, while `NativeFiber` is the
+fiber attachment. `Taskless` covers the lifecycle-only case. The exhaustive
+matrix therefore has no generic `Native` arm and no uninhabited or placeholder
+standalone variant.
+
+Adding a standalone owner later requires another amendment after a real
+consumer exists. That packet must select one concrete owned representation and
+prove its roots, yield and resume, drop and unwind, terminal action, exact
+attachment and resident generations, and Rust-only density. A dead enum arm,
+generic parameter, or `dyn` surrogate is not an inactive precursor.
 
 An async future, OS-thread body, stackful fiber, typed service callback, and a
 Rust callback entered from BEAM have different parking mechanics. They consume

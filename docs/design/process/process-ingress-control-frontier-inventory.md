@@ -37,9 +37,9 @@ Every row has the same fields:
 - **Current authority** identifies the object which can mutate or publish the
   state today.
 - **C3 authority** maps the entry to the selected PID lifecycle slot,
-  `ArrivalCell`, scheduler-local boxed resident with one exhaustive execution
-  kind, non-cloneable `RunLease`, monotonic wake frontier, or consuming close
-  and transfer authority.
+  `ArrivalCell`, scheduler-local stable slot and boxed-body cohort with one
+  exhaustive execution kind, non-cloneable `RunLease`, monotonic wake frontier,
+  or consuming close and transfer authority.
 - **Required law** records VM domain, PID and route generation, admission, and
   ordering requirements.
 - **Bridge or deletion** names what must disappear or become incapable of
@@ -130,8 +130,11 @@ non-PID owner remains separate.
   directory generation and process-limit admission before publication. It
   privately constructs `Reserved`, then seats one boxed `PendingSpawn`
   resident and stable `ArrivalCell` before making the PID visible. Successful
-  installation selects one complete resident execution kind; failure consumes
-  the ordinary close and rollback ledger. An off-scheduler reservation is a
+  installation selects one complete resident execution kind. The post-seat
+  pending state owns the moved BEAM `SpawnIntent`, or the exact host or fiber
+  attachment plus its closed activation, generation, and cleanup baton; the
+  pre-publication `ChildPlan` has already been consumed. Failure consumes the
+  ordinary close and rollback ledger. An off-scheduler reservation is a
   move-only VM-domain capability for that same transaction, not free-standing
   authority to publish a PID.
 - **Required law:** VM identity is validated before compact-key use. PID serial
@@ -205,11 +208,13 @@ non-PID owner remains separate.
   and the migration override remain separate lifecycle mirrors updated
   procedurally.
 - **C3 authority:** the directory slot owns PID lifecycle and admission. One
-  scheduler-local boxed resident owns `Process` plus `Task`. Side registries
-  retain typed references to the exact PID generation but cannot extend or
-  resurrect lifecycle authority. Resident reads use an exact-generation scoped
-  view; mutation, iteration that pins residents, and lifecycle-sensitive
-  inspection require the non-cloneable `RunLease` or terminal close authority.
+  scheduler-local `ResidentStore` owns one stable slot and boxed-body cohort
+  containing `Process` plus its one pending plan, taskless state, lazy BEAM
+  task, Rust-host attachment, or fiber attachment. Side registries retain typed
+  references to the exact PID generation but cannot extend or resurrect
+  lifecycle authority. Resident reads use an exact-generation scoped view;
+  mutation, iteration that pins residents, and lifecycle-sensitive inspection
+  require the non-cloneable `RunLease` or terminal close authority.
   A VM-owned registry bundle supplies narrow name, alias, channel-completion,
   port-registration, and live-set operations without exposing the resident
   table. Each lifecycle-bound entry retains the exact PID or port generation
@@ -1162,11 +1167,18 @@ non-PID owner remains separate.
   activation is generation-bound and precedes the `in_queue` claim plus
   Chase-Lev token. Deterministic tests steal at both former publication windows
   and find no token; abandonment restores `Created` with no pool residue.
-- **C3 authority:** one scheduler-local box owns the complete process and one
-  exhaustive execution kind: `PendingSpawn`, `BeamTask`, `Taskless`, `Native`,
-  `RustHost`, or `Fiber`. One local exact-generation entry owns the box and
-  queue membership. One non-cloneable thread-bound `RunLease` is the sole
-  mutable execution, collection, inspection, close-preparation, and
+- **C3 authority:** one scheduler-local `ResidentStore` owns the complete
+  process as one exact stable slot and boxed-body cohort with one exhaustive
+  execution kind: post-seat `PendingSpawn`, `Taskless`, lazy out-of-line
+  `Beam`, active `RustHost`, or active `Fiber`. Pending BEAM owns the moved
+  `SpawnIntent`; pending Rust hosts and fibers own the exact attachment plus
+  their closed activation, generation, and cleanup baton. A BEAM-active
+  resident may retain at most its exact parked Rust-host or fiber parent
+  attachment. The real task owns async, yielding, native-recursion, generated,
+  and JIT resume state; there is no generic native or standalone continuation
+  arm. The local exact-generation cohort owns one queue membership. One
+  non-cloneable thread-bound `RunLease` is the sole mutable
+  execution, collection, inspection, close-preparation, and
   transfer-quiescence borrow. Exact-generation host or fiber attachment stores
   may pin opaque payloads without owning another resident lifecycle.
 - **Required law:** a PID generation has at most one resident box and one queue

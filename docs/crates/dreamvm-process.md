@@ -53,18 +53,27 @@ There must never be a second lifecycle record hidden in interpreter or
 scheduler state.
 
 [ADR 0043](../decisions/0043-join-pid-admission-resident-and-transfer-authority.md)
-selects the C3 replacement for this current split. One scheduler-local boxed
-resident owns the process plus exactly one `PendingSpawn`, `BeamTask`,
-`Taskless`, `Native`, `RustHost`, or `Fiber` execution kind and one
-queue-membership state. Opaque host and thread-affine fiber payloads may remain
-in exact-generation attachment stores and pin movement, but cannot own a
-parallel lifecycle. A non-cloneable `RunLease` becomes the sole mutable
-resident authority. Minting it consumes or withdraws the resident's one
-queue-membership token; release parks, closes, transfers, or republishes one
-token. A thread-affine attachment never enters movable flight and is
-terminalized and destroyed by its final-thread owner before that thread exits.
-The complete boxed-resident contract is not current production state. The
-process-layer PID-directory lifecycle is integrated. One VM-shared
+selects the C3 replacement for this current split. One scheduler-local
+`ResidentStore` owns the process as an exact stable slot and boxed-body cohort
+with exactly one post-seat `PendingSpawn` plan, `Taskless`, lazy out-of-line
+`Beam` task, active `RustHost`, or active `Fiber` state and one
+queue-membership state. The BEAM pending plan owns the moved
+`SpawnIntent`; host and fiber plans own an exact attachment plus their closed
+activation, generation, and cleanup baton. A BEAM-active resident may retain
+at most its exact parked Rust-host or fiber parent attachment. Opaque host and
+thread-affine fiber payloads may remain in exact-generation attachment stores
+and pin movement, but cannot own a parallel lifecycle. Generated and JIT
+continuations remain in the BEAM task; there is no generic `Native` or
+standalone-continuation resident kind without a future concrete consumer and
+fresh representation, lifecycle, root, generation, and density evidence. A
+non-cloneable `RunLease` becomes the sole mutable resident authority. Minting
+it consumes or withdraws the resident's one queue-membership token; release
+parks, closes, transfers, or republishes one token. A thread-affine attachment
+never enters movable flight and is terminalized and destroyed by its
+final-thread owner before that thread exits.
+
+The complete stable-slot and boxed-body contract is not current production
+state. The process-layer PID-directory lifecycle is integrated. One VM-shared
 `PidDirectory` owns nonwrapping fresh-PID allocation, `+P` admission, and a
 private generation-stamped `ArrivalCell` before returning a move-only
 reservation. Local BEAM spawn, direct scheduler admission, runtime helpers,

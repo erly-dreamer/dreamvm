@@ -95,13 +95,20 @@ module-entry resolution happen before admission; a private
 `ReservedBeamProcess` then joins move-only pool capacity, `ReservedProcess`,
 the built task, and any exact migration-override shard until one no-error tail.
 The existing panicking `spawn` wrappers are owned migration bridges over the
-typed `try_spawn` methods, not the final C3 API. One scheduler-local box
-eventually owns one `Process`, one
-queue-membership state, and one exhaustive `PendingSpawn`, `BeamTask`,
-`Taskless`, `Native`, `RustHost`, or `Fiber` execution kind. Exact-generation
+typed `try_spawn` methods, not the final C3 API. One scheduler-local
+`ResidentStore` eventually owns one exact stable slot and boxed-body cohort
+containing one `Process`, one queue-membership state, and one exhaustive
+post-seat `PendingSpawn` plan, `Taskless`, lazy out-of-line `Beam` task, active
+`RustHost`, or active `Fiber` state. The BEAM pending plan owns the moved
+`SpawnIntent`; host and fiber plans own the exact attachment plus their closed
+activation, generation, and cleanup baton. A BEAM-active resident may retain
+at most its exact parked Rust-host or fiber parent attachment. Exact-generation
 attachment stores may retain opaque host or thread-affine fiber payloads and
-pin movement without owning another process lifecycle. A non-cloneable,
-thread-bound `RunLease` is the only mutable resident authority.
+pin movement without owning another process lifecycle. Generated and JIT
+continuations remain inside the real BEAM task. No generic `Native` or
+standalone continuation kind exists until a real owner justifies a fresh
+representation, root, lifecycle, generation, and density packet. A
+non-cloneable, thread-bound `RunLease` is the only mutable resident authority.
 
 The [physical shape](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
 is now selected, but not implemented. This layer owns one

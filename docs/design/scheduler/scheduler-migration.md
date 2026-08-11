@@ -18,16 +18,19 @@ adoption is claimed here.
 retains dedicated scheduler threads, scheduler-local mutation, and
 owner-applied cross-thread work. It replaces the architectural endpoint of the
 current handoff with one generation-stamped admission transaction, stable
-`ArrivalCell`, scheduler-local boxed resident, single queue-membership state,
-non-cloneable `RunLease`, consuming quiescence, and owner-granted transfer.
+`ArrivalCell`, scheduler-local stable slot and boxed-body cohort, single
+queue-membership state, non-cloneable `RunLease`, consuming quiescence, and
+owner-granted transfer.
 
-The joined resident covers pending spawn, BEAM tasks, lifecycle-only taskless
-processes, scheduler-driven native processes, Rust hosts, and fibers. Opaque or
-thread-affine host and fiber payloads may remain in exact-generation attachment
-stores. They pin the resident when required but do not own a parallel PID,
-mailbox, wake, queue, or close lifecycle. Such a resident never enters the
-flight protocol. Its final thread terminalizes and destroys the attachment
-before exit; only then may movable cleanup transfer to another scheduler.
+The joined resident covers post-seat pending plans, lifecycle-only taskless
+processes, lazy out-of-line real BEAM tasks, Rust hosts, and fibers. Generated,
+JIT, async, yielding, and native-recursion continuation state remains inside
+the real BEAM task. Opaque or thread-affine host and fiber payloads may remain
+in exact-generation attachment stores. They pin the resident when required but
+do not own a parallel PID, mailbox, wake, queue, or close lifecycle. Such a
+resident never enters the flight protocol. Its final thread terminalizes and
+destroys the attachment before exit; only then may movable cleanup transfer to
+another scheduler.
 
 The physical PID-directory segmentation and reclamation, arrival queue
 algorithm, resident hot and cold layout, attachment representation, and
@@ -314,12 +317,12 @@ both records local and repairs any scheduling token removed during candidate
 selection.
 
 Under ADR 0043, lack of an interpreter task is an explicit resident execution
-kind rather than absence from the resident model. Taskless and movable native
-residents may transfer when their complete state is quiescent and `Send` under
-the selected safety boundary. A Rust-host or fiber attachment remains pinned
-when its opaque or thread-affine contract cannot make that proof. Declining a
-grant changes neither local execution nor process lifecycle and requires no
-thief-popped token repair.
+kind rather than absence from the resident model. Taskless residents and BEAM
+tasks without a pinned parent attachment may transfer when their complete state
+is quiescent and `Send` under the selected safety boundary. A Rust-host or
+fiber attachment remains pinned when its opaque or thread-affine contract
+cannot make that proof. Declining a grant changes neither local execution nor
+process lifecycle and requires no thief-popped token repair.
 
 ## Balancing policy
 

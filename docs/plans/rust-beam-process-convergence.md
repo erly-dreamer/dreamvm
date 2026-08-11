@@ -248,9 +248,13 @@ it changes no execution authority.
 
 ### R2: converge mailbox and process-local authority under C3
 
-- [ ] Select one resident representation for active execution mode plus a
-  parked native-parent attachment. Prove there is one lifecycle, mailbox,
-  runnable token, and `RunLease`.
+- [ ] Implement ADR 0045's selected resident matrix for post-seat pending
+  plans, taskless state, a lazy real BEAM task, active Rust-host and fiber
+  attachments, and the exact optional parked parent. Prove there is one
+  lifecycle, mailbox, runnable token, and `RunLease`. Keep generated and JIT
+  continuations in the BEAM task; a later standalone owner needs a real
+  consumer and fresh concrete root, lifecycle, generation, and density
+  evidence.
 - [ ] Replace TaskBridge message ownership with a resident receive operation or
   reversible cursor. An external channel may carry readiness only.
 - [ ] Make standard `process_info`, Rust summaries, pending limits, tracing,
@@ -333,8 +337,9 @@ choice provides the shortest complete proof, not merely the easiest demo.
   support child suspension.
 - [ ] Typed and raw service: keep callback serialization while the child is
   active and define the suspending callback action.
-- [ ] Scheduler-driven native and BIF re-entry: publish general parents before
-  arbitrary child execution; retain a proven leaf optimization only as policy.
+- [ ] BEAM-task native and BIF re-entry: keep the continuation in the real task,
+  publish general parents before arbitrary child execution, and retain a proven
+  leaf optimization only as policy.
 - [ ] External Rust scope: own one pid and exclusive context with exact panic,
   cancellation, return, VM-stop, and drop terminals.
 - [ ] Give every live home process-owned call and registry resolution so
