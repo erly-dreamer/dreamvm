@@ -3,9 +3,7 @@
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 
-#[cfg(feature = "beam")]
-use dreamvm_process::ResidentOps;
-use dreamvm_process::{ExitReason, ProcessTable};
+use dreamvm_process::{ExitReason, ProcessTable, ResidentOps};
 use dreamvm_resources::Resource;
 use dreamvm_term::{Pid as DreamPid, ResourceRef, Term};
 
@@ -27,30 +25,28 @@ fn closed_resource_exit_reason() -> ExitReason {
 ///
 /// A pid from another VM, including an external pid with the same visible
 /// fields, returns `None` without inspecting or consuming the local mailbox.
+/// This low-level table adapter binds the same call-scoped semantic capability
+/// that scheduler-hosted driving receives directly.
 #[doc(hidden)]
 pub fn take_native_message(table: &mut ProcessTable, pid: &DreamPid) -> Option<Term> {
-    pid.local_parts(table.identity_domain())?;
-    let (msg, token) = {
-        let proc = table.get_mut(pid)?;
-        let msg = proc.inbox.peek_current()?.clone();
-        let token = proc.consume_current_msg_token();
-        (msg, token)
-    };
+    take_native_message_with_residents(&mut ResidentOps::bind(table, None), pid)
+}
+
+fn take_native_message_with_residents(
+    residents: &mut ResidentOps<'_>,
+    pid: &DreamPid,
+) -> Option<Term> {
+    let (msg, token) = residents.take_native_mailbox_message(pid)?;
     #[cfg(feature = "beam")]
-    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(
-        &mut ResidentOps::bind(table, None),
-        pid,
-        &msg,
-        token,
-    );
+    dreamvm_bif_erlang::seq_trace::apply_native_receive_semantics(residents, pid, &msg, token);
     #[cfg(not(feature = "beam"))]
-    if let Some(proc) = table.get_mut(pid) {
-        match token {
-            dreamvm_process::MsgToken::Undefined => {}
-            dreamvm_process::MsgToken::Nil => proc.reset_seq_trace_token(),
-            dreamvm_process::MsgToken::Token(token) => {
-                proc.apply_inbound_seq_trace_token(*token);
-            }
+    match token {
+        dreamvm_process::MsgToken::Undefined => {}
+        dreamvm_process::MsgToken::Nil => {
+            residents.reset_seq_trace_token(pid);
+        }
+        dreamvm_process::MsgToken::Token(token) => {
+            residents.apply_inbound_seq_trace_token(pid, *token);
         }
     }
     Some(msg)
@@ -156,8 +152,9 @@ pub trait DriveRustProcess: Send {
     /// A panic in the host body is contained at the drive site and returned as
     /// [`DriveOutcome::fatal_exit`]. It never unwinds into the scheduler
     /// thread. The scheduler applies the reported `rust_panic` reason through
-    /// its complete lifecycle policy.
-    fn drive(&mut self, table: &mut ProcessTable) -> DriveOutcome;
+    /// its complete lifecycle policy. The capability exposes only semantic
+    /// resident operations and cannot be retained beyond this call.
+    fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome;
 
     /// Deliver a VM-side exit reason to the native implementation, then close
     /// its resource.
@@ -198,10 +195,11 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         std::any::type_name::<T>()
     }
 
-    fn drive(&mut self, table: &mut ProcessTable) -> DriveOutcome {
+    fn drive(&mut self, residents: &mut ResidentOps<'_>) -> DriveOutcome {
         // Discard inline replies (supervised hosts reply over HostOp::Reply);
         // keep the message count -- the reduction work the scheduler ledgers.
-        let (_replies, messages, fatal_exit) = RustProcessHost::drive_counted(self, table);
+        let (_replies, messages, fatal_exit) =
+            RustProcessHost::drive_counted_with_residents(self, residents);
         DriveOutcome {
             messages,
             fatal_exit,
@@ -300,8 +298,15 @@ impl<T: RustProcess> RustProcessHost<T> {
         &mut self,
         table: &mut ProcessTable,
     ) -> (Vec<Term>, u32, Option<ExitReason>) {
+        self.drive_counted_with_residents(&mut ResidentOps::bind(table, None))
+    }
+
+    fn drive_counted_with_residents(
+        &mut self,
+        residents: &mut ResidentOps<'_>,
+    ) -> (Vec<Term>, u32, Option<ExitReason>) {
         assert!(
-            self.pid.local_parts(table.identity_domain()).is_some(),
+            self.pid.local_parts(residents.identity_domain()).is_some(),
             "RustProcessHost cannot be driven through another VM's process table"
         );
         let mut replies = Vec::new();
@@ -317,7 +322,7 @@ impl<T: RustProcess> RustProcessHost<T> {
 
         loop {
             // Drain one message from the process's mailbox.
-            let Some(msg) = take_native_message(table, &self.pid) else {
+            let Some(msg) = take_native_message_with_residents(residents, &self.pid) else {
                 break;
             };
             // Charge the reduction the instant the message is pulled: a body

@@ -359,11 +359,14 @@ migration adapter. The production store switch deletes that adapter and all
 production table binds in the same direct cut, rather than selecting between
 backends.
 
-The scheduler-facing `DriveRustProcess::drive(&mut ProcessTable)` signature
-must likewise change in that direct cut. A native host receives concrete
-`&mut ResidentOps` only inside the lease-scoped constructor continuation, so it
-cannot retain or reconstruct a whole process table. The low-level table adapter
-cannot remain on a scheduler production path.
+The scheduler-facing `DriveRustProcess::drive` signature already receives
+concrete `&mut ResidentOps`. The current scheduler binds that capability to its
+sole table backend once per native-host drive; the host can atomically consume
+one message and its exact three-state trace token but cannot retain or
+reconstruct the table. The low-level `RustProcessHost` table adapters remain
+only for bare-table composition and bind the same semantic capability
+internally. At the store switch, the lease-scoped constructor replaces the
+table bind without changing the host contract.
 
 The unsafe-JIT `FastResumeProbe` currently raw-reads `Pool::in_queue` and the
 native-host registry while a running slot holds disjoint mutable borrows. Those

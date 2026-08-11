@@ -3296,7 +3296,10 @@ impl ProcessKernel {
                 .expect("installed Rust host must have a resident process");
             dreamvm_resources::async_bif::set_current_pid(host_pid.clone());
             let started = Instant::now();
-            let outcome = host.drive(&mut self.table);
+            let outcome = {
+                let mut residents = ResidentOps::bind(&mut self.table, None);
+                host.drive(&mut residents)
+            };
             dreamvm_resources::async_bif::clear_current_pid();
             progressed |= outcome.messages > 0;
             observe(host.type_name(), outcome.messages, started.elapsed());
@@ -4320,6 +4323,31 @@ mod tests {
             kernel.split_taskless_gc_owner(&pid),
             Err(TasklessGcBlock::RustHost)
         ));
+    }
+
+    #[test]
+    fn native_kernel_drives_rust_host_through_resident_operations() {
+        struct RecordingHost(Arc<AtomicUsize>);
+
+        impl dreamvm_rust_process::RustProcess for RecordingHost {
+            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+
+        let mut kernel = ProcessKernel::new();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (pid, host) = dreamvm_rust_process::spawn_rust_process(
+            RecordingHost(Arc::clone(&seen)),
+            SpawnOpts::default(),
+            &mut kernel.table,
+        )
+        .expect("test process capacity");
+        kernel.install_rust_host(Box::new(host), "resident-ops-drive-test");
+        assert!(kernel.table.send(&pid, Term::int(1)));
+        assert!(kernel.drive_hosts());
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
     #[derive(Encode)]

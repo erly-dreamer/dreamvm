@@ -72,6 +72,28 @@ fn resident_ops_has_no_raw_storage_escape_surface() {
     }
 }
 
+#[test]
+fn native_host_driving_uses_only_semantic_resident_operations() {
+    let host = read(workspace_root().join("crates/dreamvm-rust-process/src/host.rs"));
+    assert!(host.contains("fn drive(&mut self, residents: &mut ResidentOps<'_>)"));
+    assert!(!host.contains("fn drive(&mut self, table: &mut ProcessTable) -> DriveOutcome"));
+
+    let take = function_body(&host, "fn take_native_message_with_residents(");
+    assert!(take.contains("residents.take_native_mailbox_message(pid)?"));
+    assert!(!take.contains("ProcessTable"));
+    assert!(!take.contains("ResidentOps::bind"));
+
+    let scheduler = read(workspace_root().join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let drive = function_body(&scheduler, "pub(crate) fn drive_rust_hosts_with(");
+    assert_eq!(
+        drive.matches("ResidentOps::bind").count(),
+        1,
+        "one host drive site must bind resident authority once"
+    );
+    assert!(drive.contains("host.drive(&mut residents)"));
+    assert!(!drive.contains("host.drive(&mut self.table)"));
+}
+
 fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source
         .find(signature)

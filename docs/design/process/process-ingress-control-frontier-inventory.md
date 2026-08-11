@@ -1152,7 +1152,11 @@ non-PID owner remains separate.
   `DirectSpawnError` and `Scheduler::{process_table, process_table_mut}`;
   `crates/dreamvm-sched/src/process_kernel.rs`:
   `ProcessKernel::{process_table, process_table_mut}`;
-  `crates/dreamvm-interp/src/lib.rs`: public `ProcessBifCtx::table`;
+  `crates/dreamvm-process/src/resident_ops.rs`:
+  `ResidentOps::take_native_mailbox_message`;
+  `crates/dreamvm-interp/src/lib.rs`: `ProcessBifCtx::resident_ops`;
+  `crates/dreamvm-rust-process/src/host.rs`:
+  `DriveRustProcess::drive` and the private ResidentOps-driven host core;
   `crates/dreamvm-sched/src/pool.rs`: `Pool`, its `tasks`,
   `in_queue`, and `run_queue` fields, and
   `PreparedDirectTaskAdmission`, `SeatedDirectTask`, and
@@ -1171,10 +1175,11 @@ non-PID owner remains separate.
   `ShadowResidentBody`, `ResidentOwner`, and `RunLease`.
 - **Current authority:** `Process` and `Task` live by value in separate hash
   maps. Runnable membership is a third store. A scheduler slot coordinates
-  mutable borrows by convention; no production `RunLease` exists. Scheduler,
-  native kernel, and process-aware BIF contexts expose the whole process table,
-  so a caller can mint resident mutation, lifecycle, timer, routing, or registry
-  authority unrelated to the operation it was given. Ordinary direct admission
+  mutable borrows by convention; no production `RunLease` exists. Scheduler
+  and native-kernel accessors still expose the whole process table. Process BIF
+  and scheduler-hosted Rust callbacks instead receive call-scoped
+  `ResidentOps`; native-host driving atomically takes an owned message and its
+  inline trace token without exposing storage. Ordinary direct admission
   now composes move-only exact table, pool, joined publication-shard, and
   optional migration-override reservations until a private task is ready. Its
   no-error tail still installs those separate stores sequentially and therefore
@@ -1207,11 +1212,12 @@ non-PID owner remains separate.
   from `ProcessTable`, `ProcessKernel`, and `Scheduler`, preserving registry,
   timer, resource, distribution, host, code, and topology operations without
   resident authority. Then replace both maps and independent membership with
-  one local resident index. Replace both `process_table_mut` accessors and
-  `ProcessBifCtx::table` with leased resident operations and those narrow
-  services; keep read-only stopped snapshots separate from live resident
-  access. Remove compatibility authority mints after every execution and GC
-  caller requires `RunLease`.
+  one local resident index. Replace both `process_table_mut` accessors with
+  leased resident operations and those narrow services; keep read-only stopped
+  snapshots separate from live resident access. Replace the table-backed
+  `ResidentOps` bind behind process BIFs and native-host driving with the lease
+  projection, then remove compatibility authority mints after every execution
+  and GC caller requires `RunLease`.
 - **VM and density risk:** charge box allocation, local index buckets, queue
   membership, and first-destination cache or NUMA touches. Do not add stable
   shared-owner access to each local slot. Preserve lazy rare process state.

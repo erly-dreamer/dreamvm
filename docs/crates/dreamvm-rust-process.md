@@ -24,11 +24,15 @@ APIs and by DREAM's Rust implementations of OTP services.
   `SpawnLimitError` without allocating a pid or resource when the configured
   process limit is full.
 - `RustProcessHost` drives one concrete implementation. Its direct `drive`
-  method is useful for lower-level composition with a bare `ProcessTable`.
+  method is useful for lower-level composition with a bare `ProcessTable` and
+  binds the same semantic resident capability used by the scheduler.
 - `DriveRustProcess` is the object-safe scheduler view used to store and drive
-  heterogeneous native hosts.
+  heterogeneous native hosts. Its drive call receives only `ResidentOps`, not
+  raw process storage.
 - `take_native_message` is the shared mailbox-consumption seam. It applies the
-  same sequential-trace token transition as bytecode `remove_message`.
+  same sequential-trace token transition as bytecode `remove_message`. The
+  exported bare-table form is a low-level adapter over the private semantic
+  core used by `DriveRustProcess`.
 
 ## Runtime contract
 
@@ -43,6 +47,14 @@ DREAM mailbox. The
 scheduler drives each registered host, charges one reduction for each message
 removed from that mailbox, and owns the complete exit cleanup across process,
 port, ETS, native-route, and resource-owner state.
+
+Before a scheduler-hosted callback runs, drive gating, deferred-message
+builder ordering, and PID attribution complete under scheduler ownership. One
+call-scoped `ResidentOps` bind then supplies the only mailbox authority. It
+returns an owned term plus the exact inline trace-token state, adds no cache or
+allocation, and cannot escape the callback. Bare-table `drive`,
+`drive_counted`, and `take_native_message` remain lower-level composition
+adapters; none is used by the scheduler's object-safe host path.
 
 Channel-backed implementations publish a generation-local pending-message
 tracker when they are spawned. Each forwarded envelope retains that count

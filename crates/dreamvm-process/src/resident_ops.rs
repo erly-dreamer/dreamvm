@@ -909,6 +909,18 @@ impl<'a> ResidentOps<'a> {
         self.process(pid)?.inbox.peek_current().cloned()
     }
 
+    /// Remove the current message from a native resident's mailbox.
+    ///
+    /// The returned term and three-state sequential-trace token come from the
+    /// same inbox entry. The caller must apply the token's native receive
+    /// semantics through this capability before dispatching the term.
+    pub fn take_native_mailbox_message(&mut self, pid: &Pid) -> Option<(Term, crate::MsgToken)> {
+        let process = self.process_mut(pid)?;
+        let message = process.inbox.peek_current()?.clone();
+        let token = process.consume_current_msg_token();
+        Some((message, token))
+    }
+
     /// Advance a resident's selective-receive save position.
     pub fn advance_receive_save(&mut self, pid: &Pid) -> bool {
         let Some(process) = self.process_mut(pid) else {

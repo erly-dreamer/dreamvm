@@ -202,13 +202,15 @@ selector, unsafe erased pointer, or per-call allocation. The table-backed
 population path and every production bind to it are deleted in the same direct
 cut.
 
-The scheduler-facing `DriveRustProcess::drive(&mut ProcessTable)` signature is
-part of the same deletion. Native-host driving receives concrete
-`&mut ResidentOps` inside that lease-scoped continuation. The unsafe-JIT
-fast-resume cut also moves membership and attachment-quiet facts into
-lease-owned `ProcessBifCtx` state, deletes raw `Pool::in_queue` and native-host
-registry reads, and narrows any retained probe to disjoint I/O and immutable
-environment facts.
+The scheduler-facing `DriveRustProcess::drive` signature now receives concrete
+`&mut ResidentOps`. The current table-backed scheduler completes drive gating,
+the deferred-builder barrier, and PID attribution before one lexical semantic
+bind, then passes no raw table authority into the host callback. At the store
+switch, the lease-scoped constructor replaces that bind without changing the
+host contract. The unsafe-JIT fast-resume cut still moves membership and
+attachment-quiet facts into lease-owned `ProcessBifCtx` state, deletes raw
+`Pool::in_queue` and native-host registry reads, and narrows any retained probe
+to disjoint I/O and immutable environment facts.
 
 The cooperative live crashdump path uses the same transition shape at a cold
 scheduler-owner boundary. It binds `ResidentOps` once, takes only owned PID and

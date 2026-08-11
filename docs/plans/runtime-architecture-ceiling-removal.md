@@ -619,12 +619,13 @@ constructor lets `dreamvm-sched` populate stack-borrowed callbacks from
 `&mut RunLease` and run a fresh-scope continuation with `&mut ResidentOps`. No
 facade or lease-derived reference escapes, and the mechanism adds no public
 backend trait, selector, unsafe erased pointer, or per-call allocation. The
-switch deletes the production table adapter and replaces
-`DriveRustProcess::drive(&mut ProcessTable)` with concrete `&mut ResidentOps`
-inside that continuation. Fast resume moves membership and attachment-quiet
-facts into its lease-owned context, deletes the raw queue and native-host
-projections, and retains at most a probe over disjoint I/O and immutable
-environment facts.
+scheduler-facing `DriveRustProcess::drive` contract has already direct-cut to
+concrete `&mut ResidentOps`; its sole current backend is one lexical table bind
+per host drive. The switch deletes that production adapter and populates the
+same host capability from `RunLease`. Fast resume moves membership and
+attachment-quiet facts into its lease-owned context, deletes the raw queue and
+native-host projections, and retains at most a probe over disjoint I/O and
+immutable environment facts.
 
 The topology prototype does not prove production VM, PID, directory, route,
 lifecycle, resident or attachment generations, active attachment extraction,
@@ -687,6 +688,11 @@ join to the selected resident store without a parallel ingress owner.
   its sole implementation, return owned observations, validate exact
   current-resident provenance, and expose no resident, collection, queue,
   movement, or storage escape.
+- [x] Replace scheduler-facing native-host table authority with one lexical
+  `ResidentOps` bind. Keep reduction accounting, callback panic isolation,
+  deferred-builder ordering, PID attribution, and wider scheduler exit cleanup
+  unchanged. Preserve bare-table host adapters only for low-level composition;
+  the production store switch replaces the sole semantic backend directly.
 - [x] Replace the bounded graceful-shutdown poll's raw local-table and
   cross-owner liveness reads with one call-scoped `ResidentOps` bind and an
   owned `ResidentExitWatch`. Complete controller and `ac_tab` reads first, and
