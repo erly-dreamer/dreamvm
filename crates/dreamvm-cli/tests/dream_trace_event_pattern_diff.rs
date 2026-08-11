@@ -43,6 +43,9 @@
 //! - the read-back after `false`, after `true`, and after a match-spec, the
 //!   last of which must come back verbatim rather than as `true`;
 //! - independence of the two slots: narrowing `send` must not move `'receive'`;
+//! - that the pattern gates the events and not merely the read-back: a
+//!   session with the class off but the process flag on reports nothing, and
+//!   the same round trip becomes observable once the class is on again;
 //! - the rejected inputs -- the `global` scope option, every breakpoint option,
 //!   and the `restart` / `pause` match-spec atoms, which are call-breakpoint
 //!   operations sorting above `ERTS_BREAK_SET` (`beam_bp.h`) and are not
@@ -135,6 +138,25 @@ const PROBE_BODY: &str = r#"
     io:format("LEGACY_RESTORED=~p~n", [erlang:trace_info(send, match_spec)]),
     io:format("LEGACY_ERR_PAUSE=~p~n",
               [err(fun() -> erlang:trace_pattern(send, pause, []) end)]),
+    erlang:trace_pattern(send, true, []),
+    erlang:trace_pattern('receive', true, []),
+
+    %% The pattern gates the events, not just the read-back. A session with
+    %% the class turned off but the process flag on reports nothing; turning
+    %% the class back on makes the very same round trip observable. This is
+    %% the shape `trace_sessions:init_group/2` builds for its dummy sessions,
+    %% and its `end_per_testcase` fails the case if the dummy tracer hears
+    %% anything at all.
+    G = trace:session_create(gate, self(), []),
+    Echo = spawn(fun echo/0),
+    1 = trace:send(G, false, []),
+    1 = trace:recv(G, false, []),
+    trace:process(G, Echo, true, [send, 'receive']),
+    io:format("GATE_OFF=~p~n", [round_trip(Echo, off)]),
+    1 = trace:send(G, true, []),
+    1 = trace:recv(G, true, []),
+    io:format("GATE_ON=~p~n", [round_trip(Echo, on)]),
+    trace:session_destroy(G),
 
     halt(0).
 
@@ -143,6 +165,25 @@ err(F) ->
         V -> {ok, V}
     catch
         C:R -> {C, R}
+    end.
+
+echo() ->
+    receive {ping, To, Tag} -> To ! Tag, echo() end.
+
+%% One message in, one message out, then flush the trace stream and report
+%% which event tags arrived. `receive Tag` steps over any trace message that
+%% beat the echo back.
+round_trip(Echo, Tag) ->
+    Echo ! {ping, self(), Tag},
+    receive Tag -> ok after 30000 -> halt(3) end,
+    DRef = erlang:trace_delivered(Echo),
+    receive {trace_delivered, Echo, DRef} -> ok after 10000 -> halt(4) end,
+    lists:usort(drain_tags()).
+
+drain_tags() ->
+    receive
+        T when is_tuple(T), element(1, T) =:= trace -> [element(3, T) | drain_tags()]
+    after 0 -> []
     end.
 "#;
 
@@ -219,6 +260,8 @@ fn trace_event_pattern_matches_otp() {
         "LEGACY_SEND_FALSE=1",
         "LEGACY_RECV_FALSE=1",
         "LEGACY_RESTORED={match_spec,true}",
+        "GATE_OFF=[]",
+        "GATE_ON=['receive',send]",
     ] {
         assert!(
             otp.contains(expected),

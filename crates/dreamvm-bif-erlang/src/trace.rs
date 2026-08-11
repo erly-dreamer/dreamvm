@@ -4492,6 +4492,58 @@ pub fn emit_exception_from_event(
 // emit_send_event -- called by the interpreter's op_send hook
 // ---------------------------------------------------------------------------
 
+/// Whether any session that would report this tracee's `send` (or
+/// `'receive'`) events currently has that event class turned on.
+///
+/// The `send` and `'receive'` process flags say *whether* a process is
+/// observed; the session's event pattern says *whether that class is reported
+/// at all*. Both must hold. OTP checks the pattern per session immediately
+/// before building the message -- `erl_trace.c`'s `trace_send` reads
+/// `ref->session->send_tracing[erts_active_bp_ix()]` and returns without
+/// emitting when the slot is off, and `trace_receive` does the same with
+/// `receive_tracing`.
+///
+/// A session that turns the class off while leaving the flag on is not a
+/// contrived case: `trace_sessions:init_group/2` builds exactly that shape
+/// for its dummy sessions -- `trace:send(S, false, [])` and then
+/// `trace:process(S, all, true, [send])` -- and its `end_per_testcase` fails
+/// the case if the dummy tracer receives anything.
+///
+/// Sessions are located through the same per-session `tracees` map the call
+/// dispatch walks. A tracee no session claims for this class carries the
+/// legacy `erlang:trace/3` registration, whose pattern is the default
+/// session's slot.
+fn event_class_reported(tracee: &DreamPid, class: u32) -> bool {
+    let vm = trace_vm();
+    let map = vm.trace.read().unwrap();
+    fn slot_of(reg: &TraceRegistry, class: u32) -> &EventTracing {
+        if class == trace_flags::TRACE_RECEIVE {
+            &reg.recv_tracing
+        } else {
+            &reg.send_tracing
+        }
+    }
+    let mut claimed = false;
+    for reg in map.0.values() {
+        if !reg
+            .tracees
+            .get(tracee)
+            .is_some_and(|(flags, _)| flags & class != 0)
+        {
+            continue;
+        }
+        claimed = true;
+        if slot_of(reg, class).on {
+            return true;
+        }
+    }
+    if claimed {
+        return false;
+    }
+    map.get(SESSION_DEFAULT)
+        .is_none_or(|reg| slot_of(reg, class).on)
+}
+
 fn build_send_event(
     table: &dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
@@ -4514,7 +4566,11 @@ fn build_send_event(
 /// Emit a `{trace, From, send, Msg, To}` event to the tracer.
 ///
 /// Called immediately before delivery when the sender's `TRACE_SEND` flag is
-/// set. OTP: `trace_send` / `trace_send_session` in `erl_trace.c:777`.
+/// set. Suppressed when the reporting session's `send` pattern is off, which
+/// is the check OTP's `trace_send` makes on `session->send_tracing` before it
+/// builds anything.
+///
+/// OTP: `trace_send` / `trace_send_session` in `erl_trace.c`.
 pub fn emit_send_event(
     table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
@@ -4522,6 +4578,9 @@ pub fn emit_send_event(
     msg: Term,
     to: Term,
 ) {
+    if !event_class_reported(tracee, TRACE_SEND) {
+        return;
+    }
     let event_msg = build_send_event(table, tracee, msg, to);
     route_trace_event(table, tracee, tracer, event_msg);
 }
@@ -4545,6 +4604,9 @@ pub fn emit_prepared_nif_send_event(
     msg: Term,
     to: Term,
 ) {
+    if !event_class_reported(tracee, TRACE_SEND) {
+        return;
+    }
     let event_msg = build_send_event(table, tracee, msg, to);
     route_trace_event_with_prepared_nif(table, tracee, tracer, event_msg, Some(prepared));
 }
@@ -4596,14 +4658,19 @@ pub fn execute_nif_send(
 ///
 /// Called from the process table's scheduler-installed enqueue hook when a
 /// message becomes visible in the mailbox and `TRACE_RECEIVE` is set.
+/// Suppressed when the reporting session's `'receive'` pattern is off, the
+/// check OTP's `trace_receive` makes on `session->receive_tracing`.
 ///
-/// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c:854`.
+/// OTP: `trace_receive` / `trace_receive_session` in `erl_trace.c`.
 pub fn emit_recv_event(
     table: &mut dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
     tracer: &DreamPid,
     msg: Term,
 ) {
+    if !event_class_reported(tracee, trace_flags::TRACE_RECEIVE) {
+        return;
+    }
     let ts = tracee_ts_type(table, tracee);
     let event_msg = finish_trace_message(
         vec![
