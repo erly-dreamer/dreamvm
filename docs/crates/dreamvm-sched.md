@@ -103,6 +103,27 @@ attachment stores may retain opaque host or thread-affine fiber payloads and
 pin movement without owning another process lifecycle. A non-cloneable,
 thread-bound `RunLease` is the only mutable resident authority.
 
+The [physical shape](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
+is now selected, but not implemented. This layer owns one
+`HashMap<LocalPidKey, SlotId>` plus a stable slot-id arena whose slots contain
+one `Option<Box<ResidentBody>>`, slot generation, intrusive queue links, and
+the exhaustive parked, queued, leased, closing, vacant, or `RecoveryPending`
+membership. Dequeue and relink use slot ids; PID-targeted work uses the single
+identity index. The arena, resident body, membership, execution union,
+`RunLease`, and `ResidentQuiescence` all belong here at layer 7 because only
+this crate may compose layer-6 `Process` with tasks, run lanes, hosts, and
+fibers.
+
+`RunLease<'store>` owns the extracted box and exclusively borrows the whole
+resident store rather than one arena or map entry. Normal dispositions
+prevalidate while the body remains armed and end in an infallible consuming
+tail. Armed `Drop` restores the exact slot as `RecoveryPending` without queue
+publication. The owner must restore or close that state before another lease.
+The production switch still must prove VM, PID, directory, route, lifecycle,
+resident, slot, and lease generations, attachment recovery, and final-thread
+terminalization. Arena reservation and shrink policy remain an integrated
+density gate because measured growth left spare geometric capacity.
+
 Before that storage flip, composition extracts `ProcessServices` from the
 current table, kernel, and scheduler aggregates. The first production packet is
 integrated. `ProcessKernel::from_table` captures the table's canonical VM
@@ -120,6 +141,24 @@ request effects and owned observations but cannot recover raw storage or let a
 resident borrow escape. The table is still the sole storage implementation in
 this packet, so the later boxed-resident switch changes the owner behind the
 same operation surface rather than selecting between backends.
+
+At that switch, `dreamvm-process` retains concrete `ResidentOps<'scope>` and
+its private operation table. This crate calls its safe, doc-hidden
+higher-ranked callback constructor with stack-borrowed semantic callbacks
+projected from the current `&mut RunLease`. The constructor passes
+`&mut ResidentOps` only into a fresh-scope continuation, so no facade, callback,
+or lease-derived reference escapes. It requires no public backend trait,
+selector, unsafe erased pointer, or per-call allocation. The table-backed
+population path and every production bind to it are deleted in the same direct
+cut.
+
+The scheduler-facing `DriveRustProcess::drive(&mut ProcessTable)` signature is
+part of the same deletion. Native-host driving receives concrete
+`&mut ResidentOps` inside that lease-scoped continuation. The unsafe-JIT
+fast-resume cut also moves membership and attachment-quiet facts into
+lease-owned `ProcessBifCtx` state, deletes raw `Pool::in_queue` and native-host
+registry reads, and narrows any retained probe to disjoint I/O and immutable
+environment facts.
 
 The cooperative live crashdump path uses the same transition shape at a cold
 scheduler-owner boundary. It binds `ResidentOps` once, takes only owned PID and

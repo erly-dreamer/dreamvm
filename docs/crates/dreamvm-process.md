@@ -1033,6 +1033,27 @@ for audit and calibration, but is intentionally discarded when the runtime
 builds that slot. The registration also keeps the declaring Cargo package and
 Rust module path as cold executable-census evidence.
 
+The selected C3 storage switch keeps concrete `ResidentOps<'scope>` at layer 6.
+This crate owns its private semantic operation table. A safe, doc-hidden
+higher-ranked callback constructor is the only cross-crate construction
+surface: its caller supplies stack-borrowed semantic callbacks and it runs a
+continuation with `&mut ResidentOps` for one fresh scope. Scheduler composition
+populates those callbacks from a scoped `&mut RunLease`; the higher-ranked scope
+prevents the facade, callbacks, or lease-derived references from escaping. The
+mechanism has no public backend trait, selector, unsafe erased pointer, or
+per-call allocation.
+
+The current table-backed population path is only the production migration
+adapter. It and all production `ResidentOps::bind(ProcessTable, ...)` sites
+must disappear in the same direct switch. Concrete `ResidentStore`,
+`ResidentBody`, queue membership, `RunLease`, and quiescence types belong
+exclusively to `dreamvm-sched` at layer 7.
+
+The scheduler-facing native-host drive boundary also stops accepting
+`&mut ProcessTable`. It receives concrete `&mut ResidentOps` only for the
+host's current lease scope. This crate retains the lower semantic operations
+needed by that facade, not a raw lifecycle or storage escape.
+
 Its owned `ProcessSummary` operation is the only cross-crate live per-process
 summary surface. Both off-VM query consumers bind that operation after routing
 to the resident owner; the underlying table projection remains crate-private.

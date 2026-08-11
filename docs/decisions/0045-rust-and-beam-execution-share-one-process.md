@@ -112,22 +112,59 @@ mode.
 
 One resident may therefore contain:
 
-- exactly one active execution mode, such as Rust, interpreter, or generated
-  BEAM execution; and
+- exactly one pending or active execution mode, such as Rust, interpreter, or
+  generated BEAM execution; and
 - at most the process-owned parked native-parent attachment required to resume
   that same process.
 
 The parked attachment is not another resident kind, process, lifecycle,
-mailbox, runnable token, or run lease. A physical implementation may encode
-the distinction as a transition, nested state, or compact union. It must keep
-the cases exhaustive and make concurrent active Rust and BEAM ownership
-unrepresentable.
+mailbox, runnable token, or run lease. The selected logical matrix and physical
+BEAM indirection are:
+
+```text
+ResidentExecution = PendingSpawn(PendingPlan)
+                  | Active(ActiveExecution)
+
+ActiveExecution = Taskless
+                | Beam {
+                      execution: Box<BeamExecution>,
+                      parked_parent: Option<ParkedAttachment>,
+                  }
+                | Native(NativeExecution)
+
+NativeExecution = Standalone(NativeContinuation)
+                | RustHost(HostAttachmentKey)
+                | Fiber(FiberAttachmentKey)
+
+ParkedAttachment = RustHost(HostAttachmentKey)
+                 | Fiber(FiberAttachmentKey)
+```
+
+The keys retain the exact VM, PID, directory, and attachment generation needed
+to resolve an opaque scheduler-local payload. `BeamExecution` owns the task,
+interpreter or generated continuation, register and spill state, and code
+binding. It is allocated out of line only when BEAM execution is attached.
+Taskless, native, Rust-host, and fiber residents therefore pay no fixed maximum
+BEAM-task payload. Cold physical storage may be shed only through a transition
+which preserves the complete semantic execution state.
+
+The union keeps the cases exhaustive and makes concurrent active Rust and BEAM
+ownership unrepresentable. `PendingPlan` names one intended legal execution
+case without seating partial active authority. An ordinary BEAM resident has
+no parked parent. A Rust host or fiber running BEAM carries exactly its own
+parked attachment. No other active-mode and attachment combination is legal.
 
 An async future, OS-thread body, stackful fiber, typed service callback, and a
 Rust callback entered from BEAM have different parking mechanics. They consume
 the same resident and re-entry laws. A pinned thread or fiber attachment may
 prevent resident migration while BEAM execution remains schedulable according
 to the selected pinned-attachment protocol.
+
+The resident-store topology prototype does not model attachment extraction.
+Production must prove exact-generation extraction, joined resident and
+attachment unwind recovery, one terminal classification, and finalization of a
+thread-affine attachment on its permitted thread. Those obligations remain
+part of the C3 switch rather than evidence supplied by the selected arena.
 
 ### One ordered mailbox is the only receive authority
 

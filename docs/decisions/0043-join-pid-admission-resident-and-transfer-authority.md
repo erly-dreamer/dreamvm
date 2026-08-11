@@ -49,7 +49,8 @@ cover pending spawn and every current execution shape, not only ordinary
 interpreter tasks. It also must keep directory packing, queue algorithms,
 resident field layout, and scheduling policy open to measurement.
 
-This decision closes the contract only. It makes no production implementation
+This decision closes the authority contract and selects the measured physical
+resident store and lease recovery law. It makes no production implementation
 claim and changes no runtime behavior.
 
 ## Decision
@@ -130,6 +131,14 @@ It does not expose, retain, or reconstruct mutable resident state. A route,
 scheduler index, cached local key, producer handle, wake token, or liveness
 snapshot cannot substitute for arrival admission or resident authority.
 
+The accepted and observed frontier, wake-claim encoding, notification
+coalescing, route restamping, and lazy N=1 installation remain open physical
+choices. The resident-store topology measurement does not exercise concurrent
+arrival, movement, park, wake loss, or close. Selection requires separate Loom,
+fault, route, density, and wake-cost evidence. The ordinary current-owner N=1
+path still bypasses `ArrivalCell` and shared wake state after validating the
+exact target under resident authority.
+
 Cross-owner and off-thread producers reserve, publish a complete owned entry,
 and then notify. Publication is the work authority; notification is a
 coalescible prompt. A stale route either stages into the stable cell or retries
@@ -175,9 +184,10 @@ senders.
 
 ### One scheduler-local resident
 
-One scheduler-local owning allocation holds the complete resident lifecycle.
-Its logical contents are one `Process`, one queue-membership authority, and
-exactly one execution-kind state:
+One scheduler-local `ResidentStore` owns the complete resident lifecycle. One
+exact slot and boxed-body cohort contains one `Process`, one queue-membership
+authority, and exactly one execution-kind state. Neither half is independently
+owned, movable, reusable, or leasable:
 
 - `PendingSpawn`, carrying construction and publication state before an
   execution kind is installed;
@@ -187,11 +197,49 @@ exactly one execution-kind state:
 - `RustHost`, referencing an opaque host attachment; or
 - `Fiber`, referencing a stackful fiber attachment.
 
-These names freeze exhaustive semantic cases, not a Rust enum layout. Variant
-packing, hot and cold field splits, indirection, size classes, and the placement
-of movable native payloads remain measured implementation choices. No variant
-may own a second PID lifecycle, mailbox, ingress cell, status, close path, or
-queue membership.
+These names freeze exhaustive semantic cases. ADR 0045 selects their logical
+active-mode matrix and requires the BEAM execution payload to remain out of
+line. Further hot and cold field splits, size classes, and placement of movable
+native payloads remain measured implementation choices. No variant may own a
+second PID lifecycle, mailbox, ingress cell, status, close path, or queue
+membership.
+
+### The physical store is one stable indexed arena
+
+The selected scheduler-local store uses one identity index and one stable
+slot-id arena:
+
+```text
+HashMap<LocalPidKey, SlotId>
+
+Vec<ResidentSlot {
+    key: LocalPidKey,
+    slot_generation,
+    body: Option<Box<ResidentBody>>,
+    membership,
+    prev: SlotId,
+    next: SlotId,
+    free_next: SlotId,
+}>
+```
+
+The `Vec` may relocate its slots, but queue links use stable `SlotId` values and
+the complete `ResidentBody` remains at one boxed address. A slot generation
+prevents reuse from validating an old slot identity. The identity map resolves
+PID-targeted work; dequeue and queue relink proceed directly by slot id without
+rehashing the resident PID. The membership union is exhaustive over parked,
+queued, leased, closing, vacant, and `RecoveryPending`. No parallel queue token,
+boolean membership mirror, or resident selector survives the production
+switch.
+
+This choice is safe Rust. A matched 10K and 100K topology measurement with a
+1,392-byte representative body found lower loop time for dequeue and release,
+keyed withdraw and exact restore, cross-priority relink, and close and reuse.
+The direct 100K construction observed about 13 bytes more RSS per resident,
+while growth from 10K to 100K left arena capacity at 160K. Production must
+therefore select and measure exact reservation, bounded chunking, cold shrink,
+or another explicit growth policy. The direct-construction RSS result is not a
+global density bound.
 
 ADR 0045 distinguishes durable resident payload from active execution mode. A
 `RustHost` or `Fiber` process may park its native parent attachment while BEAM
@@ -235,6 +283,44 @@ current behavior while replacing table-wide mutation escapes with the narrow
 operations needed by spawn, signal drain, timers, registries, inspection, GC,
 close, and teardown. A temporary adapter may be used within that migration
 series, but it cannot survive as a second resident or lifecycle authority.
+
+### Physical storage and semantic operations meet at one layer boundary
+
+`dreamvm-sched`, layer 7, owns the concrete `ResidentStore`, `ResidentSlot`,
+`ResidentBody`, queue membership, execution union, `RunLease`, and
+`ResidentQuiescence`. Only that layer may compose the layer-6 `Process` with
+the layer-7 task, run lane, native host, and fiber attachment. No lower crate
+may name the store, slot, membership, or lease layout.
+
+`dreamvm-process`, layer 6, retains the concrete process-aware BIF and runtime
+semantic facade named `ResidentOps<'scope>`. It owns a private operation table
+and exposes only semantic effects and owned observations. Its sole cross-crate
+construction surface is a safe, doc-hidden higher-ranked callback constructor.
+The caller supplies stack-borrowed semantic callbacks, and the constructor
+runs a continuation with `&mut ResidentOps` for that fresh scope. At a running
+slot, scheduler composition supplies those callbacks from one scoped
+`&mut RunLease`. The higher-ranked scope prevents the facade, callbacks, or
+lease-derived references from escaping. This uses no public backend trait,
+selector, unsafe erased pointer, or per-call allocation.
+
+The current `ProcessTable` bind and private operation table population are a
+migration adapter. The production store switch deletes that adapter and all
+production table binds in the same direct cut, rather than selecting between
+backends.
+
+The scheduler-facing `DriveRustProcess::drive(&mut ProcessTable)` signature
+must likewise change in that direct cut. A native host receives concrete
+`&mut ResidentOps` only inside the lease-scoped constructor continuation, so it
+cannot retain or reconstruct a whole process table. The low-level table adapter
+cannot remain on a scheduler production path.
+
+The unsafe-JIT `FastResumeProbe` currently raw-reads `Pool::in_queue` and the
+native-host registry while a running slot holds disjoint mutable borrows. Those
+facts join `ResidentStore` and cannot be read beside its exclusive lease. The
+same switch moves current membership and exact attachment-quiet facts into the
+lease-owned `ProcessBifCtx` check, deletes the raw queue and host projections,
+and narrows any retained scheduler probe to disjoint I/O and immutable
+environment facts. The switch adds no unsafe exception.
 
 ### Host child construction is typed and consuming
 
@@ -336,6 +422,30 @@ exists; it does not merely check a separately queued process and then borrow
 it. Active queue membership and an active lease cannot coexist. Lease release
 either parks, closes, transfers, or republishes exactly one membership when the
 resident remains runnable.
+
+Physically, `RunLease<'store>` owns `Option<Box<ResidentBody>>` extracted from
+the exact slot and retains an exclusive `&'store mut ResidentStore`. It borrows
+neither a hash-map entry nor an arena slot across dispatch. Mid-slot insertion,
+rehash, spawn, target withdrawal, link effects, and relink therefore proceed
+only through methods on the lease's whole-store borrow. The lease is
+non-cloneable and `!Send`; no execution future or thread may outlive that
+scheduler-thread borrow.
+
+Every consuming disposition prevalidates the slot, resident and lease
+generations, membership, neighbors, exhaustion, and any fallible allocation
+while the body remains armed. It then takes the body into an infallible commit
+tail. `Drop` of an armed lease restores the body allocation-free to the exact
+leased slot as `RecoveryPending` without publishing queue membership. The
+owner must consume that state into one restore or close before minting another
+lease. Normal disposition disarms `Drop`. This law covers a panic caught around
+dispatch and an abnormal unwind which destroys the lease itself without losing
+or publishing the resident twice.
+
+The physical prototype proves candidate-specific store and lease generations,
+not production acquisition. The switch must additionally validate the exact
+VM, PID, directory generation, route generation, lifecycle, and resident
+generation before extraction, and preserve those checks through every
+disposition.
 
 The lease is required for interpreter and native activation, mailbox and signal
 drain, yielding BIF state changes, GC and root enumeration, lifecycle-sensitive
@@ -512,3 +622,4 @@ quiescence proof, global ordering tax, or thief-selected movement does.
 - [Scheduler migration](../design/scheduler/scheduler-migration.md)
 - [PID-directory and resident-layout tournament](../perf/experiments/pid-directory-resident-layout-tournament.md)
 - [Owner/run-transfer lease tournament](../perf/experiments/run-transfer-lease-tournament.md)
+- [Safe resident-store and run-lease physical choice](../perf/runs/resident-store-run-lease-choice-2026-08-11.md)
