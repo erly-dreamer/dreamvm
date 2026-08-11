@@ -3800,6 +3800,13 @@ async fn start_static_configured_distribution(
     dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, node_name);
+    // The name domain this incarnation is actually running under, so
+    // `net_kernel:longnames/0` and `net_kernel:get_state/0` agree. See
+    // `lifecycle::seed_node_name_domain`.
+    dreamvm_bif_erlang::lifecycle::seed_node_name_domain(
+        &vm_regs,
+        Some(config.node_name_mode.is_long()),
+    );
 
     let configured_epmd_addr = config
         .dist
@@ -4803,6 +4810,10 @@ async fn run_node(
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+        // Same name domain the host below is configured with, so a live remote
+        // shell node answers `net_kernel:longnames/0` with its domain rather
+        // than the not-distributed `ignored`.
+        dreamvm_bif_erlang::lifecycle::seed_node_name_domain(&vm_regs, Some(false));
         // The node coordinator committed the immutable handshake result before
         // pooling the connection. Assigned-name validation and registry seeding
         // are now complete; install the remaining BEAM-side host.
@@ -12150,6 +12161,11 @@ async fn bring_up_on_demand_dist(
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+    // The name domain the CALLER asked for. Without this a node made
+    // distributed at runtime has no `-name`/`-sname` to read back, so
+    // `net_kernel:longnames/0` would answer `ignored` for a live node and
+    // `slave:start/3,5` would `exit(not_alive)` (`lib/stdlib/src/slave.erl`).
+    dreamvm_bif_erlang::lifecycle::seed_node_name_domain(&vm_regs, Some(req.longnames));
     let _ = scheduler.run_one();
 
     // The start reply is held until every worker installs the live capability

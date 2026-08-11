@@ -4692,14 +4692,28 @@ fn dispatch_init<P: SchedulingPolicy>(
 /// Compute `net_kernel:longnames/0`'s answer from the init flags.
 ///
 /// OTP semantics (`lib/kernel/src/net_kernel.erl::longnames/0`):
-/// - Returns `true`    when the node started with `-name`  (long names).
-/// - Returns `false`   when the node started with `-sname` (short names).
-/// - Returns `ignored` when dist is not running (neither flag present).
+/// - Returns `true`    for the `longnames` name domain (`-name`).
+/// - Returns `false`   for the `shortnames` name domain (`-sname`).
+/// - Returns `ignored` when dist is not running.
+///
+/// OTP answers from `get(longnames)` in the running `net_kernel` process
+/// (`net_kernel:init/1` does `put(longnames, ...)`, `handle_call(longnames,
+/// ...)` reads it), so the answer describes the distribution that is RUNNING,
+/// not the boot command line. `net_kernel:start([Name, shortnames])` on a node
+/// that booted without `-name`/`-sname` therefore answers `false`, not
+/// `ignored`.
 ///
 /// DREAM has no `net_kernel` gen_server on non-distributed nodes; sending
 /// a `gen_server:call` to the `net_kernel` registered name would deadlock.
-/// The intercept reads the init flags directly and never touches the process
-/// registry.
+/// The intercept reads the live per-VM name domain seeded by every
+/// distribution bring-up, and never touches the process registry. The init
+/// flags remain the fallback for direct/test construction paths that have no
+/// VM registries installed.
+///
+/// Reading only the init flags is what made `slave:start/3,5` unusable on a
+/// runtime-distributed node: its `case net_kernel:longnames() of ... ignored ->
+/// exit(not_alive)` arm (`lib/stdlib/src/slave.erl`) fired on a node that was
+/// already alive.
 ///
 /// `peer.erl::exec/0` calls `net_kernel:longnames/0` to decide whether to
 /// pass `-name` or `-sname` when spawning the peer node.  Without this
@@ -4713,21 +4727,34 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
     match (func_name, arity) {
         // net_kernel:longnames() -> true | false | ignored
         ("longnames", 0) => {
-            let answer = match init_args {
-                Some(args) if args.node_name_mode() == Some(dreamvm_config::NodeNameMode::Long) => {
-                    b"true" as &[u8]
+            // The running distribution is the authority. A node made
+            // distributed by `net_kernel:start/1,2` has no `-name`/`-sname` in
+            // its init flags, so the flag reads below would answer `ignored`
+            // for a live node.
+            let from_init_args = || -> &'static [u8] {
+                match init_args {
+                    Some(args)
+                        if args.node_name_mode() == Some(dreamvm_config::NodeNameMode::Long) =>
+                    {
+                        b"true"
+                    }
+                    Some(args)
+                        if args.node_name_mode() == Some(dreamvm_config::NodeNameMode::Short) =>
+                    {
+                        b"false"
+                    }
+                    // OTP resolves mixed command lines to short names regardless
+                    // of flag order. Keep that rule in the fallback used by
+                    // direct/test construction paths that retain the raw flags.
+                    Some(args) if args.get("sname").is_some() => b"false",
+                    Some(args) if args.get("name").is_some() => b"true",
+                    _ => b"ignored",
                 }
-                Some(args)
-                    if args.node_name_mode() == Some(dreamvm_config::NodeNameMode::Short) =>
-                {
-                    b"false"
-                }
-                // OTP resolves mixed command lines to short names regardless
-                // of flag order. Keep that rule in the fallback used by
-                // direct/test construction paths that retain the raw flags.
-                Some(args) if args.get("sname").is_some() => b"false",
-                Some(args) if args.get("name").is_some() => b"true",
-                _ => b"ignored",
+            };
+            let answer: &[u8] = match dreamvm_bif_erlang::lifecycle::node_name_domain() {
+                Some(true) => b"true",
+                Some(false) => b"false",
+                None => from_init_args(),
             };
             Some(Term::atom(
                 erly_symbols::Atom::from_utf8(answer).expect("static atom"),

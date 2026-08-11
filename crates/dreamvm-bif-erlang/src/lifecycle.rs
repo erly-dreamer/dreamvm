@@ -1047,6 +1047,62 @@ pub(crate) fn live_node_atom() -> Option<erly_symbols::Atom> {
 }
 
 // ---------------------------------------------------------------------------
+// Node name domain (the `shortnames` / `longnames` distribution is running under)
+//
+// OTP records this in the `net_kernel` process dictionary
+// (`put(longnames, ...)` in `net_kernel:init/1`) and answers
+// `net_kernel:longnames/0` from it, so the answer describes the distribution
+// that is RUNNING. A node brought up by `net_kernel:start/1,2` therefore
+// reports its name domain exactly like one brought up by `-name` / `-sname`.
+//
+// DREAM answers `net_kernel:longnames/0` through an interp intercept (OTP's
+// `net_kernel.erl` would `gen_server:call` a process DREAM does not run as a
+// gen_server). The intercept used to read the boot init flags alone, which are
+// empty for a runtime bring-up -- so `longnames/0` answered `ignored` on a live
+// node, and `slave:start/5` took its `ignored -> exit(not_alive)` arm
+// (`lib/stdlib/src/slave.erl`). This store is the live fact the intercept
+// consults first.
+// ---------------------------------------------------------------------------
+
+/// Tri-state encoding of [`crate::vm_registries::VmRegistries::node_name_domain`].
+const NAME_DOMAIN_UNSET: u8 = 0;
+const NAME_DOMAIN_SHORT: u8 = 1;
+const NAME_DOMAIN_LONG: u8 = 2;
+
+/// Record the name domain distribution came up under, or clear it on teardown.
+///
+/// `Some(true)` is `longnames`, `Some(false)` is `shortnames`, and `None` means
+/// the node is not distributed (`net_kernel:longnames/0` answers `ignored`).
+pub fn seed_node_name_domain(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+    longnames: Option<bool>,
+) {
+    let encoded = match longnames {
+        None => NAME_DOMAIN_UNSET,
+        Some(false) => NAME_DOMAIN_SHORT,
+        Some(true) => NAME_DOMAIN_LONG,
+    };
+    vm.node_name_domain
+        .store(encoded, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The name domain distribution is running under on the current VM.
+///
+/// `None` when no distribution has been brought up, which is what makes
+/// `net_kernel:longnames/0` answer `ignored`.
+#[must_use]
+pub fn node_name_domain() -> Option<bool> {
+    match current_or_fallback()
+        .node_name_domain
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        NAME_DOMAIN_SHORT => Some(false),
+        NAME_DOMAIN_LONG => Some(true),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Node creation (EPMD-assigned incarnation counter)
 //
 // OTP: `erts_this_node->creation` in `erl_node_tables.c`. Initialised to
@@ -1565,6 +1621,11 @@ pub fn reset_distribution_incarnation(vm: &std::sync::Arc<crate::vm_registries::
     seed_dynamic_distribution_stop_allowed(vm, false);
     seed_node_alive(vm, false);
     seed_dynamic_node_name(vm, false);
+    // OTP's `net_kernel:stop/0` terminates the process holding `put(longnames,
+    // ...)`, so `net_kernel:longnames/0` falls back to `ignored`. Clearing the
+    // domain here keeps a stopped node from claiming a name domain it no
+    // longer has.
+    seed_node_name_domain(vm, None);
     if let Ok(mut live_node) = vm.live_node.write() {
         *live_node = None;
     }

@@ -246,6 +246,20 @@ pub struct VmRegistries {
     /// by `term_to_binary/{1,2}`, `make_ref/0`, `trace_delivered/1` and
     /// the local-node helpers in `lifecycle.rs`.
     pub live_node: RwLock<Option<erly_symbols::Atom>>,
+    /// The name domain distribution is actually running under, as a tri-state:
+    /// `0` unset (not distributed), `1` shortnames, `2` longnames.
+    ///
+    /// OTP keeps the same fact in the `net_kernel` process dictionary
+    /// (`put(longnames, ...)` in `net_kernel:init/1`) and answers
+    /// `net_kernel:longnames/0` from it, so the answer follows the distribution
+    /// that is RUNNING rather than the boot command line. DREAM previously read
+    /// only the `-name`/`-sname` init flags, which made a node brought up by
+    /// `net_kernel:start/1,2` report `ignored` while `erlang:is_alive/0` was
+    /// already `true`.
+    ///
+    /// Seeded by `seed_node_name_domain` on every distribution bring-up and
+    /// cleared on `net_kernel:stop/0`.
+    pub node_name_domain: std::sync::atomic::AtomicU8,
     /// Per-session trace registries.
     ///
     /// `SessionMap` is a `HashMap<u64, TraceRegistry>`.  Session 0
@@ -811,6 +825,7 @@ impl VmRegistries {
             test_capabilities: RwLock::new(Vec::new()),
             dynamic_node_name: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
+            node_name_domain: std::sync::atomic::AtomicU8::new(0),
             trace: RwLock::new(SessionMap::default()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
             node_pool: RwLock::new(crate::lifecycle::NodePoolView::default()),
