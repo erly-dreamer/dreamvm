@@ -276,6 +276,7 @@ fn decline_reason_name(reason: FastResumeDeclineReason) -> &'static str {
         FastResumeDeclineReason::IpTracer => "ip_tracer",
         FastResumeDeclineReason::OpenPort => "open_port",
         FastResumeDeclineReason::RustHost => "rust_host",
+        FastResumeDeclineReason::FileDeviceService => "file_device_service",
         FastResumeDeclineReason::ApplyResultRoute => "apply_result_route",
         FastResumeDeclineReason::DistributionInbox => "distribution_inbox",
         FastResumeDeclineReason::SchedulerInbox => "scheduler_inbox",
@@ -907,6 +908,10 @@ mod tests {
                 .unwrap()
                 .len(),
             FastResumeDeclineReason::ALL.len()
+        );
+        assert_eq!(
+            value["fast_resume"]["decline_reasons"]["file_device_service"],
+            0
         );
         assert_eq!(
             value["message_path"]["mailbox_target_states"]

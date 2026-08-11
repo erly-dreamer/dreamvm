@@ -35,11 +35,9 @@ use std::sync::mpsc::{
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender};
-use dreamvm_process::{
-    PendingMessage, PendingMessageTracker, PidGenerator, Process, ProcessTable, SpawnOpts,
-};
-use dreamvm_rust_process::{DriveRustProcess, spawn_rust_process, take_native_message};
-use dreamvm_sched::Scheduler;
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::{FileDeviceServiceContext, FileDeviceServiceDriver, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
 use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
 use erly_node_substrate::{
@@ -131,7 +129,7 @@ impl SupervisedFileHost {
     }
 
     /// Register `file_server_2 -> supervisor_pid`, launch the drive task, and
-    /// return the [`FileDeviceDriver`] to install into the scheduler.
+    /// return the [`FileDeviceDriver`] to install as its nonresident service.
     ///
     /// `supervisor_pid` is the pid `spawn_rust_process` registered the
     /// `RustProcess` under, which is the process whose mailbox receives inbound
@@ -144,7 +142,7 @@ impl SupervisedFileHost {
     /// tokio handle the drive task is spawned onto.
     ///
     /// The returned [`FileDeviceDriver`] must be installed into the same
-    /// scheduler (`Scheduler::install_rust_host`) for the `{open, ...}`
+    /// scheduler (`Scheduler::install_file_device_service`) for the `{open, ...}`
     /// streaming-device path to work: it is the per-slot driver that gives each
     /// spawned device pid a `ProcessTable` mailbox and routes its
     /// `io_request`s back to the host. Without it the whole-file ops still work
@@ -184,8 +182,8 @@ impl SupervisedFileHost {
         });
 
         // The two device-drive bridges (see the module doc on the streaming
-        // device): births/deaths flow scheduler-bound over a std mpsc the driver
-        // drains; device mailbox messages flow tokio-bound over an unbounded
+        // device): births/deaths flow scheduler-bound over a std mpsc the
+        // service drains; device mailbox messages flow tokio-bound over an unbounded
         // tokio channel the drive task selects on alongside the envelopes.
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, device_msg_rx) =
@@ -193,7 +191,7 @@ impl SupervisedFileHost {
 
         // The pid exists before the task starts, so the watcher can exit it
         // abnormally on panic. Clone the pid and host-operation sender before both are
-        // moved into `drive` / the device driver below.
+        // moved into `drive` / the device service below.
         let exit_route = Some(crate::supervise::HostExitRoute::new(
             supervisor_pid.clone(),
             host_op_tx.clone(),
@@ -215,11 +213,12 @@ impl SupervisedFileHost {
             ),
         );
 
-        FileDeviceDriver::new(supervisor_pid, lifecycle_rx, device_msg_tx)
+        FileDeviceDriver::new(lifecycle_rx, device_msg_tx)
     }
 }
 
-/// Install `file_server_2` and its device driver into a live [`Scheduler`].
+/// Install `file_server_2` and its nonresident device service into a live
+/// [`Scheduler`].
 ///
 /// Performs the full `SupervisedFileHost::new` -> `spawn_rust_process` ->
 /// [`SupervisedFileHost::start`] -> `Scheduler::install_rust_host` sequence so a
@@ -230,8 +229,8 @@ impl SupervisedFileHost {
 /// `file:read_line/1` / `io:get_line/2` against the returned pid). The
 /// scheduler drives the supervisor's mailbox each slot (its `drive_rust_hosts`
 /// pass), forwarding each inbound `'$gen_call'` envelope to the drive task, and
-/// drives the device driver each slot, which gives each spawned device pid a
-/// mailbox and routes its `io_request`s to the host.
+/// drives the nonresident device service each slot, which gives each spawned
+/// device pid a mailbox and routes its `io_request`s to the host.
 ///
 /// # The `dreamvm-sched` edge
 ///
@@ -281,9 +280,9 @@ pub fn install_file_server_2(
     );
 
     sched.install_rust_host(Box::new(host), "file_server");
-    // The device driver runs each slot alongside the supervisor: it owns the
-    // device-pid mailbox creation + io_request routing the streaming path needs.
-    sched.install_rust_host(Box::new(device_driver), "device_driver");
+    // The nonresident device service runs after native hosts in each drive
+    // pass. It owns only device birth tracking and io_request forwarding.
+    sched.install_file_device_service(Box::new(device_driver));
     Ok(supervisor_pid)
 }
 
@@ -343,12 +342,12 @@ enum DeviceLifecycle {
 /// The per-slot driver for `file_io_server` streaming devices.
 ///
 /// Installed into the scheduler alongside the [`SupervisedFileHost`] supervisor
-/// (`Scheduler::install_rust_host`), it runs each `run_one` slot under
-/// `&mut ProcessTable` and:
+/// (`Scheduler::install_file_device_service`), it runs each `run_one` slot
+/// under a narrow [`FileDeviceServiceContext`] and:
 ///
 /// 1. Drains the lifecycle channel: each newly `spawn_local`'d device pid and
 ///    its joined PID-directory reservation become a real mailbox slot (a bare
-///    [`Process`]), so a caller's `{io_request, From, ReplyAs, Req}` to the
+///    process), so a caller's `{io_request, From, ReplyAs, Req}` to the
 ///    device pid is enqueued rather than dropped. A `Terminated` event removes
 ///    the pid from the tracked set.
 /// 2. Drains every tracked device pid's mailbox and ships each message to the
@@ -357,17 +356,13 @@ enum DeviceLifecycle {
 /// 3. Forgets any tracked pid the table no longer owns (the host's
 ///    `terminate_local` reclaimed the slot through `HostOp::TerminateLocal`).
 ///
-/// Unlike a `RustProcessHost`, this driver has no process identity of its own;
-/// its [`DriveRustProcess::pid`] reports the supervisor pid (the scheduler's
-/// `drive_rust_hosts` never reads it, so the value is informational). Its [`DriveRustProcess::is_closed`] tracks the drive task: when the
-/// supervisor exits and the task ends, the task drops its lifecycle sender, the
-/// channel disconnects, and the driver reports closed (the scheduler then reaps
-/// it; any straggler device slots were already reclaimed by the host's
-/// `terminate_local`s).
+/// Unlike a `RustProcessHost`, this driver has no process identity or resident
+/// execution attachment. Its [`FileDeviceServiceDriver::is_closed`] tracks the
+/// drive task: when the supervisor exits and the task ends, the task drops its
+/// lifecycle sender, the channel disconnects, and the scheduler drops the
+/// service. Any straggler device slots were already reclaimed by the host's
+/// `terminate_local` effects.
 pub struct FileDeviceDriver {
-    /// The supervisor pid, reported as this driver's identity (informational;
-    /// the scheduler never reads it).
-    supervisor_pid: DreamPid,
     /// Device births/deaths from the tokio drive task's [`DeviceObservingTx`].
     lifecycle_rx: StdReceiver<DeviceLifecycle>,
     /// The tokio-bound channel device mailbox messages are shipped on.
@@ -380,12 +375,10 @@ pub struct FileDeviceDriver {
 
 impl FileDeviceDriver {
     fn new(
-        supervisor_pid: DreamPid,
         lifecycle_rx: StdReceiver<DeviceLifecycle>,
         device_msg_tx: UnboundedSender<(DreamPid, dreamvm_term::OffHeapTerm)>,
     ) -> Self {
         Self {
-            supervisor_pid,
             lifecycle_rx,
             device_msg_tx,
             devices: Vec::new(),
@@ -395,7 +388,7 @@ impl FileDeviceDriver {
 
     /// Drain any pending births/deaths into the tracked device set, creating a
     /// mailbox slot for each new device pid.
-    fn apply_lifecycle(&mut self, table: &mut ProcessTable) {
+    fn apply_lifecycle(&mut self, context: &mut FileDeviceServiceContext<'_>) {
         loop {
             match self.lifecycle_rx.try_recv() {
                 Ok(DeviceLifecycle::Spawned {
@@ -409,18 +402,8 @@ impl FileDeviceDriver {
                     // `+P` slot, and private generation cell are one move-only
                     // reservation. Installing the bare `Process` publishes that
                     // transaction.
-                    if !table.owns(&pid) {
-                        let defaults = table.spawn_defaults().get();
-                        let process = Process::new_with_defaults(
-                            table.identity_domain().clone(),
-                            pid.clone(),
-                            SpawnOpts::default(),
-                            &defaults,
-                        );
-                        table.install_reserved_process(process, reservation);
-                    } else {
+                    if !context.publish_reserved_mailbox(&pid, reservation) {
                         debug_assert!(false, "a reserved file-device pid was already resident");
-                        drop(reservation);
                         continue;
                     }
                     if !self.devices.contains(&pid) {
@@ -449,18 +432,14 @@ impl FileDeviceDriver {
     }
 }
 
-impl DriveRustProcess for FileDeviceDriver {
-    fn pid(&self) -> &DreamPid {
-        &self.supervisor_pid
-    }
-
+impl FileDeviceServiceDriver for FileDeviceDriver {
     fn type_name(&self) -> &'static str {
-        // Diagnostic type key for the R3 drive ledger (`DriveRustProcess::type_name`).
+        // Diagnostic type key for the R3 native-drive ledger.
         std::any::type_name::<Self>()
     }
 
-    fn drive(&mut self, table: &mut ProcessTable) -> dreamvm_rust_process::DriveOutcome {
-        self.apply_lifecycle(table);
+    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_>) -> u32 {
+        self.apply_lifecycle(context);
 
         // Drain each live device pid's mailbox and ship every message to the
         // tokio drive task, where `handle_device_event` serves it. Forget a pid
@@ -470,11 +449,11 @@ impl DriveRustProcess for FileDeviceDriver {
         let mut messages: u32 = 0;
         let mut still_live = Vec::with_capacity(self.devices.len());
         for pid in std::mem::take(&mut self.devices) {
-            if table.get(&pid).is_none() {
+            if !context.mailbox_is_resident(&pid) {
                 // Slot gone (terminated): drop the pid.
                 continue;
             }
-            while let Some(msg) = take_native_message(table, &pid) {
+            while let Some(msg) = context.take_mailbox_message(&pid) {
                 // A closed device_msg channel means the drive task ended; stop
                 // draining (the next slot's apply_lifecycle sees the disconnect
                 // and marks us closed).
@@ -491,18 +470,7 @@ impl DriveRustProcess for FileDeviceDriver {
             still_live.push(pid);
         }
         self.devices = still_live;
-        dreamvm_rust_process::DriveOutcome {
-            messages,
-            fatal_exit: None,
-        }
-    }
-
-    fn exit(&mut self, _reason: DreamTerm) -> dreamvm_rust_process::ExitDisposition {
-        // The gen_server host carrying the same supervisor pid owns callback
-        // reason delivery. Reap this companion device driver with it; dropping
-        // the boxed driver closes its tokio-bound sender.
-        self.closed = true;
-        dreamvm_rust_process::ExitDisposition::Immediate
+        messages
     }
 
     fn is_closed(&self) -> bool {
@@ -697,7 +665,7 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 /// - `inbound_rx` -- `'$gen_call'` envelopes (whole-file ops + `{open, ...}`).
 ///   Served through [`DeviceObservingTx`] so an `{open, ...}` device spawn is
 ///   observed and forwarded to [`FileDeviceDriver`].
-/// - `device_msg_rx` -- `(device_pid, message)` pairs the device driver drained
+/// - `device_msg_rx`: `(device_pid, message)` pairs the device service drained
 ///   from each device pid's mailbox. Routed through
 ///   `FileHost::handle_device_event` (also through the observing Tx, so a
 ///   device teardown's `terminate_local` is observed).
@@ -744,8 +712,8 @@ async fn drive(
             envelope = inbound_rx.recv() => {
                 let Some(dream_term) = envelope else {
                     // Supervisor dropped its sender: end the task. Dropping
-                    // `lifecycle_tx` here disconnects the driver's channel,
-                    // which marks the FileDeviceDriver closed on its next slot.
+                    // `lifecycle_tx` here disconnects the service's channel,
+                    // which closes the FileDeviceDriver on its next slot.
                     return;
                 };
                 let dream_term = dream_term.into_inner();
@@ -868,6 +836,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disconnected_device_service_has_no_resident_identity_and_is_reaped() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
+        let (device_msg_tx, _device_msg_rx) =
+            tokio_unbounded_channel::<(DreamPid, dreamvm_term::OffHeapTerm)>();
+        drop(lifecycle_tx);
+
+        let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx);
+        let type_name = std::any::type_name::<FileDeviceDriver>();
+        let resident_count = scheduler.process_table().len();
+        scheduler.install_file_device_service(Box::new(driver));
+
+        assert_eq!(scheduler.process_table().len(), resident_count);
+        let _ = scheduler.run_one();
+        assert_eq!(scheduler.process_table().len(), resident_count);
+        assert_eq!(
+            scheduler
+                .drive_ledger()
+                .attribution(type_name)
+                .expect("the service drive is attributed")
+                .drives,
+            1
+        );
+
+        let _ = scheduler.run_one();
+        assert_eq!(
+            scheduler
+                .drive_ledger()
+                .attribution(type_name)
+                .expect("the closed service retains its diagnostic row")
+                .drives,
+            1,
+            "a disconnected service is removed after its closing drive"
+        );
+    }
+
+    #[test]
     fn device_reply_to_sibling_waits_for_exact_scheduler_publication() {
         let primary = Scheduler::new(AtomTable::default(), BifTable::new());
         let mut schedulers = SchedulerSet::build(primary, 2).into_schedulers();
@@ -902,7 +907,8 @@ mod tests {
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, _device_msg_rx) =
             tokio_unbounded_channel::<(DreamPid, dreamvm_term::OffHeapTerm)>();
-        let mut driver = FileDeviceDriver::new(supervisor_pid.clone(), lifecycle_rx, device_msg_tx);
+        let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx);
+        owner.install_file_device_service(Box::new(driver));
         let (wait_probe_tx, wait_probe_rx) = std_channel::<DreamPid>();
         let (finished_tx, finished_rx) = std_channel::<ErlPid>();
 
@@ -950,9 +956,8 @@ mod tests {
             "the reservation is not yet a published directory generation"
         );
 
-        // Even after both scheduler homes take a slot, no sibling-visible
-        // `{ok, DevicePid}` can exist because `spawn_local` has not returned.
-        let _ = owner.run_one();
+        // A sibling slot cannot observe `{ok, DevicePid}` before the owner
+        // scheduler drives the service and publishes the reserved mailbox.
         let _ = caller_home.run_one();
         assert!(
             caller_home
@@ -964,7 +969,7 @@ mod tests {
             "the sibling caller cannot observe a pre-publication reply"
         );
 
-        driver.apply_lifecycle(owner.process_table_mut());
+        let _ = owner.run_one();
         let replied_pid = finished_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("ack releases reply production");

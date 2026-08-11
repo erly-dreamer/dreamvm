@@ -62,6 +62,76 @@ pub enum RunResult {
     Progress,
 }
 
+/// Scheduler-owned operations for the nonresident file-device driver.
+///
+/// This context deliberately exposes no process-table handle and no resident
+/// execution-owner operation. The file-device bridge may publish the mailbox
+/// for an already reserved device PID, classify whether that mailbox remains
+/// resident, and consume its messages with native receive semantics. Process
+/// storage and ingress remain owned by the current process table.
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub struct FileDeviceServiceContext<'a> {
+    table: &'a mut ProcessTable,
+}
+
+#[cfg(feature = "beam")]
+impl FileDeviceServiceContext<'_> {
+    /// Publish one reserved file-device mailbox before its host returns the PID.
+    ///
+    /// Returns `false` only when the supposedly fresh PID is already resident.
+    /// The rejected reservation is consumed without changing the existing
+    /// resident.
+    pub fn publish_reserved_mailbox(
+        &mut self,
+        pid: &DreamPid,
+        reservation: dreamvm_process::FreshPidReservation,
+    ) -> bool {
+        if self.table.owns(pid) {
+            drop(reservation);
+            return false;
+        }
+        let defaults = self.table.spawn_defaults().get();
+        let process = dreamvm_process::Process::new_with_defaults(
+            self.table.identity_domain().clone(),
+            pid.clone(),
+            SpawnOpts::default(),
+            &defaults,
+        );
+        self.table.install_reserved_process(process, reservation);
+        true
+    }
+
+    /// Classify whether this scheduler still owns the device mailbox.
+    pub fn mailbox_is_resident(&self, pid: &DreamPid) -> bool {
+        self.table.get(pid).is_some()
+    }
+
+    /// Consume one device message with the native receive trace semantics.
+    pub fn take_mailbox_message(&mut self, pid: &DreamPid) -> Option<Term> {
+        dreamvm_rust_process::take_native_message(self.table, pid)
+    }
+}
+
+/// One scheduler-owned, nonresident driver for file-device mailboxes.
+///
+/// Unlike [`dreamvm_rust_process::DriveRustProcess`], this driver has no PID,
+/// resident execution attachment, process-exit callback, or process-table
+/// access. It owns only the bridge channels and tracked device identities. The
+/// scheduler drops it after its lifecycle source closes.
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub trait FileDeviceServiceDriver: Send {
+    /// Stable diagnostic key for drive-ledger attribution.
+    fn type_name(&self) -> &'static str;
+
+    /// Publish pending births and drain live device mailboxes once.
+    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_>) -> u32;
+
+    /// Whether the lifecycle source closed and the driver can be dropped.
+    fn is_closed(&self) -> bool;
+}
+
 struct NativeFiber {
     future: FiberFuture,
     resume: Resume,
@@ -339,6 +409,9 @@ pub struct ProcessKernel {
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
     rust_hosts: Vec<Box<dyn dreamvm_rust_process::DriveRustProcess>>,
+    /// The one scheduler-owned file-device bridge, never a resident owner.
+    #[cfg(feature = "beam")]
+    file_device_service: Option<Box<dyn FileDeviceServiceDriver>>,
     fibers: NativeFiberRegistry,
     /// Cold construction gates for installed but not receiver-accepted bodies.
     ///
@@ -426,6 +499,7 @@ impl ProcessKernel {
             spawn_child_tx: _spawn_child_tx,
             spawn_child_rx: _spawn_child_rx,
             rust_hosts,
+            file_device_service: _file_device_service,
             fibers,
             child_drive_gates: _child_drive_gates,
             #[cfg(test)]
@@ -502,21 +576,25 @@ impl ProcessKernel {
         Some(pid.clone())
     }
 
-    /// Read whether the native-host set is empty without borrowing the process
+    /// Read whether every native driver is absent without borrowing the process
     /// table held by the same kernel.
     ///
     /// # Safety
     ///
     /// `this` must point to the live process kernel owned by the current
-    /// scheduler thread. The caller must not mutate `rust_hosts` concurrently.
+    /// scheduler thread. The caller must not mutate either driver field
+    /// concurrently.
     #[cfg(feature = "unsafe-jit")]
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn rust_hosts_empty_raw(this: *const Self) -> bool {
+    pub(crate) unsafe fn native_drivers_empty_raw(this: *const Self) -> bool {
         use std::ptr::addr_of;
         // SAFETY: the caller provides a live, exclusively owned kernel. This
-        // projection reads only `rust_hosts`, disjoint from a slot's mutable
-        // borrow of `table`.
-        unsafe { (*addr_of!((*this).rust_hosts)).is_empty() }
+        // projection reads only the two driver fields, disjoint from a slot's
+        // mutable borrow of `table`.
+        unsafe {
+            (*addr_of!((*this).rust_hosts)).is_empty()
+                && (*addr_of!((*this).file_device_service)).is_none()
+        }
     }
 
     /// Construct a native process kernel on the non-distributed local node.
@@ -565,6 +643,8 @@ impl ProcessKernel {
             spawn_child_tx,
             spawn_child_rx,
             rust_hosts: Vec::new(),
+            #[cfg(feature = "beam")]
+            file_device_service: None,
             fibers: NativeFiberRegistry::new(identity_domain.clone()),
             child_drive_gates: HashMap::new(),
             #[cfg(test)]
@@ -1198,6 +1278,23 @@ impl ProcessKernel {
         self.rust_hosts.push(host);
     }
 
+    /// Install the VM's nonresident file-device mailbox driver.
+    ///
+    /// This is a singleton scheduler service, not a native process. It receives
+    /// no PID and never enters the resident execution-owner registry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this scheduler already owns a file-device service.
+    #[cfg(feature = "beam")]
+    pub fn install_file_device_service(&mut self, service: Box<dyn FileDeviceServiceDriver>) {
+        assert!(
+            self.file_device_service.is_none(),
+            "one scheduler owns at most one file-device service"
+        );
+        self.file_device_service = Some(service);
+    }
+
     pub(crate) fn install_child_drive_gate(
         &mut self,
         pid: DreamPid,
@@ -1299,6 +1396,16 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn rust_hosts_is_empty(&self) -> bool {
         self.rust_hosts.is_empty()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn native_drivers_are_empty(&self) -> bool {
+        self.rust_hosts.is_empty() && self.file_device_service.is_none()
+    }
+
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn file_device_service_is_empty(&self) -> bool {
+        self.file_device_service.is_none()
     }
 
     pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
@@ -3201,11 +3308,37 @@ impl ProcessKernel {
         (progressed, fatal_exits)
     }
 
+    /// Drive the nonresident file-device service under its narrow operation
+    /// context and report its mailbox work to `observe`.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_file_device_service_with(
+        &mut self,
+        mut observe: impl FnMut(&'static str, u32, Duration),
+    ) -> bool {
+        let Self {
+            table,
+            file_device_service,
+            ..
+        } = self;
+        let Some(service) = file_device_service.as_mut() else {
+            return false;
+        };
+        let started = Instant::now();
+        let messages = service.drive(&mut FileDeviceServiceContext { table });
+        observe(service.type_name(), messages, started.elapsed());
+        if service.is_closed() {
+            *file_device_service = None;
+        }
+        messages > 0
+    }
+
     fn drive_hosts(&mut self) -> bool {
         let (progressed, fatal_exits) = self.drive_rust_hosts_with(|_, _, _| {});
         for (pid, reason) in fatal_exits {
             self.terminate_process(&pid, reason);
         }
+        #[cfg(feature = "beam")]
+        let progressed = progressed | self.drive_file_device_service_with(|_, _, _| {});
         progressed
     }
 

@@ -1042,12 +1042,12 @@ pub struct Scheduler {
     pending_fiber_bootstraps: HashMap<(u32, u32), i64>,
 
     /// Per-scheduler native-drive ledger: timing and attribution for the
-    /// [`Self::drive_rust_hosts`] pass, keyed by
-    /// native process type.
+    /// [`Self::drive_rust_hosts`] pass, keyed by native driver type.
     ///
-    /// Untouched on schedulers without native hosts. It is scheduler-local
-    /// because attribution records which host type ran in this slot. Read via
-    /// [`Self::drive_ledger`] and exposed through `dreamvm:native_info`.
+    /// Untouched on schedulers without native hosts or the file-device service.
+    /// It is scheduler-local because attribution records which driver type ran
+    /// in this slot. Read via [`Self::drive_ledger`] and exposed through
+    /// `dreamvm:native_info`.
     drive_ledger: crate::drive_ledger::DriveLedger,
 
     /// Non-cloneable retention for this scheduler's complete term-storage
@@ -2723,9 +2723,9 @@ impl Scheduler {
     }
 
     /// Borrow this scheduler's per-type timing and reduction ledger for native
-    /// host work.
+    /// driver work.
     ///
-    /// A diagnostic read seam. Empty on any scheduler that installs no host.
+    /// A diagnostic read seam. Empty when no native driver is installed.
     /// `dreamvm:native_info` projects these measurements to BEAM code.
     pub fn drive_ledger(&self) -> &crate::drive_ledger::DriveLedger {
         &self.drive_ledger
@@ -3279,6 +3279,23 @@ impl Scheduler {
         self.kernel.install_rust_host(host, native_type);
     }
 
+    /// Install the scheduler-owned, nonresident file-device mailbox driver.
+    ///
+    /// The driver publishes reserved device mailboxes and drains their
+    /// messages through a narrow context. It has no process identity and is not
+    /// registered as a Rust host or resident execution attachment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this scheduler already owns a file-device service.
+    #[doc(hidden)]
+    pub fn install_file_device_service(
+        &mut self,
+        service: Box<dyn crate::FileDeviceServiceDriver>,
+    ) {
+        self.kernel.install_file_device_service(service);
+    }
+
     /// Clone this scheduler's authoritative-read query sender.
     ///
     /// The request/reply mirror of [`Self::host_op_sender`]: a host needing an
@@ -3632,7 +3649,7 @@ impl Scheduler {
     /// Boot-time controllers use this to distinguish a drained local run queue
     /// from quiescence while a hosted service may still be preparing a reply.
     pub(crate) fn hosted_ingress_may_complete(&self) -> bool {
-        self.kernel.external_ingress_is_active() && !self.kernel.rust_hosts_is_empty()
+        self.kernel.external_ingress_is_active() && !self.kernel.native_drivers_are_empty()
     }
 
     /// Read the runtime scheduler count (`+S`), as reported by

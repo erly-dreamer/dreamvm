@@ -45,6 +45,8 @@ pub enum FastResumeDeclineReason {
     OpenPort,
     /// A scheduler-owned Rust host is installed.
     RustHost,
+    /// The scheduler-owned nonresident file-device service is installed.
+    FileDeviceService,
     /// A native apply result route remains live.
     ApplyResultRoute,
     /// The distribution inbox contains work.
@@ -72,7 +74,7 @@ pub enum FastResumeDeclineReason {
 }
 
 impl FastResumeDeclineReason {
-    const COUNT: usize = 28;
+    const COUNT: usize = 29;
 
     /// Every decline reason in diagnostic display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -92,6 +94,7 @@ impl FastResumeDeclineReason {
         Self::IpTracer,
         Self::OpenPort,
         Self::RustHost,
+        Self::FileDeviceService,
         Self::ApplyResultRoute,
         Self::DistributionInbox,
         Self::SchedulerInbox,

@@ -2908,14 +2908,15 @@ impl Scheduler {
         }
     }
 
-    /// Drive every installed native host's mailbox once, then reap exited hosts.
+    /// Drive native-host mailboxes and the nonresident file-device service.
     ///
     /// A call to a native host first enters its process mailbox. Driving the
     /// host forwards that message to its asynchronous handler, whose resulting
     /// [`HostOp`] is applied by [`Self::drain_host_ops`]. This runs alongside the
-    /// host-op drain in the slot prologue and is a no-op when no hosts are installed.
+    /// host-op drain in the slot prologue and is a no-op when no native driver
+    /// is installed.
     pub(super) fn drive_rust_hosts(&mut self) {
-        if self.kernel.rust_hosts_is_empty() {
+        if self.kernel.native_drivers_are_empty() {
             return;
         }
 
@@ -2959,7 +2960,7 @@ impl Scheduler {
             self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
         }
 
-        if self.kernel.rust_hosts_is_empty() {
+        if self.kernel.native_drivers_are_empty() {
             return;
         }
         self.drain_rust_host_signals();
@@ -2995,7 +2996,7 @@ impl Scheduler {
             self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
         }
 
-        if self.kernel.rust_hosts_is_empty() {
+        if self.kernel.native_drivers_are_empty() {
             return;
         }
         let pass_start = std::time::Instant::now();
@@ -3003,7 +3004,12 @@ impl Scheduler {
         let (_progressed, fatal_exits) =
             self.kernel
                 .drive_rust_hosts_with(|kind, messages, elapsed| {
-                    ledger.record_host(kind, messages, elapsed);
+                    ledger.record_driver(kind, messages, elapsed);
+                });
+        let _service_progressed =
+            self.kernel
+                .drive_file_device_service_with(|kind, messages, elapsed| {
+                    ledger.record_driver(kind, messages, elapsed);
                 });
         ledger.record_pass(pass_start.elapsed());
         for (pid, reason) in fatal_exits {

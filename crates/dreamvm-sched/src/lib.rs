@@ -118,6 +118,9 @@ compile_error!("enable either the `native-processes` feature or the additive `be
 mod process_kernel;
 mod spawn_child;
 
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub use process_kernel::{FileDeviceServiceContext, FileDeviceServiceDriver};
 pub use process_kernel::{NATIVE_SCHEDULER_STACK_SIZE, ProcessKernel};
 pub use spawn_child::{
     ActiveChildReceipt, ChildActivationWiring, ChildAdmission, ChildAdmissionError, ChildBuilder,

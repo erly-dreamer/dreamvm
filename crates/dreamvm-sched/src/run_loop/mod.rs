@@ -407,7 +407,7 @@ fn fast_resume_scheduler_quiet_erased(data: *const ()) -> bool {
         if !crate::io::SchedulerIo::cross_sched_quiet_raw(std::ptr::addr_of!((*sched).io)) {
             return false;
         }
-        if !crate::ProcessKernel::rust_hosts_empty_raw(std::ptr::addr_of!((*sched).kernel)) {
+        if !crate::ProcessKernel::native_drivers_empty_raw(std::ptr::addr_of!((*sched).kernel)) {
             return false;
         }
         // `env` is `Arc<Environment>` and never `&mut`-aliased; form `&Environment`
@@ -1065,7 +1065,7 @@ impl Scheduler {
         {
             return false;
         }
-        if !self.kernel.rust_hosts_is_empty() || !self.io.apply_result_routes.is_empty() {
+        if !self.kernel.native_drivers_are_empty() || !self.io.apply_result_routes.is_empty() {
             return false;
         }
         if !self.io.dist_inbox_rx.is_empty()
@@ -1226,6 +1226,12 @@ impl Scheduler {
             #[cfg(feature = "test-observability")]
             self.fast_resume_observation
                 .record_decline(FastResumeDeclineReason::RustHost);
+            return false;
+        }
+        if !self.kernel.file_device_service_is_empty() {
+            #[cfg(feature = "test-observability")]
+            self.fast_resume_observation
+                .record_decline(FastResumeDeclineReason::FileDeviceService);
             return false;
         }
         if !self.io.apply_result_routes.is_empty() {

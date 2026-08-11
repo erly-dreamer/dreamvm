@@ -744,13 +744,16 @@ runtime-owned OTP services:
 | `PgHostHandle` | Optional pg compatibility host and peer-event bridge |
 
 Each per-open file device carries its move-only fresh-PID reservation directly
-to the scheduler-side driver. The host's synchronous `spawn_local` does not
-return until a bounded acknowledgement confirms that the exact directory
-generation, mailbox resident, and driver tracking are published. Since the
-erly file host constructs `{ok, DevicePid}` only after that return, a reply
-routed to a sibling scheduler cannot let the caller's first I/O request race a
-Reserved or absent PID. No PID-keyed reservation side map participates in this
-handshake.
+to the scheduler-owned `FileDeviceServiceDriver`. This driver is a nonresident
+service, separate from the `rust_hosts` execution-owner registry. It has no PID
+or process-exit callback and receives only a concrete context for reserved
+mailbox publication, liveness classification, and native message consumption.
+The host's synchronous `spawn_local` does not return until a bounded
+acknowledgement confirms that the exact directory generation, mailbox
+resident, and driver tracking are published. Since the erly file host
+constructs `{ok, DevicePid}` only after that return, a reply routed to a sibling
+scheduler cannot let the caller's first I/O request race a Reserved or absent
+PID. No PID-keyed reservation side map participates in this handshake.
 
 The I/O host keeps OTP's formatter/device separation. In particular,
 `io_lib` may return a raw integer from unicode `~tc`; the group-leader device

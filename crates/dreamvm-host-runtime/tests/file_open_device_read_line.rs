@@ -8,7 +8,7 @@
 //! one proves the *streaming-device* surface that was the Chain-A gap: an
 //! `{open, ...}` gen_call spawns a `file_io_server` device pid in DREAM's
 //! `ProcessTable`, and a caller's `{io_request, From, ReplyAs, Req}` to that pid
-//! is served by `FileHost::handle_device_event` (via the `FileDeviceDriver`
+//! is served by `FileHost::handle_device_event` (via the file-device service
 //! installed by `install_file_server_2`) and answered with
 //! `{io_reply, ReplyAs, Reply}`.
 //!
@@ -89,7 +89,7 @@ fn open_returns_device_pid_then_get_line_reads_content() {
         Some((NODE, DEVICE_READ_CREATION)),
     );
 
-    // Boot the native erly file host (incl. the FileDeviceDriver) into the
+    // Boot the native erly file host and nonresident device service into the
     // scheduler -- the Chain-A streaming path under test.
     let supervisor_pid = install_file_server_2(
         &mut sched,
@@ -139,8 +139,8 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     // {Mref, {ok, DevicePid}}
     let device_pid = extract_open_ok_pid(&open_reply, &open_mref);
 
-    // The device pid must now have a real ProcessTable slot (the FileDeviceDriver
-    // created it) so the upcoming io_request lands.
+    // The device pid must now have a real ProcessTable slot (the file-device
+    // service created it) so the upcoming io_request lands.
     assert!(
         sched.process_table().owns(&device_pid),
         "the device pid must have a live ProcessTable mailbox slot"
@@ -192,8 +192,8 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     // {file_reply, ReplyAs, ok}
     assert_file_reply_ok(&close_reply, &close_reply_as);
 
-    // After close, the host terminate_local'd the device; the driver forgets it
-    // and the scheduler reclaims the slot within a couple of slots.
+    // After close, the host terminate_local'd the device; the service forgets
+    // it and the scheduler reclaims the slot within a couple of slots.
     for _ in 0..50 {
         let _ = sched.run_one();
         if !sched.process_table().owns(&device_pid) {

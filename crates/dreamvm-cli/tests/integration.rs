@@ -3749,6 +3749,7 @@ fn non_distributed_daemon_writes_merged_runtime_observation() {
     assert!(reasons.contains_key("registered_socket"));
     assert!(reasons.contains_key("native_message_delivery"));
     assert!(reasons.contains_key("pending_port_message"));
+    assert!(reasons.contains_key("file_device_service"));
     let scheduler_work = &report["scheduler_work"];
     assert_eq!(
         scheduler_work["useful_process_slots"].as_u64().unwrap(),

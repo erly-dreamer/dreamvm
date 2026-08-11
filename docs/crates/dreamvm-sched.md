@@ -31,8 +31,9 @@ silently restore `unsafe-arena` or `legacy-owning-term-abi`.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
 tables, the first narrow `ProcessServices` handle, host ingress, native hosts,
-timers, resource-owner capabilities, and VM-scoped reply identity. It adds the
-interpreter pool and BEAM runtime services around that kernel.
+the nonresident file-device service, timers, resource-owner capabilities, and
+VM-scoped reply identity. It adds the interpreter pool and BEAM runtime
+services around that kernel.
 
 Application authors should normally enter through `dreamvm-native::Vm`. The types
 in this crate are useful to runtime maintainers, tests, and custom low-level
@@ -77,8 +78,18 @@ thread:
 - `SchedulerIo`, including the port table and the receiving halves of
   distribution, host-operation, substrate-query, child-spawn, and
   cross-scheduler channels, plus the module-preparation completion channel.
+- One optional nonresident file-device service. Its concrete context can
+  publish an already reserved device mailbox, classify mailbox liveness, and
+  consume one native message. It receives no PID, resident attachment, raw
+  process-table handle, or exit callback. `ProcessTable` remains the sole
+  mailbox and lifecycle owner.
 - Per-scheduler caches, scratch buffers, slot counters, profiling state,
   migration state, and async-BIF caller attribution.
+
+The boundary adds one nullable service pointer per BEAM scheduler and one
+pointer check to the existing native-driver quiet guard. The box exists only on
+the scheduler that installs `file_server_2`; no resident, process, mailbox, or
+ordinary queue entry gains a field or per-slot operation.
 
 `Task` contains interpreter execution state, its loaded code-generation anchor,
 priority, and scheduler bookkeeping. It deliberately does not contain a second
@@ -608,8 +619,8 @@ shape:
 - Observe the per-VM halt latch and expire due timers.
 - Drain staged wakeups created by prior exits and timer delivery.
 - Fold socket and port delivery, completed traps, distribution events, host
-  effects, substrate queries, child-spawn requests, Rust hosts, and
-  cross-scheduler signals into scheduler-owned state.
+  effects, substrate queries, child-spawn requests, Rust hosts, the
+  file-device service, and cross-scheduler signals into scheduler-owned state.
 - Drain wakeups again. This second drain is load-bearing: an inbound event may
   make a process runnable after the first drain, and returning `Drained` before
   enqueueing it would strand the process.
@@ -1085,8 +1096,9 @@ caller remains responsible for observing its terminal `RunResult`.
 
 ## Distribution and host effects
 
-Distribution adapters and Rust hosts are producers; the scheduler remains the
-only consumer allowed to change resident process state.
+Distribution adapters, Rust hosts, and the file-device service are producers;
+the scheduler remains the only consumer allowed to change resident process
+state.
 
 `DistInbox` carries node events and BEAM distribution operations into the
 scheduler. The boundary drain handles local delivery, links, monitors, exits,
