@@ -447,6 +447,16 @@ for months without it.
 
 ## Known blockers found while harvesting
 
+- **`elixir/lib/elixir/test/elixir/changelog_test.exs` is the one file with no
+  baseline, and it is not a suite.** Its whole body is
+  `doctest_file(Path.expand("../../../../CHANGELOG.md", __DIR__))`, so it
+  generates its cases from a markdown file outside the test tree. Against this
+  corpus checkout it produces **0 tests on both engines**, which is symmetric
+  and empty rather than unmeasured, and the runner writes no baseline for a run
+  with no cases. Recorded here so the coverage count explains itself: OTP and
+  Phoenix are complete, and Elixir's 190 of 191 is this file. Nothing is hidden
+  behind it.
+
 - **RESOLVED: a suite whose helper module lives in another application's test
   directory now gets that helper.** `copy_suite_inputs` resolved siblings by
   reading the suite's own directory only. That is right for the common case and
