@@ -1468,7 +1468,8 @@ non-PID owner remains separate.
   `SharedHaltCell` and `Environment::halt_cell`;
   `crates/dreamvm-sched/src/beam.rs`:
   `request_global_halt`, `apply_kernel_shutdown_hooks_bounded`, and
-  `begin_shutdown_drain`; `crates/dreamvm-sched/src/process_kernel.rs`:
+  `begin_shutdown_drain`, plus `graceful_shutdown_pending`;
+  `crates/dreamvm-sched/src/process_kernel.rs`:
   `apply_kernel_shutdown_hooks_bounded` and `begin_shutdown_drain`;
   `crates/dreamvm-sched/src/run_loop/exit_policy.rs`:
   `deliver_node_teardown`; `crates/dreamvm-sched/src/scheduler_set.rs`:
@@ -1493,7 +1494,13 @@ non-PID owner remains separate.
   graceful async or synchronous stop versus immediate drop. The CLI owns a
   parallel signal, deadline, wake, bounded-join, and detach sequence. Table drop
   releases admission counts but is not a complete process or VM teardown
-  protocol.
+  protocol. The host-runtime bounded drain now calls
+  `graceful_shutdown_pending` under exclusive scheduler ownership. That poll
+  preserves application-controller precedence, completes its `ac_tab` PID
+  snapshot, then binds `ResidentOps` once and carries only an owned
+  `ResidentExitWatch` into the decision. Shared live-set membership keeps local
+  pending, active, and exiting publications and sibling residents pending until
+  exact removal without retaining resident authority or state between polls.
 - **C3 authority:** VM teardown consumes one VM terminal ledger. It closes new
   external ingress, drains the source and wake frontiers, consumes or recovers
   every outstanding resident-quiescence, owner-grant, flight, recovery, and
@@ -1517,7 +1524,9 @@ non-PID owner remains separate.
   CLI teardown consume it. Remove table-drop admission repair as an ordinary
   lifecycle path and prohibit worker drop or CLI detachment as a substitute for
   resident close. Keep VM-level fences outside `RunLease`, but make their PID
-  consequences use it.
+  consequences use it. Preserve the graceful-shutdown poll's owned exit-watch
+  boundary when the live set becomes the final exact directory lifecycle; do
+  not recover owner-local resident storage after the `ac_tab` snapshot.
 - **VM and density risk:** teardown bookkeeping is VM and scheduler scoped and
   may grow with live work only. It adds no normal-slot check beyond the
   existing shared halt and source-frontier observations.

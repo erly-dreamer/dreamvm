@@ -1246,7 +1246,7 @@ fn drive_until_terminal(
 #[cfg(feature = "beam")]
 fn shutdown_run_is_terminal(
     result: &RunResult,
-    scheduler: &Scheduler,
+    scheduler: &mut Scheduler,
     wait_for_managed_shutdown: bool,
 ) -> bool {
     match result {
@@ -1262,7 +1262,7 @@ fn shutdown_run_is_terminal(
 #[cfg(not(feature = "beam"))]
 fn shutdown_run_is_terminal(
     result: &RunResult,
-    _scheduler: &Scheduler,
+    _scheduler: &mut Scheduler,
     _wait_for_managed_shutdown: bool,
 ) -> bool {
     matches!(result, RunResult::Drained)

@@ -3743,17 +3743,17 @@ impl Scheduler {
     /// keep driving the bounded shutdown until the OTP application controller,
     /// or a directly managed fallback master, has actually exited.
     #[doc(hidden)]
-    pub fn graceful_shutdown_pending(&self) -> bool {
-        self.has_application_controller_shutdown_path()
-            || self.running_application_masters().iter().any(|pid| {
-                if pid
-                    .local_parts(self.kernel.table.identity_domain())
-                    .is_none()
-                {
-                    return false;
-                }
-                self.kernel.table.contains(pid) || self.kernel.table.is_alive_observed(pid)
-            })
+    pub fn graceful_shutdown_pending(&mut self) -> bool {
+        if self.has_application_controller_shutdown_path() {
+            return true;
+        }
+
+        let application_masters = self.running_application_masters();
+        let exit_watch = {
+            let residents = ResidentOps::bind(&mut self.kernel.table, None);
+            residents.resident_exit_watch()
+        };
+        !exit_watch.all_absent(&application_masters)
     }
 
     /// Snapshot application master pids from OTP's live `ac_tab`.

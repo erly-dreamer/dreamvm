@@ -166,6 +166,16 @@ precursor, not the selected exact directory lifecycle request. Query
 generation, reply ownership, and the final `ArrivalCell` observation remain
 open, and no `RunLease` is minted by this read.
 
+The bounded graceful-shutdown poll also requires exclusive `&mut Scheduler`
+ownership. It preserves application-controller precedence and completes the
+OTP `ac_tab` master snapshot before binding `ResidentOps` once. The bind yields
+only an owned `ResidentExitWatch`, so the poll ends resident authority before
+checking node-live-set membership. Local pending, active, and exiting
+publications and sibling residents keep the drain open until exact removal;
+stale, absent, and foreign PIDs do not. The shared-handle clone and membership
+probes occur only while a runtime is shutting down and add no retained state or
+steady scheduler work.
+
 The broader service boundary still has to absorb narrow timer, resource,
 distribution, host, code, and topology operations before the resident storage
 flip. Whole-table access remains current only for operations that still require

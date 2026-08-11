@@ -282,6 +282,48 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
 }
 
 #[test]
+fn graceful_shutdown_uses_one_owned_exit_watch() {
+    let source = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
+    let pending = function_body(&source, "pub fn graceful_shutdown_pending(&mut self)");
+    assert_eq!(
+        pending.matches("ResidentOps::bind").count(),
+        1,
+        "the shutdown poll must bind resident authority once"
+    );
+    assert!(pending.contains("residents.resident_exit_watch()"));
+    assert!(pending.contains("exit_watch.all_absent(&application_masters)"));
+
+    let controller = pending
+        .find("self.has_application_controller_shutdown_path()")
+        .expect("application-controller precedence must remain explicit");
+    let snapshot = pending
+        .find("self.running_application_masters()")
+        .expect("the ac_tab snapshot must remain");
+    let bind = pending
+        .find("ResidentOps::bind")
+        .expect("the semantic resident bind must remain");
+    assert!(controller < snapshot && snapshot < bind);
+
+    let raw_pending = pending.replace(
+        "ResidentOps::bind(&mut self.kernel.table, None)",
+        "ResidentOps::bind(<resident-store>, None)",
+    );
+    for forbidden in [
+        "self.kernel.table",
+        ".contains(",
+        ".is_alive(",
+        ".is_alive_observed(",
+        ".resident_pid(",
+        "process_table",
+    ] {
+        assert!(
+            !raw_pending.contains(forbidden),
+            "shutdown liveness must not regain raw authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn scheduler_quiescent_crashdump_keeps_the_stopped_snapshot_explicit() {
     let source = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
     assert!(source.contains("quiescent on the calling thread"));

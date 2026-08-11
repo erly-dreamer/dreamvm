@@ -620,6 +620,10 @@ transfer remain later packets.
   its sole implementation, return owned observations, validate exact
   current-resident provenance, and expose no resident, collection, queue,
   movement, or storage escape.
+- [x] Replace the bounded graceful-shutdown poll's raw local-table and
+  cross-owner liveness reads with one call-scoped `ResidentOps` bind and an
+  owned `ResidentExitWatch`. Complete controller and `ac_tab` reads first, and
+  carry no resident authority into the shutdown decision.
 - [ ] Extend `ProcessServices` only as timer, resource, distribution, host,
   code, and topology consumers migrate. Those services cannot gain resident,
   ingress, close, or transfer authority.
