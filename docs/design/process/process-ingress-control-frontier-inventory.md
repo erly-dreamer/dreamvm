@@ -1325,9 +1325,14 @@ non-PID owner remains separate.
   through separate registries. A table pending-work index publishes inspection
   candidates, reply code chooses a local cell or routed signal, and live table
   accessors coexist with stopped diagnostic and counter snapshots.
-  `process_summary` reads one live resident directly, while `memory_stats`
-  scans the entire local resident map and its callers aggregate scheduler
-  results into a node-wide view. Neither read carries an inspection lease.
+  The BEAM and native-only `process_summary` query consumers now enter resident
+  storage once through `ResidentOps` and return its owned typed summary; the
+  underlying table projection is crate-private. Routing and migration holding
+  still precede that owner-local read. This is the future inspection-operation
+  surface, but its current table-backed implementation is not yet an exact
+  query-generation lease. `memory_stats` still scans the entire local resident
+  map and its callers aggregate scheduler results into a node-wide view. That
+  aggregate read carries no inspection lease.
   Cooperative live crashdump contribution is narrower: its scheduler-owner
   boundary binds `ResidentOps` once, obtains owned PID and process snapshots,
   drops resident authority, and derives current functions only from those PIDs
@@ -1354,9 +1359,10 @@ non-PID owner remains separate.
   Preserve the cooperative crashdump's owned semantic snapshot boundary when
   its current `ResidentOps` implementation becomes a real inspection
   `RunLease`; do not let current-function rendering reacquire resident storage.
-  Replace `process_summary` with an exact-generation inspection operation and
-  `memory_stats` with owner-safe snapshots or maintained counters whose
-  aggregation protocol accounts for movement.
+  Replace the table-backed `ResidentOps::process_summary` implementation with
+  an exact-generation inspection operation. Replace `memory_stats` with
+  owner-safe snapshots or maintained counters whose aggregation protocol
+  accounts for movement.
 - **VM and density risk:** root and inspection storage are activation or
   request scoped. No permanent root vector, native spill, or inspection cell
   is added to every process.
@@ -1366,7 +1372,9 @@ non-PID owner remains separate.
   `gc_root_observation.rs`; the process-summary unit test in `table.rs` and
   host-op memory aggregation coverage in `host_op_cross_scheduler.rs`;
   cooperative crashdump reply and quiescent-projection coverage in
-  `crashdump.rs` and `crashdump_populate.rs`; the resident-ops source guard.
+  `crashdump.rs` and `crashdump_populate.rs`; local, migration-holding,
+  offline-owner, absent, and stale summary-query coverage; the resident-ops
+  source guard.
 
 ### P19. Process close and resource cleanup (`CONTRACT-CLOSED`)
 

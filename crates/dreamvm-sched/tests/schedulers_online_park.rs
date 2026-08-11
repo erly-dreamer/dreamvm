@@ -43,6 +43,28 @@ fn local_pid_key(scheduler: &Scheduler, pid: &DreamPid) -> LocalPidKey {
         .expect("a scheduler test pid belongs to this VM")
 }
 
+fn assert_summary_after_admission(
+    actual: &dreamvm_bif_traits::ProcessSummary,
+    expected: &dreamvm_bif_traits::ProcessSummary,
+    admitted_messages: usize,
+) {
+    assert_eq!(actual.pid, expected.pid);
+    assert_eq!(actual.registered_name, expected.registered_name);
+    assert_eq!(actual.status, expected.status);
+    assert_eq!(actual.message_queue_len, expected.message_queue_len);
+    assert_eq!(
+        actual.pending_message_count,
+        expected.pending_message_count + admitted_messages
+    );
+    assert_eq!(actual.pending_signal_count, expected.pending_signal_count);
+    assert_eq!(actual.pending_message_limit, expected.pending_message_limit);
+    assert_eq!(actual.pending_signal_limit, expected.pending_signal_limit);
+    assert_eq!(actual.heap_words, expected.heap_words);
+    assert_eq!(actual.reductions, expected.reductions);
+    assert_eq!(actual.initial_call, expected.initial_call);
+    assert_eq!(actual.trap_exit, expected.trap_exit);
+}
+
 /// A tight infinite CPU loop: `Label(1); CallOnly Label(1)`, the self tail call
 /// `loop() -> loop().` compiles to. Stays runnable across slots (yields on
 /// reduction-budget exhaustion, re-enqueues), so it is always
@@ -327,6 +349,19 @@ fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
         .get(&idle_receiver)
         .expect("idle receiver is parked on its original owner")
         .reductions;
+    let (baseline_tx, baseline_rx) = mpsc::channel();
+    scheds[OFFLINE]
+        .substrate_query_sender()
+        .send(SubstrateQuery::ProcessSummary {
+            pid: receiver.clone(),
+            reply: baseline_tx.into(),
+        })
+        .expect("offline-owner query lane remains open");
+    let _ = scheds[OFFLINE].run_one();
+    let baseline_summary = baseline_rx
+        .try_recv()
+        .expect("the current owner answers before evacuation")
+        .expect("the parked receiver is live before evacuation");
 
     set_online(&scheds[ONLINE], 1);
     assert!(!scheds[OFFLINE].is_online());
@@ -367,6 +402,7 @@ fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
         .try_recv()
         .expect("the query follows the receiver's migration")
         .expect("the receiver is live when the new owner answers");
+    assert_summary_after_admission(&summary, &baseline_summary, 1);
     assert_eq!(
         summary.reductions, reductions_before,
         "the offline worker must not execute an ordinary receiver reduction"

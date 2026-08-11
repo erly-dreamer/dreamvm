@@ -130,6 +130,14 @@ not a live request path. Neither path adds resident state or steady-state work;
 the later inspection cut replaces the live call-scoped implementation with
 `RunLease` without letting diagnostic rendering recover raw resident storage.
 
+The off-VM `ProcessSummary` query follows the same cold boundary in both the
+BEAM scheduler and the native-only process kernel. Routing and migration
+holding select the owner first. That owner binds `ResidentOps` once and returns
+only the owned typed summary, so neither query consumer can call the raw table
+summary operation. The later exact-generation inspection request can replace
+this call-scoped implementation without changing the public query or adding
+resident state.
+
 The broader service boundary still has to absorb narrow timer, resource,
 distribution, host, code, and topology operations before the resident storage
 flip. Whole-table access remains current only for operations that still require

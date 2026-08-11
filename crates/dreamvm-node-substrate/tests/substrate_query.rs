@@ -295,10 +295,16 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
         .expect("a live process has a summary");
     assert_eq!(summary.pid, named_pid.to_erly());
     assert_eq!(summary.registered_name.as_ref(), Some(&name));
-    assert_eq!(
-        summary.message_queue_len, 0,
-        "a fresh process has an empty mailbox"
-    );
+    assert_eq!(summary.status, "runnable");
+    assert_eq!(summary.message_queue_len, 0);
+    assert_eq!(summary.pending_message_count, 0);
+    assert_eq!(summary.pending_signal_count, 0);
+    assert_eq!(summary.pending_message_limit, None);
+    assert_eq!(summary.pending_signal_limit, None);
+    assert_eq!(summary.heap_words, 0);
+    assert_eq!(summary.reductions, 0);
+    assert_eq!(summary.initial_call, None);
+    assert!(!summary.trap_exit);
 
     // memory(): node-wide aggregates -- at least our two spawned processes plus
     // the scheduler's own system processes.
@@ -320,6 +326,10 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
     let mut schedulers = set.into_schedulers();
 
     let target = spawn_parked_receiver(&mut schedulers[1]);
+    let stale_target = schedulers[0]
+        .vm_identity_domain()
+        .mint_pid(target.id(), target.serial().wrapping_add(1))
+        .expect("a stale serial remains a valid local pid identity");
     let query_tx = schedulers[0].substrate_query_sender();
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -349,6 +359,20 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
             .expect("resident scheduler replies to the summary query")
             .is_some(),
         "a handle wired to scheduler 1 must read a process resident on scheduler 2"
+    );
+    let (stale_tx, stale_rx) = channel();
+    query_tx
+        .send(SubstrateQuery::ProcessSummary {
+            pid: stale_target,
+            reply: stale_tx.into(),
+        })
+        .expect("primary scheduler query lane remains open");
+    assert!(
+        stale_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the resident scheduler replies to a stale summary")
+            .is_none(),
+        "a wire-shaped pid with the wrong serial has no summary"
     );
     let (alive_tx, alive_rx) = channel();
     query_tx
@@ -386,6 +410,21 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+
+    let (absent_tx, absent_rx) = channel();
+    query_tx
+        .send(SubstrateQuery::ProcessSummary {
+            pid: target,
+            reply: absent_tx.into(),
+        })
+        .expect("primary scheduler query lane remains open");
+    assert!(
+        absent_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the resident scheduler replies after retirement")
+            .is_none(),
+        "a retired exact pid has no summary"
+    );
 
     stop.store(true, Ordering::Release);
     for worker in workers {

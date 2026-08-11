@@ -11432,7 +11432,7 @@ impl ProcessTable {
     /// introspection twin projects in both the on-scheduler `Env` context and
     /// the off-VM `SubstrateQuery` round-trip. Every field is real VM-tracked
     /// state; Rust-side heap is NOT included (`dreamvm:native_info` owns that).
-    pub fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+    pub(crate) fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
         let proc = self.get(pid)?;
         let pending_work_limits = self
             .pending_work_defaults

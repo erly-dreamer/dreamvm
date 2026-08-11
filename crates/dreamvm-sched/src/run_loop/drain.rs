@@ -3514,9 +3514,7 @@ impl Scheduler {
                 let _ = reply.send(names);
             }
             SubstrateQuery::ProcessSummary { pid, reply } => {
-                let summary = self
-                    .local_pid_key(&pid)
-                    .and_then(|pid| self.kernel.table.process_summary(&pid));
+                let summary = ResidentOps::bind(&mut self.kernel.table, None).process_summary(&pid);
                 let _ = reply.send(summary);
             }
             SubstrateQuery::Memory { reply } => {

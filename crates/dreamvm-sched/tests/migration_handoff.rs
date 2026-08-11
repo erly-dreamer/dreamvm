@@ -113,6 +113,28 @@ fn drain(scheduler: &mut Scheduler) {
     panic!("scheduler did not drain within the test budget");
 }
 
+fn assert_summary_after_admission(
+    actual: &dreamvm_bif_traits::ProcessSummary,
+    expected: &dreamvm_bif_traits::ProcessSummary,
+    admitted_messages: usize,
+) {
+    assert_eq!(actual.pid, expected.pid);
+    assert_eq!(actual.registered_name, expected.registered_name);
+    assert_eq!(actual.status, expected.status);
+    assert_eq!(actual.message_queue_len, expected.message_queue_len);
+    assert_eq!(
+        actual.pending_message_count,
+        expected.pending_message_count + admitted_messages
+    );
+    assert_eq!(actual.pending_signal_count, expected.pending_signal_count);
+    assert_eq!(actual.pending_message_limit, expected.pending_message_limit);
+    assert_eq!(actual.pending_signal_limit, expected.pending_signal_limit);
+    assert_eq!(actual.heap_words, expected.heap_words);
+    assert_eq!(actual.reductions, expected.reductions);
+    assert_eq!(actual.initial_call, expected.initial_call);
+    assert_eq!(actual.trap_exit, expected.trap_exit);
+}
+
 #[test]
 fn quiescence_follows_an_effect_across_migration_and_an_offline_prior_owner() {
     const SOURCE: usize = 0;
@@ -282,6 +304,20 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
         r.monitors_in.insert(mref.clone(), watcher.clone());
     }
 
+    let (baseline_tx, baseline_rx) = std::sync::mpsc::channel();
+    scheds[VICTIM]
+        .substrate_query_sender()
+        .send(SubstrateQuery::ProcessSummary {
+            pid: p.clone(),
+            reply: baseline_tx.into(),
+        })
+        .expect("victim query lane remains open");
+    let _ = scheds[VICTIM].run_one();
+    let baseline_summary = baseline_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("the resident owner replies before migration")
+        .expect("the process is live before migration");
+
     // Sanity: P is on V, not on T, before migration.
     assert!(scheds[VICTIM].process_table().get(&p).is_some());
     assert!(scheds[THIEF].process_table().get(&p).is_none());
@@ -353,13 +389,11 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
     // ---- Phase 3: T drains -> installs the Process + Task, enqueues P, and then
     // drains the forwarded Send into P's mailbox.
     let _ = scheds[THIEF].run_one();
-    assert!(
-        summary_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("thief replies after installing the process")
-            .is_some(),
-        "a query that races the handoff must wait for the process records"
-    );
+    let migrated_summary = summary_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("thief replies after installing the process")
+        .expect("a query that races the handoff waits for the process records");
+    assert_summary_after_admission(&migrated_summary, &baseline_summary, 1);
     // Drive T a couple more slots so the forwarded message + any wakeups settle.
     for _ in 0..4 {
         let _ = scheds[THIEF].run_one();

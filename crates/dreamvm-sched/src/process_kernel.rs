@@ -22,6 +22,9 @@ use dreamvm_node_substrate::{
     ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery,
 };
 #[cfg(feature = "beam")]
+use dreamvm_process::ProcessTableRootAuthorities;
+use dreamvm_process::ResidentOps;
+#[cfg(feature = "beam")]
 use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
@@ -29,8 +32,6 @@ use dreamvm_process::{
     ProcessServices, ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore,
     SpawnOpts,
 };
-#[cfg(feature = "beam")]
-use dreamvm_process::{ProcessTableRootAuthorities, ResidentOps};
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(test)]
@@ -2419,9 +2420,7 @@ impl ProcessKernel {
                     let _ = reply.send(Vec::new());
                 }
                 SubstrateQuery::ProcessSummary { pid, reply } => {
-                    let summary = self
-                        .local_pid_key(&pid)
-                        .and_then(|pid| self.table.process_summary(&pid));
+                    let summary = ResidentOps::bind(&mut self.table, None).process_summary(&pid);
                     let _ = reply.send(summary);
                 }
                 SubstrateQuery::Memory { reply } => {
@@ -5494,6 +5493,101 @@ mod tests {
         assert!(
             kernel.table.is_alive(&local_key),
             "the local process survives the rejected foreign-domain query"
+        );
+    }
+
+    #[test]
+    fn native_process_summary_query_preserves_owned_fields_and_terminal_none() {
+        let mut kernel = ProcessKernel::new();
+        let pid = kernel.table.spawn(SpawnOpts::default());
+        let name = kernel.atom_table.intern("native_summary").unwrap();
+        let module = kernel.atom_table.intern("summary_module").unwrap();
+        let function = kernel.atom_table.intern("summary_function").unwrap();
+        kernel
+            .table
+            .register_name(name.clone(), pid.clone())
+            .expect("the summary fixture name is available");
+        let heap_words = {
+            let process = kernel.table.get_mut(&pid).expect("live summary target");
+            process.status = ProcessStatus::Waiting;
+            process.reductions = 41;
+            process.initial_call = Some((module.clone(), function.clone(), 2));
+            process.flags.trap_exit = true;
+            process.heap.young_len() + process.heap.old_len()
+        };
+        let stale_pid = kernel
+            .table
+            .identity_domain()
+            .mint_pid(pid.id(), pid.serial().wrapping_add(1))
+            .expect("a stale serial remains a valid local pid identity");
+
+        let query_tx = kernel.substrate_query_sender();
+        let (summary_tx, summary_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::ProcessSummary {
+                pid: pid.clone(),
+                reply: summary_tx.into(),
+            })
+            .expect("query lane remains open");
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::ProcessSummary {
+                pid: stale_pid,
+                reply: stale_tx.into(),
+            })
+            .expect("query lane remains open");
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        drop(dropped_rx);
+        query_tx
+            .send(SubstrateQuery::ProcessSummary {
+                pid: pid.clone(),
+                reply: dropped_tx.into(),
+            })
+            .expect("query lane remains open");
+
+        assert!(kernel.drain_queries());
+        let summary = summary_rx
+            .recv()
+            .expect("the live summary query replies")
+            .expect("the exact resident remains live");
+        assert_eq!(summary.pid, pid.to_erly());
+        assert_eq!(summary.registered_name, Some(name.atom().clone()));
+        assert_eq!(summary.status, "waiting");
+        assert_eq!(summary.message_queue_len, 0);
+        assert_eq!(summary.pending_message_count, 0);
+        assert_eq!(summary.pending_signal_count, 0);
+        assert_eq!(summary.pending_message_limit, None);
+        assert_eq!(summary.pending_signal_limit, None);
+        assert_eq!(summary.heap_words, heap_words);
+        assert_eq!(summary.reductions, 41);
+        assert_eq!(
+            summary.initial_call,
+            Some((module.atom().clone(), function.atom().clone(), 2))
+        );
+        assert!(summary.trap_exit);
+        assert!(
+            stale_rx
+                .recv()
+                .expect("the stale summary query replies")
+                .is_none(),
+            "a wire-shaped pid with the wrong serial cannot name the resident"
+        );
+
+        kernel.exit_process(&pid, ExitReason::Kill);
+        let (absent_tx, absent_rx) = std::sync::mpsc::channel();
+        query_tx
+            .send(SubstrateQuery::ProcessSummary {
+                pid,
+                reply: absent_tx.into(),
+            })
+            .expect("query lane remains open");
+        assert!(kernel.drain_queries());
+        assert!(
+            absent_rx
+                .recv()
+                .expect("the absent summary query replies")
+                .is_none(),
+            "a retired exact pid has no summary"
         );
     }
 }

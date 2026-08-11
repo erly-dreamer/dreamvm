@@ -162,3 +162,36 @@ fn scheduler_quiescent_crashdump_keeps_the_stopped_snapshot_explicit() {
     assert!(body.contains("self.crashdump_current_functions(&resident_pids)"));
     assert!(!body.contains("ResidentOps::bind"));
 }
+
+#[test]
+fn substrate_process_summary_uses_one_owned_semantic_snapshot() {
+    for relative in [
+        "crates/dreamvm-sched/src/run_loop/drain.rs",
+        "crates/dreamvm-sched/src/process_kernel.rs",
+    ] {
+        let source = read(workspace_root().join(relative));
+        let start = source
+            .find("SubstrateQuery::ProcessSummary { pid, reply } =>")
+            .unwrap_or_else(|| panic!("{relative} must handle ProcessSummary"));
+        let end = source[start..]
+            .find("SubstrateQuery::Memory")
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("{relative} must keep the following Memory arm"));
+        let arm = &source[start..end];
+        assert_eq!(
+            arm.matches("ResidentOps::bind").count(),
+            1,
+            "{relative} must bind resident authority once"
+        );
+        assert!(arm.contains(".process_summary(&pid)"));
+        assert!(!arm.contains("local_pid_key"));
+        assert!(!arm.contains(".table.process_summary"));
+    }
+}
+
+#[test]
+fn raw_process_table_summary_is_not_cross_crate_authority() {
+    let source = read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/table.rs"));
+    assert!(source.contains("pub(crate) fn process_summary("));
+    assert!(!source.contains("pub fn process_summary("));
+}
