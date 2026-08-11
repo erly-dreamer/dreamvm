@@ -871,12 +871,19 @@ impl Scheduler {
     /// emit so `route_trace_event` sees the right side maps, then restore the
     /// off-slot `None`.
     fn emit_exit_trace(&mut self, pid: &DreamPid, reason: Term) {
+        // Restore what was installed rather than clearing: `run_entry` holds an
+        // outer installation for the whole entry run, and an unconditional
+        // clear here would un-install it for every slot after the first process
+        // exit. Every registry-driven trace decision after that point would
+        // then read the empty fallback VM, which is how a session whose `send`
+        // pattern is off started reporting again mid-run.
+        let previous = dreamvm_bif_erlang::snapshot_current_vm();
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         dreamvm_resources::blocking_pool::set_current(Arc::clone(
             &self.env.vm_registries.blocking_pool,
         ));
         maybe_emit_exit_trace(&mut self.kernel.table, pid, reason);
-        dreamvm_bif_erlang::clear_current_vm();
+        dreamvm_bif_erlang::restore_current_vm(previous);
     }
 
     /// Drive one scheduler step while honoring the VM's online-worker count.

@@ -213,7 +213,10 @@ pub use process::{
     // intercept (serves layer-6 keys the interp delegates).
     process_info_single_key,
 };
-pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_vm};
+pub use vm_registries::{
+    VmRegistries, clear_current_vm, current_vm, restore_current_vm, set_current_vm,
+    snapshot_current_vm,
+};
 
 // Rust-callable twins of term services implemented by this crate. `phash2`
 // lets native code use BEAM's portable hash; the encoding surface exposes the

@@ -4513,7 +4513,19 @@ pub fn emit_exception_from_event(
 /// dispatch walks. A tracee no session claims for this class carries the
 /// legacy `erlang:trace/3` registration, whose pattern is the default
 /// session's slot.
-fn event_class_reported(tracee: &DreamPid, class: u32) -> bool {
+fn event_class_reported(
+    table: &dreamvm_process::ResidentOps<'_>,
+    tracee: &DreamPid,
+    class: u32,
+) -> bool {
+    // The `tracees` map is keyed by the resident identity, the same
+    // normalization `route_trace_event` and the call dispatch apply before any
+    // registry lookup. Querying with the caller's own pid handle misses the
+    // entry whose slot decides.
+    let Some(tracee) = table.resident_pid(tracee) else {
+        return false;
+    };
+    let tracee = &tracee;
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
     fn slot_of(reg: &TraceRegistry, class: u32) -> &EventTracing {
@@ -4525,11 +4537,15 @@ fn event_class_reported(tracee: &DreamPid, class: u32) -> bool {
     }
     let mut claimed = false;
     for reg in map.0.values() {
-        if !reg
+        // A session claims the tracee either by an explicit registration or,
+        // for a process that was spawned after `trace:process(S, all, ...)`,
+        // by the new-process flags it inherited from. Both are that session's
+        // doing, so both consult that session's slot.
+        let explicit = reg
             .tracees
             .get(tracee)
-            .is_some_and(|(flags, _)| flags & class != 0)
-        {
+            .is_some_and(|(flags, _)| flags & class != 0);
+        if !explicit && reg.new_process_flags & class == 0 {
             continue;
         }
         claimed = true;
@@ -4578,7 +4594,7 @@ pub fn emit_send_event(
     msg: Term,
     to: Term,
 ) {
-    if !event_class_reported(tracee, TRACE_SEND) {
+    if !event_class_reported(table, tracee, TRACE_SEND) {
         return;
     }
     let event_msg = build_send_event(table, tracee, msg, to);
@@ -4604,7 +4620,7 @@ pub fn emit_prepared_nif_send_event(
     msg: Term,
     to: Term,
 ) {
-    if !event_class_reported(tracee, TRACE_SEND) {
+    if !event_class_reported(table, tracee, TRACE_SEND) {
         return;
     }
     let event_msg = build_send_event(table, tracee, msg, to);
@@ -4668,7 +4684,7 @@ pub fn emit_recv_event(
     tracer: &DreamPid,
     msg: Term,
 ) {
-    if !event_class_reported(tracee, trace_flags::TRACE_RECEIVE) {
+    if !event_class_reported(table, tracee, trace_flags::TRACE_RECEIVE) {
         return;
     }
     let ts = tracee_ts_type(table, tracee);

@@ -44,8 +44,9 @@
 //!   last of which must come back verbatim rather than as `true`;
 //! - independence of the two slots: narrowing `send` must not move `'receive'`;
 //! - that the pattern gates the events and not merely the read-back: a
-//!   session with the class off but the process flag on reports nothing, and
-//!   the same round trip becomes observable once the class is on again;
+//!   session with the class off but the process flag on reports nothing, the
+//!   same holds after an unrelated process has exited, and the round trip
+//!   becomes observable once the class is on again;
 //! - the rejected inputs -- the `global` scope option, every breakpoint option,
 //!   and the `restart` / `pause` match-spec atoms, which are call-breakpoint
 //!   operations sorting above `ERTS_BREAK_SET` (`beam_bp.h`) and are not
@@ -153,6 +154,14 @@ const PROBE_BODY: &str = r#"
     1 = trace:recv(G, false, []),
     trace:process(G, Echo, true, [send, 'receive']),
     io:format("GATE_OFF=~p~n", [round_trip(Echo, off)]),
+    %% A process exiting must not re-open the gate. DREAM's exit-trace
+    %% epilogue installs the scheduler's VM registries for the emit and used to
+    %% clear them afterwards instead of restoring what the entry run had
+    %% installed, so every session lookup after the first exit read an empty
+    %% registry and reported events the pattern had turned off.
+    {Doomed, MRef} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', MRef, process, Doomed, _} -> ok after 30000 -> halt(5) end,
+    io:format("GATE_OFF_AFTER_EXIT=~p~n", [round_trip(Echo, off2)]),
     1 = trace:send(G, true, []),
     1 = trace:recv(G, true, []),
     io:format("GATE_ON=~p~n", [round_trip(Echo, on)]),
@@ -261,6 +270,7 @@ fn trace_event_pattern_matches_otp() {
         "LEGACY_RECV_FALSE=1",
         "LEGACY_RESTORED={match_spec,true}",
         "GATE_OFF=[]",
+        "GATE_OFF_AFTER_EXIT=[]",
         "GATE_ON=['receive',send]",
     ] {
         assert!(

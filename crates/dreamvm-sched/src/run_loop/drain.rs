@@ -4578,20 +4578,23 @@ impl Scheduler {
             }
             "remove" => {
                 // This runs in the scheduler epilogue (the enabled applier's
-                // exit arm), where the per-slot `CURRENT_VM` is cleared; install
-                // this scheduler's VM so `remove_module_tracer` clears the entry
-                // in the right `module_tracers` map, then restore the off-slot
-                // state.
+                // exit arm), where the per-slot `CURRENT_VM` is usually absent;
+                // install this scheduler's VM so `remove_module_tracer` clears
+                // the entry in the right `module_tracers` map, then put back
+                // whatever was there. `run_entry` holds an outer installation
+                // for the whole entry run, so clearing unconditionally here
+                // would strand every later registry read on the fallback VM.
+                let previous = dreamvm_bif_erlang::snapshot_current_vm();
                 dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
                 let Some(tracee) = self.kernel.table.resident_pid(&payload.tracee) else {
-                    dreamvm_bif_erlang::clear_current_vm();
+                    dreamvm_bif_erlang::restore_current_vm(previous);
                     return;
                 };
                 dreamvm_bif_erlang::trace::remove_module_tracer(
                     &mut ResidentOps::bind(&mut self.kernel.table, None),
                     &tracee,
                 );
-                dreamvm_bif_erlang::clear_current_vm();
+                dreamvm_bif_erlang::restore_current_vm(previous);
             }
             // `discard` and any other outcome: no trace generated.
             _ => {}

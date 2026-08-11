@@ -976,6 +976,30 @@ pub fn clear_current_vm() {
     dreamvm_resources::vm_settings::clear_current();
 }
 
+/// Snapshot whatever is installed right now, for a caller that is about to
+/// install a VM temporarily and must put the previous state back.
+///
+/// [`clear_current_vm`] restores the *off-slot* state, not the *previous*
+/// state. A scheduler epilogue that installs its VM for one operation and then
+/// clears it is correct only while nothing outer was installed. Inside
+/// `Scheduler::run_entry`, something outer always is, so an unconditional clear
+/// silently un-installs it for the rest of the entry run, and every later
+/// registry read on that thread falls through to
+/// [`fallback_registries`]. Pair this with [`restore_current_vm`] instead.
+#[doc(hidden)]
+pub fn snapshot_current_vm() -> Option<Arc<VmRegistries>> {
+    current_vm()
+}
+
+/// Put back a snapshot taken by [`snapshot_current_vm`].
+#[doc(hidden)]
+pub fn restore_current_vm(previous: Option<Arc<VmRegistries>>) {
+    match previous {
+        Some(vm) => set_current_vm(vm),
+        None => clear_current_vm(),
+    }
+}
+
 /// The slot-scoped per-VM registries, if a scheduler slot is currently
 /// active on this thread.
 ///
