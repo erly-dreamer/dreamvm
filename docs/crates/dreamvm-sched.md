@@ -130,6 +130,16 @@ not a live request path. Neither path adds resident state or steady-state work;
 the later inspection cut replaces the live call-scoped implementation with
 `RunLease` without letting diagnostic rendering recover raw resident storage.
 
+The terminal boot-wedge diagnostic now follows that owned boundary too. Every
+current caller holds `&mut Scheduler` after a scheduler step has returned. The
+renderer binds `ResidentOps` once, captures owned PID, registered-name, status,
+queue, and message facts, ends resident authority, and only then reads the task
+pool for current functions and callers. Its broad `ResidentInfoSnapshot` clone
+is accepted as bounded terminal-diagnostic work; it adds no cache, process
+field, or steady-state probe. The later inspection lease replaces the
+call-scoped implementation without changing the output format or recovering
+raw storage.
+
 The off-VM `ProcessSummary` query follows the same cold boundary in both the
 BEAM scheduler and the native-only process kernel. Routing and migration
 holding select the owner first. That owner binds `ResidentOps` once and returns

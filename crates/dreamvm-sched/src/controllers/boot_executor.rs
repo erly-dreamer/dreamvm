@@ -901,13 +901,17 @@ fn drive_until_exit(
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
+                // Every terminal snapshot below runs after `run_one` returned
+                // and while this drive loop still holds the scheduler's sole
+                // mutable borrow. No local slot can execute while the owned
+                // resident facts and task-pool diagnostics are captured.
                 // A module-miss caller parks while code-path I/O, parsing, and
                 // lowering run off-thread. The typed completion is applied by
                 // the next `run_one`; an empty run queue during that interval
                 // is pending work, not a wedged boot driver.
                 if scheduler.has_active_autoload() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -920,7 +924,7 @@ fn drive_until_exit(
                     && hook(scheduler)
                 {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -934,7 +938,7 @@ fn drive_until_exit(
                 // detection take over.
                 if scheduler.hosted_ingress_may_complete() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
                     }
                     scheduler.park_for_io_public(1);
                     retry_sleep_ms_total += 1;
@@ -990,12 +994,16 @@ fn drive_until_exit(
                 if has_trap_waiting {
                     if sibling_may_compute {
                         if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                            return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                            return DriveOutcome::Wedged(Scheduler::render_process_snapshot(
+                                scheduler,
+                            ));
                         }
                         mscheduler_wait_ms_total += 1;
                     } else {
                         if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                            return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                            return DriveOutcome::Wedged(Scheduler::render_process_snapshot(
+                                scheduler,
+                            ));
                         }
                         retry_sleep_ms_total += 1;
                     }
@@ -1026,7 +1034,7 @@ fn drive_until_exit(
                 }
                 if sibling_may_compute {
                     if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
-                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
                     }
                     // The thing this branch waits for is produced by ANOTHER
                     // THREAD: a sibling scheduler routes a delivery signal
@@ -1055,7 +1063,7 @@ fn drive_until_exit(
                 // `rebar_utils:sh/2`, and Common Test's `test_server`.
                 if !scheduler.port_table_mut().is_empty() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
                     }
                     retry_sleep_ms_total += park_idle(1);
                     continue;
@@ -1072,7 +1080,9 @@ fn drive_until_exit(
                     let now = dreamvm_timer::now_ms();
                     if deadline > now {
                         if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                            return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                            return DriveOutcome::Wedged(Scheduler::render_process_snapshot(
+                                scheduler,
+                            ));
                         }
                         let remaining = retry_sleep_budget_ms - retry_sleep_ms_total;
                         let mut wait_ms = (deadline - now).min(60_000).min(remaining);
@@ -1116,7 +1126,7 @@ fn drive_until_exit(
                     .collect();
                 if !stuck_waiters.is_empty() {
                     if retry_sleep_ms_total >= retry_sleep_budget_ms {
-                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                        return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
                     }
                     for pid in stuck_waiters {
                         scheduler.process_table_mut().pending_wakeups.push(pid);
@@ -1129,7 +1139,7 @@ fn drive_until_exit(
                     retry_sleep_ms_total += 1;
                     continue;
                 }
-                return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                return DriveOutcome::Wedged(Scheduler::render_process_snapshot(scheduler));
             }
             // Yielded / Waiting / other process's Exited|Exception -- keep
             // driving.

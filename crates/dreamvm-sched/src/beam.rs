@@ -104,7 +104,9 @@ use dreamvm_ets::EtsRegistry;
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
-use dreamvm_process::{DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName};
+use dreamvm_process::{
+    DistMonitorTarget, ExitReason, ProcessStatus, ProcessTable, RegName, ResidentOps,
+};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 #[cfg(test)]
@@ -2498,38 +2500,57 @@ impl Scheduler {
     /// which read as "stuck runnable process" but is the placeholder's
     /// permanent state.
     ///
-    /// Read-only over `self`. Pool / table snapshots are by-pid scans,
-    /// cost O(n_processes); only emitted on the wedge path.
-    pub fn render_process_snapshot(&self) -> String {
+    /// The caller must hold the stopped scheduler exclusively. Resident facts
+    /// become owned values before task-pool rendering begins, so the live
+    /// diagnostic never joins raw resident and execution authority.
+    /// Capturing [`dreamvm_process::ResidentInfoSnapshot`] clones broader
+    /// process-control metadata than this renderer needs. That bounded work is
+    /// accepted only on the terminal wedge path instead of introducing a
+    /// parallel snapshot API or steady-state cache.
+    ///
+    /// Resident and pool snapshots are by-pid scans, cost O(n_processes), and
+    /// are only emitted on the wedge path.
+    pub fn render_process_snapshot(&mut self) -> String {
         use std::fmt::Write;
         let mut out = String::from("live processes:\n");
-        let mut pids: Vec<DreamPid> = self.kernel.table.iter_pids().collect();
+        let mut snapshots = {
+            let residents = ResidentOps::bind(&mut self.kernel.table, None);
+            residents
+                .resident_pids()
+                .into_iter()
+                .map(|listed_pid| {
+                    let resident_pid = residents.resident_pid(&listed_pid);
+                    let info = residents.resident_info(&listed_pid);
+                    let name = resident_pid
+                        .as_ref()
+                        .and_then(|pid| residents.name_of_pid(pid))
+                        .map(|name| name.atom().as_str().to_owned());
+                    let (status, mailbox_len, messages) = info.map_or_else(
+                        || ("<gone>".to_string(), 0, Vec::new()),
+                        |snapshot| {
+                            (
+                                format!("{:?}", snapshot.status),
+                                snapshot.message_queue_len,
+                                snapshot.messages,
+                            )
+                        },
+                    );
+                    (
+                        listed_pid,
+                        resident_pid,
+                        name,
+                        status,
+                        mailbox_len,
+                        messages,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
-        pids.sort_by_key(|p| p.id());
+        snapshots.sort_by_key(|(pid, ..)| pid.id());
         let runtime_helper_pid = self.runtime_helper_pid.clone();
-        for pid in pids {
-            let resident_pid = self
-                .kernel
-                .table
-                .get(&pid)
-                .map(|process| process.pid.clone());
-            let status_str = self
-                .kernel
-                .table
-                .get(&pid)
-                .map(|p| format!("{:?}", p.status))
-                .unwrap_or_else(|| "<gone>".to_string());
-            let name = resident_pid
-                .as_ref()
-                .and_then(|pid| self.kernel.services.name_of_pid(pid))
-                .map(|n| n.atom().as_str().to_owned());
-            let mailbox_len = self
-                .kernel
-                .table
-                .get(&pid)
-                .map(|p| p.inbox.message_len())
-                .unwrap_or(0);
+        for (pid, resident_pid, name, status_str, mailbox_len, messages) in snapshots {
             let (module_name, ip, kind) = match resident_pid
                 .as_ref()
                 .and_then(|pid| self.pool.get_task(pid))
@@ -2604,10 +2625,8 @@ impl Scheduler {
             // crashed link means the link partner died). Cap each
             // rendered term so a giant state record doesn't blow the
             // panic message length out.
-            if mailbox_len > 0
-                && let Some(proc) = self.kernel.table.get(&pid)
-            {
-                for (i, msg) in proc.inbox.peek_all().into_iter().enumerate() {
+            if mailbox_len > 0 {
+                for (i, msg) in messages.into_iter().enumerate() {
                     let rendered = format!("{msg}");
                     // Cap at 2KB per message: long enough for a 6-8 frame
                     // stacktrace with `[{ip, N}]` slots; short enough that
@@ -5333,6 +5352,46 @@ mod tests {
     fn make_scheduler_with_atom_table(atom_table: AtomTable) -> Scheduler {
         let bif_table = BifTable::new();
         Scheduler::new(atom_table, bif_table)
+    }
+
+    #[test]
+    fn wedge_snapshot_preserves_owned_taskless_facts_and_message_order() {
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let placeholder = scheduler.runtime_helper_pid.clone();
+        let taskless = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        assert!(placeholder.id() < taskless.id());
+
+        let name = scheduler.atom_table().intern("wedge_named").unwrap();
+        scheduler
+            .process_table_mut()
+            .register_name(name, taskless.clone())
+            .unwrap();
+        scheduler.process_table_mut().get_mut(&taskless).unwrap().status =
+            ProcessStatus::Suspended;
+        for value in [11_i64, 22] {
+            assert!(scheduler.process_table_mut().deliver_external(
+                &taskless,
+                Term::tuple(vec![
+                    Term::atom(erly_symbols::Atom::known("wedge_message")),
+                    Term::from(value),
+                ]),
+            ));
+        }
+
+        let expected = format!(
+            concat!(
+                "live processes:\n",
+                "  pid={} kind=placeholder status=Runnable ",
+                "module=<internal-placeholder> ip=0 mbox=0\n",
+                "  pid={} name=wedge_named kind=task status=Suspended ",
+                "module=<no-task> ip=0 mbox=2\n",
+                "      msg[0]={{wedge_message,11}}\n",
+                "      msg[1]={{wedge_message,22}}\n",
+            ),
+            placeholder.id(),
+            taskless.id(),
+        );
+        assert_eq!(Scheduler::render_process_snapshot(&mut scheduler), expected);
     }
 
     /// `SpawnOpts` with `ProcessPriority::High`.

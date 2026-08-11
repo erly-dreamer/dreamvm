@@ -151,6 +151,59 @@ fn scheduler_live_crashdump_uses_owned_semantic_snapshots() {
 }
 
 #[test]
+fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
+    let scheduler = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
+    let snapshot = function_body(&scheduler, "pub fn render_process_snapshot(&mut self)");
+    assert_eq!(
+        snapshot.matches("ResidentOps::bind").count(),
+        1,
+        "one terminal diagnostic must bind resident authority once"
+    );
+    for expected in [
+        ".resident_pids()",
+        "residents.resident_pid(&listed_pid)",
+        "residents.resident_info(&listed_pid)",
+        "residents.name_of_pid(pid)",
+    ] {
+        assert!(
+            snapshot.contains(expected),
+            "the terminal diagnostic must retain {expected}"
+        );
+    }
+    assert!(snapshot.contains("(\"<gone>\".to_string(), 0, Vec::new())"));
+    let raw_snapshot_access = snapshot.replace(
+        "ResidentOps::bind(&mut self.kernel.table, None)",
+        "ResidentOps::bind(<resident-store>, None)",
+    );
+    assert!(
+        !raw_snapshot_access.contains("self.kernel.table"),
+        "owned wedge rendering must not regain raw resident authority"
+    );
+    assert!(!snapshot.contains("self.kernel.services"));
+    let owned_capture_end = snapshot
+        .find("snapshots.sort_by_key")
+        .expect("owned resident capture must finish before deterministic sorting");
+    let first_pool_read = snapshot
+        .find("self.pool")
+        .expect("wedge rendering must retain task-pool diagnostics");
+    assert!(
+        owned_capture_end < first_pool_read,
+        "resident authority must end before task-pool rendering begins"
+    );
+    assert!(!snapshot[..owned_capture_end].contains("self.pool"));
+
+    let boot = read(workspace_root().join("crates/dreamvm-sched/src/controllers/boot_executor.rs"));
+    assert!(boot.contains("fn drive_until_exit(\n    scheduler: &mut Scheduler,"));
+    assert!(boot.contains("Scheduler::render_process_snapshot(scheduler)"));
+    assert!(!boot.contains("scheduler.render_process_snapshot()"));
+
+    let probe = read(workspace_root().join("crates/dreamvm/tests/tcp_client_active_probe.rs"));
+    assert!(probe.contains("fn drive_to_exit(\n    sched: &mut Scheduler,"));
+    assert!(probe.contains("Scheduler::render_process_snapshot(sched)"));
+    assert!(!probe.contains("sched.render_process_snapshot()"));
+}
+
+#[test]
 fn scheduler_quiescent_crashdump_keeps_the_stopped_snapshot_explicit() {
     let source = read(workspace_root().join("crates/dreamvm-sched/src/beam.rs"));
     assert!(source.contains("quiescent on the calling thread"));

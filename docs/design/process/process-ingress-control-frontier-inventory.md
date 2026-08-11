@@ -1339,6 +1339,12 @@ non-PID owner remains separate.
   plus the scheduler-local task pool. The separately named quiescent
   convenience snapshot retains shared table reads for a stopped scheduler and
   is not the live request path.
+  Terminal boot-wedge rendering also requires exclusive `&mut Scheduler`
+  ownership after a scheduler step returns. It binds `ResidentOps` once,
+  captures owned PID, name, status, queue, and message facts, drops resident
+  authority, and then derives execution diagnostics only from those PIDs plus
+  the task pool. Its broader process-info clone is bounded to the terminal path
+  and creates no resident cache or steady-state observation.
 - **C3 authority:** `RunLease` is the only authority for running and stopped
   inspection, root enumeration, GC, and taskless resident mutation. Reply
   publication returns through the requester's exact `ArrivalCell`.
@@ -1356,9 +1362,10 @@ non-PID owner remains separate.
   ownership once every caller uses the selected authority. Replace the pending
   publish and route conventions with exact request capabilities; separate
   stopped snapshots and observation reads from live `ProcessTable` access.
-  Preserve the cooperative crashdump's owned semantic snapshot boundary when
-  its current `ResidentOps` implementation becomes a real inspection
-  `RunLease`; do not let current-function rendering reacquire resident storage.
+  Preserve the cooperative crashdump and terminal wedge diagnostic owned
+  semantic snapshot boundaries when their current `ResidentOps`
+  implementations become real inspection `RunLease` operations; do not let
+  current-function or caller rendering reacquire resident storage.
   Replace the table-backed `ResidentOps::process_summary` implementation with
   an exact-generation inspection operation. Replace `memory_stats` with
   owner-safe snapshots or maintained counters whose aggregation protocol

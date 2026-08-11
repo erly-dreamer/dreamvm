@@ -66,6 +66,9 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// above the fixture's own 5000 ms failsafe) so a genuine delivery failure
 /// still surfaces -- as the fixture's own `{error, ...}` exit -- rather than
 /// hanging the suite.
+///
+/// The timeout snapshot runs only after `run_one` returns and this helper still
+/// owns the scheduler mutably, so no local process is executing during capture.
 fn drive_to_exit(
     sched: &mut Scheduler,
     entry: &dreamvm_term::Pid,
@@ -93,7 +96,7 @@ fn drive_to_exit(
         if Instant::now() >= deadline {
             return Err(format!(
                 "probe did not exit within 30s\n{}",
-                sched.render_process_snapshot()
+                Scheduler::render_process_snapshot(sched)
             ));
         }
     }
